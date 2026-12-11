@@ -118,8 +118,15 @@ RUN set -eux; \
 COPY --from=builder /out/kausd   /usr/local/bin/kausd
 COPY --from=builder /out/kausctl /usr/local/bin/kausctl
 
+# The dashboard's assets. They are read from disk per request, so they live
+# outside the data directory: WORKDIR is /var/lib/kaus, which is a volume, and
+# the default --dashboard-dir of ./dashboard would resolve into it and vanish
+# the moment one is mounted.
+COPY dashboard /usr/share/kaus/dashboard
+
 # Defaults. Every one of these has a matching `--flag`; the flag wins.
-ENV KAUS_DATA_DIR=/var/lib/kaus \
+ENV KAUS_DASHBOARD_DIR=/usr/share/kaus/dashboard \
+    KAUS_DATA_DIR=/var/lib/kaus \
     KAUS_ADDR=0.0.0.0:8080 \
     KAUS_COMMIT_INTERVAL_MS=1000 \
     KAUS_SNAPSHOT_INTERVAL_S=900 \
