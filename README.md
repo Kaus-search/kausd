@@ -1,0 +1,182 @@
+# Kaus
+
+A search engine for the case where **your whole dataset fits on one machine**.
+
+That one assumption lets Kaus drop sharding, shard routing and cluster consensus, and
+spend the complexity budget somewhere more useful: counters that update in place, and
+ranking you write as an expression instead of a plugin.
+
+> **Status: v0.1, early.** The single-node path is what works. Read
+> [What is not built yet](#what-is-not-built-yet) before you consider this for anything
+> that matters.
+
+---
+
+## Why
+
+Search engines today make you pick a side.
+
+**OpenSearch and Elasticsearch** let you write custom ranking, but you take a cluster
+with it: shards, routing, a coordination layer, a JVM to tune, and the operational
+weight that follows. And every counter update — a like, a view, a share — rewrites the
+whole document through the indexing pipeline.
+
+**Typesense and Meilisearch** are a pleasure to run, and cannot express a feed ranking
+that blends recency, engagement counters and per-request personalisation.
+
+**Quickwit** is append-only, so documents cannot be updated at all.
+
+**Vespa** genuinely does all of it. It is also a large system to adopt and operate, and
+it is the honest comparison for Kaus — if you need what Vespa does at Vespa's scale,
+use Vespa.
+
+Kaus is for the gap in the middle: a ranked feed whose counters change constantly,
+multilingual search over the same corpus, and a few key-value collections alongside —
+where the data is tens of gigabytes, not tens of terabytes, and where a cluster is
+mostly cost.
+
+## How it works
+
+Three stores per index, in one process:
+
+| Store | Holds | Why it is separate |
+|---|---|---|
+| **Tantivy index** | Text, filters, columnar fast fields | The inverted index. Rewritten when a document changes. |
+| **Counter store** | Hot numbers and small sets | Mutated **in place**. A like must not cost a reindex. |
+| **Doc store** | Versioned records | Served from a map, so reads are immediately consistent. |
+
+Writes become events in an ordered log. A single writer per index applies them, so no
+code path in the engine needs retry-on-conflict. Every replica replays the same log
+independently and holds a full copy, which means replicas are interchangeable, losing
+one loses nothing, and scaling out is just another copy. Snapshots capture all three
+stores plus the log offset together, so a booting replica restores and replays from
+exactly the right place.
+
+### Ranking is configuration
+
+Scoring is an expression, compiled once and evaluated per document over fast fields,
+counters and request parameters:
+
+```
+score() * saturation(counter("likes"), 50)
+       * exp(-0.000000005 * (now() - field("created_at")))
+       * (contains(param("followed_ids"), field("author_id")) ? 1.5 : 1.0)
+```
+
+Change the ranking, not the binary. Register it under a name and clients just call it:
+
+```
+PUT /v1/q/home_feed      # template: filters + ranking + collapse + sort
+GET /v1/q/home_feed?user_id=42
+```
+
+## Quick start
+
+```bash
+docker compose up          # kausd on :8080, seeded with a demo corpus
+```
+
+```bash
+# create an index
+curl -XPUT localhost:8080/v1/indices/posts -d @examples/posts-schema.json
+
+# index a document
+curl -XPOST localhost:8080/v1/indices/posts/_doc \
+  -d '{"id":"p1","title":"hello world","created_at":1765000000000}'
+
+# bump a counter — no reindex
+curl -XPOST localhost:8080/v1/indices/posts/_counters \
+  -d '{"id":"p1","ops":[{"kind":"incr","name":"likes","by":1}]}'
+
+# search with an expression score
+curl -XPOST localhost:8080/v1/indices/posts/_search -d '{
+  "query": {"type":"match","field":"title","text":"hello"},
+  "size": 10
+}'
+```
+
+See [docs/deployment.md](docs/deployment.md) for Helm and the Kubernetes operator.
+
+## What it supports
+
+- **Text**: match, multi-match with per-field boosts, phrase, phrase-prefix
+  (search-as-you-type), prefix, fuzzy with length-tiered edit distance, regexp and
+  wildcard, case-insensitive variants.
+- **Unicode**: UAX #29 word segmentation, so Indic scripts tokenise correctly rather
+  than fracturing at vowel signs and viramas.
+- **Structure**: term, terms, range, exists, boolean with `minimum_should_match`,
+  constant-score filters.
+- **Ranking**: expression scoring and filtering, rank features
+  (`saturation`, `log_feature`, `sigmoid`, `linear`), custom sort keys.
+- **Grouping**: collapse by a field, with inner hits.
+- **Aggregations**: terms, range, cardinality (**exact**, not approximate — the whole
+  dataset is local, so there is no reason to estimate), value_count, stats, filter.
+- **Documents**: upsert, field-level updates, create-if-absent, compare-and-set on a
+  version, get/mget, read-your-writes.
+
+## Known divergence from Elasticsearch-family engines
+
+**BM25 scores will differ.** Kaus computes IDF globally over one full copy; a sharded
+engine computes it per shard. Ranking order is close, absolute scores are not. If you
+are migrating and you tier results by *absolute* score rather than by rank, that logic
+needs re-tuning. This is a design consequence, not a bug, and it is the first thing to
+check when comparing against an existing system.
+
+## What is not built yet
+
+Being specific, because "early" is not useful on its own:
+
+- **Multi-replica mode.** The `EventSource` trait is there and the local write-ahead log
+  implements it; a Kafka/Redpanda source is not written. Today Kaus is single-node.
+- **S3 snapshots.** Snapshots work against a local filesystem behind a trait; object
+  storage is not wired.
+- **Authentication and authorization.** None. Do not expose this to a network you do not
+  control.
+- **Benchmarks.** No published numbers yet. Claims about latency in this README are
+  design intent, not measurements — treat them as such until the benchmark suite lands.
+- **Differential testing against OpenSearch** is scaffolded in `crates/kaus-parity` but
+  not yet a CI gate.
+
+## Build
+
+```bash
+cargo build --release --bin kausd
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --all
+```
+
+## Layout
+
+```
+crates/
+  kaus-core        shared types and traits — the contract between every crate
+  kaus-schema      schema definition, validation, registry
+  kaus-analysis    Unicode tokenisers, filters, analyzer registry
+  kaus-index       Tantivy wrapper: writer, commit cadence, atomic reader swap
+  kaus-counters    in-place counter store
+  kaus-docstore    versioned document store
+  kaus-expr        the expression language
+  kaus-query       query AST to Tantivy queries
+  kaus-collect     collectors, collapse, aggregations, cursors
+  kaus-ingest      write-ahead log and the single writer
+  kaus-snapshot    consistent snapshot and restore
+  kaus-api         HTTP API and named queries
+  kaus-server      the kausd binary
+  kaus-cli         kausctl
+  kaus-parity      differential harness against another engine
+operator/          Kubernetes operator (KausCluster CRD)
+deploy/helm/kaus/  Helm chart
+```
+
+`SPEC.md` is the engine specification and the source of truth for behaviour.
+
+## Related
+
+[`Kaus-search/kaus`](https://github.com/Kaus-search/kaus) is the companion project: a
+search engine built from first principles in Go, with a chapter and a lab for each
+piece — inverted index, BM25, Levenshtein automata, FSTs, BKD trees, segments. It is
+where the ideas here are explained rather than optimised, and it doubles as an
+independent implementation to test shared primitives against.
+
+## Licence
+
+Apache-2.0.
