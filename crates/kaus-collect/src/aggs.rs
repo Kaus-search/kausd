@@ -1,0 +1,655 @@
+//! Aggregations, computed directly over columnar fast fields.
+//!
+//! # Why not Tantivy's `aggregation` module
+//!
+//! Tantivy ships an aggregation engine, and this crate does not use it. Three
+//! reasons, in order of weight:
+//!
+//! 1. **`cardinality` must be exact.** Tantivy's cardinality aggregation is
+//!    HyperLogLog++, which is the right answer for a sharded engine holding more
+//!    data than one machine can count. Kaus holds the whole dataset locally
+//!    (SPEC: "the case where the whole dataset fits on one machine"), so the
+//!    distinct values fit in a hash set and an approximation would be a worse
+//!    answer bought with nothing. `Aggregation::Cardinality` is documented as exact
+//!    in `kaus-core`, and this is where that promise is kept. The cost is memory
+//!    proportional to the distinct values seen, which is the trade a local engine
+//!    should take.
+//! 2. **`filter` nests a Kaus query, not a Tantivy one.** A sub-aggregation tree
+//!    under a `filter` would have to round-trip the Kaus query AST through
+//!    Tantivy's JSON aggregation DSL, which cannot express `script_filter` at all.
+//! 3. **One pass, one slot table.** Aggregating here shares the segment's opened
+//!    `SegmentFastFields` and the request deadline with the hit collectors; a second
+//!    engine would re-open every column and could not be stopped at the deadline.
+//!
+//! The cost is that this code owns its own correctness, so every variant is tested
+//! against hand-computed numbers, including a multi-valued field.
+//!
+//! # Multi-valued fields
+//!
+//! Every value of a document counts. A document with `tags: ["a", "b"]` adds one to
+//! the `a` bucket and one to the `b` bucket, counts as two in `value_count`, and
+//! contributes both values to `stats` and `cardinality`. Its `doc_count` in a
+//! `filter` aggregation is still one: that counts documents, not values.
+//!
+//! # Output shapes
+//!
+//! ```text
+//! terms        {"buckets": [{"key": k, "doc_count": n}, ...]}
+//! range        {"buckets": [{"key": s, "from": f, "to": t, "doc_count": n}, ...]}
+//! cardinality  {"value": n}
+//! value_count  {"value": n}
+//! stats        {"count": n, "min": x, "max": y, "sum": s, "avg": a}
+//! filter       {"doc_count": n, "<sub-agg name>": {...}, ...}
+//! ```
+
+use crate::deadline::Deadline;
+use crate::drive::drive_segment;
+use crate::eval::{EvalEnv, SegmentEval};
+use crate::fields::{self, AggKey, SegmentFastFields};
+use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
+use kaus_core::search::{Aggregation, RangeBucket};
+use kaus_core::Result;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use tantivy::collector::{Collector, SegmentCollector};
+use tantivy::query::Weight;
+use tantivy::{SegmentOrdinal, SegmentReader};
+
+/// Running min/max/sum/count over the values of one field.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StatsAcc {
+    pub count: u64,
+    pub min: f64,
+    pub max: f64,
+    pub sum: f64,
+}
+
+impl StatsAcc {
+    fn push(&mut self, v: f64) {
+        if self.count == 0 {
+            self.min = v;
+            self.max = v;
+        } else {
+            if v < self.min {
+                self.min = v;
+            }
+            if v > self.max {
+                self.max = v;
+            }
+        }
+        self.count += 1;
+        self.sum += v;
+    }
+
+    fn merge(&mut self, other: &StatsAcc) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = *other;
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.count += other.count;
+        self.sum += other.sum;
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        if self.count == 0 {
+            // No values: count and sum are facts, the rest are undefined. Null is
+            // what the engines callers are migrating from return here.
+            return json!({"count": 0, "min": null, "max": null, "sum": 0.0, "avg": null});
+        }
+        json!({
+            "count": self.count,
+            "min": self.min,
+            "max": self.max,
+            "sum": self.sum,
+            "avg": self.sum / self.count as f64,
+        })
+    }
+}
+
+/// One compiled aggregation. Field names are already resolved to fast slots.
+enum AggSpec {
+    Terms {
+        slot: usize,
+        size: usize,
+    },
+    Range {
+        slot: usize,
+        ranges: Vec<RangeBucket>,
+    },
+    Cardinality {
+        slot: usize,
+    },
+    ValueCount {
+        slot: usize,
+    },
+    Stats {
+        slot: usize,
+    },
+    Filter {
+        factory: Arc<dyn PredicateFactory>,
+        children: AggsPlan,
+    },
+}
+
+/// Turns a `filter` aggregation's query into something that can say, per document,
+/// whether it matches. `kaus-query` plugs in here for text queries.
+pub type FilterCompiler<'a> =
+    dyn Fn(&kaus_core::Query, &EvalEnv) -> Result<Arc<dyn PredicateFactory>> + 'a;
+
+/// A request's aggregations, compiled once and shared across segment threads.
+pub struct AggsPlan {
+    specs: Vec<(String, AggSpec)>,
+}
+
+impl AggsPlan {
+    /// Compile the request's aggregation tree. `filter` sub-queries are compiled
+    /// with [`FastFieldPredicate`]; use [`AggsPlan::compile_with`] to supply another
+    /// predicate source (`kaus-query`, for text queries).
+    ///
+    /// Every field named is checked with `kaus_schema::require_fast`, so a request
+    /// aggregating over a field nobody declared `fast` gets a 400 that says so
+    /// rather than a silently empty bucket list.
+    pub fn compile(aggs: &BTreeMap<String, Aggregation>, env: &EvalEnv) -> Result<Self> {
+        Self::compile_with(aggs, env, &|q: &kaus_core::Query, env: &EvalEnv| {
+            Ok(Arc::new(FastFieldPredicate::compile(q, env)?) as Arc<dyn PredicateFactory>)
+        })
+    }
+
+    /// As [`AggsPlan::compile`], with `make_filter` turning a `filter` aggregation's
+    /// query into a predicate factory.
+    pub fn compile_with(
+        aggs: &BTreeMap<String, Aggregation>,
+        env: &EvalEnv,
+        make_filter: &FilterCompiler,
+    ) -> Result<Self> {
+        let mut specs = Vec::with_capacity(aggs.len());
+        for (name, agg) in aggs {
+            let spec = match agg {
+                Aggregation::Terms { field, size } => AggSpec::Terms {
+                    slot: env.fast_slot(field)?,
+                    size: *size,
+                },
+                Aggregation::Range { field, ranges } => AggSpec::Range {
+                    slot: env.fast_slot(field)?,
+                    ranges: ranges.clone(),
+                },
+                Aggregation::Cardinality { field } => AggSpec::Cardinality {
+                    slot: env.fast_slot(field)?,
+                },
+                Aggregation::ValueCount { field } => AggSpec::ValueCount {
+                    slot: env.fast_slot(field)?,
+                },
+                Aggregation::Stats { field } => AggSpec::Stats {
+                    slot: env.fast_slot(field)?,
+                },
+                Aggregation::Filter { query, aggs } => AggSpec::Filter {
+                    factory: make_filter(query, env)?,
+                    children: AggsPlan::compile_with(aggs, env, make_filter)?,
+                },
+            };
+            specs.push((name.clone(), spec));
+        }
+        Ok(AggsPlan { specs })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    fn for_segment(&self, reader: &SegmentReader, ff: &Arc<SegmentFastFields>) -> Result<SegAggs> {
+        let mut nodes = Vec::with_capacity(self.specs.len());
+        for (_, spec) in &self.specs {
+            nodes.push(match spec {
+                AggSpec::Terms { .. } => SegAgg::Terms(HashMap::new()),
+                AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
+                AggSpec::Cardinality { .. } => SegAgg::Cardinality(HashSet::new()),
+                AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
+                AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
+                AggSpec::Filter { factory, children } => SegAgg::Filter {
+                    pred: factory.for_segment(reader, ff)?,
+                    doc_count: 0,
+                    children: Box::new(children.for_segment(reader, ff)?),
+                },
+            });
+        }
+        Ok(SegAggs { nodes })
+    }
+
+    fn collect(&self, state: &mut SegAggs, doc: u32, ff: &SegmentFastFields, eval: &SegmentEval) {
+        for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
+            match (node, spec) {
+                (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
+                    fields::for_each_key(ff, *slot, doc, &mut |k| {
+                        *counts.entry(k).or_insert(0) += 1
+                    });
+                }
+                (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
+                    fields::for_each_num(ff, *slot, doc, |v| {
+                        for (i, r) in ranges.iter().enumerate() {
+                            // Half-open [from, to): a value on a boundary belongs to
+                            // exactly one of two adjacent buckets, never both.
+                            let above = r.from.map(|f| v >= f).unwrap_or(true);
+                            let below = r.to.map(|t| v < t).unwrap_or(true);
+                            if above && below {
+                                counts[i] += 1;
+                            }
+                        }
+                    });
+                }
+                (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot }) => {
+                    fields::for_each_key(ff, *slot, doc, &mut |k| {
+                        seen.insert(k);
+                    });
+                }
+                (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
+                    fields::for_each_key(ff, *slot, doc, &mut |_| *n += 1);
+                }
+                (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
+                    fields::for_each_num(ff, *slot, doc, |v| acc.push(v));
+                }
+                (
+                    SegAgg::Filter {
+                        pred,
+                        doc_count,
+                        children,
+                    },
+                    AggSpec::Filter {
+                        children: child_plan,
+                        ..
+                    },
+                ) => {
+                    if !pred.matches(doc, eval) {
+                        continue;
+                    }
+                    *doc_count += 1;
+                    child_plan.collect(children, doc, ff, eval);
+                }
+                // Unreachable: state is built from this very plan.
+                _ => {}
+            }
+        }
+    }
+
+    /// Merge every segment's fruit into the `aggs` map of a `SearchResponse`.
+    pub fn merge(&self, fruits: Vec<AggFruits>) -> BTreeMap<String, serde_json::Value> {
+        let mut merged: Vec<Option<AggFruit>> = vec![None; self.specs.len()];
+        for fruit in fruits {
+            for (i, value) in fruit.0.into_iter().enumerate() {
+                if i >= merged.len() {
+                    break;
+                }
+                match merged[i].take() {
+                    None => merged[i] = Some(value),
+                    Some(mut acc) => {
+                        acc.merge(value);
+                        merged[i] = Some(acc);
+                    }
+                }
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for ((name, spec), fruit) in self.specs.iter().zip(merged) {
+            let fruit = fruit.unwrap_or_else(|| spec.empty_fruit());
+            out.insert(name.clone(), spec.render(fruit));
+        }
+        out
+    }
+}
+
+impl AggSpec {
+    fn empty_fruit(&self) -> AggFruit {
+        match self {
+            AggSpec::Terms { .. } => AggFruit::Terms(HashMap::new()),
+            AggSpec::Range { ranges, .. } => AggFruit::Range(vec![0; ranges.len()]),
+            AggSpec::Cardinality { .. } => AggFruit::Cardinality(HashSet::new()),
+            AggSpec::ValueCount { .. } => AggFruit::ValueCount(0),
+            AggSpec::Stats { .. } => AggFruit::Stats(StatsAcc::default()),
+            AggSpec::Filter { children, .. } => AggFruit::Filter {
+                doc_count: 0,
+                children: AggFruits(
+                    children
+                        .specs
+                        .iter()
+                        .map(|(_, s)| s.empty_fruit())
+                        .collect(),
+                ),
+            },
+        }
+    }
+
+    fn render(&self, fruit: AggFruit) -> serde_json::Value {
+        match (self, fruit) {
+            (AggSpec::Terms { size, .. }, AggFruit::Terms(counts)) => {
+                let mut buckets: Vec<(AggKey, u64)> = counts.into_iter().collect();
+                // Count descending, then the key ascending: the tie-break is on the
+                // key so two runs over the same data agree on which of several
+                // equally common terms made the cut.
+                buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                buckets.truncate(*size);
+                json!({
+                    "buckets": buckets
+                        .into_iter()
+                        .map(|(k, n)| json!({"key": k.to_json(), "doc_count": n}))
+                        .collect::<Vec<_>>()
+                })
+            }
+            (AggSpec::Range { ranges, .. }, AggFruit::Range(counts)) => json!({
+                "buckets": ranges
+                    .iter()
+                    .zip(counts)
+                    .map(|(r, n)| json!({
+                        "key": r.key.clone().unwrap_or_else(|| range_key(r)),
+                        "from": r.from,
+                        "to": r.to,
+                        "doc_count": n,
+                    }))
+                    .collect::<Vec<_>>()
+            }),
+            (AggSpec::Cardinality { .. }, AggFruit::Cardinality(seen)) => {
+                json!({ "value": seen.len() })
+            }
+            (AggSpec::ValueCount { .. }, AggFruit::ValueCount(n)) => json!({ "value": n }),
+            (AggSpec::Stats { .. }, AggFruit::Stats(acc)) => acc.to_json(),
+            (
+                AggSpec::Filter { children, .. },
+                AggFruit::Filter {
+                    doc_count,
+                    children: child_fruits,
+                },
+            ) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("doc_count".into(), json!(doc_count));
+                for (name, value) in children.merge(vec![child_fruits]) {
+                    obj.insert(name, value);
+                }
+                serde_json::Value::Object(obj)
+            }
+            // Unreachable: fruits are built from this very plan.
+            _ => serde_json::Value::Null,
+        }
+    }
+}
+
+fn range_key(r: &RangeBucket) -> String {
+    let side = |v: Option<f64>| match v {
+        Some(v) => format!("{v}"),
+        None => "*".to_string(),
+    };
+    format!("{}-{}", side(r.from), side(r.to))
+}
+
+/// What one segment produces. `Send + 'static`, so it carries no column readers.
+#[derive(Debug, Clone)]
+pub enum AggFruit {
+    Terms(HashMap<AggKey, u64>),
+    Range(Vec<u64>),
+    Cardinality(HashSet<AggKey>),
+    ValueCount(u64),
+    Stats(StatsAcc),
+    Filter { doc_count: u64, children: AggFruits },
+}
+
+/// One segment's results for a whole aggregation level, in plan order.
+#[derive(Debug, Clone, Default)]
+pub struct AggFruits(pub Vec<AggFruit>);
+
+impl AggFruit {
+    fn merge(&mut self, other: AggFruit) {
+        match (self, other) {
+            (AggFruit::Terms(a), AggFruit::Terms(b)) => {
+                for (k, n) in b {
+                    *a.entry(k).or_insert(0) += n;
+                }
+            }
+            (AggFruit::Range(a), AggFruit::Range(b)) => {
+                for (slot, n) in a.iter_mut().zip(b) {
+                    *slot += n;
+                }
+            }
+            (AggFruit::Cardinality(a), AggFruit::Cardinality(b)) => a.extend(b),
+            (AggFruit::ValueCount(a), AggFruit::ValueCount(b)) => *a += b,
+            (AggFruit::Stats(a), AggFruit::Stats(b)) => a.merge(&b),
+            (
+                AggFruit::Filter {
+                    doc_count,
+                    children,
+                },
+                AggFruit::Filter {
+                    doc_count: b_count,
+                    children: b_children,
+                },
+            ) => {
+                *doc_count += b_count;
+                for (slot, value) in children.0.iter_mut().zip(b_children.0) {
+                    slot.merge(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+enum SegAgg {
+    Terms(HashMap<AggKey, u64>),
+    Range(Vec<u64>),
+    Cardinality(HashSet<AggKey>),
+    ValueCount(u64),
+    Stats(StatsAcc),
+    Filter {
+        pred: Box<dyn DocPredicate>,
+        doc_count: u64,
+        children: Box<SegAggs>,
+    },
+}
+
+/// One segment's aggregation state.
+pub struct SegAggs {
+    nodes: Vec<SegAgg>,
+}
+
+impl SegAggs {
+    fn harvest(self) -> AggFruits {
+        AggFruits(
+            self.nodes
+                .into_iter()
+                .map(|node| match node {
+                    SegAgg::Terms(counts) => AggFruit::Terms(counts),
+                    SegAgg::Range(counts) => AggFruit::Range(counts),
+                    SegAgg::Cardinality(seen) => AggFruit::Cardinality(seen),
+                    SegAgg::ValueCount(n) => AggFruit::ValueCount(n),
+                    SegAgg::Stats(acc) => AggFruit::Stats(acc),
+                    SegAgg::Filter {
+                        doc_count,
+                        children,
+                        ..
+                    } => AggFruit::Filter {
+                        doc_count,
+                        children: children.harvest(),
+                    },
+                })
+                .collect(),
+        )
+    }
+}
+
+/// Runs an [`AggsPlan`] over the matching documents.
+///
+/// Usable on its own (`searcher.search(&query, &collector)`), but a search that also
+/// wants hits should go through [`crate::SearchCollector`] so both share one pass.
+pub struct AggsCollector {
+    plan: Arc<AggsPlan>,
+    env: Arc<EvalEnv>,
+    deadline: Arc<Deadline>,
+}
+
+impl AggsCollector {
+    pub fn new(plan: Arc<AggsPlan>, env: Arc<EvalEnv>, deadline: Arc<Deadline>) -> Self {
+        AggsCollector {
+            plan,
+            env,
+            deadline,
+        }
+    }
+
+    /// Open a child against fast-field columns the caller already holds.
+    pub(crate) fn open_segment(
+        &self,
+        reader: &SegmentReader,
+        ff: Arc<SegmentFastFields>,
+    ) -> Result<AggsSegmentCollector> {
+        AggsSegmentCollector::open(self.plan.clone(), self.env.clone(), reader, ff)
+    }
+
+    pub(crate) fn plan(&self) -> &Arc<AggsPlan> {
+        &self.plan
+    }
+}
+
+/// A segment's aggregation collector.
+pub struct AggsSegmentCollector {
+    plan: Arc<AggsPlan>,
+    state: SegAggs,
+    ff: Arc<SegmentFastFields>,
+    eval: SegmentEval,
+    timed_out: bool,
+}
+
+impl AggsSegmentCollector {
+    pub(crate) fn open(
+        plan: Arc<AggsPlan>,
+        env: Arc<EvalEnv>,
+        reader: &SegmentReader,
+        ff: Arc<SegmentFastFields>,
+    ) -> Result<Self> {
+        let state = plan.for_segment(reader, &ff)?;
+        Ok(AggsSegmentCollector {
+            plan,
+            state,
+            eval: SegmentEval::new(env, ff.clone()),
+            ff,
+            timed_out: false,
+        })
+    }
+}
+
+impl AggsSegmentCollector {
+    pub(crate) fn mark_timed_out(&mut self) {
+        self.timed_out = true;
+    }
+}
+
+impl SegmentCollector for AggsSegmentCollector {
+    type Fruit = (AggFruits, bool);
+
+    fn collect(&mut self, doc: u32, score: f32) {
+        self.eval.position(doc, score);
+        self.plan
+            .collect(&mut self.state, doc, &self.ff, &self.eval);
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        (self.state.harvest(), self.timed_out)
+    }
+}
+
+impl Collector for AggsCollector {
+    type Fruit = (BTreeMap<String, serde_json::Value>, bool);
+    type Child = AggsSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let ff = Arc::new(
+            SegmentFastFields::open(&self.env.fields, reader)
+                .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?,
+        );
+        self.open_segment(reader, ff)
+            .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
+        let mut child = self.for_segment(ord, reader)?;
+        child.timed_out = drive_segment(&mut child, weight, reader, &self.deadline, false)?;
+        Ok(child.harvest())
+    }
+
+    fn merge_fruits(&self, fruits: Vec<(AggFruits, bool)>) -> tantivy::Result<Self::Fruit> {
+        let timed_out = fruits.iter().any(|(_, t)| *t);
+        let merged = self
+            .plan
+            .merge(fruits.into_iter().map(|(f, _)| f).collect());
+        Ok((merged, timed_out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_of_nothing_is_counted_not_guessed() {
+        let acc = StatsAcc::default();
+        assert_eq!(
+            acc.to_json(),
+            json!({"count": 0, "min": null, "max": null, "sum": 0.0, "avg": null})
+        );
+    }
+
+    #[test]
+    fn stats_merge_matches_a_single_pass() {
+        let mut a = StatsAcc::default();
+        let mut b = StatsAcc::default();
+        let mut whole = StatsAcc::default();
+        for v in [3.0, -1.0, 7.5] {
+            a.push(v);
+            whole.push(v);
+        }
+        for v in [10.0, 0.5] {
+            b.push(v);
+            whole.push(v);
+        }
+        a.merge(&b);
+        assert_eq!(a.count, whole.count);
+        assert_eq!(a.min, whole.min);
+        assert_eq!(a.max, whole.max);
+        assert!((a.sum - whole.sum).abs() < 1e-9);
+    }
+
+    #[test]
+    fn range_keys_name_open_sides_with_a_star() {
+        assert_eq!(
+            range_key(&RangeBucket {
+                key: None,
+                from: None,
+                to: Some(10.0)
+            }),
+            "*-10"
+        );
+        assert_eq!(
+            range_key(&RangeBucket {
+                key: None,
+                from: Some(10.0),
+                to: None
+            }),
+            "10-*"
+        );
+    }
+}

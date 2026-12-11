@@ -1,0 +1,1500 @@
+//! Collector tests against real, multi-segment indexes.
+
+use crate::deadline::{Deadline, DEFAULT_CHECK_EVERY};
+use crate::eval::{DocScorer, EvalEnv};
+use crate::sort::{CompiledSort, SortKeySpec};
+use crate::testfix::{self, doc, numbered, Fixture};
+use crate::top_hits::TopHitsCollector;
+use crate::{search, CursorKey, SearchCtx, DEFAULT_TTL_MS};
+use kaus_core::search::{Aggregation, Collapse, RangeBucket, SortKey};
+use kaus_core::store::{CounterView, EvalContext};
+use kaus_core::{Query, SearchRequest, SearchResponse, Value};
+use kaus_index::IndexReader;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+const NOW: i64 = 1_700_000_000_000;
+
+fn request() -> SearchRequest {
+    SearchRequest {
+        index: "t".into(),
+        query: Query::MatchAll,
+        from: 0,
+        size: 10,
+        sort: Vec::new(),
+        collapse: None,
+        aggs: BTreeMap::new(),
+        source: Vec::new(),
+        params: BTreeMap::new(),
+        timeout_ms: None,
+        track_total_hits: false,
+        cursor: None,
+    }
+}
+
+fn sort_by(field: &str, desc: bool) -> Vec<SortKey> {
+    vec![SortKey {
+        field: field.into(),
+        desc,
+        expr: None,
+        missing_last: false,
+    }]
+}
+
+fn run(reader: &IndexReader, req: &SearchRequest, q: &dyn tantivy::query::Query) -> SearchResponse {
+    let key = CursorKey::new("test-key");
+    let ctx = SearchCtx {
+        reader,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: DEFAULT_TTL_MS,
+        now_ms: NOW,
+        deadline_check_every: DEFAULT_CHECK_EVERY,
+    };
+    search(&ctx, req, q).expect("search")
+}
+
+fn ids(resp: &SearchResponse) -> Vec<String> {
+    resp.hits.iter().map(|h| h.id.clone()).collect()
+}
+
+/// Five documents, one segment, every field exercised.
+fn corpus() -> Fixture {
+    let f = Fixture::default();
+    f.segment(vec![
+        doc(
+            "d1",
+            vec![
+                ("group", Value::Str("a".into())),
+                (
+                    "tags",
+                    Value::Arr(vec![Value::Str("x".into()), Value::Str("y".into())]),
+                ),
+                ("n", Value::I64(1)),
+                ("price", Value::F64(10.0)),
+                ("flag", Value::Bool(true)),
+                ("opt", Value::I64(5)),
+            ],
+        ),
+        doc(
+            "d2",
+            vec![
+                ("group", Value::Str("a".into())),
+                ("tags", Value::Arr(vec![Value::Str("y".into())])),
+                ("n", Value::I64(2)),
+                ("price", Value::F64(20.0)),
+                ("flag", Value::Bool(false)),
+            ],
+        ),
+        doc(
+            "d3",
+            vec![
+                ("group", Value::Str("b".into())),
+                ("tags", Value::Arr(vec![Value::Str("x".into())])),
+                ("n", Value::I64(3)),
+                ("price", Value::F64(30.0)),
+                ("flag", Value::Bool(true)),
+                ("opt", Value::I64(7)),
+            ],
+        ),
+        doc(
+            "d4",
+            vec![
+                ("group", Value::Str("b".into())),
+                ("n", Value::I64(4)),
+                ("price", Value::F64(40.0)),
+                ("flag", Value::Bool(false)),
+            ],
+        ),
+        doc(
+            "d5",
+            vec![
+                ("group", Value::Str("c".into())),
+                (
+                    "tags",
+                    Value::Arr(vec![
+                        Value::Str("z".into()),
+                        Value::Str("x".into()),
+                        Value::Str("y".into()),
+                    ]),
+                ),
+                ("n", Value::I64(5)),
+                ("price", Value::F64(50.0)),
+                ("flag", Value::Bool(true)),
+            ],
+        ),
+    ]);
+    f
+}
+
+// ------------------------------------------------------------------- sorting
+
+#[test]
+fn sorts_by_score_descending_when_no_sort_is_given() {
+    let f = corpus();
+    let reader = f.reader();
+    let q = testfix::scored_by_group(&reader, &[("a", 1.0), ("b", 3.0), ("c", 2.0)]);
+
+    let resp = run(&reader, &request(), q.as_ref());
+    // b scores 3, c scores 2, a scores 1; within b and a the id breaks the tie.
+    assert_eq!(ids(&resp), vec!["d3", "d4", "d5", "d1", "d2"]);
+    assert_eq!(resp.total, 5);
+    assert!(!resp.timed_out);
+    assert_eq!(resp.hits[0].score, 3.0);
+    assert_eq!(resp.hits[0].sort_values, vec![Value::F64(3.0)]);
+}
+
+#[test]
+fn an_explicit_score_key_is_honoured_in_both_directions() {
+    let f = corpus();
+    let reader = f.reader();
+    let q = testfix::scored_by_group(&reader, &[("a", 1.0), ("b", 3.0), ("c", 2.0)]);
+
+    let mut req = request();
+    req.sort = sort_by("_score", true);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d3", "d4", "d5", "d1", "d2"]
+    );
+
+    req.sort = sort_by("_score", false);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d1", "d2", "d5", "d3", "d4"]
+    );
+}
+
+#[test]
+fn sorts_by_a_fast_field_in_both_directions() {
+    let f = corpus();
+    let reader = f.reader();
+    let q = testfix::all();
+
+    let mut req = request();
+    req.sort = sort_by("n", false);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d1", "d2", "d3", "d4", "d5"]
+    );
+
+    req.sort = sort_by("price", true);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d5", "d4", "d3", "d2", "d1"]
+    );
+
+    req.sort = sort_by("group", false);
+    let resp = run(&reader, &req, q.as_ref());
+    assert_eq!(ids(&resp), vec!["d1", "d2", "d3", "d4", "d5"]);
+    assert_eq!(resp.hits[0].sort_values, vec![Value::Str("a".into())]);
+}
+
+#[test]
+fn missing_values_sort_low_by_default_and_last_on_request() {
+    let f = corpus();
+    let reader = f.reader();
+    let q = testfix::all();
+    let mut req = request();
+
+    // Only d1 (opt=5) and d3 (opt=7) carry the field.
+    req.sort = sort_by("opt", false);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d2", "d4", "d5", "d1", "d3"]
+    );
+
+    req.sort = sort_by("opt", true);
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d3", "d1", "d2", "d4", "d5"]
+    );
+
+    req.sort = vec![SortKey {
+        field: "opt".into(),
+        desc: false,
+        expr: None,
+        missing_last: true,
+    }];
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d1", "d3", "d2", "d4", "d5"]
+    );
+
+    req.sort[0].desc = true;
+    assert_eq!(
+        ids(&run(&reader, &req, q.as_ref())),
+        vec!["d3", "d1", "d2", "d4", "d5"],
+        "missing_last puts them at the end descending too"
+    );
+    let resp = run(&reader, &req, q.as_ref());
+    assert_eq!(resp.hits[2].sort_values, vec![Value::Null]);
+}
+
+#[test]
+fn a_secondary_key_breaks_ties_before_the_document_id_does() {
+    let f = Fixture::default();
+    f.segment(vec![
+        doc(
+            "a",
+            vec![("group", Value::Str("g".into())), ("n", Value::I64(1))],
+        ),
+        doc(
+            "b",
+            vec![("group", Value::Str("g".into())), ("n", Value::I64(2))],
+        ),
+        doc(
+            "c",
+            vec![("group", Value::Str("g".into())), ("n", Value::I64(2))],
+        ),
+    ]);
+    let reader = f.reader();
+    let mut req = request();
+    req.sort = vec![
+        SortKey {
+            field: "group".into(),
+            desc: false,
+            expr: None,
+            missing_last: false,
+        },
+        SortKey {
+            field: "n".into(),
+            desc: true,
+            expr: None,
+            missing_last: false,
+        },
+    ];
+    assert_eq!(
+        ids(&run(&reader, &req, testfix::all().as_ref())),
+        vec!["b", "c", "a"]
+    );
+}
+
+#[test]
+fn sorting_on_a_field_that_is_not_fast_is_a_clear_error() {
+    let f = corpus();
+    let reader = f.reader();
+    let key = CursorKey::new("k");
+    let ctx = SearchCtx::new(&reader, &key);
+
+    let mut req = request();
+    req.sort = sort_by("slow", true);
+    let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
+    assert!(err.to_string().contains("slow"), "{err}");
+    assert_eq!(err.status_code(), 400);
+
+    req.sort = sort_by("nosuchfield", true);
+    let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
+    assert!(err.to_string().contains("nosuchfield"), "{err}");
+}
+
+// -------------------------------------------------------- expression sorting
+
+/// A stand-in for a compiled `kaus-expr` expression: `n * factor + param("bump")`,
+/// and no value at all when the field is missing.
+struct Scaled {
+    field: &'static str,
+    factor: f64,
+}
+
+impl DocScorer for Scaled {
+    fn score(&self, ctx: &dyn EvalContext) -> Option<f64> {
+        let v = ctx.field(self.field);
+        if v.is_null() {
+            return None;
+        }
+        let bump = ctx.param("bump").as_f64().unwrap_or(0.0);
+        let counter = ctx.counter("boost").as_f64().unwrap_or(0.0);
+        Some(v.as_f64()? * self.factor + bump + counter)
+    }
+
+    fn source(&self) -> &str {
+        "n * factor + param(\"bump\") + counter(\"boost\")"
+    }
+}
+
+struct Counters;
+impl CounterView for Counters {
+    fn get(&self, id: &kaus_core::DocId, name: &str) -> Value {
+        match (id.as_str(), name) {
+            ("d1", "boost") => Value::I64(100),
+            _ => Value::Null,
+        }
+    }
+}
+
+fn expr_env(reader: &IndexReader, params: Vec<(&str, Value)>, counters: bool) -> Arc<EvalEnv> {
+    Arc::new(EvalEnv {
+        params: params
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        counters: counters.then(|| Arc::new(Counters) as Arc<dyn CounterView>),
+        now_ms: NOW,
+        fields: reader.fields().clone(),
+        schema: Arc::new(reader.schema().clone()),
+    })
+}
+
+fn expr_sorted(
+    reader: &IndexReader,
+    scorer: Arc<dyn DocScorer>,
+    desc: bool,
+    missing_last: bool,
+    env: Arc<EvalEnv>,
+) -> Vec<String> {
+    let sort = Arc::new(CompiledSort::from_specs(vec![SortKeySpec::scorer(
+        scorer,
+        desc,
+        missing_last,
+    )]));
+    let collector =
+        TopHitsCollector::new(sort, env, 0, 10, Arc::new(Deadline::unbounded())).unwrap();
+    let top = reader
+        .searcher()
+        .search(&tantivy::query::AllQuery, &collector)
+        .unwrap();
+    top.hits.into_iter().map(|c| c.id).collect()
+}
+
+#[test]
+fn sorts_by_an_expression_over_a_fast_field() {
+    let f = corpus();
+    let reader = f.reader();
+    let env = expr_env(&reader, vec![], false);
+
+    // -n ascending is n descending.
+    let got = expr_sorted(
+        &reader,
+        Arc::new(Scaled {
+            field: "n",
+            factor: -1.0,
+        }),
+        false,
+        false,
+        env.clone(),
+    );
+    assert_eq!(got, vec!["d5", "d4", "d3", "d2", "d1"]);
+
+    let got = expr_sorted(
+        &reader,
+        Arc::new(Scaled {
+            field: "n",
+            factor: 1.0,
+        }),
+        true,
+        false,
+        env,
+    );
+    assert_eq!(got, vec!["d5", "d4", "d3", "d2", "d1"]);
+}
+
+#[test]
+fn an_expression_sees_params_and_counters() {
+    let f = corpus();
+    let reader = f.reader();
+    // d1 has n=1, the lowest, but a counter worth +100 lifts it to the top.
+    let env = expr_env(&reader, vec![("bump", Value::F64(0.0))], true);
+    let got = expr_sorted(
+        &reader,
+        Arc::new(Scaled {
+            field: "n",
+            factor: 1.0,
+        }),
+        true,
+        false,
+        env,
+    );
+    assert_eq!(got, vec!["d1", "d5", "d4", "d3", "d2"]);
+}
+
+#[test]
+fn an_expression_with_no_value_sorts_as_missing() {
+    let f = corpus();
+    let reader = f.reader();
+    let env = expr_env(&reader, vec![], false);
+    let scorer = || {
+        Arc::new(Scaled {
+            field: "opt",
+            factor: 1.0,
+        }) as Arc<dyn DocScorer>
+    };
+
+    // Default: missing is the smallest, so descending puts it last anyway.
+    let got = expr_sorted(&reader, scorer(), true, false, env.clone());
+    assert_eq!(got, vec!["d3", "d1", "d2", "d4", "d5"]);
+
+    // Ascending, missing first by default...
+    let got = expr_sorted(&reader, scorer(), false, false, env.clone());
+    assert_eq!(got, vec!["d2", "d4", "d5", "d1", "d3"]);
+
+    // ...and last on request.
+    let got = expr_sorted(&reader, scorer(), false, true, env);
+    assert_eq!(got, vec!["d1", "d3", "d2", "d4", "d5"]);
+}
+
+// -------------------------------------------------------------------- paging
+
+#[test]
+fn from_and_size_page_without_duplicates_or_gaps() {
+    let f = Fixture::default();
+    // Three segments, so paging has to cut the window after the merge.
+    f.segment((0..10).map(|i| numbered(&format!("d{i:02}"), i)).collect());
+    f.segment((10..20).map(|i| numbered(&format!("d{i:02}"), i)).collect());
+    f.segment((20..25).map(|i| numbered(&format!("d{i:02}"), i)).collect());
+    let reader = f.reader();
+    assert!(reader.segment_readers().len() > 1, "need several segments");
+
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.size = 4;
+
+    let mut seen: Vec<String> = Vec::new();
+    for page in 0..7 {
+        req.from = page * 4;
+        let resp = run(&reader, &req, testfix::all().as_ref());
+        assert_eq!(resp.total, 25);
+        seen.extend(ids(&resp));
+    }
+
+    let expected: Vec<String> = (0..25).rev().map(|i| format!("d{i:02}")).collect();
+    assert_eq!(seen, expected, "pages must concatenate into the full order");
+
+    // A window past the end is empty, not an error.
+    req.from = 100;
+    assert!(run(&reader, &req, testfix::all().as_ref()).hits.is_empty());
+}
+
+// ------------------------------------------------------------------ collapse
+
+fn collapse_req(field: &str, inner: Option<usize>) -> SearchRequest {
+    let mut req = request();
+    req.collapse = Some(Collapse {
+        field: field.into(),
+        inner_hits: inner,
+    });
+    req.sort = sort_by("n", true);
+    req
+}
+
+#[test]
+fn collapse_returns_the_best_document_per_group() {
+    let f = corpus();
+    let reader = f.reader();
+    let resp = run(
+        &reader,
+        &collapse_req("group", None),
+        testfix::all().as_ref(),
+    );
+
+    // Groups rank by their best `n`: c(5), b(4), a(2).
+    assert_eq!(ids(&resp), vec!["d5", "d4", "d2"]);
+    assert!(resp.hits.iter().all(|h| h.inner_hits.is_empty()));
+    assert_eq!(resp.total, 5, "total counts documents, not groups");
+}
+
+#[test]
+fn collapse_inner_hits_are_the_next_best_in_the_group() {
+    let f = corpus();
+    let reader = f.reader();
+    let resp = run(
+        &reader,
+        &collapse_req("group", Some(1)),
+        testfix::all().as_ref(),
+    );
+
+    assert_eq!(ids(&resp), vec!["d5", "d4", "d2"]);
+    assert!(
+        resp.hits[0].inner_hits.is_empty(),
+        "group c has one document"
+    );
+    assert_eq!(
+        resp.hits[1]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d3"]
+    );
+    assert_eq!(
+        resp.hits[2]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d1"]
+    );
+}
+
+#[test]
+fn documents_missing_the_collapse_field_become_one_group() {
+    let f = Fixture::default();
+    f.segment(vec![
+        doc(
+            "a",
+            vec![("group", Value::Str("g".into())), ("n", Value::I64(1))],
+        ),
+        numbered("b", 9),
+        numbered("c", 8),
+    ]);
+    let reader = f.reader();
+    let resp = run(
+        &reader,
+        &collapse_req("group", Some(5)),
+        testfix::all().as_ref(),
+    );
+    assert_eq!(ids(&resp), vec!["b", "a"]);
+    assert_eq!(
+        resp.hits[0]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["c"],
+        "the two documents with no group collapse together"
+    );
+}
+
+/// The test the whole collapse merge exists for.
+///
+/// Two segments, arranged so that:
+///   * a group's best document lives in the *second* segment, while the first
+///     segment holds other documents of the same group;
+///   * the two segments assign the same term ordinals to *different* group values,
+///     so merging by raw ordinal silently fuses `beta` with `alpha` and `gamma`
+///     with `beta`.
+///
+/// Segment one holds {beta, gamma} and segment two holds {alpha, beta}, so in both
+/// segments the ordinals are 0 and 1 and they mean different things.
+#[test]
+fn collapse_merges_groups_that_span_segments() {
+    let f = Fixture::default();
+    let g = |id: &str, group: &str, n: i64| {
+        doc(
+            id,
+            vec![("group", Value::Str(group.into())), ("n", Value::I64(n))],
+        )
+    };
+    f.segment(vec![
+        g("a1", "beta", 10),
+        g("a2", "gamma", 50),
+        g("a3", "beta", 20),
+    ]);
+    f.segment(vec![
+        g("b1", "alpha", 30),
+        g("b2", "beta", 90),
+        g("b3", "alpha", 5),
+    ]);
+
+    let reader = f.reader();
+    assert_eq!(
+        reader.segment_readers().len(),
+        2,
+        "this test is meaningless in one segment"
+    );
+
+    let resp = run(
+        &reader,
+        &collapse_req("group", Some(2)),
+        testfix::all().as_ref(),
+    );
+
+    assert_eq!(resp.total, 6);
+    assert_eq!(
+        resp.hits.len(),
+        3,
+        "three distinct groups, not two fused ones"
+    );
+
+    // beta's best is b2 (n=90) and lives in the second segment; a merge that kept
+    // the first segment's winner would return a3 (n=20) here.
+    assert_eq!(ids(&resp), vec!["b2", "a2", "b1"]);
+    assert_eq!(resp.hits[0].sort_values, vec![Value::F64(90.0)]);
+    assert_eq!(
+        resp.hits[0]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a3", "a1"],
+        "beta's inner hits come from the other segment"
+    );
+    assert!(resp.hits[1].inner_hits.is_empty(), "gamma has one document");
+    assert_eq!(
+        resp.hits[2]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b3"]
+    );
+}
+
+#[test]
+fn collapse_is_identical_however_the_corpus_is_split_into_segments() {
+    let rows: Vec<(&str, &str, i64)> = vec![
+        ("p1", "x", 7),
+        ("p2", "y", 3),
+        ("p3", "x", 11),
+        ("p4", "z", 11),
+        ("p5", "y", 9),
+        ("p6", "x", 2),
+        ("p7", "z", 1),
+        ("p8", "y", 9),
+    ];
+    let build = |chunk: usize| {
+        let f = Fixture::default();
+        for batch in rows.chunks(chunk) {
+            f.segment(
+                batch
+                    .iter()
+                    .map(|(id, group, n)| {
+                        doc(
+                            id,
+                            vec![
+                                ("group", Value::Str((*group).into())),
+                                ("n", Value::I64(*n)),
+                            ],
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        let reader = f.reader();
+        let resp = run(
+            &reader,
+            &collapse_req("group", Some(3)),
+            testfix::all().as_ref(),
+        );
+        let shape: Vec<(String, Vec<String>)> = resp
+            .hits
+            .iter()
+            .map(|h| {
+                (
+                    h.id.clone(),
+                    h.inner_hits.iter().map(|i| i.id.clone()).collect(),
+                )
+            })
+            .collect();
+        (reader.segment_readers().len(), shape)
+    };
+
+    let (one_segment, whole) = build(8);
+    assert_eq!(one_segment, 1);
+    // p4 and p3 tie at n=11; the id breaks it, so z (p4) never outranks x (p3).
+    assert_eq!(
+        whole,
+        vec![
+            ("p3".to_string(), vec!["p1".to_string(), "p6".to_string()]),
+            ("p4".to_string(), vec!["p7".to_string()]),
+            ("p5".to_string(), vec!["p8".to_string(), "p2".to_string()]),
+        ]
+    );
+
+    for chunk in [1, 2, 3, 5] {
+        let (segments, shape) = build(chunk);
+        assert!(segments > 1, "chunk {chunk} produced one segment");
+        assert_eq!(
+            shape, whole,
+            "chunk {chunk} disagreed with the single segment"
+        );
+    }
+}
+
+// -------------------------------------------------------------- aggregations
+
+fn aggs_of(
+    reader: &IndexReader,
+    aggs: Vec<(&str, Aggregation)>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut req = request();
+    req.size = 0;
+    req.aggs = aggs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    run(reader, &req, testfix::all().as_ref()).aggs
+}
+
+#[test]
+fn terms_aggregation_counts_every_value_of_a_multi_valued_field() {
+    let f = corpus();
+    let reader = f.reader();
+    let aggs = aggs_of(
+        &reader,
+        vec![
+            (
+                "by_group",
+                Aggregation::Terms {
+                    field: "group".into(),
+                    size: 10,
+                },
+            ),
+            (
+                "by_tag",
+                Aggregation::Terms {
+                    field: "tags".into(),
+                    size: 10,
+                },
+            ),
+        ],
+    );
+
+    assert_eq!(
+        aggs["by_group"],
+        json!({"buckets": [
+            {"key": "a", "doc_count": 2},
+            {"key": "b", "doc_count": 2},
+            {"key": "c", "doc_count": 1},
+        ]})
+    );
+    // x on d1/d3/d5, y on d1/d2/d5, z on d5. Equal counts tie-break on the key.
+    assert_eq!(
+        aggs["by_tag"],
+        json!({"buckets": [
+            {"key": "x", "doc_count": 3},
+            {"key": "y", "doc_count": 3},
+            {"key": "z", "doc_count": 1},
+        ]})
+    );
+}
+
+#[test]
+fn terms_aggregation_honours_size_with_a_deterministic_cut() {
+    let f = corpus();
+    let reader = f.reader();
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "top",
+            Aggregation::Terms {
+                field: "tags".into(),
+                size: 1,
+            },
+        )],
+    );
+    assert_eq!(
+        aggs["top"],
+        json!({"buckets": [{"key": "x", "doc_count": 3}]})
+    );
+}
+
+#[test]
+fn range_aggregation_buckets_are_half_open() {
+    let f = corpus();
+    let reader = f.reader();
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "bands",
+            Aggregation::Range {
+                field: "n".into(),
+                ranges: vec![
+                    RangeBucket {
+                        key: None,
+                        from: None,
+                        to: Some(3.0),
+                    },
+                    RangeBucket {
+                        key: Some("mid".into()),
+                        from: Some(3.0),
+                        to: Some(5.0),
+                    },
+                    RangeBucket {
+                        key: None,
+                        from: Some(5.0),
+                        to: None,
+                    },
+                ],
+            },
+        )],
+    );
+    assert_eq!(
+        aggs["bands"],
+        json!({"buckets": [
+            {"key": "*-3", "from": null, "to": 3.0, "doc_count": 2},
+            {"key": "mid", "from": 3.0, "to": 5.0, "doc_count": 2},
+            {"key": "5-*", "from": 5.0, "to": null, "doc_count": 1},
+        ]}),
+        "n = 3 belongs to the mid bucket and n = 5 only to the last"
+    );
+}
+
+#[test]
+fn cardinality_is_exact_and_value_count_counts_values() {
+    let f = corpus();
+    let reader = f.reader();
+    let aggs = aggs_of(
+        &reader,
+        vec![
+            (
+                "distinct_tags",
+                Aggregation::Cardinality {
+                    field: "tags".into(),
+                },
+            ),
+            (
+                "distinct_groups",
+                Aggregation::Cardinality {
+                    field: "group".into(),
+                },
+            ),
+            (
+                "tag_values",
+                Aggregation::ValueCount {
+                    field: "tags".into(),
+                },
+            ),
+            (
+                "opt_values",
+                Aggregation::ValueCount {
+                    field: "opt".into(),
+                },
+            ),
+        ],
+    );
+    assert_eq!(aggs["distinct_tags"], json!({"value": 3}));
+    assert_eq!(aggs["distinct_groups"], json!({"value": 3}));
+    // 2 + 1 + 1 + 0 + 3
+    assert_eq!(aggs["tag_values"], json!({"value": 7}));
+    assert_eq!(aggs["opt_values"], json!({"value": 2}));
+}
+
+#[test]
+fn stats_are_computed_over_every_value() {
+    let f = corpus();
+    let reader = f.reader();
+    let aggs = aggs_of(
+        &reader,
+        vec![
+            (
+                "price",
+                Aggregation::Stats {
+                    field: "price".into(),
+                },
+            ),
+            (
+                "opt",
+                Aggregation::Stats {
+                    field: "opt".into(),
+                },
+            ),
+            ("none", Aggregation::Stats { field: "ts".into() }),
+        ],
+    );
+    assert_eq!(
+        aggs["price"],
+        json!({"count": 5, "min": 10.0, "max": 50.0, "sum": 150.0, "avg": 30.0})
+    );
+    assert_eq!(
+        aggs["opt"],
+        json!({"count": 2, "min": 5.0, "max": 7.0, "sum": 12.0, "avg": 6.0})
+    );
+    assert_eq!(
+        aggs["none"],
+        json!({"count": 0, "min": null, "max": null, "sum": 0.0, "avg": null}),
+        "a field no document carries is counted, not guessed"
+    );
+}
+
+#[test]
+fn aggregations_merge_across_segments() {
+    let whole = {
+        let f = corpus();
+        aggs_of(
+            &f.reader(),
+            vec![
+                (
+                    "tags",
+                    Aggregation::Terms {
+                        field: "tags".into(),
+                        size: 10,
+                    },
+                ),
+                (
+                    "distinct",
+                    Aggregation::Cardinality {
+                        field: "tags".into(),
+                    },
+                ),
+                (
+                    "price",
+                    Aggregation::Stats {
+                        field: "price".into(),
+                    },
+                ),
+            ],
+        )
+    };
+
+    // The same five documents, one segment each.
+    let f = Fixture::default();
+    let source = corpus();
+    for id in ["d1", "d2", "d3", "d4", "d5"] {
+        let d = source.index.get_document(&id.to_string()).unwrap().unwrap();
+        f.segment(vec![d]);
+    }
+    let reader = f.reader();
+    assert_eq!(reader.segment_readers().len(), 5);
+
+    let split = aggs_of(
+        &reader,
+        vec![
+            (
+                "tags",
+                Aggregation::Terms {
+                    field: "tags".into(),
+                    size: 10,
+                },
+            ),
+            (
+                "distinct",
+                Aggregation::Cardinality {
+                    field: "tags".into(),
+                },
+            ),
+            (
+                "price",
+                Aggregation::Stats {
+                    field: "price".into(),
+                },
+            ),
+        ],
+    );
+    assert_eq!(split, whole);
+}
+
+#[test]
+fn filter_aggregations_nest() {
+    let f = corpus();
+    let reader = f.reader();
+
+    let inner: BTreeMap<String, Aggregation> = [(
+        "n_values".to_string(),
+        Aggregation::ValueCount { field: "n".into() },
+    )]
+    .into_iter()
+    .collect();
+
+    let middle: BTreeMap<String, Aggregation> = [
+        (
+            "flagged".to_string(),
+            Aggregation::Filter {
+                query: Box::new(Query::Term {
+                    field: "flag".into(),
+                    value: Value::Bool(true),
+                }),
+                aggs: inner,
+            },
+        ),
+        (
+            "prices".to_string(),
+            Aggregation::Stats {
+                field: "price".into(),
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "ab",
+            Aggregation::Filter {
+                query: Box::new(Query::Terms {
+                    field: "group".into(),
+                    values: vec![Value::Str("a".into()), Value::Str("b".into())],
+                }),
+                aggs: middle,
+            },
+        )],
+    );
+
+    // d1..d4 are in groups a and b; of those d1 and d3 are flagged.
+    assert_eq!(aggs["ab"]["doc_count"], json!(4));
+    assert_eq!(
+        aggs["ab"]["prices"],
+        json!({"count": 4, "min": 10.0, "max": 40.0, "sum": 100.0, "avg": 25.0})
+    );
+    assert_eq!(aggs["ab"]["flagged"]["doc_count"], json!(2));
+    assert_eq!(aggs["ab"]["flagged"]["n_values"], json!({"value": 2}));
+}
+
+#[test]
+fn filter_aggregations_handle_ranges_and_boolean_shapes() {
+    let f = corpus();
+    let reader = f.reader();
+    let count = |query: Query| {
+        let aggs = aggs_of(
+            &reader,
+            vec![(
+                "f",
+                Aggregation::Filter {
+                    query: Box::new(query),
+                    aggs: BTreeMap::new(),
+                },
+            )],
+        );
+        aggs["f"]["doc_count"].as_u64().unwrap()
+    };
+
+    assert_eq!(count(Query::MatchAll), 5);
+    assert_eq!(count(Query::MatchNone), 0);
+    assert_eq!(
+        count(Query::Range {
+            field: "n".into(),
+            gte: Some(Value::I64(3)),
+            gt: None,
+            lte: None,
+            lt: Some(Value::I64(5)),
+        }),
+        2
+    );
+    assert_eq!(
+        count(Query::Exists {
+            field: "opt".into()
+        }),
+        2
+    );
+    assert_eq!(
+        count(Query::Bool {
+            must: vec![Query::Term {
+                field: "flag".into(),
+                value: Value::Bool(true)
+            }],
+            should: vec![],
+            filter: vec![],
+            must_not: vec![Query::Term {
+                field: "group".into(),
+                value: Value::Str("c".into())
+            }],
+            minimum_should_match: None,
+        }),
+        2,
+        "d1 and d3: flagged and not in group c"
+    );
+    assert_eq!(
+        count(Query::Bool {
+            must: vec![],
+            should: vec![
+                Query::Term {
+                    field: "group".into(),
+                    value: Value::Str("a".into())
+                },
+                Query::Term {
+                    field: "group".into(),
+                    value: Value::Str("c".into())
+                },
+            ],
+            filter: vec![],
+            must_not: vec![],
+            minimum_should_match: None,
+        }),
+        3,
+        "a should clause is required when nothing else is"
+    );
+}
+
+#[test]
+fn a_filter_aggregation_can_use_a_compiled_tantivy_query() {
+    use crate::aggs::{AggsCollector, AggsPlan};
+    use crate::filter::{PredicateFactory, TantivyQueryPredicate};
+
+    let f = corpus();
+    let reader = f.reader();
+    let env = expr_env(&reader, vec![], false);
+    let compiled = testfix::term_query(&reader, "group", "b");
+
+    let aggs: BTreeMap<String, Aggregation> = [(
+        "b_only".to_string(),
+        Aggregation::Filter {
+            // Ignored: the factory below decides what matches.
+            query: Box::new(Query::MatchAll),
+            aggs: [(
+                "prices".to_string(),
+                Aggregation::Stats {
+                    field: "price".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        },
+    )]
+    .into_iter()
+    .collect();
+
+    let plan = AggsPlan::compile_with(&aggs, &env, &|_q, _env| {
+        Ok(Arc::new(TantivyQueryPredicate::new(compiled.clone())) as Arc<dyn PredicateFactory>)
+    })
+    .unwrap();
+
+    let collector = AggsCollector::new(Arc::new(plan), env, Arc::new(Deadline::unbounded()));
+    let (out, timed_out) = reader
+        .searcher()
+        .search(&tantivy::query::AllQuery, &collector)
+        .unwrap();
+    assert!(!timed_out);
+    assert_eq!(out["b_only"]["doc_count"], json!(2));
+    assert_eq!(
+        out["b_only"]["prices"],
+        json!({"count": 2, "min": 30.0, "max": 40.0, "sum": 70.0, "avg": 35.0})
+    );
+}
+
+#[test]
+fn aggregating_on_a_field_that_is_not_fast_is_a_clear_error() {
+    let f = corpus();
+    let reader = f.reader();
+    let key = CursorKey::new("k");
+    let ctx = SearchCtx::new(&reader, &key);
+    let mut req = request();
+    req.aggs = [(
+        "x".to_string(),
+        Aggregation::Terms {
+            field: "slow".into(),
+            size: 5,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
+    assert!(err.to_string().contains("slow"), "{err}");
+    assert_eq!(err.status_code(), 400);
+}
+
+// -------------------------------------------------------------------- cursor
+
+#[test]
+fn a_cursor_pages_the_whole_corpus_exactly_once() {
+    let f = Fixture::default();
+    // Deliberate ties on `n`, so the id tie-break is what makes paging exact.
+    for batch in 0..3 {
+        f.segment(
+            (0..9)
+                .map(|i| {
+                    let k = batch * 9 + i;
+                    numbered(&format!("d{k:02}"), (k % 4) as i64)
+                })
+                .collect(),
+        );
+    }
+    let reader = f.reader();
+    assert!(reader.segment_readers().len() > 1);
+
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.size = 4;
+    req.cursor = Some(String::new());
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut pages = 0;
+    loop {
+        let resp = run(&reader, &req, testfix::all().as_ref());
+        assert_eq!(resp.total, 27, "total stays the full match count");
+        seen.extend(ids(&resp));
+        pages += 1;
+        assert!(pages < 20, "cursor paging did not terminate");
+        match resp.cursor {
+            Some(token) => req.cursor = Some(token),
+            None => break,
+        }
+    }
+
+    assert_eq!(seen.len(), 27, "every document, once");
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 27, "no duplicates");
+
+    // The cursor order is the same order `from`/`size` would produce.
+    let mut page_req = request();
+    page_req.sort = sort_by("n", true);
+    page_req.size = 27;
+    assert_eq!(seen, ids(&run(&reader, &page_req, testfix::all().as_ref())));
+}
+
+#[test]
+fn a_cursor_from_another_reader_generation_is_refused() {
+    let f = corpus();
+    let reader = f.reader();
+    let key = CursorKey::new("test-key");
+
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.size = 2;
+    req.cursor = Some(String::new());
+    let token = run(&reader, &req, testfix::all().as_ref()).cursor.unwrap();
+
+    // Commit something: the reader generation moves on.
+    f.segment(vec![numbered("new", 99)]);
+    let fresh = f.reader();
+    assert_ne!(fresh.generation(), reader.generation());
+
+    req.cursor = Some(token);
+    let ctx = SearchCtx {
+        reader: &fresh,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: DEFAULT_TTL_MS,
+        now_ms: NOW,
+        deadline_check_every: DEFAULT_CHECK_EVERY,
+    };
+    let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
+    assert!(err.to_string().contains("point in time"), "{err}");
+    assert_eq!(err.status_code(), 400);
+}
+
+#[test]
+fn an_expired_cursor_is_a_bad_request() {
+    let f = corpus();
+    let reader = f.reader();
+    let key = CursorKey::new("test-key");
+
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.size = 2;
+    req.cursor = Some(String::new());
+    let ctx = SearchCtx {
+        reader: &reader,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: 1_000,
+        now_ms: NOW,
+        deadline_check_every: DEFAULT_CHECK_EVERY,
+    };
+    let token = search(&ctx, &req, testfix::all().as_ref())
+        .unwrap()
+        .cursor
+        .unwrap();
+
+    req.cursor = Some(token);
+    let later = SearchCtx {
+        now_ms: NOW + 60_000,
+        ..ctx
+    };
+    let err = search(&later, &req, testfix::all().as_ref()).unwrap_err();
+    assert!(err.to_string().contains("expired"), "{err}");
+    assert_eq!(err.status_code(), 400);
+}
+
+#[test]
+fn a_garbled_cursor_is_a_bad_request() {
+    let f = corpus();
+    let reader = f.reader();
+    let key = CursorKey::new("test-key");
+    let ctx = SearchCtx {
+        reader: &reader,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: DEFAULT_TTL_MS,
+        now_ms: NOW,
+        deadline_check_every: DEFAULT_CHECK_EVERY,
+    };
+    let mut req = request();
+    req.cursor = Some("obviously-not-a-cursor".into());
+    let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
+    assert_eq!(err.status_code(), 400);
+    assert!(err.to_string().contains("cursor"), "{err}");
+}
+
+#[test]
+fn collapse_pages_with_a_cursor_without_repeating_a_group() {
+    let f = Fixture::default();
+    let g = |id: &str, group: &str, n: i64| {
+        doc(
+            id,
+            vec![("group", Value::Str(group.into())), ("n", Value::I64(n))],
+        )
+    };
+    f.segment(vec![g("a", "g1", 1), g("b", "g2", 2), g("c", "g1", 7)]);
+    f.segment(vec![g("d", "g3", 3), g("e", "g2", 8), g("f", "g4", 4)]);
+    let reader = f.reader();
+
+    let mut req = collapse_req("group", Some(2));
+    req.size = 2;
+    req.cursor = Some(String::new());
+
+    let mut seen = Vec::new();
+    loop {
+        let resp = run(&reader, &req, testfix::all().as_ref());
+        seen.extend(ids(&resp));
+        match resp.cursor {
+            Some(token) => req.cursor = Some(token),
+            None => break,
+        }
+    }
+    // Four groups, best documents e(8), c(7), f(4), d(3).
+    assert_eq!(seen, vec!["e", "c", "f", "d"]);
+}
+
+// ------------------------------------------------------------------- timeout
+
+#[test]
+fn a_deadline_returns_partial_results_with_timed_out_set() {
+    let f = Fixture::default();
+    f.segment((0..200).map(|i| numbered(&format!("d{i:03}"), i)).collect());
+    let reader = f.reader();
+    let key = CursorKey::new("k");
+
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.timeout_ms = Some(0);
+
+    let ctx = SearchCtx {
+        reader: &reader,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: DEFAULT_TTL_MS,
+        now_ms: NOW,
+        // Read the clock every document, so expiry is deterministic rather than
+        // whatever 1024 documents happen to cost on this machine.
+        deadline_check_every: 1,
+    };
+    let resp = search(&ctx, &req, testfix::all().as_ref()).unwrap();
+
+    assert!(resp.timed_out, "the deadline must be reported");
+    assert!(
+        resp.total < 200,
+        "a timeout cuts the search short: saw {}",
+        resp.total
+    );
+    assert!(resp.total > 0, "and returns what it did collect");
+    assert_eq!(resp.hits.len(), resp.total.min(req.size));
+
+    // The same search without a deadline sees everything.
+    req.timeout_ms = None;
+    let resp = search(&ctx, &req, testfix::all().as_ref()).unwrap();
+    assert!(!resp.timed_out);
+    assert_eq!(resp.total, 200);
+    assert_eq!(ids(&resp)[0], "d199");
+}
+
+#[test]
+fn a_deadline_also_cuts_aggregations_short() {
+    let f = Fixture::default();
+    f.segment((0..200).map(|i| numbered(&format!("d{i:03}"), i)).collect());
+    let reader = f.reader();
+    let key = CursorKey::new("k");
+
+    let mut req = request();
+    req.size = 0;
+    req.timeout_ms = Some(0);
+    req.aggs = [(
+        "all".to_string(),
+        Aggregation::ValueCount { field: "n".into() },
+    )]
+    .into_iter()
+    .collect();
+
+    let ctx = SearchCtx {
+        reader: &reader,
+        counters: None,
+        cursor_key: &key,
+        cursor_ttl_ms: DEFAULT_TTL_MS,
+        now_ms: NOW,
+        deadline_check_every: 1,
+    };
+    let resp = search(&ctx, &req, testfix::all().as_ref()).unwrap();
+    assert!(resp.timed_out);
+    let counted = resp.aggs["all"]["value"].as_u64().unwrap();
+    assert!(counted > 0 && counted < 200, "partial count: {counted}");
+}
+
+// ------------------------------------------------------------------ plumbing
+
+#[test]
+fn an_empty_index_is_an_empty_response_not_an_error() {
+    let f = Fixture::default();
+    f.index.commit().unwrap();
+    let reader = f.reader();
+    let mut req = request();
+    req.sort = sort_by("n", true);
+    req.aggs = [(
+        "t".to_string(),
+        Aggregation::Terms {
+            field: "group".into(),
+            size: 5,
+        },
+    )]
+    .into_iter()
+    .collect();
+    let resp = run(&reader, &req, testfix::all().as_ref());
+    assert_eq!(resp.total, 0);
+    assert!(resp.hits.is_empty());
+    assert_eq!(resp.aggs["t"], json!({"buckets": []}));
+}
+
+#[test]
+fn hits_carry_the_sort_values_a_cursor_needs() {
+    let f = corpus();
+    let reader = f.reader();
+    let mut req = request();
+    req.sort = vec![
+        SortKey {
+            field: "group".into(),
+            desc: false,
+            expr: None,
+            missing_last: false,
+        },
+        SortKey {
+            field: "price".into(),
+            desc: true,
+            expr: None,
+            missing_last: false,
+        },
+    ];
+    let resp = run(&reader, &req, testfix::all().as_ref());
+    assert_eq!(
+        resp.hits[0].sort_values,
+        vec![Value::Str("a".into()), Value::F64(20.0)]
+    );
+    assert_eq!(resp.hits[0].id, "d2");
+    assert!(resp.hits[0].source.is_none(), "the API layer fills _source");
+}
+
+#[test]
+fn collapse_and_aggregations_share_one_pass() {
+    let f = corpus();
+    let reader = f.reader();
+    let mut req = collapse_req("group", Some(1));
+    req.size = 2;
+    req.aggs = [
+        (
+            "tags".to_string(),
+            Aggregation::Terms {
+                field: "tags".into(),
+                size: 10,
+            },
+        ),
+        (
+            "price".to_string(),
+            Aggregation::Stats {
+                field: "price".into(),
+            },
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let resp = run(&reader, &req, testfix::all().as_ref());
+
+    // Hits are collapsed and paged...
+    assert_eq!(ids(&resp), vec!["d5", "d4"]);
+    assert_eq!(
+        resp.hits[1]
+            .inner_hits
+            .iter()
+            .map(|h| h.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["d3"]
+    );
+    // ...while the aggregations still see every matching document, not just the
+    // two groups that made the page.
+    assert_eq!(
+        resp.aggs["price"],
+        json!({"count": 5, "min": 10.0, "max": 50.0, "sum": 150.0, "avg": 30.0})
+    );
+    assert_eq!(
+        resp.aggs["tags"]["buckets"][0],
+        json!({"key": "x", "doc_count": 3})
+    );
+    assert_eq!(resp.total, 5);
+}

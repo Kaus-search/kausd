@@ -1,3 +1,263 @@
 //! Collectors: top-k, collapse with inner hits, aggregations, cursors.
 //!
-//! Not implemented yet. See SPEC.md and the crate brief.
+//! This crate turns a matching document set into a [`SearchResponse`]. It is handed
+//! an already-compiled Tantivy query (from `kaus-query`) and a point-in-time
+//! [`IndexReader`](kaus_index::IndexReader), and it decides what comes back: which
+//! documents, in what order, grouped how, with what aggregated over them.
+//!
+//! ```text
+//!   kaus-query  ──►  dyn tantivy::Query ──┐
+//!   kaus-index  ──►  IndexReader ─────────┤
+//!   kaus-expr   ──►  Expr (sort keys) ────┼──►  search()  ──►  SearchResponse
+//!   kaus-counters ►  CounterView ─────────┤
+//!   SearchRequest ───────────────────────-┘
+//! ```
+//!
+//! # What this crate guarantees
+//!
+//! * **A total order.** Sort keys are followed by the document id, so two documents
+//!   are never tied and results do not change when segments merge underneath a
+//!   stable corpus. Everything else here — paging, cursors, collapse — rests on that.
+//! * **Segment parallelism done properly.** Every collector opens its columns once
+//!   per segment, collects into per-segment state, and merges at the end. Nothing is
+//!   decided per segment that depends on what another segment holds — which is the
+//!   whole content of [`collapse`].
+//! * **Exact aggregations.** Including `cardinality`, which is a real distinct count
+//!   rather than a sketch; see [`aggs`] for why that is the right call here and not
+//!   in a sharded engine.
+//! * **Deadlines return partial results.** A search past `timeout_ms` stops and sets
+//!   `timed_out`, it does not error. See [`deadline`].
+//!
+//! # What it does not do
+//!
+//! * It does not fetch `_source`. Hits come back with `source: None`; the document
+//!   store is immediately consistent and the index is not, so the API layer fills
+//!   `_source` from `kaus-docstore` rather than from stored fields here.
+//! * It does not compile queries. A `filter` aggregation over a text query needs a
+//!   [`filter::TantivyQueryPredicate`] built by `kaus-query`.
+//!
+//! # Totals
+//!
+//! `total` is always exact (unless a deadline cut the search short): sorted
+//! collection visits every matching document, so there is nothing to save by not
+//! counting them. `SearchRequest::track_total_hits` therefore changes nothing.
+
+pub mod aggs;
+pub mod candidate;
+pub mod collapse;
+pub mod collector;
+pub mod cursor;
+pub mod deadline;
+pub mod drive;
+pub mod eval;
+pub mod fields;
+pub mod filter;
+pub mod sign;
+pub mod sort;
+pub mod top_hits;
+
+#[cfg(test)]
+mod testfix;
+#[cfg(test)]
+mod tests;
+
+pub use aggs::{AggsCollector, AggsPlan};
+pub use candidate::Candidate;
+pub use collapse::{CollapseCollector, CollapsedHits, Group};
+pub use collector::{Collected, SearchCollector};
+pub use cursor::{AfterPoint, CursorKey, DEFAULT_TTL_MS};
+pub use deadline::Deadline;
+pub use eval::{DocScorer, EvalEnv};
+pub use filter::{FastFieldPredicate, PredicateFactory, TantivyQueryPredicate};
+pub use sort::{CompiledSort, SortKeySpec, SortValue};
+pub use top_hits::{TopHits, TopHitsCollector};
+
+use kaus_core::store::CounterView;
+use kaus_core::{Hit, KausError, Result, SearchRequest, SearchResponse};
+use kaus_index::IndexReader;
+use std::sync::Arc;
+use std::time::Instant;
+
+/// Everything a search needs besides the request and the compiled query.
+pub struct SearchCtx<'a> {
+    /// The point-in-time reader the whole request runs against.
+    pub reader: &'a IndexReader,
+    /// One counter snapshot per request. Taking a snapshot shallow-copies the
+    /// counter store's shards, so it is taken once here and shared by every
+    /// collector and scorer; a per-segment snapshot would cost more and could let
+    /// two segments of one response disagree about a document's counters.
+    pub counters: Option<Arc<dyn CounterView>>,
+    /// Secret the cursors in this response are signed with.
+    pub cursor_key: &'a CursorKey,
+    /// How long a cursor this response issues stays valid.
+    pub cursor_ttl_ms: u64,
+    /// Epoch milliseconds, fixed for the request.
+    pub now_ms: i64,
+    /// Documents between two readings of the clock. The default amortises
+    /// `Instant::now` away; lower it to make a deadline bite sooner at the cost of
+    /// a clock read per few documents.
+    pub deadline_check_every: u32,
+}
+
+impl<'a> SearchCtx<'a> {
+    pub fn new(reader: &'a IndexReader, cursor_key: &'a CursorKey) -> Self {
+        SearchCtx {
+            reader,
+            counters: None,
+            cursor_key,
+            cursor_ttl_ms: DEFAULT_TTL_MS,
+            now_ms: now_ms(),
+            deadline_check_every: deadline::DEFAULT_CHECK_EVERY,
+        }
+    }
+
+    pub fn with_counters(mut self, counters: Arc<dyn CounterView>) -> Self {
+        self.counters = Some(counters);
+        self
+    }
+}
+
+/// Wall clock in epoch milliseconds.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Run one search.
+///
+/// `query` is the request's query already compiled by `kaus-query` against this
+/// reader. Hits come back without `_source`; the caller fills it from the document
+/// store.
+///
+/// # Cursors
+///
+/// `SearchRequest::cursor` drives deep iteration:
+///
+/// * absent — classic `from`/`size` paging, no cursor in the response;
+/// * `Some("")` — open an iteration: the first `size` hits, plus a cursor;
+/// * `Some(token)` — continue: the `size` hits after that point, plus a cursor.
+///
+/// A cursor is returned for as long as the page is full. An empty page ends the
+/// iteration and returns no cursor, so a caller can loop until it stops getting one.
+pub fn search(
+    ctx: &SearchCtx<'_>,
+    req: &SearchRequest,
+    query: &dyn tantivy::query::Query,
+) -> Result<SearchResponse> {
+    let started = Instant::now();
+    let reader = ctx.reader;
+    let schema = Arc::new(reader.schema().clone());
+
+    let env = Arc::new(EvalEnv {
+        params: req.params.clone(),
+        counters: ctx.counters.clone(),
+        now_ms: ctx.now_ms,
+        fields: reader.fields().clone(),
+        schema: schema.clone(),
+    });
+
+    let sort = Arc::new(CompiledSort::compile(&req.sort, &schema)?);
+    let deadline = Arc::new(Deadline::with_check_every(
+        req.timeout_ms,
+        ctx.deadline_check_every,
+    ));
+    let pit = reader.generation();
+
+    // An empty token opens an iteration; a non-empty one continues it.
+    let after = match req.cursor.as_deref() {
+        Some("") | None => None,
+        Some(token) => Some(Arc::new(cursor::decode(
+            ctx.cursor_key,
+            token,
+            pit,
+            ctx.now_ms,
+            sort.len(),
+        )?)),
+    };
+
+    let mut collector = SearchCollector::new(reader.fields().clone(), deadline.clone());
+
+    match &req.collapse {
+        Some(collapse) => {
+            let mut c = CollapseCollector::new(
+                collapse,
+                sort.clone(),
+                env.clone(),
+                req.from,
+                req.size,
+                deadline.clone(),
+            )?;
+            if let Some(after) = &after {
+                c = c.after(after.clone());
+            }
+            collector = collector.with_collapse(c);
+        }
+        None => {
+            let mut c = TopHitsCollector::new(
+                sort.clone(),
+                env.clone(),
+                req.from,
+                req.size,
+                deadline.clone(),
+            )?;
+            if let Some(after) = &after {
+                c = c.after(after.clone());
+            }
+            collector = collector.with_top_hits(c);
+        }
+    }
+
+    if !req.aggs.is_empty() {
+        let plan = Arc::new(AggsPlan::compile(&req.aggs, &env)?);
+        collector = collector.with_aggs(AggsCollector::new(plan, env.clone(), deadline.clone()));
+    }
+
+    let collected = reader
+        .searcher()
+        .search(query, &collector)
+        .map_err(|e| KausError::Internal(format!("collection failed: {e}")))?;
+
+    let total = collected.total();
+    let mut last: Option<Candidate> = None;
+    let hits: Vec<Hit> = match (collected.top, collected.collapsed) {
+        (Some(top), _) => {
+            last = top.hits.last().cloned();
+            top.hits.into_iter().map(Candidate::into_hit).collect()
+        }
+        (None, Some(collapsed)) => collapsed
+            .groups
+            .into_iter()
+            .map(|group| {
+                let mut docs = group.docs.into_iter();
+                let best = docs.next().expect("a group always holds its best document");
+                last = Some(best.clone());
+                let mut hit = best.into_hit();
+                hit.inner_hits = docs.map(Candidate::into_hit).collect();
+                hit
+            })
+            .collect(),
+        (None, None) => Vec::new(),
+    };
+
+    let next_cursor = match (&req.cursor, &last) {
+        (Some(_), Some(last)) if hits.len() == req.size => Some(cursor::encode(
+            ctx.cursor_key,
+            pit,
+            ctx.now_ms,
+            ctx.cursor_ttl_ms,
+            last,
+        )),
+        _ => None,
+    };
+
+    Ok(SearchResponse {
+        took_ms: started.elapsed().as_millis() as u64,
+        total,
+        timed_out: collected.timed_out,
+        hits,
+        aggs: collected.aggs,
+        cursor: next_cursor,
+    })
+}
