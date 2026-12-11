@@ -118,6 +118,7 @@ fn workload(n: u64) -> Vec<WriteEvent> {
         let op = match i % 4 {
             0 => WriteOp::Index {
                 doc: Document::new(format!("d{doc}")).with("title", Value::Str(format!("t{i}"))),
+                if_version: None,
             },
             1 => WriteOp::Counters {
                 id: format!("d{}", (i - 1) % 4),
@@ -355,6 +356,7 @@ fn retention_keeps_the_newest_and_deletes_the_rest() {
                 ts: 0,
                 op: WriteOp::Index {
                     doc: Document::new(format!("d{i}")),
+                    if_version: None,
                 },
             })
             .unwrap();
@@ -407,6 +409,7 @@ fn scheduler_takes_snapshots_and_shuts_down_cleanly() {
             ts: 0,
             op: WriteOp::Index {
                 doc: Document::new("d0"),
+                if_version: None,
             },
         })
         .unwrap();

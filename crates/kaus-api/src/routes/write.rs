@@ -27,7 +27,7 @@ fn op_name(op: &WriteOp) -> &'static str {
 
 fn op_id(op: &WriteOp) -> Option<DocId> {
     match op {
-        WriteOp::Index { doc } => Some(doc.id.clone()),
+        WriteOp::Index { doc, .. } => Some(doc.id.clone()),
         WriteOp::Update { id, .. }
         | WriteOp::Delete { id }
         | WriteOp::Counters { id, .. }
@@ -63,30 +63,21 @@ pub async fn index_doc(
         return Err(ApiError::bad_request("document needs a non-empty id"));
     }
 
-    let mut version = None;
-    let mut created = false;
-    if let Some(want) = params.if_version {
-        let source = serde_json::to_value(&doc).map_err(ApiError::from)?;
-        let ack = apply(
-            &state,
-            &index,
-            WriteOp::DocPut {
-                id: doc.id.clone(),
-                value: source,
-                if_version: Some(want),
-            },
-        )
-        .await?;
-        version = ack.version;
-        created = ack.created;
-    }
-
+    // One HTTP write is one log event, precondition and all. Appending a
+    // conditional DocPut and then an Index would write the document-store
+    // record twice -- so the version reported would be one behind the version
+    // stored -- and a crash between the two appends would replay a document
+    // store with no matching index entry.
     let id = doc.id.clone();
-    let mut ack = apply(&state, &index, WriteOp::Index { doc }).await?;
-    if params.if_version.is_some() {
-        ack.version = version;
-        ack.created = created;
-    }
+    let ack = apply(
+        &state,
+        &index,
+        WriteOp::Index {
+            doc,
+            if_version: params.if_version,
+        },
+    )
+    .await?;
     settle(&state, &index, ack.offset, refresh).await?;
     Ok(write_response(&index, Some(id), ack, "created", "updated"))
 }

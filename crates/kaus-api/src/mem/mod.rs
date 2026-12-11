@@ -196,12 +196,14 @@ impl MemEngine {
     /// a replayed log produces byte-identical state.
     fn apply_op(&self, st: &IndexState, op: &WriteOp) -> Result<(Option<Version>, bool)> {
         match op {
-            WriteOp::Index { doc } => {
+            WriteOp::Index { doc, if_version } => {
+                // The document store first, because it is the store that can
+                // refuse: a failed compare-and-set must leave the index as it
+                // was. One put, so the version returned is the version stored.
+                let version = st.docs.put(&doc.id, source_json(doc), *if_version)?;
                 let mut live = st.live.write().expect("live lock");
                 let created = !live.contains_key(&doc.id);
                 live.insert(doc.id.clone(), doc.clone());
-                drop(live);
-                let version = st.docs.put(&doc.id, source_json(doc), None)?;
                 Ok((Some(version), created))
             }
             WriteOp::Update { id, ops, upsert } => {
@@ -863,6 +865,7 @@ mod tests {
             "posts",
             WriteOp::Index {
                 doc: doc("1", "hello world", "en"),
+                if_version: None,
             },
         )
         .unwrap();
@@ -884,6 +887,7 @@ mod tests {
             "posts",
             WriteOp::Index {
                 doc: doc("1", "a", "en"),
+                if_version: None,
             },
         )
         .unwrap();
@@ -917,6 +921,7 @@ mod tests {
                 "posts",
                 WriteOp::Index {
                     doc: doc("1", "a", "en"),
+                    if_version: None,
                 },
             )
             .unwrap();
@@ -937,6 +942,7 @@ mod tests {
             "posts",
             WriteOp::Index {
                 doc: doc("1", "hello", "en"),
+                if_version: None,
             },
         )
         .unwrap();

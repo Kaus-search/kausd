@@ -229,6 +229,7 @@ mod tests {
             ts: 0,
             op: WriteOp::Index {
                 doc: Document::new(id),
+                if_version: None,
             },
         }
     }
