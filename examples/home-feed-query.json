@@ -1,27 +1,54 @@
 {
-  "name": "home_feed",
   "index": "posts",
-  "description": "Recency-decayed engagement ranking, one post per author.",
-  "request": {
+  "description": "Recency-decayed engagement ranking, one post per author. Register with PUT /v1/q/home_feed, then call GET /v1/q/home_feed?followed_author_ids=...",
+  "defaults": {
+    "followed_author_ids": [],
+    "seen_ids": []
+  },
+  "template": {
     "index": "posts",
     "query": {
       "type": "script_score",
       "mode": "replace",
-      "min_score": 0.000001,
+      "min_score": 1e-06,
       "query": {
         "type": "bool",
         "filter": [
-          { "type": "term",  "field": "published", "value": true },
-          { "type": "range", "field": "created_at", "gte": 0 }
+          {
+            "type": "term",
+            "field": "published",
+            "value": true
+          },
+          {
+            "type": "range",
+            "field": "created_at",
+            "gte": 0
+          }
         ],
         "should": [
-          { "type": "terms", "field": "tags", "values": [] }
+          {
+            "type": "terms",
+            "field": "tags",
+            "values": []
+          }
         ]
       },
       "expr": "(1.0 + saturation(counter(\"likes\"), 50.0) * 2.0 + saturation(counter(\"comments\"), 10.0) * 3.0 + saturation(counter(\"shares\"), 5.0) * 4.0) * exp(-0.0000000058 * (now() - field(\"created_at\"))) * (contains(param(\"followed_author_ids\"), field(\"author_id\")) ? 1.6 : 1.0) * (contains(param(\"seen_ids\"), field(\"id\")) ? 0.25 : 1.0)"
     },
-    "collapse": { "field": "author_id", "inner_hits": 2 },
-    "sort": [ { "field": "_score", "desc": true }, { "field": "created_at", "desc": true } ],
+    "collapse": {
+      "field": "author_id",
+      "inner_hits": 2
+    },
+    "sort": [
+      {
+        "field": "_score",
+        "desc": true
+      },
+      {
+        "field": "created_at",
+        "desc": true
+      }
+    ],
     "size": 20,
     "track_total_hits": false,
     "timeout_ms": 2000

@@ -10,6 +10,10 @@ ranking you write as an expression instead of a plugin.
 > [What is not built yet](#what-is-not-built-yet) before you consider this for anything
 > that matters.
 
+[**FEATURES.md**](FEATURES.md) is the complete inventory, with every caveat attached.
+[**COMPARISON.md**](COMPARISON.md) covers the alternatives and when not to use Kaus.
+[**docs/faq.md**](docs/faq.md) has the short answers.
+
 ---
 
 ## Why
@@ -46,11 +50,14 @@ Three stores per index, in one process:
 | **Doc store** | Versioned records | Served from a map, so reads are immediately consistent. |
 
 Writes become events in an ordered log. A single writer per index applies them, so no
-code path in the engine needs retry-on-conflict. Every replica replays the same log
-independently and holds a full copy, which means replicas are interchangeable, losing
-one loses nothing, and scaling out is just another copy. Snapshots capture all three
-stores plus the log offset together, so a booting replica restores and replays from
-exactly the right place.
+code path in the engine needs retry-on-conflict. Snapshots capture all three stores
+plus the log offset together, so a booting process restores and replays from exactly
+the right place.
+
+The design extends to replicas that each replay the same shared log and hold a full
+copy, which would make them interchangeable and scale-out a matter of adding a copy.
+**That part is design, not v0.1**: the shared log does not exist yet, so today Kaus is
+single-node. See [What is not built yet](#what-is-not-built-yet).
 
 ### Ranking is configuration
 
@@ -114,6 +121,11 @@ See [docs/deployment.md](docs/deployment.md) for Helm and the Kubernetes operato
 - **Documents**: upsert, field-level updates, create-if-absent, compare-and-set on a
   version, get/mget, read-your-writes.
 
+Several of these carry caveats that will surprise you — `fuzzy` does not analyse its
+input, date ranges are second-granular while fast-field reads are millisecond-granular,
+keyword ranges compare lexicographically, and a cursor is invalidated by the next
+commit. [FEATURES.md](FEATURES.md) lists every one of them against the code.
+
 ## Known divergence from Elasticsearch-family engines
 
 **BM25 scores will differ.** Kaus computes IDF globally over one full copy; a sharded
@@ -121,6 +133,11 @@ engine computes it per shard. Ranking order is close, absolute scores are not. I
 are migrating and you tier results by *absolute* score rather than by rank, that logic
 needs re-tuning. This is a design consequence, not a bug, and it is the first thing to
 check when comparing against an existing system.
+
+The query DSL is also not compatible — Kaus's AST is externally tagged, so every node
+carries a `"type"`. That is deliberate and there is no compatibility layer planned; see
+[COMPARISON.md](COMPARISON.md#migrating-from-opensearch) for the rest of the
+differences and for the OpenSearch features that have no Kaus equivalent.
 
 ## What is not built yet
 
@@ -134,8 +151,17 @@ Being specific, because "early" is not useful on its own:
   control.
 - **Benchmarks.** No published numbers yet. Claims about latency in this README are
   design intent, not measurements — treat them as such until the benchmark suite lands.
-- **Differential testing against OpenSearch** is scaffolded in `crates/kaus-parity` but
-  not yet a CI gate.
+- **Differential testing against OpenSearch.** `crates/kaus-parity` is a placeholder:
+  its `main` prints `kaus-parity: not wired yet` and does nothing else. There is no
+  harness, no corpus and no CI gate.
+- **Authorization, TLS, rate limiting and query cost limits**, each separately from
+  authentication above. There is no concept of a user or a role, kausd serves plain
+  HTTP, and an expensive-but-valid query is bounded only by its deadline.
+- **Schema changes.** There is no mapping-update API and no index aliases: a different
+  schema for an existing index is a 409, so adding a field means a new index and a
+  reindex.
+
+The full list, feature by feature, is in [FEATURES.md](FEATURES.md#not-implemented).
 
 ## Build
 
@@ -162,7 +188,7 @@ crates/
   kaus-api         HTTP API and named queries
   kaus-server      the kausd binary
   kaus-cli         kausctl
-  kaus-parity      differential harness against another engine
+  kaus-parity      placeholder for a differential harness; not implemented
 operator/          Kubernetes operator (KausCluster CRD)
 deploy/helm/kaus/  Helm chart
 ```
