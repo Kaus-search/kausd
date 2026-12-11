@@ -1,0 +1,324 @@
+# Default values for the kaus chart.
+#
+# Read this first
+# ---------------
+# Every Kaus replica holds a FULL COPY of all data, built by replaying an
+# ordered write log with periodic snapshots. There is no sharding, no leader
+# election and no consensus. Replicas are interchangeable; any of them can
+# answer any query. That is why this chart has a `replicaCount` and nothing
+# resembling a shard count, a quorum size or a primary.
+#
+# v0.1 reality check
+# ------------------
+# kausd v0.1 implements the single-node LOCAL WAL path only. The Kafka-sourced
+# replicated mode in SPEC.md is NOT built. With `replicaCount > 1` you get N
+# independent engines, each with its own WAL, each holding only the writes it
+# personally received — they will not agree. Until the shared log lands,
+# `replicaCount: 1` is the only correct production value, and the chart warns
+# in NOTES.txt when you ask for more.
+
+# -- Override the generated resource name prefix.
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/kaus-search/kausd
+  # Defaults to .Chart.AppVersion when empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+  # e.g. [ { name: ghcr-creds } ]
+  pullSecrets: []
+
+# Number of full copies. See the warning above.
+replicaCount: 1
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # kausd never calls the Kubernetes API, so it has no use for a token.
+  automountServiceAccountToken: false
+
+# ---------------------------------------------------------------------------
+# kausd configuration. Each key maps to a KAUS_* environment variable, which
+# maps to a --flag of the same name.
+# ---------------------------------------------------------------------------
+config:
+  # --data-dir. Also the mount point of the per-replica PersistentVolume.
+  dataDir: /var/lib/kaus
+  # --addr. Changing the port here changes the container port, the Service
+  # target port and the probes together.
+  port: 8080
+
+  # --commit-interval-ms: how long a write waits before readers see it.
+  # Lower is fresher and costs more CPU and more segment churn.
+  commitIntervalMs: 1000
+
+  # --snapshot-interval-s: how often all three stores plus log offsets are
+  # written out together. This is the recovery-time knob — a restarting replica
+  # restores the last snapshot and replays only what came after it. 0 disables
+  # periodic snapshots; kausd still takes one on clean shutdown.
+  snapshotIntervalS: 300
+
+  # --wal-sync: always | interval | never.
+  # `never` can lose the tail of the log on an unclean node failure. It is here
+  # for throwaway instances, not for production.
+  walSync: interval
+
+  # --log-format: text | json. json for a log pipeline.
+  logFormat: json
+  # --log-level: a level, or a full RUST_LOG-style filter.
+  logLevel: info
+
+  # --search-timeout-ms: deadline for a search that does not set timeout_ms.
+  searchTimeoutMs: 5000
+
+  # --shutdown-grace-ms: keep serving this long after SIGTERM so whatever is in
+  # front notices /readyz has gone red before the listener closes. This is the
+  # in-process half of the drain; `lifecycle.preStopSleepSeconds` below is the
+  # Kubernetes half. They stack.
+  shutdownGraceMs: 5000
+
+  # --seed: a JSON corpus loaded at boot. Set `seed.enabled` below instead of
+  # this; the chart wires the path for you.
+
+  # Extra raw environment variables, applied after the generated KAUS_* ones.
+  # Escape hatch for a flag this chart does not model yet.
+  extraEnv: {}
+  #   KAUS_SOMETHING_NEW: "value"
+
+# An optional seed corpus, rendered into the ConfigMap and loaded with --seed.
+#
+# Applied on EVERY boot, not just the first: indices that already exist are left
+# alone, but the documents and counter ops are re-applied, which bumps each
+# document's version and appends to the WAL. Intended for demos and for
+# bootstrapping index schemas — not a way to load real data.
+seed:
+  enabled: false
+  # The full contents of the seed JSON file. See deploy/seed/demo.json.
+  contents: {}
+
+# ---------------------------------------------------------------------------
+# Storage. One PersistentVolumeClaim per replica, via volumeClaimTemplates.
+# ---------------------------------------------------------------------------
+persistence:
+  # Turning this off gives every replica an emptyDir: it will replay the whole
+  # log from scratch on every restart. Fine for a demo, wrong for anything else.
+  enabled: true
+  size: 20Gi
+  # "" uses the cluster default; "-" disables dynamic provisioning.
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+  annotations: {}
+  # What happens to a replica's PVC when the StatefulSet is scaled down or
+  # deleted. `Retain` on both is the safe default: with a single-node v0.1
+  # deployment, that volume is the only copy of the data.
+  retentionPolicy:
+    whenDeleted: Retain
+    whenScaled: Retain
+
+# ---------------------------------------------------------------------------
+# Services
+# ---------------------------------------------------------------------------
+service:
+  # Client-facing. Every ready replica holds everything, so plain round-robin
+  # is correct and there is nothing to route by.
+  type: ClusterIP
+  port: 8080
+  annotations: {}
+  labels: {}
+  # ClusterIP only; set to "Cluster" or "Local" for LoadBalancer/NodePort.
+  externalTrafficPolicy: ""
+
+headlessService:
+  # Stable per-pod DNS: <release>-kaus-0.<release>-kaus-headless.<ns>.svc
+  annotations: {}
+  # On deliberately: a replica that is restoring a snapshot and replaying the
+  # log is not ready, but you still want to reach it by name to read /metrics
+  # and watch replay progress.
+  publishNotReadyAddresses: true
+
+# No `ingress` block: this chart does not ship an Ingress template, and a value
+# with no template behind it is worse than no value at all. Kaus has no
+# authentication or authorisation of its own in v0.1 — putting it on a public
+# Ingress exposes a full read/write API to whoever finds the hostname. Expose
+# it through your own gateway, with your own auth in front.
+
+# ---------------------------------------------------------------------------
+# Resources and scheduling
+# ---------------------------------------------------------------------------
+resources:
+  requests:
+    cpu: 500m
+    memory: 2Gi
+  limits:
+    # No CPU limit on purpose: throttling a search engine's request path to
+    # meet a quota turns a latency target into a lottery. Set one if your
+    # cluster policy requires it.
+    memory: 4Gi
+
+# Spread the copies across nodes. Pure availability: the replicas are
+# independent full copies, so two on one node is not incorrect, it just means
+# one node failure takes out two copies.
+affinity: {}
+podAntiAffinity:
+  enabled: true
+  # soft: preferred, pods still schedule when there are fewer nodes than
+  #       replicas. hard: required, pods stay Pending instead of doubling up.
+  type: soft
+  topologyKey: kubernetes.io/hostname
+
+topologySpreadConstraints:
+  enabled: true
+  maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+
+nodeSelector: {}
+tolerations: []
+priorityClassName: ""
+
+# ---------------------------------------------------------------------------
+# Lifecycle
+# ---------------------------------------------------------------------------
+lifecycle:
+  # Pause after the pod is removed from Service endpoints, before SIGTERM, so
+  # in-flight requests are not cut off by a slow endpoint propagation. Uses the
+  # `sleep` lifecycle handler, which needs Kubernetes >= 1.30 — the runtime
+  # image has no shell to run `exec sh -c sleep` with.
+  preStopSleepSeconds: 5
+
+# Long enough for the writer to finish an in-flight commit and write a final
+# snapshot. Too short is not data loss — the replica replays on the way back up
+# — it just makes the restart slower.
+terminationGracePeriodSeconds: 120
+
+# ---------------------------------------------------------------------------
+# Probes
+#
+# liveness  -> /healthz. "Is the process wedged?" It must NOT be /readyz:
+#              restarting a replica that is merely still replaying would
+#              restart it forever.
+# readiness -> /readyz. False while a snapshot is restored and the log
+#              replayed.
+# startup   -> /readyz, with a long failure budget. This is where a slow cold
+#              start is absorbed, so readiness can stay sharp afterwards.
+# ---------------------------------------------------------------------------
+probes:
+  startup:
+    enabled: true
+    periodSeconds: 10
+    timeoutSeconds: 3
+    # 60 x 10s = 10 minutes of snapshot restore plus WAL replay before
+    # Kubernetes gives up. Raise it for a large dataset.
+    failureThreshold: 60
+  readiness:
+    enabled: true
+    periodSeconds: 5
+    timeoutSeconds: 3
+    successThreshold: 1
+    # Generous: a replica under a heavy commit can be slow without being
+    # broken, and yanking it out of the Service for one slow probe is worse
+    # than leaving it in.
+    failureThreshold: 6
+  liveness:
+    enabled: true
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 6
+
+# ---------------------------------------------------------------------------
+# Availability
+# ---------------------------------------------------------------------------
+podDisruptionBudget:
+  # Only meaningful with more than one replica; the template skips it at 1,
+  # where a PDB of minAvailable 1 would block every voluntary eviction and
+  # wedge node drains.
+  enabled: true
+  minAvailable: 1
+  maxUnavailable: ""
+
+# Horizontal autoscaling.
+#
+# Think hard before enabling this. Adding a replica means provisioning a fresh
+# PersistentVolume, restoring a snapshot and replaying the log — minutes, not
+# seconds. An HPA reacting to a traffic spike will finish scaling well after
+# the spike. It is useful for slow load growth, useless as a surge response.
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: ""
+  behavior:
+    scaleDown:
+      # Scaling in throws away a warm copy. Be slow about it.
+      stabilizationWindowSeconds: 900
+    scaleUp:
+      stabilizationWindowSeconds: 120
+
+updateStrategy:
+  type: RollingUpdate
+  rollingUpdate:
+    partition: 0
+
+# Replicas are independent full copies with no ordering relationship between
+# them, so there is no reason to start them one at a time.
+podManagementPolicy: Parallel
+
+# ---------------------------------------------------------------------------
+# Security
+# ---------------------------------------------------------------------------
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  # Makes the mounted PersistentVolume writable by the non-root user.
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 65532
+  capabilities:
+    drop:
+      - ALL
+
+# ---------------------------------------------------------------------------
+# Observability
+# ---------------------------------------------------------------------------
+metrics:
+  # kausd always exposes /metrics on the main port; there is no flag to turn it
+  # off. This block only controls how it is scraped.
+  podAnnotations: true
+  serviceMonitor:
+    enabled: false
+    # Namespace for the ServiceMonitor. Empty means the release namespace.
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    # Extra labels, e.g. the `release: kube-prometheus-stack` label that most
+    # Prometheus Operator installs select on.
+    labels: {}
+    relabelings: []
+    metricRelabelings: []
+    honorLabels: false
+
+# ---------------------------------------------------------------------------
+# Extras
+# ---------------------------------------------------------------------------
+podAnnotations: {}
+podLabels: {}
+commonLabels: {}
+commonAnnotations: {}
+
+# Extra volumes and mounts for the kausd container.
+extraVolumes: []
+extraVolumeMounts: []
+# Extra containers in the pod (log shippers, proxies).
+sidecars: []
+initContainers: []

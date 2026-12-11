@@ -1,0 +1,56 @@
+# syntax=docker/dockerfile:1
+#
+# The Kaus operator. Built from the `operator/` directory as its own context,
+# because it is a standalone cargo project and not a member of the engine
+# workspace:
+#
+#     docker build -t ghcr.io/kaus-search/kaus-operator:0.1.0 operator/
+#
+# Distroless here, unlike the kausd image: the operator serves no HTTP, so
+# there is no HEALTHCHECK that needs curl, and nothing else needs a shell.
+
+FROM rust:1.100-bookworm AS builder
+
+WORKDIR /src
+ENV CARGO_TERM_COLOR=never \
+    CARGO_INCREMENTAL=0 \
+    CARGO_NET_RETRY=5
+
+# Manifests first, so the dependency compile is cached across source edits.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src && echo 'fn main() {}' > src/main.rs
+ARG CARGO_LOCKED=--locked
+RUN cargo build --release ${CARGO_LOCKED}
+
+COPY src src
+COPY examples examples
+RUN find src -name '*.rs' -exec touch {} + \
+ && cargo build --release ${CARGO_LOCKED} \
+ && strip target/release/kaus-operator
+
+# Emit the CRD from the binary we just built, so the YAML in the image can
+# never drift from the Rust types that produced it.
+RUN ./target/release/kaus-operator --emit-crd > /kausclusters.kaus.sh.yaml
+
+FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+
+ARG VERSION=0.1.0
+LABEL org.opencontainers.image.title="kaus-operator" \
+      org.opencontainers.image.description="Kubernetes operator for Kaus" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/Kaus-search/kausd"
+
+COPY --from=builder /src/target/release/kaus-operator /usr/local/bin/kaus-operator
+# `kubectl apply -f <(docker run --rm IMAGE --emit-crd)` works, but having the
+# file in the image means you can also just copy it out.
+COPY --from=builder /kausclusters.kaus.sh.yaml /crds/kausclusters.kaus.sh.yaml
+
+ENV KAUS_OPERATOR_LOG_FORMAT=json \
+    KAUS_OPERATOR_LOG_LEVEL=info \
+    RUST_BACKTRACE=1
+
+# 65532:65532 — the `nonroot` user baked into the distroless tag.
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/kaus-operator"]

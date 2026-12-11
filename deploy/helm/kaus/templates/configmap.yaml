@@ -1,0 +1,29 @@
+{{- include "kaus.validateValues" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kaus.configMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kaus.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  # A human-readable rendering of the effective configuration. kausd does not
+  # read this file — the container is configured by the KAUS_* environment
+  # variables in the pod template — but having it mounted means you can `exec`
+  # into a replica and see what it was started with without reconstructing it
+  # from the StatefulSet.
+  kaus.env: |
+    {{- range $i, $e := (include "kaus.env" . | fromYamlArray) }}
+    {{ $e.name }}={{ $e.value }}
+    {{- end }}
+{{- if .Values.seed.enabled }}
+  # Loaded at boot via --seed. Indices that already exist are left alone, so
+  # after the first start this is a no-op. See deploy/seed/README.md for the
+  # format.
+  seed.json: |
+    {{- .Values.seed.contents | toPrettyJson | nindent 4 }}
+{{- end }}

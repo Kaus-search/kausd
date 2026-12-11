@@ -1,0 +1,35 @@
+apiVersion: v2
+name: kaus
+description: >-
+  Kaus — a search engine for the case where the whole dataset fits on one
+  machine. Each replica holds a full copy built by replaying an ordered write
+  log, so there is no sharding, no leader election and no cluster consensus.
+type: application
+
+# Chart version. Bump on every change to the chart itself.
+version: 0.1.0
+
+# The kausd version this chart ships by default. Also the default image tag.
+appVersion: "0.1.0"
+
+keywords:
+  - search
+  - full-text
+  - ranking
+home: https://github.com/Kaus-search/kausd
+sources:
+  - https://github.com/Kaus-search/kausd
+
+annotations:
+  # Deliberate, so nobody has to find this out from diverging results:
+  artifacthub.io/alternativeName: kausd
+  artifacthub.io/prerelease: "true"
+  artifacthub.io/containsSecurityUpdates: "false"
+
+maintainers:
+  - name: Kaus maintainers
+    url: https://github.com/Kaus-search/kausd
+
+# A StatefulSet with a `sleep` lifecycle handler and a startup probe. `sleep`
+# reached GA in 1.29 and `startupProbe` in 1.20.
+kubeVersion: ">=1.29.0-0"

@@ -1,0 +1,83 @@
+{{ .Chart.Name }} {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace {{ .Release.Namespace }}.
+
+{{- if gt (int .Values.replicaCount) 1 }}
+
+  ####################################################################
+  #  WARNING: replicaCount is {{ .Values.replicaCount }}.
+  #
+  #  kausd v0.1 implements the single-node LOCAL WAL path only. The
+  #  Kafka-sourced replicated mode in SPEC.md is NOT built yet. You
+  #  have just asked for {{ .Values.replicaCount }} independent engines, each with its
+  #  own write-ahead log, each holding only the writes that happened
+  #  to reach it. They will not agree with each other.
+  #
+  #  Reads will return different results depending on which replica
+  #  answers. Set replicaCount to 1 until the shared log ships.
+  ####################################################################
+{{- end }}
+
+Endpoints
+---------
+  In-cluster:  http://{{ include "kaus.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+  Per replica: http://{{ include "kaus.fullname" . }}-0.{{ include "kaus.headlessServiceName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.config.port }}
+
+  Any ready replica can answer any query: each one holds a full copy of the
+  data. There is nothing to route by.
+
+Try it
+------
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kaus.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+
+  curl -s localhost:{{ .Values.service.port }}/healthz    # process is up
+  curl -s localhost:{{ .Values.service.port }}/readyz     # snapshot restored, log replayed
+  curl -s localhost:{{ .Values.service.port }}/metrics    # Prometheus text format
+
+Watch it come up
+----------------
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "kaus.fullname" . }}
+
+  A replica that is Running but not Ready is almost certainly fine — it is
+  restoring its snapshot and replaying the write log, and /readyz stays false
+  until that finishes. The startup probe allows {{ mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold }}s for this before
+  Kubernetes gives up; raise probes.startup.failureThreshold for a large
+  dataset.
+
+Configuration in effect
+-----------------------
+  image                 {{ include "kaus.image" . }}
+  replicas (full copies){{ if .Values.autoscaling.enabled }} {{ .Values.autoscaling.minReplicas }}-{{ .Values.autoscaling.maxReplicas }} (HPA){{ else }} {{ .Values.replicaCount }}{{ end }}
+  commit interval       {{ .Values.config.commitIntervalMs }}ms   (how long a write waits to become searchable)
+  snapshot interval     {{ .Values.config.snapshotIntervalS }}s    (bounds how much log a restarting replica replays)
+  wal sync              {{ .Values.config.walSync }}
+{{- if .Values.persistence.enabled }}
+  storage               {{ .Values.persistence.size }} per replica{{ if .Values.persistence.storageClass }}, class {{ .Values.persistence.storageClass }}{{ end }}
+{{- else }}
+
+  !! persistence.enabled is false. Every replica uses an emptyDir, so every
+  !! restart replays the entire log from the beginning and a pod deletion
+  !! loses the WAL. Do not run anything you care about this way.
+{{- end }}
+{{- if eq .Values.config.walSync "never" }}
+
+  !! config.walSync is "never". An unclean node failure can lose the tail of
+  !! the write-ahead log, and with a single replica there is no other copy to
+  !! recover it from.
+{{- end }}
+{{- if not .Values.metrics.serviceMonitor.enabled }}
+
+  metrics.serviceMonitor.enabled is false. /metrics is still served on the
+  main port; nothing is scraping it unless you have Prometheus discovering
+  pods by annotation.
+{{- end }}
+
+What to watch
+-------------
+  - /readyz per replica. False for long after a restart means replay is slow;
+    shorten config.snapshotIntervalS so there is less log to replay.
+  - Snapshot age. A snapshot that stops advancing means every restart gets
+    slower, silently, until the day you need one.
+  - Commit duration and segment count, against config.commitIntervalMs.
+  - Disk use on the data PVC: index plus doc store plus counters plus WAL plus
+    a snapshot being written, not just the raw documents.
+
+  Full details, including backup and restore: docs/deployment.md

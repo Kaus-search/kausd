@@ -1,0 +1,41 @@
+# A KausCluster that declares index schemas.
+#
+# v0.1 caveat: the operator renders these into the cluster's ConfigMap and
+# mounts them at /etc/kaus/indices/<name>.json. It does NOT call
+# `PUT /v1/indices/{index}` to create them — you still have to do that yourself
+# (`kausctl` or curl). The field exists so the declaration lives next to the
+# cluster it belongs to; making the operator reconcile it is listed as not-done
+# in operator/README.md.
+apiVersion: kaus.sh/v1alpha1
+kind: KausCluster
+metadata:
+  name: catalogue
+  namespace: search
+spec:
+  replicas: 1
+  version: "0.1.0"
+  storage:
+    size: 100Gi
+    className: gp3
+  config:
+    # A feed that wants fresh counters: commit often, accept the cost.
+    commitIntervalMs: 500
+    walSync: always
+    logLevel: "info,kaus_index=debug"
+  scheduling:
+    topologyKey: topology.kubernetes.io/zone
+    nodeSelector:
+      workload: search
+  indices:
+    # The schema is a JSON string, because a Kubernetes CRD schema has to be
+    # structural and an open-ended object would mean turning validation off.
+    - name: products
+      schema: |
+        {
+          "fields": [
+            {"name": "id", "type": "keyword", "stored": true},
+            {"name": "title", "type": "text", "analyzer": "standard"},
+            {"name": "price", "type": "f64", "fast": true}
+          ],
+          "counters": ["views", "likes"]
+        }

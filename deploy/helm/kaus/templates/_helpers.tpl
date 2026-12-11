@@ -1,0 +1,146 @@
+{{/* vim: set filetype=mustache: */}}
+
+{{/*
+Chart name, overridable.
+*/}}
+{{- define "kaus.name" -}}
+{{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Fully qualified app name. Truncated at 63 so that the generated pod names
+(<fullname>-<ordinal>) and the PVC names derived from them stay inside the
+label and DNS limits.
+*/}}
+{{- define "kaus.fullname" -}}
+{{- if .Values.fullnameOverride -}}
+{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- $name := default .Chart.Name .Values.nameOverride -}}
+{{- if contains $name .Release.Name -}}
+{{- .Release.Name | trunc 63 | trimSuffix "-" -}}
+{{- else -}}
+{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kaus.chart" -}}
+{{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{/*
+Selector labels.
+
+These go into the StatefulSet's immutable `.spec.selector`, so nothing that
+changes on an upgrade may appear here — notably not the app version. Putting
+the version in a selector means every version bump needs the StatefulSet
+deleted and recreated.
+*/}}
+{{- define "kaus.selectorLabels" -}}
+app.kubernetes.io/name: {{ include "kaus.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/*
+Full label set for metadata.
+*/}}
+{{- define "kaus.labels" -}}
+helm.sh/chart: {{ include "kaus.chart" . }}
+{{ include "kaus.selectorLabels" . }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+app.kubernetes.io/component: search
+app.kubernetes.io/part-of: kaus
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- with .Values.commonLabels }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{- define "kaus.serviceAccountName" -}}
+{{- if .Values.serviceAccount.create -}}
+{{- default (include "kaus.fullname" .) .Values.serviceAccount.name -}}
+{{- else -}}
+{{- default "default" .Values.serviceAccount.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "kaus.headlessServiceName" -}}
+{{- printf "%s-headless" (include "kaus.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "kaus.configMapName" -}}
+{{- printf "%s-config" (include "kaus.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "kaus.image" -}}
+{{- $tag := default .Chart.AppVersion .Values.image.tag -}}
+{{- printf "%s:%s" .Values.image.repository $tag -}}
+{{- end -}}
+
+{{/*
+Where the seed corpus is mounted, when enabled.
+*/}}
+{{- define "kaus.seedPath" -}}
+/etc/kaus/seed/seed.json
+{{- end -}}
+
+{{/*
+The KAUS_* environment block.
+
+Rendered as explicit `env` entries rather than `envFrom` a ConfigMap, so that
+changing a value changes the pod template and therefore rolls the StatefulSet.
+An `envFrom` ConfigMap edit would silently take effect only at the next
+unrelated restart.
+*/}}
+{{- define "kaus.env" -}}
+- name: KAUS_DATA_DIR
+  value: {{ .Values.config.dataDir | quote }}
+- name: KAUS_ADDR
+  value: {{ printf "0.0.0.0:%v" .Values.config.port | quote }}
+- name: KAUS_COMMIT_INTERVAL_MS
+  value: {{ .Values.config.commitIntervalMs | quote }}
+- name: KAUS_SNAPSHOT_INTERVAL_S
+  value: {{ .Values.config.snapshotIntervalS | quote }}
+- name: KAUS_WAL_SYNC
+  value: {{ .Values.config.walSync | quote }}
+- name: KAUS_LOG_FORMAT
+  value: {{ .Values.config.logFormat | quote }}
+- name: KAUS_LOG_LEVEL
+  value: {{ .Values.config.logLevel | quote }}
+- name: KAUS_SEARCH_TIMEOUT_MS
+  value: {{ .Values.config.searchTimeoutMs | quote }}
+- name: KAUS_SHUTDOWN_GRACE_MS
+  value: {{ .Values.config.shutdownGraceMs | quote }}
+{{- if .Values.seed.enabled }}
+- name: KAUS_SEED
+  value: {{ include "kaus.seedPath" . | quote }}
+{{- end }}
+{{- range $key, $value := .Values.config.extraEnv }}
+- name: {{ $key }}
+  value: {{ $value | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Guardrails. Fail at template time rather than letting a typo become a
+CrashLoopBackOff, or a misunderstanding become quietly diverging data.
+*/}}
+{{- define "kaus.validateValues" -}}
+{{- $walSync := .Values.config.walSync -}}
+{{- if not (has $walSync (list "always" "interval" "never")) -}}
+{{- fail (printf "config.walSync must be always, interval or never, got %q" $walSync) -}}
+{{- end -}}
+{{- if not (has .Values.config.logFormat (list "text" "json")) -}}
+{{- fail (printf "config.logFormat must be text or json, got %q" .Values.config.logFormat) -}}
+{{- end -}}
+{{- if and .Values.podAntiAffinity.enabled (not (has .Values.podAntiAffinity.type (list "soft" "hard"))) -}}
+{{- fail (printf "podAntiAffinity.type must be soft or hard, got %q" .Values.podAntiAffinity.type) -}}
+{{- end -}}
+{{- if and .Values.autoscaling.enabled (lt (int .Values.autoscaling.maxReplicas) (int .Values.autoscaling.minReplicas)) -}}
+{{- fail "autoscaling.maxReplicas must be >= autoscaling.minReplicas" -}}
+{{- end -}}
+{{- if and .Values.seed.enabled (not .Values.seed.contents) -}}
+{{- fail "seed.enabled is true but seed.contents is empty" -}}
+{{- end -}}
+{{- end -}}

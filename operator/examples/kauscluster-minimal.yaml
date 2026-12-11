@@ -1,0 +1,29 @@
+# The only configuration that is correct for kausd v0.1: one full copy, with a
+# local write-ahead log.
+apiVersion: kaus.sh/v1alpha1
+kind: KausCluster
+metadata:
+  name: demo
+  namespace: search
+spec:
+  replicas: 1
+  image: ghcr.io/kaus-search/kausd
+  version: "0.1.0"
+  storage:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+  config:
+    commitIntervalMs: 1000
+    snapshotIntervalS: 300
+    walSync: interval
+    logLevel: info
+    logFormat: json
+  snapshot:
+    enabled: true
+    intervalSeconds: 300
+    retain: 3

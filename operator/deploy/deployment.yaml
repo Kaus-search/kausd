@@ -1,0 +1,67 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kaus-operator
+  namespace: kaus-system
+  labels:
+    app.kubernetes.io/name: kaus-operator
+    app.kubernetes.io/part-of: kaus
+spec:
+  # One. The controller has no leader election, so a second copy would reconcile
+  # the same objects concurrently. Server-side apply makes that harmless rather
+  # than corrupting, but it is still pointless write amplification.
+  # Leader election is on the list in operator/README.md.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kaus-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kaus-operator
+        app.kubernetes.io/part-of: kaus
+    spec:
+      serviceAccountName: kaus-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: ghcr.io/kaus-search/kaus-operator:0.1.0
+          imagePullPolicy: IfNotPresent
+          args:
+            # Add --namespace <ns> to confine the operator to one namespace.
+            - --log-format=json
+            - --log-level=info
+          env:
+            - name: RUST_BACKTRACE
+              value: "1"
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+          # No liveness or readiness probe: the operator serves no HTTP
+          # endpoint. If it wedges, the Deployment will not notice. Adding a
+          # health endpoint (and leader election) is tracked in the README's
+          # "not done yet" list — do not pretend otherwise with a TCP probe on a
+          # port nothing listens on.
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      terminationGracePeriodSeconds: 30

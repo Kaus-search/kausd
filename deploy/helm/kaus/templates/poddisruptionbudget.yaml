@@ -1,0 +1,35 @@
+{{- $replicas := int .Values.replicaCount -}}
+{{- if .Values.autoscaling.enabled }}
+{{- $replicas = int .Values.autoscaling.minReplicas }}
+{{- end }}
+{{- if and .Values.podDisruptionBudget.enabled (gt $replicas 1) }}
+{{/*
+Skipped at one replica on purpose.
+
+With a single copy, `minAvailable: 1` means no voluntary eviction can ever
+succeed, so every node drain hangs until someone notices and deletes the PDB by
+hand. A single-replica Kaus has no availability to protect: taking the node
+down takes the engine down either way. The honest thing is to not pretend
+otherwise.
+*/}}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "kaus.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kaus.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if .Values.podDisruptionBudget.maxUnavailable }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- else }}
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "kaus.selectorLabels" . | nindent 6 }}
+{{- end }}
