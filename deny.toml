@@ -1,0 +1,118 @@
+# cargo-deny configuration.
+#
+#   cargo install cargo-deny --locked
+#   cargo deny check                       # the engine workspace
+#   cargo deny --manifest-path operator/Cargo.toml check
+#
+# Four checks run: `advisories` (RUSTSEC), `licenses`, `bans` (duplicate and
+# forbidden crates) and `sources` (where crates may come from). CI runs all
+# four on both workspaces; see .github/workflows/ci.yml.
+
+[graph]
+# Only the platforms Kaus is built for. Without this, cargo-deny pulls in
+# Windows and wasm-only dependency trees and reports duplicates that no build
+# of ours ever sees.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[output]
+feature-depth = 1
+
+# ---------------------------------------------------------------------------
+# Advisories
+# ---------------------------------------------------------------------------
+[advisories]
+# A vulnerability fails the build. So does a yanked crate: a yank is the
+# registry telling you not to use that version.
+yanked = "deny"
+# Unmaintained crates in the *direct* dependency tree are worth knowing about,
+# but a transitive one is often not actionable in the same commit. Warn.
+unmaintained = "workspace"
+ignore = [
+    # Add RUSTSEC ids here ONLY with a reason and a date.
+    #
+    # bincode 1.3.3 is unmaintained by decision, not by neglect: the authors
+    # consider 1.3.3 finished and there is no fixed version to move to. It is
+    # used by kaus-counters and kaus-docstore for on-disk encoding, where the
+    # input is always a file this process wrote. Revisit when the stores grow a
+    # format version, which is the moment to pick a successor (postcard, rkyv).
+    { id = "RUSTSEC-2025-0141", reason = "bincode is complete, not broken; no fixed version exists. Revisit at the next store format change.", expiry = "2027-06-30" },
+]
+
+# ---------------------------------------------------------------------------
+# Licences
+# ---------------------------------------------------------------------------
+[licenses]
+# Kaus itself is Apache-2.0. Permissive dependencies only: nothing copyleft,
+# nothing that would make the licence of a binary built from this repository
+# anything other than what LICENSE says.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "MPL-2.0",
+    # The Mozilla CA root store shipped by webpki-roots. A permissive DATA
+    # licence, not a code licence, and it imposes nothing on a binary.
+    "CDLA-Permissive-2.0",
+    "OpenSSL",
+    "BSL-1.0",
+]
+confidence-threshold = 0.9
+
+[[licenses.exceptions]]
+# ring vendors BoringSSL; its licence file is a combination that SPDX cannot
+# express. It is permissive. See https://github.com/briansmith/ring/blob/main/LICENSE
+name = "ring"
+allow = ["ISC", "MIT", "OpenSSL"]
+
+[licenses.private]
+# Nothing in this repository is published, so an unlicensed workspace member is
+# not a problem.
+ignore = true
+
+# ---------------------------------------------------------------------------
+# Bans
+# ---------------------------------------------------------------------------
+[bans]
+# Several versions of the same crate are normal in a large tree and are not, on
+# their own, a defect. Warn so the list is visible without blocking a PR.
+multiple-versions = "warn"
+# Every crate in this workspace depends on its siblings through
+# `[workspace.dependencies] kaus-x = { path = "..." }`, which resolves to a `*`
+# version requirement. `allow-wildcard-paths` is meant to exempt exactly that,
+# but cargo-deny only applies it to crates marked `publish = false`, and the
+# engine crates are not. Until the workspace sets `publish = false` (or real
+# versions) this must stay a warning, or it fails on every single crate for a
+# non-problem. A wildcard on a crates.io dependency IS a problem; if you see
+# one in the warnings, fix it.
+wildcards = "warn"
+allow-wildcard-paths = true
+deny = [
+    # serde_yaml is unmaintained; operator/Cargo.toml already says so and uses
+    # serde-saphyr instead. Keep it out of the tree.
+    { name = "serde_yaml", reason = "unmaintained; use serde-saphyr" },
+]
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+[sources]
+# Everything comes from crates.io. A git dependency in a release build is a
+# supply-chain hole and an unreproducible build; make adding one a deliberate
+# act that edits this file.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,16 +1,357 @@
 name: ci
+
 on:
   push: { branches: [main] }
   pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch cancels the run it supersedes. These jobs build
+# the whole workspace twice over; queueing stale ones helps nobody.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
 jobs:
+  # -------------------------------------------------------------------------
+  # The quality gate from SPEC.md, on the engine workspace.
+  # -------------------------------------------------------------------------
   rust:
+    name: workspace — fmt, clippy, test
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with: { components: rustfmt, clippy }
       - uses: Swatinem/rust-cache@v2
+        with: { shared-key: workspace }
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all
-      - run: cargo build --release --bin kausd
+
+  # -------------------------------------------------------------------------
+  # The thing the unit tests cannot tell you: that a real kausd, built from a
+  # clean checkout, actually does what the README claims.
+  # -------------------------------------------------------------------------
+  verify:
+    name: end-to-end verify.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { shared-key: workspace }
+      - name: build kausd and kausctl
+        run: cargo build --release --bin kausd --bin kausctl
+      - name: scripts/verify.sh
+        run: ./scripts/verify.sh --no-build
+      - name: upload the server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kausd-verify-log
+          path: /tmp/kaus-verify-failed.log
+          if-no-files-found: ignore
+
+  # -------------------------------------------------------------------------
+  # `operator/` is a SEPARATE cargo workspace (empty `[workspace]` table), so
+  # none of the jobs above touch it. It needs its own toolchain steps, its own
+  # cache key and its own working directory.
+  # -------------------------------------------------------------------------
+  operator:
+    name: operator — fmt, clippy, test, CRD drift
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: operator
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: rustfmt, clippy }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: operator
+          shared-key: operator
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo build
+      - run: cargo test
+
+      # The CRD in operator/crds/ is generated from the Rust types. If someone
+      # changes `spec` without regenerating, a cluster gets a schema that does
+      # not match the controller. Fail here rather than in production.
+      - name: CRD is in sync with the Rust types
+        run: |
+          set -euo pipefail
+          cargo run --quiet -- --emit-crd > /tmp/kauscluster-emitted.yaml
+          if ! diff -u crds/kausclusters.kaus.sh.yaml /tmp/kauscluster-emitted.yaml; then
+            echo
+            echo "::error file=operator/crds/kausclusters.kaus.sh.yaml::CRD drift:"
+            echo "operator/crds/ does not match what --emit-crd produces."
+            echo "Regenerate with:"
+            echo "  cd operator && cargo run -- --emit-crd > crds/kausclusters.kaus.sh.yaml"
+            exit 1
+          fi
+          echo "CRD is in sync."
+
+      - name: the emitted CRD is valid Kubernetes YAML
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/kubectl \
+            "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
+          chmod +x /tmp/kubectl
+          /tmp/kubectl apply --dry-run=client -f crds/kausclusters.kaus.sh.yaml
+
+  # -------------------------------------------------------------------------
+  # Deployment manifests. Cheap, and the failure mode they catch (a chart that
+  # renders invalid YAML) is otherwise only found by a human running helm.
+  # -------------------------------------------------------------------------
+  deploy-manifests:
+    name: helm chart and kustomize manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.2 }
+      - uses: azure/setup-kubectl@v4
+        with: { version: v1.31.2 }
+
+      - name: helm lint
+        run: helm lint deploy/helm/kaus
+
+      - name: helm lint with --strict
+        run: helm lint --strict deploy/helm/kaus
+
+      - name: helm template renders
+        run: helm template kaus deploy/helm/kaus > /tmp/rendered.yaml
+
+      - name: rendered chart is accepted by the API machinery
+        run: kubectl apply --dry-run=client -f /tmp/rendered.yaml
+
+      # Non-default values are where charts break: a value referenced in one
+      # branch of an `if` and misspelled in the other renders fine by default.
+      - name: helm template with every optional object switched on
+        run: |
+          set -euo pipefail
+          helm template kaus deploy/helm/kaus \
+            --set serviceMonitor.enabled=true \
+            --set autoscaling.enabled=true \
+            --set podDisruptionBudget.enabled=true \
+            > /tmp/rendered-all.yaml
+          # The ServiceMonitor CRD is not installed on a bare client, so render
+          # it out of the dry-run and check the rest.
+          kubectl apply --dry-run=client -f /tmp/rendered-all.yaml --validate=false
+
+      - name: kustomize builds the operator manifests
+        run: |
+          set -euo pipefail
+          kubectl kustomize operator/crds  > /tmp/operator-crds.yaml
+          kubectl kustomize operator/deploy > /tmp/operator-deploy.yaml
+          kubectl kustomize operator        > /tmp/operator-all.yaml
+          kubectl apply --dry-run=client -f /tmp/operator-crds.yaml
+          kubectl apply --dry-run=client -f /tmp/operator-deploy.yaml
+
+      - name: the operator's own examples validate against the CRD schema
+        run: |
+          set -euo pipefail
+          for f in operator/examples/*.yaml; do
+            python3 -c "import sys,yaml" 2>/dev/null || pip install --quiet pyyaml
+            python3 - "$f" <<'PY'
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+          assert docs, sys.argv[1] + " is empty"
+          for d in docs:
+              assert d.get("kind") == "KausCluster", d.get("kind")
+              assert d.get("apiVersion", "").startswith("kaus.sh/"), d.get("apiVersion")
+              assert "spec" in d, "no spec in " + sys.argv[1]
+          print("ok", sys.argv[1])
+          PY
+          done
+
+  # -------------------------------------------------------------------------
+  # Both images build. Not pushed: this is a PR gate, not a release.
+  # -------------------------------------------------------------------------
+  docker:
+    name: container images build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: build the kausd image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: kaus:ci
+          cache-from: type=gha,scope=kausd
+          cache-to: type=gha,mode=max,scope=kausd
+
+      - name: build the operator image
+        uses: docker/build-push-action@v6
+        with:
+          context: operator
+          push: false
+          load: true
+          tags: kaus-operator:ci
+          cache-from: type=gha,scope=operator
+          cache-to: type=gha,mode=max,scope=operator
+
+      # Having built the image, actually run it: seed it, query it through the
+      # published port, check the HEALTHCHECK and check it recovers.
+      - name: scripts/verify-docker.sh
+        run: KAUS_IMAGE=kaus:ci ./scripts/verify-docker.sh --no-build
+
+  # -------------------------------------------------------------------------
+  # Everything that is not Rust and not a manifest.
+  # -------------------------------------------------------------------------
+  repo-hygiene:
+    name: examples, scripts and the dashboard
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: shell scripts parse
+        run: |
+          set -euo pipefail
+          found=0
+          for f in $(find scripts -name '*.sh' -type f | sort); do
+            found=1
+            bash -n "$f" || { echo "::error file=$f::bash syntax error"; exit 1; }
+            echo "ok $f"
+          done
+          [ "$found" = 1 ] || { echo "::error::no shell scripts found under scripts/"; exit 1; }
+
+      - name: top-level scripts are executable
+        run: |
+          set -euo pipefail
+          # Entry points only. A helper in a subdirectory may be meant to be
+          # sourced, in which case the bit is wrong rather than missing.
+          for f in scripts/*.sh; do
+            [ -x "$f" ] || { echo "::error file=$f::not executable (chmod +x $f)"; exit 1; }
+            echo "ok $f"
+          done
+
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          # SC2155 (declare-and-assign) and SC1091 (sourced file not followed)
+          # are style, not correctness, and these scripts are written that way
+          # on purpose.
+          find scripts -name '*.sh' -type f -print0 \
+            | xargs -0 shellcheck --severity=warning --exclude=SC2155,SC1091
+
+      - name: example JSON parses and matches what verify.sh asserts
+        run: |
+          python3 - <<'PY'
+          import json
+          schema = json.load(open("examples/posts-schema.json"))
+          assert schema["id_field"] == "id"
+          names = [f["name"] for f in schema["fields"]]
+          assert "language" in names and "created_at" in names, names
+
+          corpus = json.load(open("examples/demo-corpus.json"))
+          assert len(corpus) == 60, "verify.sh asserts a 60-document corpus, got %d" % len(corpus)
+          assert len({d["id"] for d in corpus}) == 60, "duplicate ids in the corpus"
+          declared = set(names)
+          for doc in corpus:
+              extra = set(doc) - declared
+              assert not extra, "corpus document %s has undeclared fields %s" % (doc["id"], extra)
+          langs = {d["language"] for d in corpus}
+          assert langs == {"te", "ta", "kn", "ml", "hi", "en"}, langs
+
+          feed = json.load(open("examples/home-feed-query.json"))
+          body = feed.get("template") or feed["request"]
+          assert body["collapse"]["field"] == "author_id"
+          print("examples ok: %d documents, %d languages" % (len(corpus), len(langs)))
+          PY
+
+      - name: the OpenAPI document parses
+        run: |
+          python3 -c "import sys,yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 - <<'PY'
+          import yaml
+          spec = yaml.safe_load(open("crates/kaus-api/openapi.yaml"))
+          assert spec["openapi"].startswith("3."), spec["openapi"]
+          required = {
+              "/v1/indices", "/v1/indices/{index}",
+              "/v1/indices/{index}/_search", "/v1/indices/{index}/_bulk",
+              "/v1/indices/{index}/_counters", "/v1/indices/{index}/_analyze",
+              "/v1/q/{name}", "/healthz", "/readyz", "/metrics",
+          }
+          missing = required - set(spec["paths"])
+          assert not missing, "openapi.yaml is missing %s" % sorted(missing)
+          print("openapi.yaml ok: %d paths" % len(spec["paths"]))
+          PY
+
+      # Another part of the project owns dashboard/. Check it if it is here,
+      # and say so plainly if it is not, rather than failing or passing silently.
+      - name: dashboard, if present
+        run: |
+          set -euo pipefail
+          if [ ! -d dashboard ]; then
+            echo "no dashboard/ in this checkout — nothing to check."
+            exit 0
+          fi
+          [ -f dashboard/index.html ] || { echo "::error::dashboard/ exists but has no index.html"; exit 1; }
+          python3 - <<'PY'
+          import os, html.parser
+
+          class P(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.srcs = []
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "script" and a.get("src"):
+                      self.srcs.append(a["src"])
+                  if tag == "link" and a.get("href") and "stylesheet" in (a.get("rel") or ""):
+                      self.srcs.append(a["href"])
+
+          p = P()
+          p.feed(open("dashboard/index.html", encoding="utf-8").read())
+          missing = [s for s in p.srcs
+                     if not s.startswith(("http://", "https://", "//", "data:"))
+                     and not os.path.exists(os.path.join("dashboard", s.split("?")[0].lstrip("/")))]
+          assert not missing, "dashboard/index.html references missing local files: %s" % missing
+          print("dashboard ok: %d local assets referenced, all present" % len(p.srcs))
+          PY
+
+  # -------------------------------------------------------------------------
+  # Advisories and licences. Separate job so a new RUSTSEC advisory does not
+  # look like a code failure.
+  # -------------------------------------------------------------------------
+  advisories:
+    name: cargo-deny (advisories, bans, licences, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-deny }
+
+      # One deny.toml at the repository root covers both workspaces; the
+      # operator is checked against the same licence and source policy.
+      # `all-features` and the target list live in [graph] in deny.toml, so the
+      # two invocations below are exactly what a developer runs locally.
+      - name: engine workspace
+        run: cargo deny check
+
+      - name: operator workspace
+        run: cargo deny --manifest-path operator/Cargo.toml check

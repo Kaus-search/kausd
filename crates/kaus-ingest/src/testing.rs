@@ -35,6 +35,9 @@ struct IndexState {
 #[derive(Default)]
 struct CallLog {
     indexed: Vec<DocId>,
+    /// The precondition each `index_doc` carried, so a test can prove one is
+    /// passed through rather than dropped on the way to the document store.
+    if_versions: Vec<Option<kaus_core::Version>>,
     updated: Vec<DocId>,
     deleted: Vec<DocId>,
     calls: usize,
@@ -44,6 +47,9 @@ struct CallLog {
 impl RecordingIndex {
     pub fn indexed(&self) -> Vec<DocId> {
         self.log.lock().indexed.clone()
+    }
+    pub fn if_versions(&self) -> Vec<Option<kaus_core::Version>> {
+        self.log.lock().if_versions.clone()
     }
     pub fn updated(&self) -> Vec<DocId> {
         self.log.lock().updated.clone()
@@ -90,10 +96,11 @@ impl RecordingIndex {
 }
 
 impl IndexSink for RecordingIndex {
-    fn index_doc(&self, doc: &Document) -> Result<()> {
+    fn index_doc(&self, doc: &Document, if_version: Option<kaus_core::Version>) -> Result<()> {
         {
             let mut log = self.log.lock();
             log.indexed.push(doc.id.clone());
+            log.if_versions.push(if_version);
             log.calls += 1;
         }
         self.state

@@ -22,6 +22,15 @@ pub enum WriteOp {
     /// Full document, replacing any existing one with the same id.
     Index {
         doc: crate::doc::Document,
+        /// Compare-and-set against the document store's current version, for
+        /// the sink that owns a document store. `None` upserts; `Some(0)`
+        /// requires creation; `Some(v)` requires the record to be at `v`.
+        ///
+        /// Carried on `Index` rather than paired with a separate `DocPut` so
+        /// that one HTTP write is one log event: two events could be split by
+        /// a crash, leaving a document-store record with no index entry.
+        #[serde(default)]
+        if_version: Option<Version>,
     },
     /// Field-level update. Missing documents are created from `upsert` if given.
     Update {

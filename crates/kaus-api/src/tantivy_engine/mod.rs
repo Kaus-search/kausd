@@ -760,7 +760,7 @@ impl Engine for TantivyEngine {
 /// The document id a write op names, where it names one.
 fn op_id(op: &WriteOp) -> Option<&str> {
     match op {
-        WriteOp::Index { doc } => Some(doc.id.as_str()),
+        WriteOp::Index { doc, .. } => Some(doc.id.as_str()),
         WriteOp::Update { id, .. } | WriteOp::DocPut { id, .. } => Some(id.as_str()),
         WriteOp::Delete { .. }
         | WriteOp::DocDelete { .. }

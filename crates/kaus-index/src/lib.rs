@@ -196,6 +196,15 @@ impl KausIndex {
         &self.inner.index
     }
 
+    /// Check a document against the schema without writing anything.
+    ///
+    /// Conversion is pure, so a caller that must touch another store first can
+    /// reject an invalid document before it does.
+    pub fn validate_doc(&self, doc: &Document) -> Result<()> {
+        convert::doc_to_tantivy(&self.inner.fields, doc)?;
+        Ok(())
+    }
+
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
         let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;

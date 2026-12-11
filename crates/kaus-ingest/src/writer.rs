@@ -90,7 +90,9 @@
 use crate::source::EventSource;
 use kaus_core::event::{Checkpoint, UpdateOp};
 use kaus_core::store::{CounterStore, DocStore};
-use kaus_core::{DocId, Document, KausError, LogOffset, Query, Result, WriteEvent, WriteOp};
+use kaus_core::{
+    DocId, Document, KausError, LogOffset, Query, Result, Version, WriteEvent, WriteOp,
+};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,7 +114,11 @@ pub fn now_ms() -> i64 {
 /// directory, and lets a future index implementation be dropped in. Wrap the
 /// real one with [`KausIndexSink`].
 pub trait IndexSink: Send + Sync {
-    fn index_doc(&self, doc: &Document) -> Result<()>;
+    /// `if_version` is a compare-and-set precondition on the document-store
+    /// record. A sink that owns no document store must reject it rather than
+    /// ignore it: silently dropping a precondition turns a failed CAS into a
+    /// successful overwrite.
+    fn index_doc(&self, doc: &Document, if_version: Option<Version>) -> Result<()>;
     fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()>;
     fn delete_doc(&self, id: &DocId) -> Result<()>;
     fn delete_by_query(&self, query: &Query) -> Result<()>;
@@ -148,7 +154,12 @@ impl KausIndexSink {
 }
 
 impl IndexSink for KausIndexSink {
-    fn index_doc(&self, doc: &Document) -> Result<()> {
+    fn index_doc(&self, doc: &Document, if_version: Option<Version>) -> Result<()> {
+        if if_version.is_some() {
+            return Err(KausError::BadRequest(
+                "this sink has no document store, so it cannot honour if_version".into(),
+            ));
+        }
         self.index.index_doc(doc)
     }
 
@@ -555,8 +566,8 @@ impl Writer {
     /// Route one op to exactly one store. Returns whether the index was touched.
     fn route(&self, op: &WriteOp) -> Result<bool> {
         match op {
-            WriteOp::Index { doc } => {
-                self.index.index_doc(doc)?;
+            WriteOp::Index { doc, if_version } => {
+                self.index.index_doc(doc, *if_version)?;
                 Ok(true)
             }
             WriteOp::Update { id, ops, upsert } => {
@@ -830,6 +841,7 @@ mod tests {
                 0,
                 WriteOp::Index {
                     doc: Document::new("a").with("title", Value::Str("A".into())),
+                    if_version: None,
                 },
             ),
             ev(
@@ -956,6 +968,7 @@ mod tests {
             0,
             WriteOp::Index {
                 doc: Document::new("x"),
+                if_version: None,
             },
         );
         e.index = "other".into();
@@ -977,6 +990,7 @@ mod tests {
                 0,
                 WriteOp::Index {
                     doc: Document::new("a"),
+                    if_version: None,
                 },
             ))
             .unwrap();
@@ -986,6 +1000,7 @@ mod tests {
                 5,
                 WriteOp::Index {
                     doc: Document::new("b"),
+                    if_version: None,
                 },
             ))
             .unwrap_err();
@@ -1005,6 +1020,7 @@ mod tests {
             0,
             WriteOp::Index {
                 doc: Document::new("a").with("title", Value::Str("A".into())),
+                if_version: None,
             },
         )];
         for i in 0..10u64 {
@@ -1208,6 +1224,7 @@ mod tests {
                 0,
                 WriteOp::Index {
                     doc: Document::new("a"),
+                    if_version: None,
                 },
             ))
             .unwrap();
@@ -1237,6 +1254,7 @@ mod tests {
                     i,
                     WriteOp::Index {
                         doc: Document::new(format!("d{i}")),
+                        if_version: None,
                     },
                 )
             })

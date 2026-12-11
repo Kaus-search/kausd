@@ -54,7 +54,13 @@ pub fn load(engine: &dyn Engine, path: &Path, into: Option<&str>) -> Result<Seed
     }
     for (index, docs) in seed.documents {
         for doc in docs {
-            engine.apply(&index, WriteOp::Index { doc })?;
+            engine.apply(
+                &index,
+                WriteOp::Index {
+                    doc,
+                    if_version: None,
+                },
+            )?;
             out.documents += 1;
         }
     }

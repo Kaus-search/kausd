@@ -660,6 +660,7 @@ mod tests {
             ts: 1_700_000_000_000,
             op: WriteOp::Index {
                 doc: Document::new(id).with("title", Value::Str(format!("doc {id}"))),
+                if_version: None,
             },
         }
     }
@@ -667,7 +668,7 @@ mod tests {
     fn ids(wal: &Wal, from: LogOffset) -> Vec<String> {
         wal.replay_from(from)
             .map(|r| match r.unwrap().op {
-                WriteOp::Index { doc } => doc.id,
+                WriteOp::Index { doc, .. } => doc.id,
                 other => panic!("unexpected op {other:?}"),
             })
             .collect()

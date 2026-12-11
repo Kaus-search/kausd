@@ -26,7 +26,7 @@
 use kaus_core::event::UpdateOp;
 use kaus_core::query::Query;
 use kaus_core::store::DocStore;
-use kaus_core::{DocId, Document, KausError, Result};
+use kaus_core::{DocId, Document, KausError, Result, Version};
 use kaus_docstore::MemDocStore;
 use kaus_index::KausIndex;
 use kaus_ingest::{IndexSink, KausIndexSink};
@@ -82,9 +82,17 @@ impl EngineSink {
 }
 
 impl IndexSink for EngineSink {
-    fn index_doc(&self, doc: &Document) -> Result<()> {
-        self.inner.index_doc(doc)?;
-        self.docs.put(&doc.id, source_json(doc), None)?;
+    fn index_doc(&self, doc: &Document, if_version: Option<Version>) -> Result<()> {
+        // Validate first. Conversion to a Tantivy document is pure, so this
+        // rejects a document the index would refuse before anything is
+        // written -- otherwise a schema error would leave a document-store
+        // record for a document that was never indexed.
+        self.index().validate_doc(doc)?;
+        // Then the document store, because it is the store that can refuse a
+        // compare-and-set, and a failed one must leave the index untouched. It
+        // writes exactly once, so the version reported is the version stored.
+        self.docs.put(&doc.id, source_json(doc), if_version)?;
+        self.inner.index_doc(doc, None)?;
         Ok(())
     }
 
