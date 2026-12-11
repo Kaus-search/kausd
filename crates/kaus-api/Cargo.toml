@@ -1,0 +1,30 @@
+[package]
+name = "kaus-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP API, named queries and OpenAPI."
+
+[dependencies]
+kaus-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+kaus-schema.workspace = true
+kaus-index.workspace = true
+kaus-counters.workspace = true
+kaus-docstore.workspace = true
+kaus-query.workspace = true
+kaus-collect.workspace = true
+kaus-ingest.workspace = true
+kaus-snapshot.workspace = true
+kaus-expr.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

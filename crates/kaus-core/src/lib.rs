@@ -1,0 +1,30 @@
+//! Shared contracts for every Kaus crate.
+//!
+//! This crate holds the types and traits that cross crate boundaries. It has no
+//! engine logic and depends only on serde and thiserror, so every other crate can
+//! depend on it without a cycle. Changing anything here affects all crates: open an
+//! ADR in `docs/adr/` first.
+
+pub mod doc;
+pub mod error;
+pub mod event;
+pub mod query;
+pub mod schema;
+pub mod search;
+pub mod store;
+pub mod value;
+
+pub use doc::Document;
+pub use error::{KausError, Result};
+pub use event::{CounterOp, UpdateOp, WriteEvent, WriteOp};
+pub use query::Query;
+pub use schema::{FieldDef, FieldType, IndexSchema};
+pub use search::{Aggregation, Collapse, Hit, SearchRequest, SearchResponse, SortKey};
+pub use value::Value;
+
+/// Document identifier. Always a string at the API boundary, whatever the source type.
+pub type DocId = String;
+/// Monotonic version for optimistic concurrency in the document store.
+pub type Version = u64;
+/// Position in the write log. Snapshots record this so replay resumes exactly.
+pub type LogOffset = u64;
