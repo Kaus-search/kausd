@@ -265,8 +265,8 @@ impl<T: TokenStream> TokenStream for EdgeNgramTokenStream<T> {
 
 /// Joins adjacent tokens into n-grams, so a multi-word phrase becomes one term.
 ///
-/// `"praja video studio"` with `min_gram = 2, max_gram = 2` becomes
-/// `["praja video", "video studio"]`. Indexing those into the `._2gram` and
+/// `"open video studio"` with `min_gram = 2, max_gram = 2` becomes
+/// `["open video", "video studio"]`. Indexing those into the `._2gram` and
 /// `._3gram` subfields turns a phrase-prefix query - the search-as-you-type shape,
 /// where every token must match and the last is a prefix - into a couple of cheap
 /// term lookups instead of a positional intersection.
