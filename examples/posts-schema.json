@@ -1,0 +1,23 @@
+{
+  "name": "posts",
+  "id_field": "id",
+  "commit_interval_ms": 1000,
+  "fields": [
+    { "name": "id",          "type": "keyword", "stored": true,  "indexed": true,  "fast": true },
+    { "name": "title",       "type": "text",    "analyzer": "standard", "search_as_you_type": true, "positions": true, "stored": true, "indexed": true },
+    { "name": "body",        "type": "text",    "analyzer": "standard", "positions": true, "stored": true, "indexed": true },
+    { "name": "author_id",   "type": "keyword", "stored": true,  "indexed": true,  "fast": true },
+    { "name": "author_name", "type": "text",    "analyzer": "standard", "search_as_you_type": true, "stored": true, "indexed": true },
+    { "name": "tags",        "type": "keyword", "lowercase": true, "stored": true, "indexed": true, "fast": true, "multi": true },
+    { "name": "language",    "type": "keyword", "stored": true,  "indexed": true,  "fast": true },
+    { "name": "created_at",  "type": "date",    "stored": true,  "indexed": true,  "fast": true },
+    { "name": "published",   "type": "bool",    "stored": true,  "indexed": true,  "fast": true }
+  ],
+  "counters": [
+    { "name": "likes",     "type": "i64",     "default": 0 },
+    { "name": "comments",  "type": "i64",     "default": 0 },
+    { "name": "views",     "type": "i64",     "default": 0 },
+    { "name": "shares",    "type": "i64",     "default": 0 },
+    { "name": "liked_by",  "type": "i64_set" }
+  ]
+}
