@@ -148,6 +148,23 @@ carries a `"type"`. That is deliberate and there is no compatibility layer plann
 [COMPARISON.md](COMPARISON.md#migrating-from-opensearch) for the rest of the
 differences and for the OpenSearch features that have no Kaus equivalent.
 
+**Sloppy phrases diverge, and one case is a bug.** Differential testing against
+OpenSearch 2.17.1 found two differences, both in Tantivy's phrase scorer:
+
+- *A repeated term makes slop a no-op.* `"aa aa"` with `slop: 1` should reach a gap
+  of one; Kaus matches the term twice at any distance. On a 50k corpus that was
+  8,200 matches against OpenSearch's 7,711. **This one is a bug**: a sloppy phrase
+  over a repeated term matches far too much. Distinct terms are unaffected and
+  honour slop exactly.
+- *A transposed phrase is not penalised.* Lucene charges two units of slop for a
+  transposition and damps by `1/(1+distance)`, so `"beta alpha"` ranks below a gap
+  of one. Kaus scores it identically to the exact phrase. Totals agree; the first
+  page is ordered differently.
+
+Both are pinned by runnable tests in `crates/kaus-server/tests/phrase_slop.rs`,
+ignored by default so the suite stays green while the divergence stays visible:
+`cargo test -p kaus-server --test phrase_slop -- --ignored`.
+
 ## What is not built yet
 
 Being specific, because "early" is not useful on its own:
