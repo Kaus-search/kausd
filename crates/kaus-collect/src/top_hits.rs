@@ -1,0 +1,222 @@
+//! Top-k by an arbitrary list of sort keys.
+
+use crate::candidate::{rank, BoundedTop, Candidate};
+use crate::cursor::AfterPoint;
+use crate::deadline::Deadline;
+use crate::drive::drive_segment;
+use crate::eval::{EvalEnv, SegmentEval};
+use crate::fields::SegmentFastFields;
+use crate::sort::{CompiledSort, SegmentSort};
+use kaus_core::Result;
+use std::cmp::Ordering;
+use std::sync::Arc;
+use tantivy::collector::{Collector, SegmentCollector};
+use tantivy::query::Weight;
+use tantivy::{SegmentOrdinal, SegmentReader};
+
+/// The ranked window a search returns.
+#[derive(Debug)]
+pub struct TopHits {
+    /// Matching documents seen. Exact unless the deadline cut the search short.
+    pub total: usize,
+    pub hits: Vec<Candidate>,
+    pub timed_out: bool,
+}
+
+/// Top-k by a list of [`SortKey`](kaus_core::search::SortKey)s.
+///
+/// A proper segment-parallel collector: one child per segment, each with its own
+/// bounded buffer, merged at the end. Fast-field slots are resolved once when the
+/// request is compiled and the segment's columns are opened once in `for_segment`.
+///
+/// # Paging
+///
+/// `from`/`size` is served by collecting `from + size` per segment and dropping the
+/// first `from` after the merge — the window has to be cut globally, because a
+/// segment does not know how many better documents other segments hold. Deep paging
+/// that way costs `from + size` per segment; past a few pages, use a cursor
+/// ([`crate::cursor`]), which collects only `size`.
+pub struct TopHitsCollector {
+    plan: Arc<SegmentSort>,
+    env: Arc<EvalEnv>,
+    from: usize,
+    size: usize,
+    after: Option<Arc<AfterPoint>>,
+    deadline: Arc<Deadline>,
+}
+
+impl TopHitsCollector {
+    pub fn new(
+        sort: Arc<CompiledSort>,
+        env: Arc<EvalEnv>,
+        from: usize,
+        size: usize,
+        deadline: Arc<Deadline>,
+    ) -> Result<Self> {
+        let plan = Arc::new(SegmentSort::resolve(sort, &env)?);
+        Ok(TopHitsCollector {
+            plan,
+            env,
+            from,
+            size,
+            after: None,
+            deadline,
+        })
+    }
+
+    /// Resume after a cursor position. `from` is ignored once a cursor is in play:
+    /// the cursor *is* the offset.
+    pub fn after(mut self, after: Arc<AfterPoint>) -> Self {
+        self.after = Some(after);
+        self.from = 0;
+        self
+    }
+
+    pub fn sort(&self) -> &Arc<CompiledSort> {
+        self.plan.sort()
+    }
+
+    fn per_segment_limit(&self) -> usize {
+        self.from.saturating_add(self.size)
+    }
+
+    /// Open a child against fast-field columns the caller already holds, so a search
+    /// that also aggregates opens them once for the whole segment.
+    pub(crate) fn open_segment(
+        &self,
+        ord: SegmentOrdinal,
+        ff: Arc<SegmentFastFields>,
+    ) -> TopHitsSegmentCollector {
+        TopHitsSegmentCollector::open(
+            self.plan.clone(),
+            self.env.clone(),
+            ff,
+            ord,
+            self.per_segment_limit(),
+            self.after.clone(),
+        )
+    }
+}
+
+/// One segment's share of a top-k collection.
+pub struct TopHitsSegmentCollector {
+    plan: Arc<SegmentSort>,
+    eval: SegmentEval,
+    top: BoundedTop,
+    after: Option<Arc<AfterPoint>>,
+    segment: u32,
+    total: usize,
+    timed_out: bool,
+}
+
+impl TopHitsSegmentCollector {
+    pub(crate) fn open(
+        plan: Arc<SegmentSort>,
+        env: Arc<EvalEnv>,
+        ff: Arc<SegmentFastFields>,
+        segment: u32,
+        limit: usize,
+        after: Option<Arc<AfterPoint>>,
+    ) -> Self {
+        TopHitsSegmentCollector {
+            top: BoundedTop::new(plan.sort().clone(), limit),
+            eval: SegmentEval::new(env, ff),
+            plan,
+            after,
+            segment,
+            total: 0,
+            timed_out: false,
+        }
+    }
+}
+
+impl TopHitsSegmentCollector {
+    pub(crate) fn mark_timed_out(&mut self) {
+        self.timed_out = true;
+    }
+}
+
+impl SegmentCollector for TopHitsSegmentCollector {
+    type Fruit = (usize, Vec<Candidate>, bool);
+
+    fn collect(&mut self, doc: u32, score: f32) {
+        // Counted before the cursor filter: `total` is how many documents match the
+        // query, not how many are left on this page.
+        self.total += 1;
+
+        let key = self.plan.key(doc, score, &self.eval);
+        let (top, eval, segment) = (&mut self.top, &self.eval, self.segment);
+
+        if let Some(after) = &self.after {
+            match self.plan.sort().compare(&key, &after.sort) {
+                // Ranks before the cursor: already returned on an earlier page.
+                Ordering::Less => return,
+                // A tie on the sort values alone; only the id can decide, and it is
+                // worth resolving precisely because this is the boundary.
+                Ordering::Equal => {
+                    let id = eval.doc_id(doc);
+                    if id.as_str() <= after.id.as_str() {
+                        return;
+                    }
+                    top.offer(key, score, segment, doc, || id);
+                    return;
+                }
+                Ordering::Greater => {}
+            }
+        }
+        top.offer(key, score, segment, doc, || eval.doc_id(doc));
+    }
+
+    fn harvest(self) -> Self::Fruit {
+        (self.total, self.top.finish(), self.timed_out)
+    }
+}
+
+impl Collector for TopHitsCollector {
+    type Fruit = TopHits;
+    type Child = TopHitsSegmentCollector;
+
+    fn for_segment(
+        &self,
+        ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let ff = Arc::new(
+            SegmentFastFields::open(&self.env.fields, reader)
+                .map_err(|e| tantivy::TantivyError::InvalidArgument(e.to_string()))?,
+        );
+        Ok(self.open_segment(ord, ff))
+    }
+
+    fn requires_scoring(&self) -> bool {
+        self.plan.sort().needs_score()
+    }
+
+    fn collect_segment(
+        &self,
+        weight: &dyn Weight,
+        ord: SegmentOrdinal,
+        reader: &SegmentReader,
+    ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
+        let scoring = self.requires_scoring();
+        let mut child = self.for_segment(ord, reader)?;
+        child.timed_out = drive_segment(&mut child, weight, reader, &self.deadline, scoring)?;
+        Ok(child.harvest())
+    }
+
+    fn merge_fruits(&self, fruits: Vec<(usize, Vec<Candidate>, bool)>) -> tantivy::Result<TopHits> {
+        let mut total = 0;
+        let mut timed_out = false;
+        let mut pool = Vec::new();
+        for (segment_total, candidates, segment_timed_out) in fruits {
+            total += segment_total;
+            timed_out |= segment_timed_out;
+            pool.extend(candidates);
+        }
+        Ok(TopHits {
+            total,
+            hits: rank(self.plan.sort(), pool, self.from, self.size),
+            timed_out,
+        })
+    }
+}
