@@ -307,8 +307,11 @@ impl MemCounterStore {
         self.schema.slot(name)
     }
 
-    /// Read a counter by slot index. `Value::Null` for an unknown slot or a
-    /// document with no row.
+    /// Read a counter by slot index. A document with no row reads as the
+    /// counter's declared default, exactly as a row whose slot was never
+    /// written does: whether a document has been bumped yet is an internal
+    /// storage detail and must not change what a ranking expression sees.
+    /// `Value::Null` only for an unknown slot.
     #[inline]
     pub fn get_slot(&self, id: &DocId, slot: usize) -> Value {
         let Some(def) = self.schema.defs.get(slot) else {
@@ -317,7 +320,7 @@ impl MemCounterStore {
         let guard = self.shards[self.shard_of(id)].read();
         match guard.get(id.as_str()) {
             Some(row) => resolve(def, row.slots.get(slot)),
-            None => Value::Null,
+            None => resolve(def, None),
         }
     }
 
@@ -471,7 +474,7 @@ impl CounterStore for MemCounterStore {
         let guard = self.shards[self.shard_of(id)].read();
         match guard.get(id.as_str()) {
             Some(row) => resolve(def, row.slots.get(slot)),
-            None => Value::Null,
+            None => resolve(def, None),
         }
     }
 
@@ -599,7 +602,7 @@ impl CounterSnapshot {
         let shard = &self.0.shards[shard_of(&self.0.hash, id)];
         match shard.get(id.as_str()) {
             Some(row) => resolve(def, row.slots.get(slot)),
-            None => Value::Null,
+            None => resolve(def, None),
         }
     }
 

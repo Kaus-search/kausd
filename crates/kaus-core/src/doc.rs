@@ -14,7 +14,10 @@ pub struct Document {
 
 impl Document {
     pub fn new(id: impl Into<DocId>) -> Self {
-        Document { id: id.into(), fields: BTreeMap::new() }
+        Document {
+            id: id.into(),
+            fields: BTreeMap::new(),
+        }
     }
     pub fn with(mut self, k: impl Into<String>, v: Value) -> Self {
         self.fields.insert(k.into(), v);

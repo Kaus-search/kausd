@@ -6,8 +6,24 @@ license.workspace = true
 repository.workspace = true
 description = "HTTP API, named queries and OpenAPI."
 
+# The engine crates are wired in: `TantivyEngine` (src/tantivy_engine) implements
+# the `Engine` trait in `engine.rs` over them, and `MemEngine` (src/mem) remains as
+# the in-memory reference implementation that the route tests run against. Both are
+# selected at runtime by `kausd --engine tantivy|mem`.
+
 [dependencies]
 kaus-core.workspace = true
+kaus-schema.workspace = true
+kaus-analysis.workspace = true
+kaus-index.workspace = true
+kaus-counters.workspace = true
+kaus-docstore.workspace = true
+kaus-expr.workspace = true
+kaus-query.workspace = true
+kaus-collect.workspace = true
+kaus-ingest.workspace = true
+kaus-snapshot.workspace = true
+tantivy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -15,16 +31,13 @@ tracing.workspace = true
 tokio.workspace = true
 axum.workspace = true
 tower-http.workspace = true
-kaus-schema.workspace = true
-kaus-index.workspace = true
-kaus-counters.workspace = true
-kaus-docstore.workspace = true
-kaus-query.workspace = true
-kaus-collect.workspace = true
-kaus-ingest.workspace = true
-kaus-snapshot.workspace = true
-kaus-expr.workspace = true
+unicode-segmentation.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
 tempfile.workspace = true
+# Test-only: `tower::ServiceExt::oneshot` drives the router without a socket.
+# Already in the lockfile as an axum dependency.
+tower = { version = "0.5", features = ["util"] }

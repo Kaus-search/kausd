@@ -1,0 +1,776 @@
+//! `TantivyEngine`: [`Engine`] over the real crates.
+//!
+//! This is the production implementation of the same trait [`MemEngine`] models.
+//! Nothing in `routes/` changes between the two; `kausd --engine tantivy|mem`
+//! picks one.
+//!
+//! # One index, five pieces
+//!
+//! Each index owns a complete, independent stack:
+//!
+//! | piece | crate | what it holds |
+//! |---|---|---|
+//! | `KausIndex` | `kaus-index` | the Tantivy index, its single writer, the reader swap |
+//! | `MemCounterStore` | `kaus-counters` | the in-place counter columns |
+//! | `MemDocStore` | `kaus-docstore` | versioned records, immediately consistent |
+//! | `Wal` + `Writer` | `kaus-ingest` | the ordered log and the one writer applying it |
+//! | `LocalSnapshotter` | `kaus-snapshot` | all three stores frozen together, plus the log offset |
+//!
+//! One WAL per index, so an index's log offsets are its own and deleting an
+//! index takes its log with it. `Checkpoint::offsets` is keyed `"wal"` per index,
+//! which is the key `kaus-snapshot` and `kaus-ingest` agree on.
+//!
+//! # Boot order
+//!
+//! [`TantivyEngine::open`] does, per index and in this order: restore the newest
+//! snapshot over the live store directories (**before** any store object exists,
+//! because a restore replaces files), construct the three stores from those
+//! files, open the WAL, build the writer at the snapshot's offset, then replay
+//! the log tail. Only when every index has been through that does the caller
+//! flip [`TantivyEngine::set_ready`], which is what `/readyz` reports.
+//!
+//! # One reader, one counter snapshot, per request
+//!
+//! [`Engine::search`] takes exactly one `IndexReader` and one `CounterSnapshot`
+//! and threads both through query compilation and collection, so a response can
+//! never be assembled from two different views of the index.
+
+mod collect;
+mod sink;
+
+use crate::engine::{
+    AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
+    ExplainResponse, IndexInfo, IndexStats, StoredDoc, WriteAck,
+};
+use kaus_collect::{CursorKey, SearchCtx};
+use kaus_core::event::Checkpoint;
+use kaus_core::query::Query;
+use kaus_core::search::{Hit, SearchRequest, SearchResponse};
+use kaus_core::store::{CounterStore, CounterView, DocStore};
+use kaus_core::{
+    DocId, FieldType, IndexSchema, KausError, LogOffset, Result, Value, WriteEvent, WriteOp,
+};
+use kaus_counters::MemCounterStore;
+use kaus_docstore::MemDocStore;
+use kaus_index::{IndexOptions, KausIndex};
+use kaus_ingest::{EventSource, SyncPolicy, Wal, WalConfig, WalSource, Writer, WriterConfig};
+use kaus_query::{Counters, QueryCtx};
+use kaus_schema::SchemaRegistry;
+use kaus_snapshot::{LiveDirs, LocalSnapshotter, SnapshotScheduler, SnapshotStores};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use tantivy::collector::Count;
+use tantivy::tokenizer::TokenizerManager;
+
+pub use sink::EngineSink;
+
+/// Checkpoint key for an index's own write-ahead log.
+const WAL_SOURCE: &str = "wal";
+
+/// Knobs that are not part of an index schema.
+#[derive(Debug, Clone)]
+pub struct EngineOptions {
+    pub data_dir: PathBuf,
+    /// When an append is handed to the OS and when it is fsynced.
+    pub wal_sync: SyncPolicy,
+    /// Tantivy writer heap, per index.
+    pub writer_heap_bytes: usize,
+    /// How often each index snapshots. `None` disables the scheduler — which
+    /// also means the WAL is never released, because `kaus-ingest` only retires
+    /// log at the last *published snapshot's* offset, not at the last commit.
+    pub snapshot_interval: Option<Duration>,
+    /// Snapshots kept per index.
+    pub snapshot_retain: usize,
+    /// Secret cursors are signed with. Replicas serving the same index must
+    /// share one, or a cursor issued by one is rejected by another. `None`
+    /// generates a process-local key, which is correct for a single node and
+    /// wrong for a replica set.
+    pub cursor_secret: Option<String>,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions {
+            data_dir: PathBuf::from("./data"),
+            wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
+            writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
+            snapshot_interval: Some(Duration::from_secs(300)),
+            snapshot_retain: 3,
+            cursor_secret: None,
+        }
+    }
+}
+
+/// What recovery did, for logging and for the smoke tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovered {
+    pub indices: usize,
+    pub snapshots_restored: usize,
+    pub replayed: usize,
+}
+
+/// One index and everything that writes to or reads from it.
+struct IndexCtx {
+    name: String,
+    schema: Arc<IndexSchema>,
+    dir: PathBuf,
+    index: Arc<KausIndex>,
+    counters: Arc<MemCounterStore>,
+    docs: Arc<MemDocStore>,
+    wal: Arc<Wal>,
+    writer: Arc<Writer>,
+    snapshotter: Arc<LocalSnapshotter>,
+    /// Held only to release WAL segments once a snapshot has been published.
+    release: Mutex<WalSource>,
+    /// SPEC non-negotiable 4: one writer per index. `Writer::apply` refuses an
+    /// out-of-order offset, so appending and applying are one critical section
+    /// rather than two.
+    write_lock: Mutex<()>,
+    scheduler: Mutex<Option<SnapshotScheduler>>,
+}
+
+impl IndexCtx {
+    fn stats(&self) -> IndexStats {
+        IndexStats {
+            num_docs: self.index.reader().num_docs(),
+            num_doc_store_records: self.docs.count() as u64,
+            num_counter_records: self.counters.len() as u64,
+            last_offset: self.writer.next_offset(),
+            committed_offset: self.writer.committed_next(),
+        }
+    }
+
+    /// Commit if the schema's cadence has elapsed, and release log the newest
+    /// snapshot has made disposable.
+    fn tick(&self) -> Result<()> {
+        if self.writer.maybe_commit()? {
+            let mut source = self.release.lock().expect("release lock");
+            self.writer.release_log(&mut *source)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct TantivyEngine {
+    opts: EngineOptions,
+    schemas: SchemaRegistry,
+    indices: RwLock<BTreeMap<String, Arc<IndexCtx>>>,
+    tokenizers: TokenizerManager,
+    cursor_key: CursorKey,
+    ready: AtomicBool,
+    recovered: Mutex<Recovered>,
+}
+
+impl TantivyEngine {
+    /// Open the data directory: read every declared schema, restore each index's
+    /// newest snapshot, replay its WAL tail. Returns not-ready; the caller flips
+    /// readiness once it is willing to serve.
+    pub fn open(opts: EngineOptions) -> Result<Self> {
+        std::fs::create_dir_all(&opts.data_dir)?;
+        let schemas = SchemaRegistry::open(opts.data_dir.join("schemas"))?;
+        let cursor_key = match &opts.cursor_secret {
+            Some(secret) => CursorKey::new(secret),
+            None => {
+                tracing::warn!(
+                    "no cursor secret configured; cursors are signed with a process-local key \
+                     and will not be accepted by another replica"
+                );
+                CursorKey::process_local()
+            }
+        };
+
+        let engine = TantivyEngine {
+            tokenizers: kaus_index::default_tokenizers(),
+            opts,
+            schemas,
+            indices: RwLock::new(BTreeMap::new()),
+            cursor_key,
+            ready: AtomicBool::new(false),
+            recovered: Mutex::new(Recovered::default()),
+        };
+
+        let mut recovered = Recovered::default();
+        for schema in engine.schemas.all() {
+            let ctx = engine.open_index(IndexSchema::clone(&schema), &mut recovered)?;
+            engine
+                .indices
+                .write()
+                .expect("indices lock")
+                .insert(ctx.name.clone(), ctx);
+            recovered.indices += 1;
+        }
+        tracing::info!(
+            indices = recovered.indices,
+            snapshots_restored = recovered.snapshots_restored,
+            replayed = recovered.replayed,
+            "recovery complete"
+        );
+        *engine.recovered.lock().expect("recovered lock") = recovered;
+        Ok(engine)
+    }
+
+    pub fn recovered(&self) -> Recovered {
+        self.recovered.lock().expect("recovered lock").clone()
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    /// Commit every index whose cadence has elapsed, and release the log each
+    /// one's newest snapshot covers. The server's commit timer calls this.
+    pub fn commit_tick(&self) {
+        for ctx in self.all() {
+            if let Err(e) = ctx.tick() {
+                tracing::warn!(index = %ctx.name, error = %e, "commit tick failed");
+            }
+        }
+    }
+
+    /// Flush every WAL to the OS and, under `SyncPolicy::Interval`, to the disk.
+    pub fn sync_logs(&self) {
+        for ctx in self.all() {
+            if let Err(e) = ctx.wal.sync() {
+                tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
+            }
+        }
+    }
+
+    /// Stop the snapshot schedulers, taking one last snapshot of each index —
+    /// the difference between replaying seconds of log on the next boot and
+    /// replaying a whole interval of it.
+    pub fn shutdown(&self) {
+        for ctx in self.all() {
+            let scheduler = ctx.scheduler.lock().expect("scheduler lock").take();
+            if let Some(s) = scheduler {
+                if let Err(e) = s.shutdown(Some(ctx.snapshotter.as_ref())) {
+                    tracing::error!(index = %ctx.name, error = %e, "final snapshot failed");
+                }
+            }
+            if let Err(e) = ctx.writer.commit_now() {
+                tracing::error!(index = %ctx.name, error = %e, "final commit failed");
+            }
+            if let Err(e) = ctx.wal.sync() {
+                tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
+            }
+        }
+    }
+
+    fn all(&self) -> Vec<Arc<IndexCtx>> {
+        self.indices
+            .read()
+            .expect("indices lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    fn ctx(&self, index: &str) -> Result<Arc<IndexCtx>> {
+        self.indices
+            .read()
+            .expect("indices lock")
+            .get(index)
+            .cloned()
+            .ok_or_else(|| KausError::IndexNotFound(index.to_string()))
+    }
+
+    /// Build one index's stack. See the module docs for why the order matters.
+    fn open_index(&self, schema: IndexSchema, recovered: &mut Recovered) -> Result<Arc<IndexCtx>> {
+        let name = schema.name.clone();
+        let dir = self.opts.data_dir.join("indices").join(&name);
+        std::fs::create_dir_all(&dir)?;
+        let live = LiveDirs::under(&dir);
+
+        // (1) Restore first, with no store open: `restore_latest` replaces the
+        //     store directories on disk, it does not reload a running store.
+        let snapshotter = LocalSnapshotter::new(
+            dir.join("snapshots"),
+            live.clone(),
+            self.opts.snapshot_retain,
+        )?;
+        let checkpoint = {
+            use kaus_core::store::Snapshotter;
+            snapshotter.restore_latest()?
+        };
+        if checkpoint.is_some() {
+            recovered.snapshots_restored += 1;
+        }
+        let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), WAL_SOURCE);
+
+        // (2) Then the three stores, from whatever is now on disk.
+        let counters = Arc::new(if has_files(&live.counters) {
+            MemCounterStore::restore(&live.counters)?
+        } else {
+            MemCounterStore::from_schema(&schema)?
+        });
+        let docs = Arc::new(if has_files(&live.docs) {
+            MemDocStore::restore(&live.docs)?
+        } else {
+            MemDocStore::new()
+        });
+        let index = Arc::new(KausIndex::open_with(
+            &live.index,
+            schema.clone(),
+            IndexOptions {
+                writer_heap_bytes: self.opts.writer_heap_bytes,
+                tokenizers: Some(self.tokenizers.clone()),
+                // The writer owns the commit cadence: it holds the apply gate
+                // across a commit, so the committed offset describes exactly the
+                // set of events the commit included.
+                background_commit: false,
+            },
+        )?);
+
+        // (3) The log and the one writer, resuming where the snapshot left off.
+        let wal = Arc::new(Wal::open(
+            dir.join("wal"),
+            WalConfig {
+                sync: self.opts.wal_sync,
+                ..WalConfig::default()
+            },
+        )?);
+        let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
+        let writer = Arc::new(Writer::new(
+            WriterConfig {
+                index_name: name.clone(),
+                source_name: WAL_SOURCE.into(),
+                commit_interval: Duration::from_millis(schema.commit_interval_ms),
+                resume_from,
+            },
+            sink.clone(),
+            counters.clone(),
+            docs.clone(),
+        ));
+
+        // (4) Replay the tail.
+        let mut source = WalSource::new(WAL_SOURCE, wal.clone());
+        source.seek(resume_from)?;
+        let replayed = writer.drain(&mut source)?;
+        recovered.replayed += replayed;
+        if replayed > 0 {
+            tracing::info!(index = %name, replayed, resume_from, "replayed WAL tail");
+        }
+
+        let snapshotter = Arc::new(snapshotter.with_stores(SnapshotStores {
+            index: sink,
+            counters: counters.clone(),
+            docs: docs.clone(),
+            gate: writer.gate(),
+        }));
+
+        let scheduler = self
+            .opts
+            .snapshot_interval
+            .map(|every| SnapshotScheduler::start(snapshotter.clone(), every));
+
+        Ok(Arc::new(IndexCtx {
+            name,
+            schema: Arc::new(schema),
+            dir,
+            index,
+            counters,
+            docs,
+            wal,
+            writer,
+            snapshotter,
+            release: Mutex::new(source),
+            write_lock: Mutex::new(()),
+            scheduler: Mutex::new(scheduler),
+        }))
+    }
+
+    /// Query-compilation context for one request: one reader, one counter
+    /// snapshot, the request's params and a `now_ms` fixed for the whole request.
+    fn query_ctx(
+        &self,
+        reader: &kaus_index::IndexReader,
+        counters: kaus_counters::CounterSnapshot,
+        params: &BTreeMap<String, Value>,
+        now_ms: i64,
+    ) -> QueryCtx {
+        QueryCtx::from_reader(reader, self.tokenizers.clone())
+            .with_params(Arc::new(params.clone()))
+            .with_counters(Counters::Snapshot(counters))
+            .with_now_ms(now_ms)
+    }
+
+    /// Fill `_source` on every hit, and on inner hits, from the document store.
+    fn fill_source(&self, ctx: &IndexCtx, hits: &mut [Hit], fields: &[String]) -> Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
+        for (hit, record) in hits.iter_mut().zip(ctx.docs.mget(&ids)?) {
+            hit.source = record.map(|(_, json)| project(json, fields));
+            if !hit.inner_hits.is_empty() {
+                self.fill_source(ctx, &mut hit.inner_hits, fields)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// True when a snapshot restore has put store files in `dir`. An empty or
+/// absent directory means a cold start for that store.
+fn has_files(dir: &Path) -> bool {
+    dir.is_dir()
+        && std::fs::read_dir(dir)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(false)
+}
+
+/// `_source` projection, matching `MemEngine`: the document's fields, without
+/// the id, narrowed to `fields` when the request named any.
+fn project(json: serde_json::Value, fields: &[String]) -> BTreeMap<String, Value> {
+    let serde_json::Value::Object(map) = json else {
+        return BTreeMap::new();
+    };
+    map.into_iter()
+        .filter(|(k, _)| k != "id")
+        .filter(|(k, _)| fields.is_empty() || fields.iter().any(|f| f == k))
+        .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(Value::Null)))
+        .collect()
+}
+
+/// The analyzer a field is indexed with, by name.
+fn analyzer_for(schema: &IndexSchema, field: &str) -> Result<String> {
+    let def = schema
+        .field(field)
+        .ok_or_else(|| KausError::BadRequest(format!("no such field: {field}")))?;
+    match &def.ftype {
+        FieldType::Text { analyzer, .. } => Ok(analyzer.clone()),
+        FieldType::Keyword { lowercase: true } => Ok(kaus_analysis::KEYWORD_LOWER.to_string()),
+        FieldType::Keyword { .. } => Ok(kaus_analysis::KEYWORD.to_string()),
+        _ => Err(KausError::BadRequest(format!(
+            "field {field} is not analyzed"
+        ))),
+    }
+}
+
+fn query_kind(q: &Query) -> &'static str {
+    match q {
+        Query::MatchAll => "match_all",
+        Query::MatchNone => "match_none",
+        Query::Term { .. } => "term",
+        Query::Terms { .. } => "terms",
+        Query::Range { .. } => "range",
+        Query::Exists { .. } => "exists",
+        Query::Match { .. } => "match",
+        Query::MultiMatch { .. } => "multi_match",
+        Query::Phrase { .. } => "phrase",
+        Query::PhrasePrefix { .. } => "phrase_prefix",
+        Query::Prefix { .. } => "prefix",
+        Query::Fuzzy { .. } => "fuzzy",
+        Query::Regexp { .. } => "regexp",
+        Query::Wildcard { .. } => "wildcard",
+        Query::Bool { .. } => "bool",
+        Query::ConstScore { .. } => "const_score",
+        Query::Boost { .. } => "boost",
+        Query::ScriptScore { .. } => "script_score",
+        Query::ScriptFilter { .. } => "script_filter",
+    }
+}
+
+fn now_ms() -> i64 {
+    kaus_ingest::now_ms()
+}
+
+impl Engine for TantivyEngine {
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    fn list_indices(&self) -> Result<Vec<String>> {
+        Ok(self
+            .indices
+            .read()
+            .expect("indices lock")
+            .keys()
+            .cloned()
+            .collect())
+    }
+
+    fn create_index(&self, schema: IndexSchema) -> Result<Created> {
+        if let Some(existing) = self.schemas.try_get(&schema.name) {
+            return if *existing == schema {
+                Ok(Created::AlreadyIdentical)
+            } else {
+                Err(KausError::AlreadyExists(format!(
+                    "index {} exists with a different schema",
+                    schema.name
+                )))
+            };
+        }
+        // Validates and writes `schemas/{name}.json`. Index creation is not an
+        // event on the log, so the schema is the thing read back at boot.
+        let stored = self.schemas.create(schema)?;
+        let mut recovered = Recovered::default();
+        let ctx = match self.open_index(IndexSchema::clone(&stored), &mut recovered) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                let _ = self.schemas.delete(&stored.name);
+                return Err(e);
+            }
+        };
+        self.indices
+            .write()
+            .expect("indices lock")
+            .insert(ctx.name.clone(), ctx);
+        Ok(Created::Yes)
+    }
+
+    fn index_info(&self, index: &str) -> Result<IndexInfo> {
+        let ctx = self.ctx(index)?;
+        Ok(IndexInfo {
+            schema: IndexSchema::clone(&ctx.schema),
+            stats: ctx.stats(),
+        })
+    }
+
+    fn delete_index(&self, index: &str) -> Result<()> {
+        let ctx = self
+            .indices
+            .write()
+            .expect("indices lock")
+            .remove(index)
+            .ok_or_else(|| KausError::IndexNotFound(index.to_string()))?;
+        self.schemas.delete(index)?;
+        if let Some(s) = ctx.scheduler.lock().expect("scheduler lock").take() {
+            drop(s);
+        }
+        let dir = ctx.dir.clone();
+        drop(ctx);
+        // Everything for this index lives under its own directory: index,
+        // counters, docs, WAL and snapshots all go at once.
+        if dir.is_dir() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, index: &str, op: WriteOp) -> Result<WriteAck> {
+        let ctx = self.ctx(index)?;
+        // Preconditions worth refusing before the event reaches the log: a
+        // failed apply still advances the writer's fence, so an event that was
+        // never going to work is better not written down at all.
+        let id: Option<DocId> = op_id(&op).map(str::to_string);
+        let existed = id.as_ref().map(|id| ctx.docs.contains(id)).unwrap_or(false);
+        match &op {
+            WriteOp::Delete { id } | WriteOp::DocDelete { id } => {
+                if !ctx.docs.contains(id) && ctx.index.get_document(id)?.is_none() {
+                    return Err(KausError::DocNotFound(id.clone()));
+                }
+            }
+            WriteOp::Update {
+                id, upsert: None, ..
+            } if ctx.index.get_document(id)?.is_none() => {
+                return Err(KausError::DocNotFound(id.clone()));
+            }
+            _ => {}
+        }
+
+        let mut event = WriteEvent {
+            offset: 0,
+            index: index.to_string(),
+            ts: now_ms(),
+            op,
+        };
+
+        // Append and apply as one critical section: the writer refuses an offset
+        // that is not exactly the next one, so two threads interleaving an
+        // append with an apply would look like a gap in the log.
+        let guard = ctx.write_lock.lock().expect("write lock");
+        let offset = ctx.wal.append(&mut event)?;
+        let outcome = ctx.writer.apply(&event);
+        drop(guard);
+        outcome?;
+
+        let version = id.as_ref().map(|id| ctx.docs.version(id));
+        Ok(WriteAck {
+            offset,
+            version: version.filter(|v| *v > 0),
+            created: version.is_some() && !existed,
+        })
+    }
+
+    fn replay(&self, event: &WriteEvent) -> Result<()> {
+        let ctx = self.ctx(&event.index)?;
+        let _guard = ctx.write_lock.lock().expect("write lock");
+        ctx.writer.apply(event)?;
+        Ok(())
+    }
+
+    fn refresh(&self, index: &str) -> Result<()> {
+        self.ctx(index)?.writer.commit_now()
+    }
+
+    fn wait_for_offset(&self, index: &str, offset: LogOffset, timeout_ms: u64) -> Result<()> {
+        self.ctx(index)?
+            .writer
+            .wait_for_offset(offset, Duration::from_millis(timeout_ms))
+    }
+
+    fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse> {
+        let ctx = self.ctx(&req.index)?;
+        // One reader and one counter snapshot for the whole request.
+        let reader = ctx.index.reader();
+        let counters = ctx.counters.snapshot();
+        let now = now_ms();
+        let qctx = self.query_ctx(&reader, counters.clone(), &req.params, now);
+        let compiled = kaus_query::compile(&req.query, &qctx)?;
+
+        // The route layer resolved `timeout_ms` (or the server default) to an
+        // instant; `kaus-collect` wants a budget, so turn it back into one.
+        let mut req = req.clone();
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            req.timeout_ms = Some(req.timeout_ms.unwrap_or(u64::MAX).min(remaining.max(1)));
+        }
+
+        let mut sctx = SearchCtx::new(&reader, &self.cursor_key)
+            .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
+        sctx.now_ms = now;
+
+        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
+        // `kaus-collect` does not fetch `_source`: the document store is
+        // immediately consistent and the index is not, so it is filled here.
+        self.fill_source(&ctx, &mut response.hits, &req.source)?;
+        Ok(response)
+    }
+
+    fn count(&self, index: &str, query: &Query) -> Result<usize> {
+        let ctx = self.ctx(index)?;
+        let reader = ctx.index.reader();
+        let counters = ctx.counters.snapshot();
+        let params = BTreeMap::new();
+        let qctx = self.query_ctx(&reader, counters, &params, now_ms());
+        let compiled = kaus_query::compile(query, &qctx)?;
+        reader
+            .searcher()
+            .search(compiled.as_ref(), &Count)
+            .map_err(|e| KausError::Internal(format!("count failed: {e}")))
+    }
+
+    fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse> {
+        let ctx = self.ctx(index)?;
+        let analyzer = match (&req.field, &req.analyzer) {
+            (Some(field), _) => analyzer_for(&ctx.schema, field)?,
+            (None, Some(a)) => a.clone(),
+            (None, None) => kaus_analysis::STANDARD.to_string(),
+        };
+        let tokens = kaus_analysis::analyze(&analyzer, &req.text)?
+            .into_iter()
+            .map(|t| AnalyzeToken {
+                token: t.text,
+                start_offset: t.offset_from,
+                end_offset: t.offset_to,
+                position: t.position,
+            })
+            .collect();
+        Ok(AnalyzeResponse { analyzer, tokens })
+    }
+
+    fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse> {
+        let ctx = self.ctx(index)?;
+        let reader = ctx.index.reader();
+        let address = reader
+            .doc_address(&req.id)?
+            .ok_or_else(|| KausError::DocNotFound(req.id.clone()))?;
+        let counters = ctx.counters.snapshot();
+        let qctx = self.query_ctx(&reader, counters, &req.params, now_ms());
+        let compiled = kaus_query::compile(&req.query, &qctx)?;
+
+        let (matched, score, details) = match compiled.explain(reader.searcher(), address) {
+            Ok(explanation) => (
+                true,
+                explanation.value(),
+                serde_json::to_value(&explanation).unwrap_or(serde_json::Value::Null),
+            ),
+            Err(e) => (false, 0.0, serde_json::json!({ "reason": e.to_string() })),
+        };
+        Ok(ExplainResponse {
+            id: req.id.clone(),
+            matched,
+            score,
+            explanation: serde_json::json!({
+                "kind": query_kind(&req.query),
+                "matched": matched,
+                "score": score,
+                "details": details,
+            }),
+        })
+    }
+
+    fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
+        let ctx = self.ctx(index)?;
+        Ok(ctx.docs.get(id)?.map(|(version, source)| StoredDoc {
+            id: id.clone(),
+            version,
+            source,
+        }))
+    }
+
+    fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
+        let ctx = self.ctx(index)?;
+        Ok(ctx
+            .docs
+            .mget(ids)?
+            .into_iter()
+            .zip(ids)
+            .map(|(rec, id)| {
+                rec.map(|(version, source)| StoredDoc {
+                    id: id.clone(),
+                    version,
+                    source,
+                })
+            })
+            .collect())
+    }
+
+    fn snapshot(&self) -> Result<String> {
+        use kaus_core::store::Snapshotter;
+        let mut ids = Vec::new();
+        for ctx in self.all() {
+            let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
+            // Publishing moved the durable point; retire the log it covers.
+            let mut source = ctx.release.lock().expect("release lock");
+            ctx.writer.release_log(&mut *source)?;
+            ids.push(format!("{}:{}", ctx.name, id));
+        }
+        Ok(ids.join(","))
+    }
+
+    fn checkpoint(&self) -> Checkpoint {
+        let mut offsets = BTreeMap::new();
+        for ctx in self.all() {
+            offsets.insert(ctx.name.clone(), ctx.writer.next_offset());
+        }
+        Checkpoint {
+            offsets,
+            taken_at: now_ms(),
+        }
+    }
+}
+
+/// The document id a write op names, where it names one.
+fn op_id(op: &WriteOp) -> Option<&str> {
+    match op {
+        WriteOp::Index { doc } => Some(doc.id.as_str()),
+        WriteOp::Update { id, .. } | WriteOp::DocPut { id, .. } => Some(id.as_str()),
+        WriteOp::Delete { .. }
+        | WriteOp::DocDelete { .. }
+        | WriteOp::Counters { .. }
+        | WriteOp::DeleteByQuery { .. } => None,
+    }
+}
+
+/// The engine is shared by every request thread; hold the implementation to it.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<TantivyEngine>();
+};

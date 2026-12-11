@@ -160,14 +160,28 @@ impl IndexSink for KausIndexSink {
         self.index.delete_doc(id)
     }
 
-    fn delete_by_query(&self, _query: &Query) -> Result<()> {
-        // `KausIndex` does not expose a delete-by-query yet. Returning an error
-        // is the honest answer: pretending to delete and silently doing nothing
-        // would leave documents a retention policy believes are gone.
-        Err(KausError::Internal(
-            "delete_by_query needs KausIndex::delete_by_query, which kaus-index does not expose yet"
-                .into(),
-        ))
+    /// Compile the query against the index's own schema and field map, then hand
+    /// it to Tantivy.
+    ///
+    /// Two things are deliberately absent from the compilation context, and both
+    /// matter when a retention policy is written:
+    ///
+    /// * **No counters.** `counter(...)` inside a `script_filter` evaluates to
+    ///   null. A delete that depended on a counter would not be reproducible on
+    ///   replay anyway — counters move, the log does not — so the honest
+    ///   behaviour is for it to match nothing rather than to match whatever the
+    ///   counters happened to hold at replay time.
+    /// * **No request params.** A `DeleteByQuery` event carries only the query;
+    ///   there is no request behind it when it is replayed from the log.
+    ///
+    /// Documents written since the last commit are not visible to the reader the
+    /// context is built from; see `KausIndex::delete_by_query`.
+    fn delete_by_query(&self, query: &Query) -> Result<()> {
+        let reader = self.index.reader();
+        let ctx = kaus_query::QueryCtx::from_reader(&reader, kaus_index::default_tokenizers())
+            .with_now_ms(now_ms());
+        let compiled = kaus_query::compile(query, &ctx)?;
+        self.index.delete_by_query(compiled)
     }
 
     fn commit(&self) -> Result<()> {
@@ -920,10 +934,18 @@ mod tests {
         h.writer
             .apply(&ev(1, WriteOp::Delete { id: "a".into() }))
             .unwrap();
+        // The row is dropped, so the id reads its declared default again
+        // rather than the 7 it accumulated. A reused id starts clean, which is
+        // the property that matters; whether a row physically exists is
+        // internal to the counter store and deliberately not observable here.
         assert_eq!(
             h.counters.get(&"a".to_string(), "likes"),
-            Value::Null,
-            "the row is gone, not zeroed"
+            Value::I64(0),
+            "a reused id must not inherit the deleted document's counters"
+        );
+        assert!(
+            h.counters.is_empty(),
+            "the row itself should have been dropped, not zeroed in place"
         );
     }
 

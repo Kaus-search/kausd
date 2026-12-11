@@ -1,0 +1,166 @@
+//! Configuration. Every flag is also an environment variable, so the same
+//! binary is configured identically from a shell, a systemd unit and a
+//! Kubernetes manifest.
+
+use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum WalSync {
+    /// fsync every append. Slowest, loses nothing.
+    Always,
+    /// fsync on the commit tick. Loses at most one interval on a hard kill.
+    Interval,
+    /// Never fsync; rely on the page cache. For throwaway and test instances.
+    Never,
+}
+
+/// Which implementation of `kaus_api::Engine` serves requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum EngineKind {
+    /// The real engine: Tantivy, the counter and document stores, the
+    /// write-ahead log and snapshots.
+    Tantivy,
+    /// The in-memory reference implementation. Same HTTP surface, naive
+    /// matcher, no Tantivy. Useful for comparing behaviour and for tests; it is
+    /// not what you want in production.
+    Mem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum LogFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "kausd",
+    about = "Kaus search engine server",
+    version,
+    long_about = "Single-node search engine. Opens the data directory, restores the latest \
+                  snapshot, replays the WAL tail, and only then serves traffic."
+)]
+pub struct Config {
+    /// Directory holding schemas, the WAL and snapshots.
+    #[arg(long, env = "KAUS_DATA_DIR", default_value = "./data")]
+    pub data_dir: PathBuf,
+
+    /// Address to listen on.
+    #[arg(long, env = "KAUS_ADDR", default_value = "0.0.0.0:8080")]
+    pub addr: String,
+
+    /// How often the index commits, making writes searchable.
+    #[arg(long, env = "KAUS_COMMIT_INTERVAL_MS", default_value_t = 1000)]
+    pub commit_interval_ms: u64,
+
+    /// How often a snapshot is taken. 0 disables periodic snapshots; one is
+    /// still taken on shutdown.
+    #[arg(long, env = "KAUS_SNAPSHOT_INTERVAL_S", default_value_t = 300)]
+    pub snapshot_interval_s: u64,
+
+    /// WAL durability.
+    #[arg(long, env = "KAUS_WAL_SYNC", value_enum, default_value_t = WalSync::Interval)]
+    pub wal_sync: WalSync,
+
+    /// `text` for humans, `json` for container log pipelines.
+    #[arg(long, env = "KAUS_LOG_FORMAT", value_enum, default_value_t = LogFormat::Text)]
+    pub log_format: LogFormat,
+
+    /// Level or full `RUST_LOG`-style filter, e.g. `info,kaus_api=debug`.
+    #[arg(long, env = "KAUS_LOG_LEVEL", default_value = "info")]
+    pub log_level: String,
+
+    /// Which engine implementation to run.
+    #[arg(long, env = "KAUS_ENGINE", value_enum, default_value_t = EngineKind::Tantivy)]
+    pub engine: EngineKind,
+
+    /// Snapshots kept per index. Older ones are pruned after each new one.
+    #[arg(long, env = "KAUS_SNAPSHOT_RETAIN", default_value_t = 3)]
+    pub snapshot_retain: usize,
+
+    /// Secret that search cursors are signed with. Replicas serving the same
+    /// index must share one, or a cursor issued by one is rejected by another.
+    /// Unset generates a process-local key.
+    #[arg(long, env = "KAUS_CURSOR_SECRET")]
+    pub cursor_secret: Option<String>,
+
+    /// JSON corpus to load at boot, so `docker run` gives a working demo.
+    #[arg(long, env = "KAUS_SEED")]
+    pub seed: Option<PathBuf>,
+
+    /// Index a bare-array `--seed` file loads into. Not needed for a seed file
+    /// that declares its own schemas, nor when exactly one index exists.
+    #[arg(long, env = "KAUS_SEED_INDEX")]
+    pub seed_index: Option<String>,
+
+    /// Deadline applied to a search that does not set `timeout_ms`.
+    #[arg(long, env = "KAUS_SEARCH_TIMEOUT_MS", default_value_t = 5_000)]
+    pub search_timeout_ms: u64,
+
+    /// Seconds to keep serving after SIGTERM before the listener closes, so
+    /// load balancers notice `/readyz` has gone red first.
+    #[arg(long, env = "KAUS_SHUTDOWN_GRACE_MS", default_value_t = 0)]
+    pub shutdown_grace_ms: u64,
+}
+
+impl Config {
+    /// A config suitable for tests: ephemeral port, no snapshots on a timer.
+    pub fn for_test(data_dir: PathBuf) -> Self {
+        Config {
+            data_dir,
+            addr: "127.0.0.1:0".to_string(),
+            commit_interval_ms: 50,
+            snapshot_interval_s: 0,
+            wal_sync: WalSync::Never,
+            log_format: LogFormat::Text,
+            log_level: "warn".to_string(),
+            engine: EngineKind::Tantivy,
+            snapshot_retain: 3,
+            cursor_secret: Some("kaus-test-cursor-secret".to_string()),
+            seed: None,
+            seed_index: None,
+            search_timeout_ms: 5_000,
+            shutdown_grace_ms: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn flags_are_well_formed() {
+        Config::command().debug_assert();
+    }
+
+    #[test]
+    fn defaults_match_the_spec() {
+        let c = Config::parse_from(["kausd"]);
+        assert_eq!(c.addr, "0.0.0.0:8080");
+        assert_eq!(c.commit_interval_ms, 1000);
+        assert_eq!(c.wal_sync, WalSync::Interval);
+        assert_eq!(c.engine, EngineKind::Tantivy);
+    }
+
+    #[test]
+    fn flags_override_defaults() {
+        let c = Config::parse_from([
+            "kausd",
+            "--addr",
+            "127.0.0.1:9",
+            "--wal-sync",
+            "always",
+            "--log-format",
+            "json",
+        ]);
+        assert_eq!(c.addr, "127.0.0.1:9");
+        assert_eq!(c.wal_sync, WalSync::Always);
+        assert_eq!(c.log_format, LogFormat::Json);
+    }
+}

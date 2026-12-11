@@ -296,12 +296,17 @@ fn a_batch_applies_in_order() {
 // --------------------------------------------------------------------------
 
 #[test]
-fn missing_row_reads_null_even_when_a_default_exists() {
+fn missing_row_reads_the_default_just_like_an_unset_slot() {
+    // Whether a document has a counter row yet is internal bookkeeping. A
+    // reader must not be able to tell, or a ranking expression over a corpus
+    // that has not been bumped yet silently evaluates to null.
     let s = store();
     let d = id("never-written");
-    assert_eq!(s.get(&d, "likes"), Value::Null);
-    assert_eq!(s.get(&d, "score"), Value::Null);
-    assert_eq!(s.get(&d, "viewers"), Value::Null);
+    assert_eq!(s.get(&d, "likes"), Value::I64(0));
+    assert_eq!(s.get(&d, "score"), Value::F64(1.5));
+    assert_eq!(s.get(&d, "viewers"), Value::Arr(Vec::new()));
+    // Absence is asserted on the store, not inferred from a read.
+    assert!(s.is_empty());
 }
 
 #[test]
@@ -385,11 +390,8 @@ fn type_mismatched_ops_are_rejected_and_nothing_is_applied() {
         ],
     )
     .unwrap_err();
-    assert_eq!(
-        s.get(&d, "likes"),
-        Value::Null,
-        "no row should have been created"
-    );
+    assert!(s.is_empty(), "no row should have been created");
+    assert_eq!(s.get(&d, "likes"), Value::I64(0));
 }
 
 #[test]
@@ -406,7 +408,8 @@ fn remove_drops_the_row() {
     .unwrap();
     assert_eq!(s.len(), 1);
     s.remove(&d).unwrap();
-    assert_eq!(s.get(&d, "likes"), Value::Null);
+    // The row is gone, so the read falls back to the declared default.
+    assert_eq!(s.get(&d, "likes"), Value::I64(0));
     assert_eq!(s.len(), 0);
     assert!(s.is_empty());
     // Removing again is not an error.
@@ -507,10 +510,16 @@ fn snapshot_does_not_observe_later_writes() {
         Value::Arr(vec![Value::I64(7)]),
         "set mutation leaked in"
     );
-    assert_eq!(view.get(&b, "likes"), Value::Null, "new row leaked in");
+    assert_eq!(
+        view.get(&b, "likes"),
+        Value::I64(0),
+        "b was written after the view was taken, so the view must still see the default"
+    );
+    // Isolation is proven by the live store disagreeing with the view.
+    assert_eq!(s.get(&b, "likes"), Value::I64(50));
 
-    // The live store moved on.
-    assert_eq!(s.get(&a, "likes"), Value::Null);
+    // The live store moved on: a's row was removed, so it reads the default.
+    assert_eq!(s.get(&a, "likes"), Value::I64(0));
     assert_eq!(s.get(&b, "likes"), Value::I64(50));
 
     // A fresh view sees the current state.
@@ -721,7 +730,10 @@ fn persist_restore_round_trips_exactly() {
     for name in ["likes", "score", "rating", "views", "viewers"] {
         assert_eq!(back.get(&bare, name), s.get(&bare, name), "bare/{name}");
     }
-    assert_eq!(back.get(&id("absent"), "likes"), Value::Null);
+    assert_eq!(
+        back.get(&id("absent"), "likes"),
+        s.get(&id("absent"), "likes")
+    );
 
     // The restored store is writable and its slot mapping still lines up.
     back.apply(
@@ -775,4 +787,84 @@ fn from_schema_takes_the_counters_section() {
     let s = MemCounterStore::from_schema(&schema).unwrap();
     assert_eq!(s.defs().len(), 1);
     assert_eq!(s.slot_of("likes"), Some(0));
+}
+
+/// A document that has never been written to must read the declared default,
+/// not null.
+///
+/// Regression test. These three paths used to return `Value::Null` for a
+/// document with no row, while a row whose slot was merely unset returned the
+/// default. Ranking expressions could not tell the two apart and should not
+/// have to: `saturation(counter("likes"), 50)` over a freshly indexed corpus
+/// evaluated to null, so the whole product became null, every score collapsed
+/// to zero and a `min_score` cut the entire result set. The shipped example
+/// feed query returned one hit instead of sixty.
+#[test]
+fn a_document_with_no_row_reads_the_declared_default() {
+    let defs = vec![
+        CounterDef {
+            name: "likes".into(),
+            ctype: CounterType::I64,
+            default: Some(0.0),
+        },
+        CounterDef {
+            name: "ratio".into(),
+            ctype: CounterType::F64,
+            default: Some(2.5),
+        },
+        CounterDef {
+            name: "nodefault".into(),
+            ctype: CounterType::I64,
+            default: None,
+        },
+        CounterDef {
+            name: "seen".into(),
+            ctype: CounterType::I64Set,
+            default: None,
+        },
+    ];
+    let store = MemCounterStore::new(defs).unwrap();
+    let absent: DocId = "never-written".into();
+
+    // No row exists at all for this id.
+    assert_eq!(store.len(), 0);
+
+    // Every read path must agree, and must return the default.
+    assert_eq!(store.get(&absent, "likes"), Value::I64(0));
+    assert_eq!(
+        store.get_slot(&absent, store.slot_of("likes").unwrap()),
+        Value::I64(0)
+    );
+    assert_eq!(store.get(&absent, "ratio"), Value::F64(2.5));
+    assert_eq!(store.snapshot().get(&absent, "likes"), Value::I64(0));
+    assert_eq!(
+        store
+            .snapshot()
+            .get_slot(&absent, store.slot_of("ratio").unwrap()),
+        Value::F64(2.5)
+    );
+
+    // A counter declared without a default still reads null, and a set still
+    // reads as empty rather than null.
+    assert_eq!(store.get(&absent, "nodefault"), Value::Null);
+    assert_eq!(store.get(&absent, "seen"), Value::Arr(Vec::new()));
+
+    // An undeclared name is still null on every path.
+    assert_eq!(store.get(&absent, "undeclared"), Value::Null);
+    assert_eq!(store.snapshot().get(&absent, "undeclared"), Value::Null);
+
+    // A document with a row but an unset slot reads the same as one with no
+    // row: that equivalence is the property the engine depends on.
+    let written: DocId = "written".into();
+    store
+        .apply(
+            &written,
+            &[CounterOp::Incr {
+                name: "likes".into(),
+                by: 3.0,
+            }],
+        )
+        .unwrap();
+    assert_eq!(store.get(&written, "ratio"), store.get(&absent, "ratio"));
+    assert_eq!(store.get(&written, "likes"), Value::I64(3));
 }
