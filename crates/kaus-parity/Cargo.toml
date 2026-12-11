@@ -11,10 +11,6 @@ name = "kaus-parity"
 path = "src/main.rs"
 
 [dependencies]
-kaus-core.workspace = true
-reqwest.workspace = true
-tokio.workspace = true
-clap.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-anyhow.workspace = true
+# Deliberately minimal: kaus-parity is a stub. The differential harness
+# against another engine is not implemented yet (see README, "not built yet").
+# Its dependencies are added when the harness lands, not before.
