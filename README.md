@@ -83,6 +83,12 @@ GET /v1/q/home_feed?user_id=42
 docker compose up          # kausd on :8080, seeded with a demo corpus
 ```
 
+Then open <http://localhost:8080/> for the dashboard: a search explorer, a
+ranking playground that diffs two expressions and shows how each document
+moved, and a counters view that bumps a counter and shows the score change
+with the index untouched. It needs no build step and no network. Turn it off
+with `--dashboard=false`; the API is unaffected either way.
+
 ```bash
 # create an index
 curl -XPUT localhost:8080/v1/indices/posts -d @examples/posts-schema.json
@@ -102,7 +108,10 @@ curl -XPOST localhost:8080/v1/indices/posts/_search -d '{
 }'
 ```
 
-See [docs/deployment.md](docs/deployment.md) for Helm and the Kubernetes operator.
+See [docs/deployment.md](docs/deployment.md) for Helm and the Kubernetes
+operator, [docs/dashboard.md](docs/dashboard.md) for the dashboard, and
+[docs/verification.md](docs/verification.md) for `scripts/verify.sh`, which
+exercises every feature in this README against a real server.
 
 ## What it supports
 
