@@ -33,7 +33,12 @@ impl Token {
         offset_from: usize,
         offset_to: usize,
     ) -> Self {
-        Token { text: text.into(), position, offset_from, offset_to }
+        Token {
+            text: text.into(),
+            position,
+            offset_from,
+            offset_to,
+        }
     }
 }
 

@@ -8,17 +8,11 @@ description = "Write-ahead log and event consumption; the single writer per inde
 
 [dependencies]
 kaus-core.workspace = true
-serde.workspace = true
+kaus-index.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
-tokio.workspace = true
-kaus-schema.workspace = true
-kaus-index.workspace = true
-kaus-counters.workspace = true
-kaus-docstore.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
+kaus-counters.workspace = true
 tempfile.workspace = true

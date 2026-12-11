@@ -457,7 +457,10 @@ mod tests {
 
     #[test]
     fn dotted_identifier() {
-        assert_eq!(toks("user.age"), vec![Tok::Ident("user.age".into()), Tok::Eof]);
+        assert_eq!(
+            toks("user.age"),
+            vec![Tok::Ident("user.age".into()), Tok::Eof]
+        );
     }
 
     #[test]
