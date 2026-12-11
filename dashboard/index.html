@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kaus Dashboard</title>
+<meta name="description" content="Operator dashboard for the Kaus search engine.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13' font-family='monospace'>K</text></svg>">
+<link rel="stylesheet" href="/css/kaus.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">K</span>
+    <span class="brand-name">Kaus</span>
+    <span class="brand-sub">dashboard</span>
+  </div>
+
+  <div class="topbar-state">
+    <span id="state-ready" class="pill pill-unknown" title="Readiness: /readyz">
+      <span class="dot"></span><span class="pill-text">checking</span>
+    </span>
+    <label class="index-picker">
+      <span class="sr-only">Index</span>
+      <select id="index-picker" aria-label="Current index"></select>
+    </label>
+    <button id="theme-toggle" class="icon-btn" type="button" title="Theme" aria-label="Switch theme">
+      <span id="theme-label">auto</span>
+    </button>
+  </div>
+</header>
+
+<nav class="tabs" aria-label="Views">
+  <a href="#/overview" data-view="overview">Overview</a>
+  <a href="#/indices" data-view="indices">Indices</a>
+  <a href="#/search" data-view="search">Search</a>
+  <a href="#/ranking" data-view="ranking">Ranking</a>
+  <a href="#/counters" data-view="counters">Counters</a>
+  <a href="#/aggs" data-view="aggs">Aggregations</a>
+  <a href="#/analyzer" data-view="analyzer">Analyzer</a>
+  <a href="#/documents" data-view="documents">Documents</a>
+  <a href="#/snapshots" data-view="snapshots">Snapshots</a>
+</nav>
+
+<main id="main" tabindex="-1"></main>
+
+<footer class="statusbar">
+  <span id="status-request" class="status-request">no request yet</span>
+  <span class="status-spacer"></span>
+  <span class="status-meta">single node &middot; whole dataset on one machine</span>
+</footer>
+
+<script type="module" src="/js/app.js"></script>
+<noscript>
+  <p style="padding:1rem">The Kaus dashboard needs JavaScript. The API itself is
+  under <code>/v1</code> and needs nothing.</p>
+</noscript>
+</body>
+</html>

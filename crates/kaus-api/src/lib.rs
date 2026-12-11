@@ -20,6 +20,7 @@
 //! Errors always come back as `{"error": {"type": "...", "message": "..."}}`
 //! with the status from `KausError::status_code()`.
 
+pub mod dashboard;
 pub mod engine;
 pub mod error;
 pub mod exprs;
@@ -29,6 +30,7 @@ pub mod obs;
 pub mod routes;
 pub mod tantivy_engine;
 
+pub use dashboard::DashboardConfig;
 pub use engine::{
     AnalyzeRequest, AnalyzeResponse, AnalyzeToken, CompiledExpr, Created, Engine, ExplainRequest,
     ExplainResponse, ExprEngine, IndexInfo, IndexStats, NullLog, StoredDoc, UnavailableExprEngine,
@@ -38,8 +40,23 @@ pub use error::{ApiError, ApiResult, ErrorBody, ErrorDetail};
 pub use exprs::KausExprEngine;
 pub use mem::MemEngine;
 pub use named::{NamedQueries, NamedQuery};
-pub use routes::{router, AppState};
+pub use routes::router as api_router;
+pub use routes::AppState;
 pub use tantivy_engine::{EngineOptions, Recovered, TantivyEngine};
+
+/// Every API route, plus the dashboard mounted at `/`.
+///
+/// The API keeps `/v1`, `/healthz`, `/readyz`, `/metrics` and `/openapi.yaml`;
+/// the dashboard takes `/` and everything else, and a path under an API prefix
+/// that matched no route still answers with the JSON error envelope. Use
+/// [`api_router`] for the API on its own.
+///
+/// Whether the dashboard is served, and from where, comes from
+/// [`DashboardConfig::from_process`]: `--dashboard`/`KAUS_DASHBOARD` and
+/// `--dashboard-dir`/`KAUS_DASHBOARD_DIR`, declared as flags on `kausd`.
+pub fn router(state: AppState) -> axum::Router {
+    dashboard::mount(routes::router(state), DashboardConfig::from_process())
+}
 
 /// The OpenAPI 3 document, also served at `GET /openapi.yaml`.
 pub const OPENAPI_YAML: &str = include_str!("../openapi.yaml");

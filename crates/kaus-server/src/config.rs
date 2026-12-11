@@ -105,6 +105,27 @@ pub struct Config {
     /// load balancers notice `/readyz` has gone red first.
     #[arg(long, env = "KAUS_SHUTDOWN_GRACE_MS", default_value_t = 0)]
     pub shutdown_grace_ms: u64,
+
+    /// Serve the web dashboard at `/`. The API is unaffected either way: it
+    /// stays under `/v1`, `/healthz`, `/readyz`, `/metrics`.
+    ///
+    /// Read by `kaus_api::DashboardConfig::from_process`, which resolves this
+    /// flag and `--dashboard-dir` from the command line and the environment.
+    /// Declared here so `kausd --help` documents them and clap validates them.
+    #[arg(
+        long,
+        env = "KAUS_DASHBOARD",
+        default_value_t = true,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
+    pub dashboard: bool,
+
+    /// Directory holding the dashboard's static assets. A missing directory is
+    /// not fatal: the server explains itself at `/` and keeps serving the API.
+    #[arg(long, env = "KAUS_DASHBOARD_DIR", default_value = "./dashboard")]
+    pub dashboard_dir: PathBuf,
 }
 
 impl Config {
@@ -125,6 +146,8 @@ impl Config {
             seed_index: None,
             search_timeout_ms: 5_000,
             shutdown_grace_ms: 0,
+            dashboard: true,
+            dashboard_dir: PathBuf::from("./dashboard"),
         }
     }
 }
@@ -146,6 +169,18 @@ mod tests {
         assert_eq!(c.commit_interval_ms, 1000);
         assert_eq!(c.wal_sync, WalSync::Interval);
         assert_eq!(c.engine, EngineKind::Tantivy);
+        assert!(c.dashboard);
+        assert_eq!(c.dashboard_dir, PathBuf::from("./dashboard"));
+    }
+
+    #[test]
+    fn the_dashboard_can_be_switched_off() {
+        let c = Config::parse_from(["kausd", "--dashboard=false"]);
+        assert!(!c.dashboard);
+        let c = Config::parse_from(["kausd", "--dashboard", "false"]);
+        assert!(!c.dashboard);
+        let c = Config::parse_from(["kausd", "--dashboard-dir", "/srv/ui"]);
+        assert_eq!(c.dashboard_dir, PathBuf::from("/srv/ui"));
     }
 
     #[test]
