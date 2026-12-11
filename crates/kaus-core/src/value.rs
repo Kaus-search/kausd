@@ -124,7 +124,9 @@ impl From<Value> for serde_json::Value {
             Value::Bool(b) => J::Bool(b),
             Value::I64(i) => J::from(i),
             Value::U64(u) => J::from(u),
-            Value::F64(f) => serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::Null),
+            Value::F64(f) => serde_json::Number::from_f64(f)
+                .map(J::Number)
+                .unwrap_or(J::Null),
             Value::Str(s) => J::String(s),
             Value::Date(d) => J::from(d),
             Value::Arr(a) => J::Array(a.into_iter().map(Into::into).collect()),

@@ -20,53 +20,101 @@ pub struct WriteEvent {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum WriteOp {
     /// Full document, replacing any existing one with the same id.
-    Index { doc: crate::doc::Document },
+    Index {
+        doc: crate::doc::Document,
+    },
     /// Field-level update. Missing documents are created from `upsert` if given.
     Update {
         id: DocId,
         ops: Vec<UpdateOp>,
-        #[serde(default)] upsert: Option<crate::doc::Document>,
+        #[serde(default)]
+        upsert: Option<crate::doc::Document>,
     },
-    Delete { id: DocId },
+    Delete {
+        id: DocId,
+    },
     /// Counter-only change. The hot path: applied in place with no reindex.
-    Counters { id: DocId, ops: Vec<CounterOp> },
+    Counters {
+        id: DocId,
+        ops: Vec<CounterOp>,
+    },
     /// Delete everything matching a query. Used for retention.
-    DeleteByQuery { query: crate::query::Query },
+    DeleteByQuery {
+        query: crate::query::Query,
+    },
     /// Document-store write, outside the inverted index.
     DocPut {
         id: DocId,
         value: serde_json::Value,
         /// `None` to upsert; `Some(0)` to require creation; `Some(v)` for
         /// compare-and-set against version `v`.
-        #[serde(default)] if_version: Option<Version>,
+        #[serde(default)]
+        if_version: Option<Version>,
     },
-    DocDelete { id: DocId },
+    DocDelete {
+        id: DocId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UpdateOp {
-    Set { field: String, value: Value },
+    Set {
+        field: String,
+        value: Value,
+    },
     /// Set only when the field is currently absent or null.
-    SetIfAbsent { field: String, value: Value },
-    Unset { field: String },
-    Incr { field: String, by: f64 },
+    SetIfAbsent {
+        field: String,
+        value: Value,
+    },
+    Unset {
+        field: String,
+    },
+    Incr {
+        field: String,
+        by: f64,
+    },
     /// Append to a multi-valued field, skipping values already present.
-    AppendUnique { field: String, values: Vec<Value> },
-    RemoveValues { field: String, values: Vec<Value> },
+    AppendUnique {
+        field: String,
+        values: Vec<Value>,
+    },
+    RemoveValues {
+        field: String,
+        values: Vec<Value>,
+    },
     /// Keep at most `max` values, dropping the oldest first.
-    Trim { field: String, max: usize },
+    Trim {
+        field: String,
+        max: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CounterOp {
-    Set { name: String, value: f64 },
-    Incr { name: String, by: f64 },
-    AddToSet { name: String, values: Vec<i64> },
-    RemoveFromSet { name: String, values: Vec<i64> },
+    Set {
+        name: String,
+        value: f64,
+    },
+    Incr {
+        name: String,
+        by: f64,
+    },
+    AddToSet {
+        name: String,
+        values: Vec<i64>,
+    },
+    RemoveFromSet {
+        name: String,
+        values: Vec<i64>,
+    },
     /// Bound a set's size, dropping the oldest entries.
-    TrimSet { name: String, max: usize },
+    TrimSet {
+        name: String,
+        max: usize,
+    },
 }
 
 /// Durable position of every applied log, written into each snapshot so a restored

@@ -11,7 +11,11 @@ pub enum KausError {
     #[error("document not found: {0}")]
     DocNotFound(String),
     #[error("version conflict on {id}: expected {expected}, found {actual}")]
-    VersionConflict { id: String, expected: u64, actual: u64 },
+    VersionConflict {
+        id: String,
+        expected: u64,
+        actual: u64,
+    },
     #[error("document already exists: {0}")]
     AlreadyExists(String),
     #[error("bad request: {0}")]

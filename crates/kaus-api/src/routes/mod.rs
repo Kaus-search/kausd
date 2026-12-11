@@ -1,0 +1,327 @@
+//! The router: every route in SPEC.md, plus the operational endpoints.
+
+mod indices;
+mod queries;
+mod read;
+mod write;
+
+use crate::engine::Engine;
+use crate::error::{ApiError, ApiResult};
+use crate::named::NamedQueries;
+use crate::obs;
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{middleware, Json, Router};
+use kaus_core::{KausError, Result};
+use metrics_exporter_prometheus::PrometheusHandle;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+use tower_http::trace::TraceLayer;
+
+/// Everything a handler needs. Cheap to clone: three `Arc`s and two numbers.
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: Arc<dyn Engine>,
+    pub queries: Arc<NamedQueries>,
+    pub metrics: Option<PrometheusHandle>,
+    /// Applied when a `SearchRequest` does not set `timeout_ms`.
+    pub default_timeout_ms: u64,
+    /// How long `?refresh=wait_for` waits before giving up with 504.
+    pub wait_for_timeout_ms: u64,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<dyn Engine>) -> Self {
+        AppState {
+            engine,
+            queries: Arc::new(NamedQueries::new()),
+            metrics: obs::install(),
+            default_timeout_ms: 5_000,
+            wait_for_timeout_ms: 10_000,
+        }
+    }
+
+    pub fn with_queries(mut self, queries: Arc<NamedQueries>) -> Self {
+        self.queries = queries;
+        self
+    }
+
+    pub fn with_default_timeout_ms(mut self, ms: u64) -> Self {
+        self.default_timeout_ms = ms;
+        self
+    }
+}
+
+/// Build the router. Routes are listed in the same order as SPEC.md.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        // Index lifecycle.
+        .route("/v1/indices", get(indices::list))
+        .route(
+            "/v1/indices/{index}",
+            put(indices::create)
+                .get(indices::get)
+                .delete(indices::delete),
+        )
+        // Writes.
+        .route("/v1/indices/{index}/_doc", post(write::index_doc))
+        .route("/v1/indices/{index}/_update", post(write::update))
+        .route("/v1/indices/{index}/_counters", post(write::counters))
+        .route(
+            "/v1/indices/{index}/_doc/{id}",
+            get(read::get_doc).delete(write::delete_doc),
+        )
+        .route("/v1/indices/{index}/_bulk", post(write::bulk))
+        .route("/v1/indices/{index}/_refresh", post(write::refresh))
+        // Reads.
+        .route("/v1/indices/{index}/_search", post(read::search))
+        .route("/v1/indices/{index}/_count", post(read::count))
+        .route("/v1/indices/{index}/_analyze", post(read::analyze))
+        .route("/v1/indices/{index}/_explain", post(read::explain))
+        .route("/v1/indices/{index}/_mget", post(read::mget))
+        // Named queries.
+        .route("/v1/q", get(queries::list))
+        .route(
+            "/v1/q/{name}",
+            put(queries::put_query)
+                .get(queries::run)
+                .delete(queries::delete),
+        )
+        // Operations.
+        .route("/v1/_snapshot", post(snapshot))
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/openapi.yaml", get(openapi))
+        .fallback(not_found)
+        .layer(middleware::from_fn(obs::track))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------- helpers ---
+
+/// Run engine work off the async runtime. The engine is synchronous and may
+/// block on a lock, a commit or `wait_for_offset`.
+pub(crate) async fn blocking<T, F>(f: F) -> ApiResult<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r.map_err(ApiError::from),
+        Err(e) => Err(ApiError(KausError::Internal(format!("task failed: {e}")))),
+    }
+}
+
+/// Parse a body ourselves so malformed JSON comes back in the standard error
+/// envelope instead of axum's plain-text rejection.
+pub(crate) fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> ApiResult<T> {
+    if body.is_empty() {
+        return serde_json::from_slice::<T>(b"{}")
+            .map_err(|e| ApiError::bad_request(format!("empty body: {e}")));
+    }
+    serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("json: {e}")))
+}
+
+/// `?refresh=` on a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Refresh {
+    /// Return as soon as the writer has applied the event.
+    #[default]
+    No,
+    /// Commit now, so the write is searchable before the response is sent.
+    Now,
+    /// Wait for the next scheduled commit to make the write searchable.
+    WaitFor,
+}
+
+impl Refresh {
+    fn parse(raw: Option<&str>) -> ApiResult<Refresh> {
+        Ok(match raw {
+            None | Some("false") => Refresh::No,
+            Some("") | Some("true") => Refresh::Now,
+            Some("wait_for") => Refresh::WaitFor,
+            Some(other) => {
+                return Err(ApiError::bad_request(format!(
+                    "refresh must be true, false or wait_for, got {other:?}"
+                )))
+            }
+        })
+    }
+}
+
+/// Query string shared by every write route.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct WriteParams {
+    #[serde(default)]
+    pub refresh: Option<String>,
+    /// Document-store precondition: `0` requires the document be absent, any
+    /// other value requires the current version to match.
+    #[serde(default)]
+    pub if_version: Option<u64>,
+}
+
+impl WriteParams {
+    pub fn refresh(&self) -> ApiResult<Refresh> {
+        Refresh::parse(self.refresh.as_deref())
+    }
+}
+
+/// Apply the caller's read-your-writes request after a successful write.
+pub(crate) async fn settle(
+    state: &AppState,
+    index: &str,
+    offset: u64,
+    refresh: Refresh,
+) -> ApiResult<()> {
+    match refresh {
+        Refresh::No => Ok(()),
+        Refresh::Now => {
+            let engine = state.engine.clone();
+            let index = index.to_string();
+            blocking(move || engine.refresh(&index)).await
+        }
+        Refresh::WaitFor => {
+            let engine = state.engine.clone();
+            let index = index.to_string();
+            let timeout = state.wait_for_timeout_ms;
+            blocking(move || engine.wait_for_offset(&index, offset, timeout)).await
+        }
+    }
+}
+
+/// The body every single-document write returns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteResponse {
+    pub index: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub result: &'static str,
+    pub offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+}
+
+pub(crate) fn write_response(
+    index: &str,
+    id: Option<String>,
+    ack: crate::engine::WriteAck,
+    created_result: &'static str,
+    updated_result: &'static str,
+) -> Response {
+    let status = if ack.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let body = WriteResponse {
+        index: index.to_string(),
+        id,
+        result: if ack.created {
+            created_result
+        } else {
+            updated_result
+        },
+        offset: ack.offset,
+        version: ack.version,
+    };
+    (status, Json(body)).into_response()
+}
+
+// ------------------------------------------------------------ operational ---
+
+#[derive(Debug, Serialize)]
+struct Health {
+    status: &'static str,
+}
+
+/// Liveness: the process is up and the router is answering. Never touches the
+/// engine, so a wedged index cannot get the pod killed.
+async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, Json(Health { status: "ok" }))
+}
+
+#[derive(Debug, Serialize)]
+struct Ready {
+    ready: bool,
+    indices: usize,
+    checkpoint: kaus_core::event::Checkpoint,
+}
+
+/// Readiness: false until the snapshot is restored and the WAL tail replayed.
+/// Kubernetes keeps traffic away while this is 503.
+async fn readyz(State(state): State<AppState>) -> Response {
+    let ready = state.engine.ready();
+    let indices = state.engine.list_indices().map(|v| v.len()).unwrap_or(0);
+    let body = Ready {
+        ready,
+        indices,
+        checkpoint: state.engine.checkpoint(),
+    };
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(body)).into_response()
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    match &state.metrics {
+        Some(handle) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+            handle.render(),
+        )
+            .into_response(),
+        None => ApiError(KausError::Internal(
+            "prometheus recorder not installed in this process".into(),
+        ))
+        .into_response(),
+    }
+}
+
+async fn openapi() -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/yaml")],
+        include_str!("../../openapi.yaml"),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Serialize)]
+struct SnapshotResponse {
+    snapshot: String,
+}
+
+async fn snapshot(State(state): State<AppState>) -> ApiResult<Json<SnapshotResponse>> {
+    let engine = state.engine.clone();
+    let id = blocking(move || engine.snapshot()).await?;
+    Ok(Json(SnapshotResponse { snapshot: id }))
+}
+
+/// No route matched. There is no `KausError` for this — the engine was never
+/// reached — so the envelope is built directly, with the same shape.
+async fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(crate::error::ErrorBody {
+            error: crate::error::ErrorDetail {
+                etype: "not_found".into(),
+                message: "no such route".into(),
+            },
+        }),
+    )
+        .into_response()
+}
+
+/// Default search deadline for a request that does not set one.
+pub(crate) fn search_deadline(state: &AppState, timeout_ms: Option<u64>) -> (u64, Duration) {
+    let ms = timeout_ms.unwrap_or(state.default_timeout_ms).max(1);
+    (ms, Duration::from_millis(ms))
+}

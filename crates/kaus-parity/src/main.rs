@@ -1,1 +1,3 @@
-fn main() { println!("kaus-parity: not wired yet"); }
+fn main() {
+    println!("kaus-parity: not wired yet");
+}

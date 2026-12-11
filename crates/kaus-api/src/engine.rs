@@ -1,0 +1,227 @@
+//! The seam between the HTTP layer and the engine.
+//!
+//! Every route handler is written against [`Engine`]. The crates that will back
+//! it (`kaus-index`, `kaus-counters`, `kaus-docstore`, `kaus-query`,
+//! `kaus-collect`, `kaus-ingest`, `kaus-snapshot`, `kaus-expr`) are being built
+//! concurrently, so this trait is deliberately small and the mapping onto them is
+//! spelled out per method. [`crate::MemEngine`] implements it in memory today and
+//! keeps the HTTP layer testable and the server runnable.
+
+use kaus_core::event::Checkpoint;
+use kaus_core::query::Query;
+use kaus_core::search::{SearchRequest, SearchResponse};
+use kaus_core::store::EvalContext;
+use kaus_core::{DocId, IndexSchema, KausError, LogOffset, Result, Value, Version, WriteEvent};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// Outcome of a write, as the single writer acked it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteAck {
+    /// Log position the writer assigned. `?refresh=wait_for` waits for this.
+    pub offset: LogOffset,
+    /// Document-store version after the write, where one applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
+    /// True when the write created a document that did not exist.
+    pub created: bool,
+}
+
+/// Result of `PUT /v1/indices/{index}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Created {
+    /// The index did not exist and was created.
+    Yes,
+    /// The index already existed with an identical schema; nothing changed.
+    AlreadyIdentical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexStats {
+    pub num_docs: u64,
+    pub num_doc_store_records: u64,
+    pub num_counter_records: u64,
+    /// Last log offset applied by the writer.
+    pub last_offset: LogOffset,
+    /// Last offset visible to readers. Lags `last_offset` between commits.
+    pub committed_offset: LogOffset,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub schema: IndexSchema,
+    pub stats: IndexStats,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeRequest {
+    pub text: String,
+    /// Analyze as this field would be analyzed.
+    #[serde(default)]
+    pub field: Option<String>,
+    /// Or name an analyzer directly. `field` wins if both are given.
+    #[serde(default)]
+    pub analyzer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeToken {
+    pub token: String,
+    pub start_offset: usize,
+    pub end_offset: usize,
+    pub position: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzeResponse {
+    pub analyzer: String,
+    pub tokens: Vec<AnalyzeToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplainRequest {
+    pub id: DocId,
+    #[serde(default = "default_match_all")]
+    pub query: Query,
+    #[serde(default)]
+    pub params: BTreeMap<String, Value>,
+}
+
+fn default_match_all() -> Query {
+    Query::MatchAll
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExplainResponse {
+    pub id: DocId,
+    pub matched: bool,
+    pub score: f32,
+    /// Tree of contributions. Shape mirrors the query tree.
+    pub explanation: serde_json::Value,
+}
+
+/// A document as the doc store holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredDoc {
+    pub id: DocId,
+    pub version: Version,
+    pub source: serde_json::Value,
+}
+
+/// Everything the HTTP layer needs from the engine.
+///
+/// Implementations are the single writer plus the read path; handlers never see
+/// an index, a reader or a collector.
+pub trait Engine: Send + Sync + 'static {
+    /// False until the snapshot is restored and the WAL tail replayed.
+    /// `/readyz` is exactly this.
+    fn ready(&self) -> bool;
+
+    fn list_indices(&self) -> Result<Vec<String>>;
+
+    /// Wiring: `KausIndex::open(dir.join(name), schema)` plus a counter store and
+    /// a doc store for the same index.
+    fn create_index(&self, schema: IndexSchema) -> Result<Created>;
+
+    fn index_info(&self, index: &str) -> Result<IndexInfo>;
+
+    fn delete_index(&self, index: &str) -> Result<()>;
+
+    /// Append one write to the log and apply it. Wiring: `kaus_ingest::Wal::append`
+    /// then `kaus_ingest::Writer::apply`.
+    fn apply(&self, index: &str, op: kaus_core::WriteOp) -> Result<WriteAck>;
+
+    /// Apply an event read back from the log during replay: no re-logging, no new
+    /// offset. Wiring: `kaus_ingest::Writer::apply`.
+    fn replay(&self, event: &WriteEvent) -> Result<()>;
+
+    /// Force a commit so readers see everything written so far.
+    /// Wiring: `KausIndex::commit`.
+    fn refresh(&self, index: &str) -> Result<()>;
+
+    /// Block until readers can see `offset`. Wiring: `kaus_ingest::wait_for_offset`.
+    fn wait_for_offset(&self, index: &str, offset: LogOffset, timeout_ms: u64) -> Result<()>;
+
+    /// Wiring: `kaus_query::compile` + `kaus_collect` collectors over a reader.
+    /// `deadline` is `SearchRequest::timeout_ms` resolved to an instant;
+    /// implementations stop collecting at it and set `timed_out`.
+    fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse>;
+
+    fn count(&self, index: &str, query: &Query) -> Result<usize>;
+
+    /// Wiring: `kaus_analysis`'s analyzer registry.
+    fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse>;
+
+    fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse>;
+
+    fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>>;
+
+    fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>>;
+
+    /// Take a snapshot of every store plus the log position.
+    /// Wiring: `kaus_snapshot::LocalSnapshotter::snapshot`.
+    fn snapshot(&self) -> Result<String>;
+
+    /// Offsets applied so far, for the next snapshot and for `/readyz` reporting.
+    fn checkpoint(&self) -> Checkpoint;
+}
+
+/// The ordered write log. Appending assigns the offset; the writer then applies
+/// the event. Wiring: `kaus_ingest::Wal`.
+pub trait WriteLog: Send + Sync + 'static {
+    /// Append and return the assigned offset. The event's own `offset` field is
+    /// overwritten by the implementation.
+    fn append(&self, event: &mut WriteEvent) -> Result<LogOffset>;
+
+    /// Next offset that will be assigned.
+    fn next_offset(&self) -> LogOffset;
+
+    /// Flush to disk. Called before a snapshot and on graceful shutdown.
+    fn sync(&self) -> Result<()>;
+}
+
+/// A log that discards. Used by in-memory deployments and tests.
+#[derive(Debug, Default)]
+pub struct NullLog {
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl WriteLog for NullLog {
+    fn append(&self, event: &mut WriteEvent) -> Result<LogOffset> {
+        let off = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        event.offset = off;
+        Ok(off)
+    }
+    fn next_offset(&self) -> LogOffset {
+        self.next.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn sync(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Ranking and filter expressions. Wiring: `kaus_expr::Expr::compile`, with the
+/// returned handle calling `Expr::eval_score` / `Expr::eval_bool`.
+pub trait ExprEngine: Send + Sync + 'static {
+    fn compile(&self, source: &str) -> Result<Box<dyn CompiledExpr>>;
+}
+
+pub trait CompiledExpr: Send + Sync {
+    fn eval_score(&self, ctx: &dyn EvalContext) -> f64;
+    fn eval_bool(&self, ctx: &dyn EvalContext) -> bool;
+}
+
+/// Placeholder until `kaus-expr` lands. Every compile fails with
+/// `KausError::Expr`, which the API turns into a 400 with a clear message rather
+/// than a panic or a silently wrong score.
+#[derive(Debug, Default)]
+pub struct UnavailableExprEngine;
+
+impl ExprEngine for UnavailableExprEngine {
+    fn compile(&self, source: &str) -> Result<Box<dyn CompiledExpr>> {
+        Err(KausError::Expr(format!(
+            "expression engine not wired in this build (kaus-expr); cannot compile {source:?}"
+        )))
+    }
+}

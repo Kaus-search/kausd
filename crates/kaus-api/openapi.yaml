@@ -1,0 +1,1040 @@
+openapi: 3.0.3
+info:
+  title: Kaus
+  version: "0.1.0"
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  description: |
+    HTTP API of the Kaus search engine.
+
+    Hand-authored to match `crates/kaus-api/src/routes/`. Every error response
+    has the same shape — `{"error": {"type": "...", "message": "..."}}` — and the
+    status comes from `KausError::status_code()`:
+
+    | type | status |
+    |------|--------|
+    | `index_not_found`, `doc_not_found`, `not_found` | 404 |
+    | `version_conflict`, `already_exists` | 409 |
+    | `bad_request`, `schema`, `expr`, `query` | 400 |
+    | `timeout` | 504 |
+    | `storage`, `internal` | 500 |
+
+    Writes accept `?refresh=true` (commit before responding), `?refresh=wait_for`
+    (wait for the next scheduled commit) or no refresh at all. Counter writes are
+    visible to scoring immediately and never need one.
+servers:
+  - url: http://localhost:8080
+
+tags:
+  - name: indices
+    description: Index lifecycle.
+  - name: write
+    description: Writes, every one an event on the ordered log.
+  - name: read
+    description: Search and document reads.
+  - name: named queries
+    description: Parameterised templates, so ranking stays server-side.
+  - name: ops
+    description: Health, metrics and snapshots.
+
+paths:
+  /v1/indices:
+    get:
+      tags: [indices]
+      summary: List index names.
+      operationId: listIndices
+      responses:
+        "200":
+          description: Index names.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [indices]
+                properties:
+                  indices:
+                    type: array
+                    items: { type: string }
+
+  /v1/indices/{index}:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    put:
+      tags: [indices]
+      summary: Create an index from a schema.
+      description: |
+        The body is an `IndexSchema`. `name` may be omitted and is then taken
+        from the path; if present it must match. Re-sending an identical schema
+        is a no-op and answers 200. A different schema for an existing index is
+        409.
+      operationId: createIndex
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IndexSchema" }
+            example:
+              id_field: id
+              commit_interval_ms: 1000
+              fields:
+                - { name: id, type: keyword }
+                - { name: title, type: text, analyzer: standard, search_as_you_type: true }
+                - { name: lang, type: keyword, fast: true }
+                - { name: published_at, type: date, fast: true }
+              counters:
+                - { name: likes, type: i64, default: 0 }
+                - { name: viewers, type: i64_set }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Acknowledged" }
+        "200":
+          description: Already existed with an identical schema.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Acknowledged" }
+        "400": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [indices]
+      summary: Schema and stats.
+      operationId: getIndex
+      responses:
+        "200":
+          description: Schema and stats.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [schema, stats]
+                properties:
+                  schema: { $ref: "#/components/schemas/IndexSchema" }
+                  stats: { $ref: "#/components/schemas/IndexStats" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [indices]
+      summary: Delete an index and everything in it.
+      operationId: deleteIndex
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Acknowledged" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_doc:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/Refresh"
+      - $ref: "#/components/parameters/IfVersion"
+    post:
+      tags: [write]
+      summary: Index a document, replacing any with the same id.
+      description: |
+        The body is the document: `id` plus its fields at the top level. With
+        `?if_version=`, the document-store record is written first under that
+        precondition, which gives create-if-absent (`if_version=0`) and
+        compare-and-set over HTTP.
+      operationId: indexDoc
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/Document" }
+            example: { id: "p1", title: "hello world", lang: "en" }
+      responses:
+        "201":
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "200":
+          description: Replaced.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_update:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/Refresh"
+    post:
+      tags: [write]
+      summary: Field-level update, optional upsert.
+      operationId: updateDoc
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string }
+                ops:
+                  type: array
+                  items: { $ref: "#/components/schemas/UpdateOp" }
+                upsert:
+                  allOf: [{ $ref: "#/components/schemas/Document" }]
+                  description: Document to create when the id is absent.
+            example:
+              id: "p1"
+              ops:
+                - { kind: set, field: title, value: "hello again" }
+                - { kind: incr, field: revision, by: 1 }
+                - { kind: append_unique, field: tags, values: ["news"] }
+      responses:
+        "200":
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "201":
+          description: Created from `upsert`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404":
+          $ref: "#/components/responses/Error"
+
+  /v1/indices/{index}/_counters:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/Refresh"
+    post:
+      tags: [write]
+      summary: In-place counter ops.
+      description: |
+        A like, a view or a share mutates a column in place. No reindex, and no
+        commit: counters are read live during scoring, so the change is visible
+        to the next query.
+      operationId: updateCounters
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id, ops]
+              properties:
+                id: { type: string }
+                ops:
+                  type: array
+                  items: { $ref: "#/components/schemas/CounterOp" }
+            example:
+              id: "p1"
+              ops:
+                - { kind: incr, name: likes, by: 1 }
+                - { kind: add_to_set, name: viewers, values: [4711] }
+                - { kind: trim_set, name: viewers, max: 1000 }
+      responses:
+        "200":
+          description: Applied.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_doc/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/DocId"
+    get:
+      tags: [read]
+      summary: Document-store read.
+      description: Immediately consistent; it does not wait for a commit.
+      operationId: getDoc
+      responses:
+        "200":
+          description: Found.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [index, id, found, version, source]
+                properties:
+                  index: { type: string }
+                  id: { type: string }
+                  found: { type: boolean }
+                  version: { type: integer, format: int64 }
+                  source: { type: object, additionalProperties: true }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [write]
+      summary: Delete a document.
+      operationId: deleteDoc
+      parameters:
+        - $ref: "#/components/parameters/Refresh"
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_bulk:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/Refresh"
+    post:
+      tags: [write]
+      summary: Newline-delimited operations.
+      description: |
+        One JSON `WriteOp` per line, discriminated by `op`: `index`, `update`,
+        `delete`, `counters`, `delete_by_query`, `doc_put`, `doc_delete`. A bad
+        line fails that item only; the rest still apply and the response carries
+        one result per item, in request order. The HTTP status is 200 whenever
+        the batch was parseable at all — check `errors` and the per-item
+        `status`.
+      operationId: bulk
+      requestBody:
+        required: true
+        content:
+          application/x-ndjson:
+            schema: { type: string }
+            example: |
+              {"op":"index","doc":{"id":"p1","title":"first","lang":"en"}}
+              {"op":"counters","id":"p1","ops":[{"kind":"incr","name":"likes","by":3}]}
+              {"op":"delete","id":"gone"}
+      responses:
+        "200":
+          description: Per-item results.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [took_ms, errors, items]
+                properties:
+                  took_ms: { type: integer, format: int64 }
+                  errors: { type: boolean }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [item, op, status]
+                      properties:
+                        item: { type: integer }
+                        op: { type: string }
+                        status: { type: integer }
+                        id: { type: string }
+                        offset: { type: integer, format: int64 }
+                        version: { type: integer, format: int64 }
+                        error: { $ref: "#/components/schemas/ErrorDetail" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_refresh:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [write]
+      summary: Commit now, making every write so far searchable.
+      operationId: refreshIndex
+      responses:
+        "200":
+          description: Committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  index: { type: string }
+                  refreshed: { type: boolean }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_search:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Search.
+      description: |
+        The body is a `SearchRequest`. `index` may be omitted and is then taken
+        from the path. `timeout_ms` bounds the request: on expiry the response is
+        still 200, with `timed_out: true` and the hits collected so far.
+      operationId: search
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SearchRequest" }
+            example:
+              query:
+                type: bool
+                must: [{ type: match, field: title, text: "hello" }]
+                filter: [{ type: term, field: lang, value: "en" }]
+              sort: [{ field: _score, desc: true }]
+              collapse: { field: lang, inner_hits: 2 }
+              aggs:
+                by_lang: { type: terms, field: lang, size: 5 }
+              size: 10
+              timeout_ms: 200
+      responses:
+        "200":
+          description: Hits, aggregations and an optional cursor.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_count:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Count matching documents.
+      operationId: count
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                query: { $ref: "#/components/schemas/Query" }
+            example:
+              query: { type: term, field: lang, value: "en" }
+      responses:
+        "200":
+          description: Count.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [index, count]
+                properties:
+                  index: { type: string }
+                  count: { type: integer }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_analyze:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Inspect the analyzer pipeline.
+      operationId: analyze
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string }
+                field:
+                  type: string
+                  description: Analyze as this field would be. Wins over `analyzer`.
+                analyzer: { type: string }
+            example: { text: "Hello, World", field: "title" }
+      responses:
+        "200":
+          description: Tokens.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [analyzer, tokens]
+                properties:
+                  analyzer: { type: string }
+                  tokens:
+                    type: array
+                    items:
+                      type: object
+                      required: [token, start_offset, end_offset, position]
+                      properties:
+                        token: { type: string }
+                        start_offset: { type: integer }
+                        end_offset: { type: integer }
+                        position: { type: integer }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_explain:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Why a document scored what it did.
+      operationId: explain
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: { type: string }
+                query: { $ref: "#/components/schemas/Query" }
+                params:
+                  type: object
+                  additionalProperties: true
+                  description: Visible to ranking expressions, as in a search.
+            example:
+              id: "p1"
+              query: { type: match, field: title, text: "hello" }
+      responses:
+        "200":
+          description: Score and a per-clause explanation tree.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, matched, score, explanation]
+                properties:
+                  id: { type: string }
+                  matched: { type: boolean }
+                  score: { type: number, format: float }
+                  explanation: { type: object, additionalProperties: true }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_mget:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Document-store multi-get.
+      description: "A missing id is `found: false`, not an error."
+      operationId: mget
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  items: { type: string }
+            example: { ids: ["p1", "p2"] }
+      responses:
+        "200":
+          description: One entry per requested id, in order.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [docs]
+                properties:
+                  docs:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, found]
+                      properties:
+                        id: { type: string }
+                        found: { type: boolean }
+                        version: { type: integer, format: int64 }
+                        source: { type: object, additionalProperties: true }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
+  /v1/q:
+    get:
+      tags: [named queries]
+      summary: List registered templates.
+      operationId: listNamedQueries
+      responses:
+        "200":
+          description: Templates.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  queries:
+                    type: array
+                    items: { $ref: "#/components/schemas/NamedQuery" }
+
+  /v1/q/{name}:
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      tags: [named queries]
+      summary: Register a parameterised query template.
+      description: |
+        `template` is a `SearchRequest` as JSON with `{{param}}` placeholders
+        anywhere a string may appear. A string that is exactly `"{{p}}"` is
+        replaced by the parameter's typed value; a placeholder inside a longer
+        string interpolates textually. The template is validated against
+        `SearchRequest` at registration.
+      operationId: putNamedQuery
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NamedQuery" }
+            example:
+              index: posts
+              description: Ranked feed, newest-and-liked first.
+              defaults: { lang: "en", size: 10 }
+              template:
+                query:
+                  type: script_score
+                  query:
+                    type: bool
+                    must: [{ type: phrase_prefix, field: title, text: "{{q}}" }]
+                    filter: [{ type: term, field: lang, value: "{{lang}}" }]
+                  expr: "score() * saturation(counter(\"likes\"), 50)"
+                size: "{{size}}"
+      responses:
+        "201":
+          description: Registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  acknowledged: { type: boolean }
+        "400": { $ref: "#/components/responses/Error" }
+    get:
+      tags: [named queries]
+      summary: Run a registered template.
+      description: |
+        Every query-string value is parsed into a typed value, bound into the
+        template's placeholders and placed in `SearchRequest.params` where
+        ranking expressions can read it. `from`, `size`, `timeout_ms` and
+        `cursor` additionally override the template.
+      operationId: runNamedQuery
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: integer }
+        - name: size
+          in: query
+          required: false
+          schema: { type: integer }
+        - name: timeout_ms
+          in: query
+          required: false
+          schema: { type: integer }
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: Hits, as `_search`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SearchResponse" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [named queries]
+      summary: Remove a template.
+      operationId: deleteNamedQuery
+      responses:
+        "200":
+          description: Removed, or already absent.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  deleted: { type: boolean }
+
+  /v1/_snapshot:
+    post:
+      tags: [ops]
+      summary: Snapshot every store plus the log offsets.
+      operationId: snapshot
+      responses:
+        "200":
+          description: Snapshot id.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  snapshot: { type: string }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /healthz:
+    get:
+      tags: [ops]
+      summary: Liveness.
+      description: The process is up. Never touches the engine.
+      operationId: healthz
+      responses:
+        "200":
+          description: Alive.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+
+  /readyz:
+    get:
+      tags: [ops]
+      summary: Readiness.
+      description: |
+        503 until the latest snapshot has been restored and the WAL tail
+        replayed. Kubernetes keeps traffic away while it is.
+      operationId: readyz
+      responses:
+        "200":
+          description: Ready.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Ready" }
+        "503":
+          description: Still recovering.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Ready" }
+
+  /metrics:
+    get:
+      tags: [ops]
+      summary: Prometheus exposition.
+      operationId: metrics
+      responses:
+        "200":
+          description: Metrics in text format.
+          content:
+            text/plain:
+              schema: { type: string }
+
+  /openapi.yaml:
+    get:
+      tags: [ops]
+      summary: This document.
+      operationId: openapi
+      responses:
+        "200":
+          description: The OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+
+components:
+  parameters:
+    Index:
+      name: index
+      in: path
+      required: true
+      schema: { type: string }
+    DocId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    Refresh:
+      name: refresh
+      in: query
+      required: false
+      description: |
+        `true` commits before responding (read-your-writes). `wait_for` waits for
+        the next scheduled commit. Absent or `false` returns as soon as the
+        writer has applied the event.
+      schema:
+        type: string
+        enum: ["true", "false", "wait_for"]
+    IfVersion:
+      name: if_version
+      in: query
+      required: false
+      description: |
+        Document-store precondition. `0` requires the document be absent
+        (create-if-absent); any other value requires the current version to
+        match (compare-and-set).
+      schema: { type: integer, format: int64 }
+
+  responses:
+    Error:
+      description: Error, in the uniform envelope.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorBody" }
+
+  schemas:
+    ErrorDetail:
+      type: object
+      required: [type, message]
+      properties:
+        type:
+          type: string
+          enum:
+            - index_not_found
+            - doc_not_found
+            - not_found
+            - version_conflict
+            - already_exists
+            - bad_request
+            - schema
+            - expr
+            - query
+            - timeout
+            - storage
+            - internal
+        message: { type: string }
+    ErrorBody:
+      type: object
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/ErrorDetail" }
+
+    Acknowledged:
+      type: object
+      required: [acknowledged, index, created]
+      properties:
+        acknowledged: { type: boolean }
+        index: { type: string }
+        created: { type: boolean }
+
+    WriteResponse:
+      type: object
+      required: [index, result, offset]
+      properties:
+        index: { type: string }
+        id: { type: string }
+        result:
+          type: string
+          enum: [created, updated, deleted]
+        offset:
+          type: integer
+          format: int64
+          description: Log position the writer assigned. `?refresh=wait_for` waits for it.
+        version: { type: integer, format: int64 }
+
+    Document:
+      type: object
+      required: [id]
+      description: The id plus the document's fields at the top level.
+      properties:
+        id: { type: string }
+      additionalProperties: true
+
+    IndexStats:
+      type: object
+      required: [num_docs, num_doc_store_records, num_counter_records, last_offset, committed_offset]
+      properties:
+        num_docs: { type: integer, format: int64 }
+        num_doc_store_records: { type: integer, format: int64 }
+        num_counter_records: { type: integer, format: int64 }
+        last_offset:
+          type: integer
+          format: int64
+          description: Next offset the writer will apply.
+        committed_offset:
+          type: integer
+          format: int64
+          description: Next offset readers can see. Lags `last_offset` between commits.
+
+    FieldDef:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type:
+          type: string
+          enum: [text, keyword, i64, u64, f64, bool, date, json]
+        analyzer: { type: string, description: "`text` only." }
+        search_as_you_type: { type: boolean, description: "`text` only." }
+        positions: { type: boolean, description: "`text` only; required for phrase queries." }
+        lowercase: { type: boolean, description: "`keyword` only." }
+        stored: { type: boolean, default: true }
+        indexed: { type: boolean, default: true }
+        fast:
+          type: boolean
+          default: false
+          description: Columnar. Required for sort, aggregations and ranking expressions.
+        multi: { type: boolean, default: false }
+
+    CounterDef:
+      type: object
+      required: [name, type]
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [i64, f64, i64_set] }
+        default: { type: number }
+
+    IndexSchema:
+      type: object
+      required: [fields]
+      properties:
+        name: { type: string, description: Taken from the path when omitted. }
+        id_field: { type: string, default: id }
+        fields:
+          type: array
+          items: { $ref: "#/components/schemas/FieldDef" }
+        counters:
+          type: array
+          items: { $ref: "#/components/schemas/CounterDef" }
+        commit_interval_ms: { type: integer, format: int64, default: 1000 }
+
+    UpdateOp:
+      type: object
+      required: [kind]
+      description: Discriminated by `kind`.
+      properties:
+        kind:
+          type: string
+          enum: [set, set_if_absent, unset, incr, append_unique, remove_values, trim]
+        field: { type: string }
+        value: {}
+        values: { type: array, items: {} }
+        by: { type: number }
+        max: { type: integer }
+
+    CounterOp:
+      type: object
+      required: [kind, name]
+      description: Discriminated by `kind`.
+      properties:
+        kind:
+          type: string
+          enum: [set, incr, add_to_set, remove_from_set, trim_set]
+        name: { type: string }
+        value: { type: number }
+        by: { type: number }
+        values: { type: array, items: { type: integer, format: int64 } }
+        max: { type: integer }
+
+    Query:
+      type: object
+      required: [type]
+      description: |
+        The query AST, discriminated by `type`: `match_all`, `match_none`,
+        `term`, `terms`, `range`, `exists`, `match`, `multi_match`, `phrase`,
+        `phrase_prefix`, `prefix`, `fuzzy`, `regexp`, `wildcard`, `bool`,
+        `const_score`, `boost`, `script_score`, `script_filter`. Fields follow
+        `kaus_core::query::Query`.
+      properties:
+        type: { type: string }
+      additionalProperties: true
+
+    SortKey:
+      type: object
+      required: [field]
+      properties:
+        field:
+          type: string
+          description: A field name, `_score`, `_id`, or `_expr` with `expr` set.
+        desc: { type: boolean, default: false }
+        expr: { type: string }
+        missing_last: { type: boolean, default: false }
+
+    Aggregation:
+      type: object
+      required: [type]
+      description: |
+        Discriminated by `type`: `terms`, `range`, `cardinality` (exact),
+        `value_count`, `stats`, `filter`.
+      properties:
+        type:
+          type: string
+          enum: [terms, range, cardinality, value_count, stats, filter]
+      additionalProperties: true
+
+    SearchRequest:
+      type: object
+      properties:
+        index: { type: string, description: Taken from the path when omitted. }
+        query: { $ref: "#/components/schemas/Query" }
+        from: { type: integer, default: 0 }
+        size: { type: integer, default: 10 }
+        sort:
+          type: array
+          items: { $ref: "#/components/schemas/SortKey" }
+        collapse:
+          type: object
+          required: [field]
+          properties:
+            field: { type: string }
+            inner_hits: { type: integer }
+        aggs:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/Aggregation" }
+        source:
+          type: array
+          items: { type: string }
+          description: Fields to return. Empty returns the whole stored source.
+        params:
+          type: object
+          additionalProperties: true
+          description: Visible to ranking and filter expressions.
+        timeout_ms: { type: integer, format: int64 }
+        track_total_hits: { type: boolean }
+        cursor: { type: string }
+
+    Hit:
+      type: object
+      required: [id, score]
+      properties:
+        id: { type: string }
+        score: { type: number, format: float }
+        source: { type: object, additionalProperties: true }
+        sort_values: { type: array, items: {} }
+        inner_hits:
+          type: array
+          items: { $ref: "#/components/schemas/Hit" }
+
+    SearchResponse:
+      type: object
+      required: [took_ms, total, hits]
+      properties:
+        took_ms: { type: integer, format: int64 }
+        total: { type: integer }
+        timed_out:
+          type: boolean
+          description: True when the deadline cut the search short; hits are partial.
+        hits:
+          type: array
+          items: { $ref: "#/components/schemas/Hit" }
+        aggs: { type: object, additionalProperties: true }
+        cursor: { type: string }
+
+    NamedQuery:
+      type: object
+      required: [template]
+      properties:
+        name: { type: string, description: Taken from the path. }
+        index: { type: string }
+        description: { type: string }
+        defaults:
+          type: object
+          additionalProperties: true
+        template:
+          type: object
+          additionalProperties: true
+          description: A `SearchRequest` with `{{param}}` placeholders.
+
+    Ready:
+      type: object
+      required: [ready, indices, checkpoint]
+      properties:
+        ready: { type: boolean }
+        indices: { type: integer }
+        checkpoint:
+          type: object
+          properties:
+            offsets:
+              type: object
+              additionalProperties: { type: integer, format: int64 }
+            taken_at: { type: integer, format: int64 }

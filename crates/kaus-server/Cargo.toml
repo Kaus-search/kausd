@@ -6,6 +6,15 @@ license.workspace = true
 repository.workspace = true
 description = "The kausd server binary."
 
+# The engine crates reach this binary through `kaus-api`, which implements
+# `Engine` over them as `TantivyEngine`. The server depends on `kaus-ingest`
+# directly for one thing only: the write-ahead log behind `--engine mem`
+# (see `wal.rs`).
+
+[lib]
+name = "kaus_server"
+path = "src/lib.rs"
+
 [[bin]]
 name = "kausd"
 path = "src/main.rs"
@@ -13,15 +22,10 @@ path = "src/main.rs"
 [dependencies]
 kaus-core.workspace = true
 kaus-api.workspace = true
-kaus-schema.workspace = true
-kaus-index.workspace = true
-kaus-counters.workspace = true
-kaus-docstore.workspace = true
 kaus-ingest.workspace = true
-kaus-snapshot.workspace = true
 tokio.workspace = true
 axum.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 metrics.workspace = true
@@ -29,3 +33,7 @@ metrics-exporter-prometheus.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

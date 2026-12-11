@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 kaus-core.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 reqwest.workspace = true
 tokio.workspace = true
 serde.workspace = true
