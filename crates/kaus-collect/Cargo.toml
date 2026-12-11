@@ -1,0 +1,23 @@
+[package]
+name = "kaus-collect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Collectors: top-k, collapse with inner hits, aggregations, cursors."
+
+[dependencies]
+kaus-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tantivy.workspace = true
+kaus-schema.workspace = true
+kaus-expr.workspace = true
+kaus-index.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

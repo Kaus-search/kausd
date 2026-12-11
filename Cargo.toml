@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+repository = "https://github.com/Kaus-search/kausd"
+
+[workspace.dependencies]
+kaus-core      = { path = "crates/kaus-core" }
+kaus-schema    = { path = "crates/kaus-schema" }
+kaus-analysis  = { path = "crates/kaus-analysis" }
+kaus-index     = { path = "crates/kaus-index" }
+kaus-counters  = { path = "crates/kaus-counters" }
+kaus-docstore  = { path = "crates/kaus-docstore" }
+kaus-expr      = { path = "crates/kaus-expr" }
+kaus-query     = { path = "crates/kaus-query" }
+kaus-collect   = { path = "crates/kaus-collect" }
+kaus-ingest    = { path = "crates/kaus-ingest" }
+kaus-snapshot  = { path = "crates/kaus-snapshot" }
+kaus-api       = { path = "crates/kaus-api" }
+
+tantivy    = "0.26"
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror  = "2"
+anyhow     = "1"
+tokio      = { version = "1", features = ["full"] }
+axum       = "0.8"
+tower-http = { version = "0.6", features = ["trace", "cors"] }
+tracing    = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+arc-swap   = "1"
+roaring    = "0.10"
+parking_lot = "0.12"
+rayon      = "1"
+unicode-segmentation = "1"
+ahash      = "0.8"
+bincode    = "1"
+clap       = { version = "4", features = ["derive"] }
+reqwest    = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+metrics    = "0.24"
+metrics-exporter-prometheus = "0.16"
+proptest   = "1"
+tempfile   = "3"

@@ -1,0 +1,23 @@
+[package]
+name = "kaus-index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tantivy index wrapper: writer, commit cadence, atomic reader swap."
+
+[dependencies]
+kaus-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tantivy.workspace = true
+arc-swap.workspace = true
+parking_lot.workspace = true
+kaus-schema.workspace = true
+kaus-analysis.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
