@@ -4,13 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Differential harness comparing Kaus against another engine."
+description = "Differential and benchmark harness comparing Kaus against OpenSearch."
+
+[lib]
+name = "kaus_parity"
+path = "src/lib.rs"
 
 [[bin]]
 name = "kaus-parity"
 path = "src/main.rs"
 
 [dependencies]
-# Deliberately minimal: kaus-parity is a stub. The differential harness
-# against another engine is not implemented yet (see README, "not built yet").
-# Its dependencies are added when the harness lands, not before.
+kaus-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+clap = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,3 @@
+# Index data and logs for the local OpenSearch the harness brings up.
+.opensearch-data/
+.opensearch-logs/

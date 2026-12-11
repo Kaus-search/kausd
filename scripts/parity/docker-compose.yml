@@ -1,0 +1,40 @@
+# OpenSearch for the kaus-parity differential harness.
+#
+# Single node, security plugin disabled, demo config not installed. This is a
+# local benchmark rig on a laptop, not a deployment: do not copy it anywhere
+# that faces a network.
+#
+#   docker compose -f scripts/parity/docker-compose.yml up -d
+#   docker compose -f scripts/parity/docker-compose.yml down -v
+#
+# The harness brings this up itself unless you pass --no-manage-opensearch.
+services:
+  opensearch-parity:
+    image: opensearchproject/opensearch:2.17.1
+    container_name: kaus-parity-opensearch
+    environment:
+      - cluster.name=kaus-parity
+      - node.name=kaus-parity-node
+      - discovery.type=single-node
+      # The harness creates its index with 1 shard and 0 replicas so BM25 IDF is
+      # computed over one shard, as close to Kaus's global IDF as a sharded
+      # engine gets. See docs/benchmarks.md.
+      - "OPENSEARCH_JAVA_OPTS=-Xms2g -Xmx2g"
+      - DISABLE_INSTALL_DEMO_CONFIG=true
+      - DISABLE_SECURITY_PLUGIN=true
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
+    ports:
+      - "9200:9200"
+    # /tmp in RAM, and the index and logs on the host rather than in named
+    # volumes. Named volumes live inside the Docker VM's disk image, which on a
+    # developer machine is often the thing that is full — a full VM disk stops
+    # OpenSearch before it finishes booting, with a `No space left on device`
+    # from `createTempDirectory` that looks nothing like a disk problem. Host
+    # paths also mean `docker compose down -v` cannot silently discard an index
+    # you were still measuring.
+    tmpfs:
+      - /tmp:rw,exec,size=2g
+    volumes:
+      - ./.opensearch-data:/usr/share/opensearch/data
+      - ./.opensearch-logs:/usr/share/opensearch/logs

@@ -1,0 +1,373 @@
+//! Orchestration: load both engines, run the suite, time it, collect results.
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::compare::{compare, Latency, Outcome};
+use crate::corpus::Doc;
+use crate::engines::{Kaus, LoadStats, OpenSearch, Searcher};
+use crate::env::Environment;
+use crate::metrics::{percentile, sorted_sample};
+use crate::suite::{self, Case, Probes};
+use crate::thresholds::Thresholds;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// The 60-document demo corpus. Fast enough for CI; too small to say
+    /// anything about performance.
+    Quick,
+    /// The synthetic corpus. The real benchmark.
+    Full,
+}
+
+impl Mode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::Quick => "quick",
+            Mode::Full => "full",
+        }
+    }
+}
+
+pub struct Plan {
+    pub mode: Mode,
+    pub index: String,
+    pub seed: u64,
+    pub reps: usize,
+    pub warmup: usize,
+    pub concurrency: usize,
+    pub bulk_batch: usize,
+    pub counter_ops: usize,
+    pub thresholds: Thresholds,
+}
+
+pub struct RunResult {
+    pub plan_mode: Mode,
+    pub docs: usize,
+    pub seed: u64,
+    pub reps: usize,
+    pub warmup: usize,
+    pub concurrency: usize,
+    pub env: Environment,
+    pub kaus_load: LoadStats,
+    pub os_load: LoadStats,
+    pub kaus_disk: Option<u64>,
+    pub kaus_disk_parts: Option<std::collections::BTreeMap<String, u64>>,
+    pub os_disk: Option<u64>,
+    pub kaus_schema: Value,
+    pub os_index_body: Value,
+    pub outcomes: Vec<Outcome>,
+    pub skipped: Vec<(String, String)>,
+    pub thresholds: Thresholds,
+    /// Write-path comparison: a counter bump against a partial update.
+    pub counters: Option<CounterResult>,
+}
+
+impl RunResult {
+    pub fn failures(&self) -> Vec<&Outcome> {
+        self.outcomes.iter().filter(|o| !o.passed()).collect()
+    }
+}
+
+pub struct CounterResult {
+    pub ops: usize,
+    pub kaus: Latency,
+    pub os: Latency,
+    pub kaus_total_ms: f64,
+    pub os_total_ms: f64,
+    /// Index size after the counter work, so the cost of OpenSearch rewriting
+    /// each document is visible and not only inferred.
+    pub kaus_disk_after: Option<u64>,
+    pub os_disk_after: Option<u64>,
+}
+
+fn summarise(samples: Vec<f64>) -> Latency {
+    let n = samples.len();
+    let mean = if n == 0 {
+        f64::NAN
+    } else {
+        samples.iter().sum::<f64>() / n as f64
+    };
+    let sorted = sorted_sample(samples);
+    Latency {
+        samples: n,
+        p50: percentile(&sorted, 50.0).unwrap_or(f64::NAN),
+        p95: percentile(&sorted, 95.0).unwrap_or(f64::NAN),
+        p99: percentile(&sorted, 99.0).unwrap_or(f64::NAN),
+        min: sorted.first().copied().unwrap_or(f64::NAN),
+        max: sorted.last().copied().unwrap_or(f64::NAN),
+        mean,
+    }
+}
+
+/// Load both engines and run everything.
+#[allow(clippy::too_many_arguments)]
+pub async fn run(
+    plan: &Plan,
+    docs: &[Doc],
+    kaus_schema: &Value,
+    os_index_body: &Value,
+    kaus: &Kaus,
+    os: &OpenSearch,
+    mut env: Environment,
+) -> Result<RunResult> {
+    eprintln!("-> creating indices");
+    kaus.delete_index().await?;
+    os.delete_index().await?;
+    kaus.create_index(kaus_schema)
+        .await
+        .context("creating the Kaus index")?;
+    os.create_index(os_index_body)
+        .await
+        .context("creating the OpenSearch index")?;
+
+    eprintln!("-> loading {} documents into kaus", docs.len());
+    let kaus_load = kaus.load(docs, plan.bulk_batch).await?;
+    eprintln!(
+        "   {:.0} ms ({:.0} docs/s)",
+        kaus_load.total_ms(),
+        kaus_load.docs_per_second()
+    );
+    eprintln!("-> loading {} documents into opensearch", docs.len());
+    let os_load = os.load(docs, plan.bulk_batch).await?;
+    eprintln!(
+        "   {:.0} ms ({:.0} docs/s)",
+        os_load.total_ms(),
+        os_load.docs_per_second()
+    );
+
+    // Both engines merge segments in the background after a bulk load. Neither
+    // is force-merged: a force-merge would flatter whichever engine has the
+    // worse merge policy, and no production system force-merges a live index.
+    let kaus_disk = kaus.disk_bytes();
+    let kaus_disk_parts = kaus.disk_breakdown();
+    let os_disk = os.disk_bytes().await.ok();
+
+    let probes = Probes::from_corpus(docs);
+    let schema: kaus_core::IndexSchema = serde_json::from_value(kaus_schema.clone())
+        .context("parsing the Kaus schema back into IndexSchema")?;
+    let (cases, skipped) = suite::build(&schema, &probes);
+    eprintln!(
+        "-> {} query cases ({} skipped for this schema)",
+        cases.len(),
+        skipped.len()
+    );
+
+    // ------------------------------------------------------- correctness ---
+
+    let mut outcomes = Vec::with_capacity(cases.len());
+    for case in &cases {
+        let k = kaus
+            .search(&case.kaus)
+            .await
+            .with_context(|| format!("kaus case {}", case.name))?;
+        let o = os
+            .search(&case.os)
+            .await
+            .with_context(|| format!("opensearch case {}", case.name))?;
+        let outcome = compare(case, &k, &o, &plan.thresholds);
+        if !outcome.passed() {
+            eprintln!("   FAIL {}: {}", case.name, outcome.failures.join("; "));
+        }
+        outcomes.push(outcome);
+    }
+
+    // ----------------------------------------------------------- latency ---
+
+    eprintln!(
+        "-> latency: {} warmup + {} timed repetitions per case per engine, concurrency {}",
+        plan.warmup, plan.reps, plan.concurrency
+    );
+    for (i, case) in cases.iter().enumerate() {
+        let (kl, ol) = time_case(kaus, os, case, plan).await?;
+        outcomes[i].kaus_latency = Some(kl);
+        outcomes[i].os_latency = Some(ol);
+
+        if plan.concurrency > 1 {
+            let k = concurrent(kaus.searcher(), &case.kaus, plan.concurrency, plan.reps).await?;
+            let o = concurrent(os.searcher(), &case.os, plan.concurrency, plan.reps).await?;
+            outcomes[i].kaus_latency_concurrent = Some(summarise(k));
+            outcomes[i].os_latency_concurrent = Some(summarise(o));
+        }
+
+        if plan.thresholds.max_kaus_p95_ratio > 0.0 {
+            let (k, o) = (
+                outcomes[i].kaus_latency.as_ref().unwrap().p95,
+                outcomes[i].os_latency.as_ref().unwrap().p95,
+            );
+            if o > 0.0 && k / o > plan.thresholds.max_kaus_p95_ratio {
+                outcomes[i].failures.push(format!(
+                    "kaus p95 {k:.2} ms is {:.2}x opensearch's {o:.2} ms, over the {:.2}x limit",
+                    k / o,
+                    plan.thresholds.max_kaus_p95_ratio
+                ));
+            }
+        }
+    }
+
+    // -------------------------------------------------------- write path ---
+
+    let counters = if plan.counter_ops > 0 {
+        eprintln!(
+            "-> write path: {} counter bumps per engine",
+            plan.counter_ops
+        );
+        Some(counter_benchmark(kaus, os, docs, plan.counter_ops).await?)
+    } else {
+        None
+    };
+
+    env.finish();
+    Ok(RunResult {
+        plan_mode: plan.mode,
+        docs: docs.len(),
+        seed: plan.seed,
+        reps: plan.reps,
+        warmup: plan.warmup,
+        concurrency: plan.concurrency,
+        env,
+        kaus_load,
+        os_load,
+        kaus_disk,
+        kaus_disk_parts,
+        os_disk,
+        kaus_schema: kaus_schema.clone(),
+        os_index_body: os_index_body.clone(),
+        outcomes,
+        skipped,
+        thresholds: plan.thresholds.clone(),
+        counters,
+    })
+}
+
+/// Warm up, then time both engines on one case with a single client.
+///
+/// The two engines alternate request by request, so any drift in machine load
+/// during the run lands on both of them rather than on whichever went second.
+async fn time_case(
+    kaus: &Kaus,
+    os: &OpenSearch,
+    case: &Case,
+    plan: &Plan,
+) -> Result<(Latency, Latency)> {
+    for _ in 0..plan.warmup {
+        let _ = kaus.search(&case.kaus).await?;
+        let _ = os.search(&case.os).await?;
+    }
+
+    let mut k = Vec::with_capacity(plan.reps);
+    let mut o = Vec::with_capacity(plan.reps);
+    for _ in 0..plan.reps {
+        k.push(kaus.search(&case.kaus).await?.elapsed_ms);
+        o.push(os.search(&case.os).await?.elapsed_ms);
+    }
+    Ok((summarise(k), summarise(o)))
+}
+
+/// Run `total` requests across `concurrency` tasks and collect every latency.
+async fn concurrent(
+    searcher: Searcher,
+    body: &Value,
+    concurrency: usize,
+    total: usize,
+) -> Result<Vec<f64>> {
+    let body = Arc::new(body.clone());
+    let per_task = total.div_ceil(concurrency);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..concurrency {
+        let searcher = searcher.clone();
+        let body = body.clone();
+        set.spawn(async move {
+            let mut out = Vec::with_capacity(per_task);
+            for _ in 0..per_task {
+                out.push(searcher.run(&body).await?.elapsed_ms);
+            }
+            Ok::<Vec<f64>, anyhow::Error>(out)
+        });
+    }
+    let mut all = Vec::with_capacity(total);
+    while let Some(joined) = set.join_next().await {
+        all.extend(joined??);
+    }
+    all.truncate(total);
+    Ok(all)
+}
+
+/// The write-path comparison the README's central claim rests on.
+///
+/// Both engines are asked to do the same *thing a user wants*: add one to a
+/// like count on an existing document. Kaus mutates a counter column in place.
+/// OpenSearch has no such operation, so it runs the closest equivalent — a
+/// partial update, which is a read, a merge and a reindex of the whole
+/// document. That is not an unfair comparison, it is the comparison: these are
+/// the two ways the two engines can serve this request.
+async fn counter_benchmark(
+    kaus: &Kaus,
+    os: &OpenSearch,
+    docs: &[Doc],
+    ops: usize,
+) -> Result<CounterResult> {
+    let ids: Vec<&str> = docs
+        .iter()
+        .take(ops)
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+
+    let mut kaus_samples = Vec::with_capacity(ids.len());
+    let kaus_started = Instant::now();
+    for id in &ids {
+        let t = Instant::now();
+        kaus.bump_counter(id, "likes", 1).await?;
+        kaus_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let kaus_total_ms = kaus_started.elapsed().as_secs_f64() * 1000.0;
+
+    let mut os_samples = Vec::with_capacity(ids.len());
+    let os_started = Instant::now();
+    for id in &ids {
+        let t = Instant::now();
+        os.increment_field(id, "likes", 1).await?;
+        os_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let os_total_ms = os_started.elapsed().as_secs_f64() * 1000.0;
+
+    kaus.refresh().await?;
+    os.refresh().await?;
+
+    Ok(CounterResult {
+        ops: ids.len(),
+        kaus: summarise(kaus_samples),
+        os: summarise(os_samples),
+        kaus_total_ms,
+        os_total_ms,
+        kaus_disk_after: kaus.disk_bytes(),
+        os_disk_after: os.disk_bytes().await.ok(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summarise_reports_the_percentiles_of_the_sample() {
+        let l = summarise((1..=100).map(|v| v as f64).collect());
+        assert_eq!(l.samples, 100);
+        assert_eq!(l.p50, 50.0);
+        assert_eq!(l.p95, 95.0);
+        assert_eq!(l.p99, 99.0);
+        assert_eq!(l.min, 1.0);
+        assert_eq!(l.max, 100.0);
+        assert!((l.mean - 50.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summarise_of_nothing_is_not_a_number_rather_than_a_zero() {
+        let l = summarise(Vec::new());
+        assert_eq!(l.samples, 0);
+        assert!(l.p50.is_nan());
+        assert!(l.mean.is_nan());
+    }
+}

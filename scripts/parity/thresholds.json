@@ -1,0 +1,18 @@
+{
+  "filter_only_must_match_exactly": true,
+  "ordered_results_must_match_exactly": true,
+  "aggregations_must_match": true,
+  "min_overlap_at_10": 0.8,
+  "min_overlap_at_50": 0.8,
+  "min_ndcg_at_10": 0.8,
+  "min_kendall_tau": 0.5,
+  "max_kaus_p95_ratio": 0.0,
+  "waive": [
+    "fuzzy_auto_tiers_en",
+    "fuzzy_auto_tiers_te",
+    "phrase_slop_en",
+    "phrase_slop_repeated_term_en",
+    "phrase_slop_repeated_term_te",
+    "phrase_slop_te"
+  ]
+}
