@@ -1,0 +1,109 @@
+//! Coercing a [`Value`] from the query AST into a Tantivy [`Term`] of the field's
+//! declared type.
+//!
+//! # Deliberately loose
+//!
+//! JSON has no field types, and callers migrating from other engines send
+//! `{"term": {"sku": 123}}` against a keyword field all the time. Kaus coerces
+//! rather than rejects: an integer offered to a keyword field becomes the keyword
+//! `"123"`, and the string `"123"` offered to an `i64` field is parsed. The
+//! document side applies the same rule, so the two meet. Only values that cannot
+//! be represented at all (an object for a keyword field, a non-numeric string for
+//! an `i64` field, `null` anywhere) are rejected with [`KausError::Query`].
+
+use kaus_core::schema::{FieldDef, FieldType};
+use kaus_core::{KausError, Result, Value};
+use tantivy::schema::Field;
+use tantivy::{DateTime, Term};
+
+/// Render a value the way a keyword field stores it.
+pub(crate) fn to_keyword(v: &Value) -> Result<String> {
+    match v {
+        Value::Str(s) => Ok(s.clone()),
+        Value::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
+        Value::I64(i) => Ok(i.to_string()),
+        Value::U64(u) => Ok(u.to_string()),
+        Value::Date(d) => Ok(d.to_string()),
+        Value::F64(f) => {
+            if f.is_finite() {
+                Ok(format!("{f}"))
+            } else {
+                Err(KausError::Query(format!("cannot use {f} as a keyword")))
+            }
+        }
+        Value::Null => Err(KausError::Query(
+            "null is not a term; use a bool query with must_not/exists instead".into(),
+        )),
+        Value::Arr(_) | Value::Obj(_) => Err(KausError::Query(
+            "a composite value cannot be used as a single term".into(),
+        )),
+    }
+}
+
+pub(crate) fn to_i64(v: &Value) -> Result<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        .ok_or_else(|| KausError::Query(format!("cannot read {v:?} as an integer")))
+}
+
+pub(crate) fn to_u64(v: &Value) -> Result<u64> {
+    let direct = match v {
+        Value::U64(u) => Some(*u),
+        Value::I64(i) => u64::try_from(*i).ok(),
+        Value::Date(d) => u64::try_from(*d).ok(),
+        Value::Bool(b) => Some(*b as u64),
+        Value::F64(f) if *f >= 0.0 && f.is_finite() => Some(*f as u64),
+        Value::Str(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    direct.ok_or_else(|| KausError::Query(format!("cannot read {v:?} as an unsigned integer")))
+}
+
+pub(crate) fn to_f64(v: &Value) -> Result<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .ok_or_else(|| KausError::Query(format!("cannot read {v:?} as a number")))
+}
+
+pub(crate) fn to_bool(v: &Value) -> Result<bool> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(KausError::Query(format!("cannot read {s:?} as a boolean"))),
+        },
+        Value::I64(_) | Value::U64(_) | Value::F64(_) => Ok(v.as_f64().unwrap_or(0.0) != 0.0),
+        _ => Err(KausError::Query(format!("cannot read {v:?} as a boolean"))),
+    }
+}
+
+/// Epoch milliseconds for a date field. Strings are parsed as integer
+/// milliseconds; ISO-8601 parsing belongs in `kaus-api`, which owns the wire
+/// format.
+pub(crate) fn to_millis(v: &Value) -> Result<i64> {
+    to_i64(v).map_err(|_| KausError::Query(format!("cannot read {v:?} as epoch milliseconds")))
+}
+
+/// Build the term a `term`/`terms`/`range` query should look up.
+pub(crate) fn term_for(field: Field, def: &FieldDef, v: &Value) -> Result<Term> {
+    match &def.ftype {
+        // A term query on a text field is not analysed, matching the behaviour of
+        // the engines callers are migrating from. Use `match` for analysed text.
+        FieldType::Text { .. } | FieldType::Keyword { .. } => {
+            Ok(Term::from_field_text(field, &to_keyword(v)?))
+        }
+        FieldType::I64 => Ok(Term::from_field_i64(field, to_i64(v)?)),
+        FieldType::U64 => Ok(Term::from_field_u64(field, to_u64(v)?)),
+        FieldType::F64 => Ok(Term::from_field_f64(field, to_f64(v)?)),
+        FieldType::Bool => Ok(Term::from_field_bool(field, to_bool(v)?)),
+        FieldType::Date => Ok(Term::from_field_date_for_search(
+            field,
+            DateTime::from_timestamp_millis(to_millis(v)?),
+        )),
+        FieldType::Json => Err(KausError::Query(format!(
+            "field {} is json: stored, not indexed",
+            def.name
+        ))),
+    }
+}

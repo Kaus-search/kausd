@@ -50,7 +50,10 @@ impl Tokenizer for UnicodeWordTokenizer {
 
     fn token_stream<'a>(&'a mut self, text: &'a str) -> Self::TokenStream<'a> {
         self.token.reset();
-        UnicodeWordTokenStream { words: text.unicode_word_indices(), token: &mut self.token }
+        UnicodeWordTokenStream {
+            words: text.unicode_word_indices(),
+            token: &mut self.token,
+        }
     }
 }
 
@@ -137,10 +140,7 @@ mod tests {
 
     #[test]
     fn longer_indic_sentence_is_word_per_token() {
-        assert_eq!(
-            words("ఇది ఒక పరీక్ష వాక్యం"),
-            ["ఇది", "ఒక", "పరీక్ష", "వాక్యం"]
-        );
+        assert_eq!(words("ఇది ఒక పరీక్ష వాక్యం"), ["ఇది", "ఒక", "పరీక్ష", "వాక్యం"]);
     }
 
     // --- Mixed and Latin --------------------------------------------------------
@@ -160,7 +160,10 @@ mod tests {
     fn latin_words_split_on_punctuation_but_not_inside_contractions() {
         // UAX #29 keeps the apostrophe inside a contraction (WB6/WB7a) and keeps
         // "3.14" together (WB11/WB12); both are deliberate.
-        assert_eq!(words("don't stop: 3.14 ok"), ["don't", "stop", "3.14", "ok"]);
+        assert_eq!(
+            words("don't stop: 3.14 ok"),
+            ["don't", "stop", "3.14", "ok"]
+        );
     }
 
     #[test]

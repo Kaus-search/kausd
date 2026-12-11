@@ -1,0 +1,1470 @@
+//! In-crate tests over a small fixture corpus, built through the real
+//! `kaus-index` so the physical layout under test is the one production writes.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use kaus_core::event::CounterOp;
+use kaus_core::query::{FieldBoost, Fuzziness, Query, ScoreMode};
+use kaus_core::schema::{CounterDef, CounterType, FieldDef, FieldType, IndexSchema};
+use kaus_core::store::CounterStore;
+use kaus_core::{Document, KausError, Value};
+use kaus_counters::MemCounterStore;
+use kaus_index::{IndexOptions, IndexReader, KausIndex};
+use tantivy::collector::TopDocs;
+use tantivy::query::Query as TQuery;
+
+use crate::ctx::{Counters, QueryCtx};
+
+// ---------------------------------------------------------------- fixture ----
+
+fn field(name: &str, ftype: FieldType, fast: bool) -> FieldDef {
+    FieldDef {
+        name: name.to_string(),
+        ftype,
+        stored: true,
+        indexed: true,
+        fast,
+        multi: false,
+    }
+}
+
+fn text(analyzer: &str, sayt: bool) -> FieldType {
+    FieldType::Text {
+        analyzer: analyzer.to_string(),
+        search_as_you_type: sayt,
+        positions: true,
+    }
+}
+
+fn kaus_schema() -> IndexSchema {
+    IndexSchema {
+        name: "fixture".into(),
+        id_field: "id".into(),
+        fields: vec![
+            field("id", FieldType::Keyword { lowercase: false }, true),
+            field("title", text(kaus_analysis::STANDARD, false), false),
+            FieldDef {
+                name: "nopos".into(),
+                ftype: FieldType::Text {
+                    analyzer: kaus_analysis::STANDARD.into(),
+                    search_as_you_type: false,
+                    positions: false,
+                },
+                stored: true,
+                indexed: true,
+                fast: false,
+                multi: false,
+            },
+            field("sayt", text(kaus_analysis::STANDARD, true), false),
+            field("tag", FieldType::Keyword { lowercase: true }, true),
+            field("sku", FieldType::Keyword { lowercase: false }, false),
+            field("num", FieldType::I64, true),
+            field("price", FieldType::F64, true),
+            field("when", FieldType::Date, true),
+            field("flag", FieldType::Bool, true),
+            field("opt", FieldType::I64, true),
+        ],
+        counters: vec![
+            CounterDef {
+                name: "likes".into(),
+                ctype: CounterType::I64,
+                default: Some(0.0),
+            },
+            CounterDef {
+                name: "rate".into(),
+                ctype: CounterType::F64,
+                default: None,
+            },
+        ],
+        commit_interval_ms: 1000,
+    }
+}
+
+struct Row {
+    id: &'static str,
+    title: &'static str,
+    sayt: &'static str,
+    tag: &'static str,
+    sku: &'static str,
+    num: i64,
+    price: f64,
+    when: i64,
+    flag: bool,
+    opt: Option<i64>,
+    likes: f64,
+}
+
+const ROWS: &[Row] = &[
+    Row {
+        id: "1",
+        title: "the quick brown fox",
+        sayt: "the quick brown fox jumps",
+        tag: "Alpha",
+        sku: "123",
+        num: 10,
+        price: 1.5,
+        when: 1_000,
+        flag: true,
+        opt: Some(5),
+        likes: 3.0,
+    },
+    Row {
+        id: "2",
+        title: "quick brown dogs",
+        sayt: "quick brown dogs",
+        tag: "Beta",
+        sku: "456",
+        num: 20,
+        price: 2.5,
+        when: 2_000,
+        flag: false,
+        opt: None,
+        likes: 12.0,
+    },
+    Row {
+        id: "3",
+        title: "lazy dog sleeping",
+        sayt: "lazy dog sleeping now",
+        tag: "Gamma",
+        sku: "789",
+        num: 30,
+        price: 3.5,
+        when: 3_000,
+        flag: true,
+        opt: Some(7),
+        likes: 0.0,
+    },
+    Row {
+        id: "4",
+        title: "booking a quick flight",
+        sayt: "booking a quick flight",
+        tag: "alpha",
+        sku: "123",
+        num: 40,
+        price: 4.5,
+        when: 4_000,
+        flag: false,
+        opt: Some(9),
+        likes: 7.0,
+    },
+    Row {
+        id: "5",
+        title: "book",
+        sayt: "book",
+        tag: "Delta",
+        sku: "999",
+        num: 50,
+        price: 5.5,
+        when: 5_000,
+        flag: true,
+        opt: None,
+        likes: 25.0,
+    },
+    Row {
+        id: "6",
+        title: "bookkeepings ledger",
+        sayt: "bookkeepings ledger supercalifragilisticexpialidocious",
+        tag: "Epsilon",
+        sku: "1000",
+        num: 60,
+        price: 6.5,
+        when: 6_000,
+        flag: false,
+        opt: Some(11),
+        likes: 1.0,
+    },
+];
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    _index: KausIndex,
+    reader: IndexReader,
+    ctx: QueryCtx,
+}
+
+fn fixture() -> Fixture {
+    fixture_with(|ctx| ctx)
+}
+
+fn fixture_with(tune: impl FnOnce(QueryCtx) -> QueryCtx) -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let schema = kaus_schema();
+    let index = KausIndex::open_with(
+        dir.path(),
+        schema.clone(),
+        IndexOptions {
+            background_commit: false,
+            ..Default::default()
+        },
+    )
+    .expect("open index");
+
+    let counters = MemCounterStore::from_schema(&schema).expect("counter store");
+    for row in ROWS {
+        let mut doc = Document::new(row.id)
+            .with("title", Value::Str(row.title.into()))
+            .with("nopos", Value::Str(row.title.into()))
+            .with("sayt", Value::Str(row.sayt.into()))
+            .with("tag", Value::Str(row.tag.into()))
+            .with("sku", Value::Str(row.sku.into()))
+            .with("num", Value::I64(row.num))
+            .with("price", Value::F64(row.price))
+            .with("when", Value::Date(row.when))
+            .with("flag", Value::Bool(row.flag));
+        if let Some(v) = row.opt {
+            doc = doc.with("opt", Value::I64(v));
+        }
+        index.index_doc(&doc).expect("index doc");
+        counters
+            .apply(
+                &row.id.to_string(),
+                &[CounterOp::Set {
+                    name: "likes".into(),
+                    value: row.likes,
+                }],
+            )
+            .expect("counters");
+    }
+    index.commit().expect("commit");
+
+    let reader = index.reader();
+    let mut params = BTreeMap::new();
+    params.insert("w".to_string(), Value::F64(10.0));
+    let ctx = QueryCtx::new(
+        Arc::new(schema),
+        reader.fields().clone(),
+        kaus_index::default_tokenizers(),
+    )
+    .with_params(Arc::new(params))
+    .with_counters(Counters::Snapshot(counters.snapshot()))
+    .with_now_ms(1_700_000_000_000);
+
+    Fixture {
+        _dir: dir,
+        _index: index,
+        reader,
+        ctx: tune(ctx),
+    }
+}
+
+impl Fixture {
+    fn compile(&self, query: &Query) -> kaus_core::Result<Box<dyn TQuery>> {
+        crate::compile(query, &self.ctx)
+    }
+
+    /// Matching ids, sorted, so assertions do not depend on score order.
+    fn ids(&self, query: &Query) -> Vec<String> {
+        let compiled = self
+            .compile(query)
+            .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+        let mut ids: Vec<String> = self.hits(&compiled).into_iter().map(|(id, _)| id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Matching `(id, score)` pairs, in score order.
+    fn hits(&self, compiled: &dyn TQuery) -> Vec<(String, f32)> {
+        let searcher = self.reader.searcher();
+        let top = searcher
+            .search(
+                compiled,
+                &TopDocs::with_limit(ROWS.len() + 1).order_by_score(),
+            )
+            .expect("search");
+        top.into_iter()
+            .map(|(score, address)| {
+                let doc = self.reader.document_at(address).expect("stored doc");
+                (doc.id, score)
+            })
+            .collect()
+    }
+
+    fn scored(&self, query: &Query) -> Vec<(String, f32)> {
+        let compiled = self
+            .compile(query)
+            .unwrap_or_else(|e| panic!("{query:?}: {e}"));
+        self.hits(&compiled)
+    }
+
+    fn score_of(&self, query: &Query, id: &str) -> f32 {
+        self.scored(query)
+            .into_iter()
+            .find(|(hit, _)| hit == id)
+            .unwrap_or_else(|| panic!("{id} did not match"))
+            .1
+    }
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn term(field: &str, value: Value) -> Query {
+    Query::Term {
+        field: field.into(),
+        value,
+    }
+}
+
+fn bool_query(
+    must: Vec<Query>,
+    should: Vec<Query>,
+    filter: Vec<Query>,
+    must_not: Vec<Query>,
+    msm: Option<i32>,
+) -> Query {
+    Query::Bool {
+        must,
+        should,
+        filter,
+        must_not,
+        minimum_should_match: msm,
+    }
+}
+
+fn matching(field: &str, text: &str) -> Query {
+    Query::Match {
+        field: field.into(),
+        text: text.into(),
+        operator: None,
+        fuzziness: None,
+        boost: None,
+    }
+}
+
+// ------------------------------------------------------------ basic shapes ----
+
+#[test]
+fn match_all_and_match_none() {
+    let f = fixture();
+    assert_eq!(f.ids(&Query::MatchAll).len(), ROWS.len());
+    assert!(f.ids(&Query::MatchNone).is_empty());
+}
+
+#[test]
+fn term_on_every_scalar_type() {
+    let f = fixture();
+    assert_eq!(f.ids(&term("id", Value::Str("3".into()))), ids(&["3"]));
+    assert_eq!(f.ids(&term("tag", Value::Str("Beta".into()))), ids(&["2"]));
+    assert_eq!(f.ids(&term("num", Value::I64(30))), ids(&["3"]));
+    assert_eq!(f.ids(&term("price", Value::F64(4.5))), ids(&["4"]));
+    assert_eq!(
+        f.ids(&term("flag", Value::Bool(true))),
+        ids(&["1", "3", "5"])
+    );
+    assert_eq!(f.ids(&term("when", Value::Date(3_000))), ids(&["3"]));
+}
+
+#[test]
+fn integer_coerces_to_keyword() {
+    let f = fixture();
+    // `sku` is a keyword field holding "123". A caller that sends the JSON
+    // number 123 must still match it.
+    assert_eq!(f.ids(&term("sku", Value::I64(123))), ids(&["1", "4"]));
+    assert_eq!(f.ids(&term("sku", Value::U64(999))), ids(&["5"]));
+    // ...and the reverse: a string offered to an i64 field is parsed.
+    assert_eq!(f.ids(&term("num", Value::Str("30".into()))), ids(&["3"]));
+    assert_eq!(
+        f.ids(&Query::Terms {
+            field: "sku".into(),
+            values: vec![Value::I64(123), Value::I64(1000)],
+        }),
+        ids(&["1", "4", "6"])
+    );
+}
+
+#[test]
+fn uncoercible_values_are_query_errors() {
+    let f = fixture();
+    for query in [
+        term("num", Value::Str("not a number".into())),
+        term("sku", Value::Null),
+        term("nope", Value::I64(1)),
+        term("sku", Value::Arr(vec![Value::I64(1)])),
+    ] {
+        assert!(
+            matches!(f.compile(&query), Err(KausError::Query(_))),
+            "{query:?} should be a query error"
+        );
+    }
+}
+
+#[test]
+fn empty_terms_matches_nothing() {
+    let f = fixture();
+    assert!(f
+        .ids(&Query::Terms {
+            field: "sku".into(),
+            values: vec![]
+        })
+        .is_empty());
+    // And it is the *empty list* that does it, not the field.
+    assert_eq!(
+        f.ids(&Query::Terms {
+            field: "sku".into(),
+            values: vec![Value::Str("789".into())]
+        }),
+        ids(&["3"])
+    );
+}
+
+#[test]
+fn large_terms_list_uses_the_roaring_bitmap_path() {
+    let f = fixture();
+    let mut values: Vec<Value> = (0..crate::TERMS_BITMAP_THRESHOLD as i64 + 10)
+        .map(|i| Value::Str(format!("filler-{i}")))
+        .collect();
+    values.push(Value::Str("123".into()));
+    values.push(Value::I64(999));
+    assert!(values.len() > crate::TERMS_BITMAP_THRESHOLD);
+
+    let query = Query::Terms {
+        field: "sku".into(),
+        values,
+    };
+    let compiled = f.compile(&query).expect("compiles");
+    assert!(
+        compiled.as_ref().is::<crate::TermsBitmapQuery>(),
+        "a list past the threshold should compile to a bitmap filter"
+    );
+    let mut matched: Vec<String> = f.hits(&compiled).into_iter().map(|(id, _)| id).collect();
+    matched.sort();
+    assert_eq!(matched, ids(&["1", "4", "5"]));
+    assert_eq!(compiled.count(f.reader.searcher()).expect("count"), 3);
+
+    // Just under the threshold takes the boolean path and still agrees.
+    let small = Query::Terms {
+        field: "sku".into(),
+        values: vec![Value::Str("123".into()), Value::I64(999)],
+    };
+    assert!(!f
+        .compile(&small)
+        .unwrap()
+        .as_ref()
+        .is::<crate::TermsBitmapQuery>());
+    assert_eq!(f.ids(&small), ids(&["1", "4", "5"]));
+}
+
+#[test]
+fn range_on_numbers_and_dates() {
+    let f = fixture();
+    assert_eq!(
+        f.ids(&Query::Range {
+            field: "num".into(),
+            gte: Some(Value::I64(30)),
+            gt: None,
+            lte: None,
+            lt: Some(Value::I64(60)),
+        }),
+        ids(&["3", "4", "5"])
+    );
+    assert_eq!(
+        f.ids(&Query::Range {
+            field: "price".into(),
+            gte: None,
+            gt: Some(Value::F64(4.5)),
+            lte: None,
+            lt: None,
+        }),
+        ids(&["5", "6"])
+    );
+    // Date bounds on whole seconds are exact; sub-second bounds are floored,
+    // which is why the fixture uses whole seconds.
+    assert_eq!(
+        f.ids(&Query::Range {
+            field: "when".into(),
+            gte: Some(Value::Date(4_000)),
+            gt: None,
+            lte: Some(Value::Date(5_000)),
+            lt: None,
+        }),
+        ids(&["4", "5"])
+    );
+}
+
+#[test]
+fn keyword_range_is_lexicographic() {
+    let f = fixture();
+    // "123" sorts after "1000" even though 123 < 1000 numerically, and "456"
+    // sorts after "2". That is the documented behaviour, not a bug.
+    assert_eq!(
+        f.ids(&Query::Range {
+            field: "sku".into(),
+            gte: Some(Value::Str("1000".into())),
+            gt: None,
+            lte: None,
+            lt: Some(Value::Str("2".into())),
+        }),
+        ids(&["1", "4", "6"])
+    );
+}
+
+#[test]
+fn range_needs_exactly_one_bound_per_side() {
+    let f = fixture();
+    for query in [
+        Query::Range {
+            field: "num".into(),
+            gte: None,
+            gt: None,
+            lte: None,
+            lt: None,
+        },
+        Query::Range {
+            field: "num".into(),
+            gte: Some(Value::I64(1)),
+            gt: Some(Value::I64(2)),
+            lte: None,
+            lt: None,
+        },
+        Query::Range {
+            field: "num".into(),
+            gte: None,
+            gt: None,
+            lte: Some(Value::I64(1)),
+            lt: Some(Value::I64(2)),
+        },
+    ] {
+        assert!(
+            matches!(f.compile(&query), Err(KausError::Query(_))),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn exists_reads_the_columnar_store() {
+    let f = fixture();
+    assert_eq!(
+        f.ids(&Query::Exists {
+            field: "opt".into()
+        }),
+        ids(&["1", "3", "4", "6"])
+    );
+    assert_eq!(
+        f.ids(&Query::Exists {
+            field: "num".into()
+        })
+        .len(),
+        ROWS.len()
+    );
+    // `sku` is indexed but not fast: the term-dictionary fallback still answers.
+    assert_eq!(
+        f.ids(&Query::Exists {
+            field: "sku".into()
+        })
+        .len(),
+        ROWS.len()
+    );
+}
+
+// ------------------------------------------------------------- text queries ----
+
+#[test]
+fn match_operator_and_versus_or() {
+    let f = fixture();
+    assert_eq!(
+        f.ids(&matching("title", "quick lazy")),
+        ids(&["1", "2", "3", "4"])
+    );
+
+    let and = Query::Match {
+        field: "title".into(),
+        text: "quick lazy".into(),
+        operator: Some("and".into()),
+        fuzziness: None,
+        boost: None,
+    };
+    assert!(f.ids(&and).is_empty());
+
+    let and_both = Query::Match {
+        field: "title".into(),
+        text: "quick brown".into(),
+        operator: Some("AND".into()),
+        fuzziness: None,
+        boost: None,
+    };
+    assert_eq!(f.ids(&and_both), ids(&["1", "2"]));
+}
+
+#[test]
+fn bad_operator_is_a_query_error() {
+    let f = fixture();
+    let err = f
+        .compile(&Query::Match {
+            field: "title".into(),
+            text: "quick".into(),
+            operator: Some("xor".into()),
+            fuzziness: None,
+            boost: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, KausError::Query(_)), "{err:?}");
+}
+
+#[test]
+fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
+    let f = fixture();
+    let fields = vec![
+        FieldBoost {
+            field: "title".into(),
+            boost: 3.0,
+        },
+        FieldBoost {
+            field: "tag".into(),
+            boost: 1.0,
+        },
+    ];
+    let should = Query::MultiMatch {
+        fields: fields.clone(),
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    assert_eq!(f.ids(&should), ids(&["1", "2", "4"]));
+
+    let dismax = Query::MultiMatch {
+        fields,
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: Some(0.3),
+    };
+    assert_eq!(f.ids(&dismax), ids(&["1", "2", "4"]));
+
+    // A keyword field in the list matches its whole value, unanalysed.
+    let keyword_side = Query::MultiMatch {
+        fields: vec![
+            FieldBoost {
+                field: "title".into(),
+                boost: 1.0,
+            },
+            FieldBoost {
+                field: "tag".into(),
+                boost: 1.0,
+            },
+        ],
+        text: "alpha".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    assert_eq!(f.ids(&keyword_side), ids(&["4"]));
+
+    // The per-field boost is applied.
+    let plain = Query::MultiMatch {
+        fields: vec![FieldBoost {
+            field: "title".into(),
+            boost: 1.0,
+        }],
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    let boosted = Query::MultiMatch {
+        fields: vec![FieldBoost {
+            field: "title".into(),
+            boost: 4.0,
+        }],
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    assert!((f.score_of(&boosted, "1") - f.score_of(&plain, "1") * 4.0).abs() < 1e-4);
+
+    let bad = Query::MultiMatch {
+        fields: vec![FieldBoost {
+            field: "title".into(),
+            boost: 1.0,
+        }],
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: Some(5.0),
+    };
+    // One field short-circuits before the tie-breaker check; two do not.
+    let bad_two = match bad {
+        Query::MultiMatch {
+            text,
+            operator,
+            fuzziness,
+            tie_breaker,
+            ..
+        } => Query::MultiMatch {
+            fields: vec![
+                FieldBoost {
+                    field: "title".into(),
+                    boost: 1.0,
+                },
+                FieldBoost {
+                    field: "tag".into(),
+                    boost: 1.0,
+                },
+            ],
+            text,
+            operator,
+            fuzziness,
+            tie_breaker,
+        },
+        _ => unreachable!(),
+    };
+    assert!(matches!(f.compile(&bad_two), Err(KausError::Query(_))));
+}
+
+#[test]
+fn phrase_respects_order_and_slop() {
+    let f = fixture();
+    let exact = Query::Phrase {
+        field: "title".into(),
+        text: "quick brown".into(),
+        slop: 0,
+        boost: None,
+    };
+    assert_eq!(f.ids(&exact), ids(&["1", "2"]));
+
+    let gapped = Query::Phrase {
+        field: "title".into(),
+        text: "quick fox".into(),
+        slop: 0,
+        boost: None,
+    };
+    assert!(f.ids(&gapped).is_empty());
+
+    let slopped = Query::Phrase {
+        field: "title".into(),
+        text: "quick fox".into(),
+        slop: 2,
+        boost: None,
+    };
+    assert_eq!(f.ids(&slopped), ids(&["1"]));
+
+    // A single token is a term, not a phrase.
+    let single = Query::Phrase {
+        field: "title".into(),
+        text: "lazy".into(),
+        slop: 0,
+        boost: None,
+    };
+    assert_eq!(f.ids(&single), ids(&["3"]));
+
+    // A keyword field is not analysed, so a phrase over one is an exact value
+    // match rather than a phrase at all.
+    let keyword = Query::Phrase {
+        field: "tag".into(),
+        text: "Alpha".into(),
+        slop: 0,
+        boost: None,
+    };
+    assert_eq!(f.ids(&keyword), ids(&["1"]));
+
+    // A text field indexed without positions cannot answer a real phrase.
+    let unpositioned = Query::Phrase {
+        field: "nopos".into(),
+        text: "quick brown".into(),
+        slop: 0,
+        boost: None,
+    };
+    assert!(matches!(f.compile(&unpositioned), Err(KausError::Query(_))));
+    let unpositioned_prefix = Query::PhrasePrefix {
+        field: "nopos".into(),
+        text: "quick bro".into(),
+        boost: None,
+    };
+    assert!(matches!(
+        f.compile(&unpositioned_prefix),
+        Err(KausError::Query(_))
+    ));
+}
+
+#[test]
+fn phrase_prefix_on_a_plain_text_field() {
+    let f = fixture();
+    let typed = Query::PhrasePrefix {
+        field: "title".into(),
+        text: "quick bro".into(),
+        boost: None,
+    };
+    assert_eq!(f.ids(&typed), ids(&["1", "2"]));
+
+    // One token: a pure prefix over the term dictionary.
+    let first_word = Query::PhrasePrefix {
+        field: "title".into(),
+        text: "boo".into(),
+        boost: None,
+    };
+    assert_eq!(f.ids(&first_word), ids(&["4", "5", "6"]));
+
+    // Every earlier token must match in full.
+    let wrong = Query::PhrasePrefix {
+        field: "title".into(),
+        text: "quack bro".into(),
+        boost: None,
+    };
+    assert!(f.ids(&wrong).is_empty());
+}
+
+#[test]
+fn phrase_prefix_routes_through_the_search_as_you_type_subfields() {
+    let f = fixture();
+    let typed = |text: &str| Query::PhrasePrefix {
+        field: "sayt".into(),
+        text: text.into(),
+        boost: None,
+    };
+
+    // One token: the whole query is a prefix, matched against `._prefix`.
+    assert_eq!(f.ids(&typed("qui")), ids(&["1", "2", "4"]));
+
+    // Two tokens: one complete token against the root field, the last as a
+    // prefix. A 2-token query must NOT go to `._3gram`, which holds nothing for
+    // short values.
+    assert_eq!(f.ids(&typed("quick bro")), ids(&["1", "2"]));
+
+    // Three tokens: the two complete ones become one `._2gram` shingle.
+    assert_eq!(f.ids(&typed("quick brown fo")), ids(&["1"]));
+
+    // Four tokens: the three complete ones become a `._3gram` shingle.
+    assert_eq!(f.ids(&typed("the quick brown fo")), ids(&["1"]));
+    // ...and the shingle really is checked: a wrong leading word matches nothing.
+    assert!(f.ids(&typed("a quick brown fo")).is_empty());
+
+    // A final token longer than PREFIX_MAX_GRAM cannot be in `._prefix`, so it
+    // falls back to a prefix scan of the root field.
+    assert!("supercalifragilistic".len() < kaus_analysis::PREFIX_MAX_GRAM + 10);
+    assert_eq!(f.ids(&typed("ledger supercalifragilisticexp")), ids(&["6"]));
+
+    // Empty text matches nothing rather than everything.
+    assert!(f.ids(&typed("")).is_empty());
+}
+
+// ---------------------------------------------------------- pattern queries ----
+
+#[test]
+fn prefix_with_and_without_case_folding() {
+    let f = fixture();
+    let sensitive = Query::Prefix {
+        field: "tag".into(),
+        value: "al".into(),
+        case_insensitive: false,
+    };
+    assert_eq!(f.ids(&sensitive), ids(&["4"]));
+
+    let insensitive = Query::Prefix {
+        field: "tag".into(),
+        value: "AL".into(),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&insensitive), ids(&["1", "4"]));
+}
+
+#[test]
+fn wildcard_and_regexp() {
+    let f = fixture();
+    let wildcard = Query::Wildcard {
+        field: "tag".into(),
+        pattern: "*a".into(),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&wildcard), ids(&["1", "2", "3", "4", "5"]));
+
+    let single_char = Query::Wildcard {
+        field: "tag".into(),
+        pattern: "?eta".into(),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&single_char), ids(&["2"]));
+
+    let regexp = Query::Regexp {
+        field: "tag".into(),
+        pattern: "a.*".into(),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&regexp), ids(&["1", "4"]));
+
+    // Case-sensitive infix wildcard on the raw keyword.
+    let infix = Query::Wildcard {
+        field: "tag".into(),
+        pattern: "*lph*".into(),
+        case_insensitive: false,
+    };
+    assert_eq!(f.ids(&infix), ids(&["1", "4"]));
+}
+
+#[test]
+fn wildcard_metacharacters_are_literal() {
+    let f = fixture();
+    // `.` `(` `|` `+` are literals in a wildcard pattern. A naive translation
+    // would hand these straight to the regex compiler and blow up.
+    for pattern in ["(a|b)[+?", "a.b", "a{2,}", "[]", "^$#&-~", "\\\\"] {
+        let query = Query::Wildcard {
+            field: "tag".into(),
+            pattern: pattern.to_string(),
+            case_insensitive: false,
+        };
+        let compiled = f
+            .compile(&query)
+            .unwrap_or_else(|e| panic!("{pattern:?} failed: {e}"));
+        // None of the tags contain these, so the result is simply empty.
+        assert!(f.hits(&compiled).is_empty(), "{pattern:?}");
+    }
+}
+
+#[test]
+fn hostile_patterns_return_errors_rather_than_panicking() {
+    let f = fixture();
+    // Malformed regexp: syntax the automaton compiler rejects.
+    for pattern in ["[", "(", "a(b", "*", "\\"] {
+        let query = Query::Regexp {
+            field: "tag".into(),
+            pattern: pattern.to_string(),
+            case_insensitive: false,
+        };
+        assert!(
+            matches!(f.compile(&query), Err(KausError::Query(_))),
+            "regexp {pattern:?} should be rejected"
+        );
+    }
+
+    // A wildcard that ends mid-escape.
+    let trailing = Query::Wildcard {
+        field: "tag".into(),
+        pattern: "abc\\".into(),
+        case_insensitive: false,
+    };
+    assert!(matches!(f.compile(&trailing), Err(KausError::Query(_))));
+
+    // Patterns longer than the cap never reach the automaton compiler.
+    let huge = "a*".repeat(crate::MAX_PATTERN_LEN);
+    for query in [
+        Query::Regexp {
+            field: "tag".into(),
+            pattern: huge.clone(),
+            case_insensitive: false,
+        },
+        Query::Wildcard {
+            field: "tag".into(),
+            pattern: huge.clone(),
+            case_insensitive: false,
+        },
+        Query::Prefix {
+            field: "tag".into(),
+            value: huge,
+            case_insensitive: false,
+        },
+    ] {
+        assert!(matches!(f.compile(&query), Err(KausError::Query(_))));
+    }
+
+    // Nested repetition: whatever the compiler decides, it must decide quickly
+    // and it must not panic.
+    let started = std::time::Instant::now();
+    for pattern in ["((a*)*)*b", "(a|a|a|a|a|a|a|a)*x", ".*.*.*.*.*y"] {
+        let nested = Query::Regexp {
+            field: "tag".into(),
+            pattern: pattern.to_string(),
+            case_insensitive: false,
+        };
+        let _ = f.compile(&nested).map(|q| f.hits(&q));
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+
+    // A pattern query on a numeric field is a clean error, not a coercion.
+    let wrong_type = Query::Prefix {
+        field: "num".into(),
+        value: "1".into(),
+        case_insensitive: false,
+    };
+    assert!(matches!(f.compile(&wrong_type), Err(KausError::Query(_))));
+
+    // Case-insensitive against a keyword field with no folded subfield.
+    let unfolded = Query::Prefix {
+        field: "sku".into(),
+        value: "1".into(),
+        case_insensitive: true,
+    };
+    assert!(matches!(
+        f.compile(&unfolded),
+        Err(KausError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn fuzziness_tiers_by_term_length() {
+    let f = fixture();
+    let auto = Some(Fuzziness::default());
+    let fuzzy = |value: &str| Query::Fuzzy {
+        field: "title".into(),
+        value: value.into(),
+        fuzziness: auto,
+        transpositions: None,
+    };
+
+    // 4 characters: 0 edits, so a typo finds nothing even though "book" exists.
+    assert_eq!("bo0k".chars().count(), 4);
+    assert!(
+        f.ids(&fuzzy("bo0k")).is_empty(),
+        "a 4-char term gets 0 edits"
+    );
+    // Spelled correctly, the same length matches exactly.
+    assert_eq!(f.ids(&fuzzy("book")), ids(&["5"]));
+
+    // 7 characters: 1 edit.
+    assert_eq!("bo0king".chars().count(), 7);
+    assert_eq!(
+        f.ids(&fuzzy("bo0king")),
+        ids(&["4"]),
+        "a 7-char term gets 1 edit"
+    );
+
+    // 12 characters: 2 edits.
+    assert_eq!("b0okkeep1ngs".chars().count(), 12);
+    assert_eq!(
+        f.ids(&fuzzy("b0okkeep1ngs")),
+        ids(&["6"]),
+        "a 12-char term gets 2 edits"
+    );
+
+    // An explicit distance overrides the tiers.
+    let forced = Query::Fuzzy {
+        field: "title".into(),
+        value: "bo0k".into(),
+        fuzziness: Some(Fuzziness::Exact(1)),
+        transpositions: None,
+    };
+    assert_eq!(f.ids(&forced), ids(&["5"]));
+
+    // Fuzzy on a numeric field is a clean error.
+    let numeric = Query::Fuzzy {
+        field: "num".into(),
+        value: "10".into(),
+        fuzziness: None,
+        transpositions: None,
+    };
+    assert!(matches!(f.compile(&numeric), Err(KausError::Query(_))));
+}
+
+#[test]
+fn match_applies_fuzziness_per_token() {
+    let f = fixture();
+    // "quick" is 5 characters, so 1 edit; "lazy" is 4, so 0.
+    let query = Query::Match {
+        field: "title".into(),
+        text: "quack lazi".into(),
+        operator: None,
+        fuzziness: Some(Fuzziness::default()),
+        boost: None,
+    };
+    assert_eq!(f.ids(&query), ids(&["1", "2", "4"]));
+}
+
+// -------------------------------------------------------------- bool queries ----
+
+#[test]
+fn bool_must_should_must_not() {
+    let f = fixture();
+    let query = bool_query(
+        vec![matching("title", "quick")],
+        vec![],
+        vec![],
+        vec![term("flag", Value::Bool(false))],
+        None,
+    );
+    assert_eq!(f.ids(&query), ids(&["1"]));
+
+    // must_not on its own still needs something to subtract from.
+    let negation = bool_query(
+        vec![],
+        vec![],
+        vec![],
+        vec![term("flag", Value::Bool(true))],
+        None,
+    );
+    assert_eq!(f.ids(&negation), ids(&["2", "4", "6"]));
+
+    // An empty bool is match_all.
+    assert_eq!(
+        f.ids(&bool_query(vec![], vec![], vec![], vec![], None))
+            .len(),
+        ROWS.len()
+    );
+}
+
+#[test]
+fn minimum_should_match_positive_and_negative() {
+    let f = fixture();
+    let shoulds = || {
+        vec![
+            term("sku", Value::I64(123)),
+            Query::Range {
+                field: "num".into(),
+                gte: Some(Value::I64(30)),
+                gt: None,
+                lte: None,
+                lt: None,
+            },
+            term("flag", Value::Bool(true)),
+        ]
+    };
+
+    // At least one: the plain union.
+    assert_eq!(
+        f.ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(1))),
+        ids(&["1", "3", "4", "5", "6"])
+    );
+    // At least two.
+    assert_eq!(
+        f.ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(2))),
+        ids(&["1", "3", "4", "5"])
+    );
+    // All but one == at least two, with three clauses.
+    assert_eq!(
+        f.ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(-1))),
+        ids(&["1", "3", "4", "5"])
+    );
+    // All three: nothing satisfies every clause.
+    assert!(f
+        .ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(3)))
+        .is_empty());
+    // Out-of-range values clamp rather than misbehave.
+    assert!(f
+        .ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(9)))
+        .is_empty());
+    assert_eq!(
+        f.ids(&bool_query(vec![], shoulds(), vec![], vec![], Some(-9))),
+        ids(&["1", "3", "4", "5", "6"]),
+        "a requirement below zero clamps to zero, so the union stands"
+    );
+}
+
+#[test]
+fn filter_clauses_contribute_no_score_while_must_clauses_do() {
+    let f = fixture();
+    let clause = || term("flag", Value::Bool(true));
+
+    let filtered = f.scored(&bool_query(vec![], vec![], vec![clause()], vec![], None));
+    let required = f.scored(&bool_query(vec![clause()], vec![], vec![], vec![], None));
+
+    let mut filtered_ids: Vec<&String> = filtered.iter().map(|(id, _)| id).collect();
+    let mut required_ids: Vec<&String> = required.iter().map(|(id, _)| id).collect();
+    filtered_ids.sort();
+    required_ids.sort();
+    assert_eq!(filtered_ids, required_ids);
+    assert_eq!(filtered_ids.len(), 3);
+
+    assert!(
+        filtered.iter().all(|(_, score)| *score == 0.0),
+        "{filtered:?}"
+    );
+    assert!(
+        required.iter().all(|(_, score)| *score > 0.0),
+        "{required:?}"
+    );
+
+    // A filter alongside a scoring must leaves the must's score untouched.
+    let scoring = matching("title", "quick");
+    let alone = f.score_of(&scoring, "1");
+    let with_filter = f.score_of(
+        &bool_query(vec![scoring], vec![], vec![clause()], vec![], None),
+        "1",
+    );
+    assert!(
+        (alone - with_filter).abs() < 1e-5,
+        "{alone} vs {with_filter}"
+    );
+}
+
+#[test]
+fn const_score_and_boost() {
+    let f = fixture();
+    let inner = matching("title", "quick");
+
+    let constant = Query::ConstScore {
+        query: Box::new(inner.clone()),
+        boost: Some(2.5),
+    };
+    let scored = f.scored(&constant);
+    assert_eq!(scored.len(), 3);
+    assert!(
+        scored.iter().all(|(_, s)| (*s - 2.5).abs() < 1e-5),
+        "{scored:?}"
+    );
+
+    let plain = f.score_of(&inner, "1");
+    let boosted = Query::Boost {
+        query: Box::new(inner),
+        boost: 3.0,
+    };
+    assert!((f.score_of(&boosted, "1") - plain * 3.0).abs() < 1e-4);
+}
+
+// ------------------------------------------------------------------ scripts ----
+
+#[test]
+fn score_modes_combine_as_documented() {
+    use crate::script::combine;
+    assert_eq!(combine(ScoreMode::Replace, 2.0, 7.0), 7.0);
+    assert_eq!(combine(ScoreMode::Multiply, 2.0, 7.0), 14.0);
+    assert_eq!(combine(ScoreMode::Sum, 2.0, 7.0), 9.0);
+    assert_eq!(combine(ScoreMode::Min, 2.0, 7.0), 2.0);
+    assert_eq!(combine(ScoreMode::Max, 2.0, 7.0), 7.0);
+}
+
+fn script_score(inner: Query, expr: &str, mode: ScoreMode, min_score: Option<f32>) -> Query {
+    Query::ScriptScore {
+        query: Box::new(inner),
+        expr: expr.into(),
+        mode,
+        min_score,
+    }
+}
+
+#[test]
+fn script_score_reads_fast_fields() {
+    let f = fixture();
+    let query = script_score(Query::MatchAll, "num", ScoreMode::Replace, None);
+    let mut scored = f.scored(&query);
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        scored,
+        vec![
+            ("1".into(), 10.0),
+            ("2".into(), 20.0),
+            ("3".into(), 30.0),
+            ("4".into(), 40.0),
+            ("5".into(), 50.0),
+            ("6".into(), 60.0),
+        ]
+    );
+
+    // A sparse field reads as null, which `kaus-expr` absorbs into 0.0 rather
+    // than erroring the query.
+    let sparse = script_score(Query::MatchAll, "opt", ScoreMode::Replace, None);
+    let scores = f.scored(&sparse);
+    assert_eq!(scores.len(), ROWS.len());
+    assert_eq!(scores.iter().filter(|(_, s)| *s == 0.0).count(), 2);
+}
+
+#[test]
+fn script_score_reads_counters_params_and_now() {
+    let f = fixture();
+    // `likes` is a counter, resolved to a slot once per request.
+    let by_likes = script_score(
+        Query::MatchAll,
+        "counter(\"likes\")",
+        ScoreMode::Replace,
+        None,
+    );
+    assert_eq!(f.score_of(&by_likes, "5"), 25.0);
+    assert_eq!(f.score_of(&by_likes, "3"), 0.0);
+
+    // A bare identifier binds to the counter at compile time.
+    let bare = script_score(Query::MatchAll, "likes", ScoreMode::Replace, None);
+    assert_eq!(f.score_of(&bare, "2"), 12.0);
+
+    // Params and now() are fixed for the request.
+    let with_param = script_score(
+        Query::MatchAll,
+        "num + param(\"w\")",
+        ScoreMode::Replace,
+        None,
+    );
+    assert_eq!(f.score_of(&with_param, "1"), 20.0);
+
+    let with_now = script_score(
+        Query::MatchAll,
+        "now() > 0 ? 1 : 0",
+        ScoreMode::Replace,
+        None,
+    );
+    assert_eq!(f.score_of(&with_now, "1"), 1.0);
+}
+
+#[test]
+fn script_score_modes_and_min_score() {
+    let f = fixture();
+    let inner = matching("title", "quick");
+    let bm25 = f.score_of(&inner, "1");
+
+    let multiplied = script_score(inner.clone(), "2", ScoreMode::Multiply, None);
+    assert!((f.score_of(&multiplied, "1") - bm25 * 2.0).abs() < 1e-4);
+
+    let summed = script_score(inner.clone(), "5", ScoreMode::Sum, None);
+    assert!((f.score_of(&summed, "1") - (bm25 + 5.0)).abs() < 1e-4);
+
+    let capped = script_score(inner.clone(), "0.001", ScoreMode::Min, None);
+    assert!((f.score_of(&capped, "1") - 0.001).abs() < 1e-6);
+
+    let floored = script_score(inner, "1000", ScoreMode::Max, None);
+    assert!((f.score_of(&floored, "1") - 1000.0).abs() < 1e-3);
+
+    // min_score drops documents, and does so without disturbing the rest.
+    let gated = script_score(Query::MatchAll, "num", ScoreMode::Replace, Some(35.0));
+    assert_eq!(f.ids(&gated), ids(&["4", "5", "6"]));
+    let compiled = f.compile(&gated).expect("compiles");
+    assert_eq!(compiled.count(f.reader.searcher()).expect("count"), 3);
+}
+
+#[test]
+fn script_filter_decides_membership_and_scores_nothing() {
+    let f = fixture();
+    let filter = Query::ScriptFilter {
+        query: Box::new(Query::MatchAll),
+        expr: "num > 35 && flag == false".into(),
+    };
+    assert_eq!(f.ids(&filter), ids(&["4", "6"]));
+    assert!(f.scored(&filter).iter().all(|(_, s)| *s == 0.0));
+
+    // Counters work in a filter too.
+    let by_counter = Query::ScriptFilter {
+        query: Box::new(Query::MatchAll),
+        expr: "likes >= 7".into(),
+    };
+    assert_eq!(f.ids(&by_counter), ids(&["2", "4", "5"]));
+
+    // And a filter composes with the rest of the query tree.
+    let nested = bool_query(
+        vec![matching("title", "quick")],
+        vec![],
+        vec![Query::ScriptFilter {
+            query: Box::new(Query::MatchAll),
+            expr: "num >= 20".into(),
+        }],
+        vec![],
+        None,
+    );
+    assert_eq!(f.ids(&nested), ids(&["2", "4"]));
+}
+
+#[test]
+fn a_bad_expression_is_an_expression_error_and_the_inner_query_is_checked_first() {
+    let f = fixture();
+    let bad_inner = script_score(term("nope", Value::I64(1)), "1", ScoreMode::Replace, None);
+    assert!(matches!(f.compile(&bad_inner), Err(KausError::Query(_))));
+
+    let bad_expr = script_score(Query::MatchAll, "num +", ScoreMode::Replace, None);
+    assert!(matches!(f.compile(&bad_expr), Err(KausError::Expr(_))));
+
+    let bad_filter = Query::ScriptFilter {
+        query: Box::new(Query::MatchAll),
+        expr: "((".into(),
+    };
+    assert!(matches!(f.compile(&bad_filter), Err(KausError::Expr(_))));
+}
+
+#[test]
+fn a_query_with_no_counter_source_still_runs() {
+    let f = fixture_with(|ctx| ctx.with_counters(Counters::None));
+    let query = script_score(
+        Query::MatchAll,
+        "counter(\"likes\")",
+        ScoreMode::Replace,
+        None,
+    );
+    assert_eq!(f.scored(&query).len(), ROWS.len());
+    assert!(f.scored(&query).iter().all(|(_, s)| *s == 0.0));
+}
+
+#[test]
+fn every_variant_compiles_and_runs() {
+    let f = fixture();
+    let variants = vec![
+        Query::MatchAll,
+        Query::MatchNone,
+        term("num", Value::I64(10)),
+        Query::Terms {
+            field: "num".into(),
+            values: vec![Value::I64(10)],
+        },
+        Query::Range {
+            field: "num".into(),
+            gte: Some(Value::I64(0)),
+            gt: None,
+            lte: None,
+            lt: None,
+        },
+        Query::Exists {
+            field: "num".into(),
+        },
+        Query::Match {
+            field: "title".into(),
+            text: "quick".into(),
+            operator: None,
+            fuzziness: None,
+            boost: Some(2.0),
+        },
+        Query::MultiMatch {
+            fields: vec![FieldBoost {
+                field: "title".into(),
+                boost: 2.0,
+            }],
+            text: "quick".into(),
+            operator: None,
+            fuzziness: None,
+            tie_breaker: Some(0.2),
+        },
+        Query::Phrase {
+            field: "title".into(),
+            text: "quick brown".into(),
+            slop: 1,
+            boost: None,
+        },
+        Query::PhrasePrefix {
+            field: "title".into(),
+            text: "quick bro".into(),
+            boost: None,
+        },
+        Query::PhrasePrefix {
+            field: "sayt".into(),
+            text: "quick bro".into(),
+            boost: None,
+        },
+        Query::Prefix {
+            field: "tag".into(),
+            value: "a".into(),
+            case_insensitive: true,
+        },
+        Query::Fuzzy {
+            field: "title".into(),
+            value: "booking".into(),
+            fuzziness: None,
+            transpositions: Some(false),
+        },
+        Query::Regexp {
+            field: "tag".into(),
+            pattern: "a.*".into(),
+            case_insensitive: true,
+        },
+        Query::Wildcard {
+            field: "tag".into(),
+            pattern: "a*".into(),
+            case_insensitive: true,
+        },
+        bool_query(vec![Query::MatchAll], vec![], vec![], vec![], Some(0)),
+        Query::ConstScore {
+            query: Box::new(Query::MatchAll),
+            boost: None,
+        },
+        Query::Boost {
+            query: Box::new(Query::MatchAll),
+            boost: 2.0,
+        },
+        script_score(Query::MatchAll, "num * 2", ScoreMode::Replace, None),
+        Query::ScriptFilter {
+            query: Box::new(Query::MatchAll),
+            expr: "num > 0".into(),
+        },
+    ];
+    for variant in variants {
+        let compiled = f
+            .compile(&variant)
+            .unwrap_or_else(|e| panic!("{variant:?}: {e}"));
+        // Every compiled query must actually run, and count consistently.
+        let hits = f.hits(&compiled).len();
+        let counted = compiled.count(f.reader.searcher()).expect("count");
+        assert_eq!(hits, counted, "{variant:?}");
+    }
+}

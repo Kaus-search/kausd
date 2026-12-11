@@ -2,15 +2,105 @@
 //! reader swap.
 //!
 //! The public API below is fixed: other crates compile against it.
+//!
+//! # Shape
+//!
+//! [`KausIndex`] owns one Tantivy index, its single writer and the current
+//! reader. Writes are `delete_term(id)` + `add_document`, so an index is always an
+//! upsert. Nothing is visible to readers until a commit; a background thread
+//! commits every `IndexSchema::commit_interval_ms` when there is anything pending,
+//! and [`KausIndex::wait_for_commit`] forces one for read-your-writes.
+//!
+//! [`IndexReader`] is a point-in-time view: it holds a `tantivy::Searcher`
+//! captured at a commit, plus the [`FieldMap`] and the Kaus schema. Cloning one is
+//! an `Arc` bump, so a request takes a reader once and sees a consistent index for
+//! its whole life, whatever the writer does meanwhile.
 
-use kaus_core::event::UpdateOp;
-use kaus_core::{DocId, Document, IndexSchema, Result};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use arc_swap::ArcSwap;
+use kaus_core::event::UpdateOp;
+use kaus_core::{DocId, Document, IndexSchema, KausError, Result};
+use parking_lot::{Condvar, Mutex};
+use tantivy::collector::TopDocs;
+use tantivy::directory::MmapDirectory;
+use tantivy::query::TermQuery;
+use tantivy::schema::{IndexRecordOption, TantivyDocument};
+use tantivy::tokenizer::TokenizerManager;
+use tantivy::{DocAddress, Index, IndexWriter, Searcher, SegmentReader};
+
+mod convert;
+pub mod fastfields;
+pub mod fields;
+mod update;
+
+pub use convert::owned_to_value;
+pub use fastfields::{FastColumn, SegmentFastFields};
+pub use fields::{FieldMap, MappedField, SubField, ValueKind};
+
+/// Writer heap. Tantivy splits this across its indexing threads, and needs at
+/// least 15MB per thread, so this is sized for a machine-sized box rather than
+/// tuned per index.
+pub const DEFAULT_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
+
+/// Knobs that are not part of the schema.
+pub struct IndexOptions {
+    pub writer_heap_bytes: usize,
+    /// Analyzers to register. `None` builds the standard registry from
+    /// `kaus-analysis` on top of Tantivy's built-ins.
+    pub tokenizers: Option<TokenizerManager>,
+    /// Run the background committer. Turn it off to drive commits by hand, which
+    /// is what the tests and the log-replay path want.
+    pub background_commit: bool,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        IndexOptions {
+            writer_heap_bytes: DEFAULT_WRITER_HEAP_BYTES,
+            tokenizers: None,
+            background_commit: true,
+        }
+    }
+}
+
+/// Tokenizer manager holding Tantivy's built-ins plus every Kaus analyzer.
+///
+/// The built-ins stay because `raw` is used as the fast-field tokenizer for text
+/// and keyword fields.
+pub fn default_tokenizers() -> TokenizerManager {
+    // Single point of contact with kaus-analysis: `tokenizer_manager` starts from
+    // Tantivy's defaults and installs every Kaus analyzer over them.
+    kaus_analysis::default_registry().tokenizer_manager()
+}
 
 /// One open index: a Tantivy index, its writer and the current reader.
 pub struct KausIndex {
-    schema: IndexSchema,
+    inner: Arc<Inner>,
+    committer: Option<Committer>,
+}
+
+struct Inner {
+    schema: Arc<IndexSchema>,
+    fields: Arc<FieldMap>,
+    index: Index,
+    writer: Mutex<IndexWriter<TantivyDocument>>,
+    tantivy_reader: tantivy::IndexReader,
+    current: ArcSwap<ReaderInner>,
+    pending: AtomicU64,
+    generation: AtomicU64,
+    /// Documents written since the last commit, so a read-modify-write sees its
+    /// own uncommitted writes. `None` marks a delete. Cleared on commit.
+    pending_docs: Mutex<HashMap<DocId, Option<Document>>>,
+}
+
+struct Committer {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 /// A point-in-time reader. Queries run against one of these, so a request sees a
@@ -20,47 +110,1214 @@ pub struct IndexReader {
     pub(crate) inner: Arc<ReaderInner>,
 }
 
-pub struct ReaderInner;
+/// The contents of an [`IndexReader`]. Opaque: reach it through `IndexReader`.
+pub struct ReaderInner {
+    searcher: Searcher,
+    fields: Arc<FieldMap>,
+    schema: Arc<IndexSchema>,
+    generation: u64,
+}
 
 impl KausIndex {
     /// Open or create an index under `dir`.
     pub fn open(dir: &Path, schema: IndexSchema) -> Result<Self> {
-        let _ = dir;
-        Ok(KausIndex { schema })
+        KausIndex::open_with(dir, schema, IndexOptions::default())
+    }
+
+    /// Open or create an index with non-default writer or analyzer settings.
+    pub fn open_with(dir: &Path, schema: IndexSchema, options: IndexOptions) -> Result<Self> {
+        let fields = Arc::new(FieldMap::build(&schema)?);
+        let tokenizers = options.tokenizers.unwrap_or_else(default_tokenizers);
+
+        std::fs::create_dir_all(dir)?;
+        let directory = MmapDirectory::open(dir)
+            .map_err(|e| KausError::Storage(format!("open {}: {e}", dir.display())))?;
+        let mut index = Index::builder()
+            .schema(fields.tantivy_schema().clone())
+            .tokenizers(tokenizers.clone())
+            .fast_field_tokenizers(tokenizers.clone())
+            .open_or_create(directory)
+            .map_err(tv)?;
+        // `open_or_create` only installs the tokenizers on the create path, and
+        // only the search ones on the open path. Set both, either way.
+        index.set_tokenizers(tokenizers.clone());
+        index.set_fast_field_tokenizers(tokenizers);
+
+        let writer: IndexWriter<TantivyDocument> =
+            index.writer(options.writer_heap_bytes).map_err(tv)?;
+        let tantivy_reader = index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()
+            .map_err(tv)?;
+
+        let schema = Arc::new(schema);
+        let current = ArcSwap::from_pointee(ReaderInner {
+            searcher: tantivy_reader.searcher(),
+            fields: fields.clone(),
+            schema: schema.clone(),
+            generation: 0,
+        });
+
+        let inner = Arc::new(Inner {
+            schema,
+            fields,
+            index,
+            writer: Mutex::new(writer),
+            tantivy_reader,
+            current,
+            pending: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            pending_docs: Mutex::new(HashMap::new()),
+        });
+
+        let committer = if options.background_commit && inner.schema.commit_interval_ms > 0 {
+            Some(spawn_committer(&inner))
+        } else {
+            None
+        };
+
+        Ok(KausIndex { inner, committer })
     }
 
     pub fn schema(&self) -> &IndexSchema {
-        &self.schema
+        &self.inner.schema
+    }
+
+    /// Name -> `tantivy::schema::Field` resolution. The query and collector
+    /// layers hold on to this.
+    pub fn fields(&self) -> &Arc<FieldMap> {
+        &self.inner.fields
+    }
+
+    /// The underlying Tantivy index, for code that needs a `Searcher`-free
+    /// handle (snapshots, segment metadata, merges).
+    pub fn tantivy_index(&self) -> &Index {
+        &self.inner.index
     }
 
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
-        let _ = doc;
-        unimplemented!("kaus-index: index_doc")
+        let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;
+        let writer = self.inner.writer.lock();
+        writer.delete_term(self.inner.fields.id_term(&doc.id));
+        writer.add_document(td).map_err(tv)?;
+        self.inner
+            .pending_docs
+            .lock()
+            .insert(doc.id.clone(), Some(doc.clone()));
+        self.inner.pending.fetch_add(1, Ordering::Release);
+        Ok(())
     }
 
     /// Read-modify-write a document. `upsert` supplies the document when absent.
-    pub fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()> {
-        let _ = (id, ops, upsert);
-        unimplemented!("kaus-index: update_doc")
+    ///
+    /// The whole document is reindexed: only its `stored` fields survive, so a
+    /// schema used with updates should store what it wants to keep.
+    pub fn update_doc(
+        &self,
+        id: &DocId,
+        ops: &[UpdateOp],
+        upsert: Option<&Document>,
+    ) -> Result<()> {
+        let mut doc = match self.get_document(id)? {
+            Some(doc) => doc,
+            None => match upsert {
+                Some(seed) => {
+                    let mut seed = seed.clone();
+                    seed.id.clone_from(id);
+                    seed
+                }
+                None => return Err(KausError::DocNotFound(id.clone())),
+            },
+        };
+        update::apply_ops(&self.inner.fields, &mut doc, ops)?;
+        self.index_doc(&doc)
     }
 
     pub fn delete_doc(&self, id: &DocId) -> Result<()> {
-        let _ = id;
-        unimplemented!("kaus-index: delete_doc")
+        let writer = self.inner.writer.lock();
+        writer.delete_term(self.inner.fields.id_term(id));
+        self.inner.pending_docs.lock().insert(id.clone(), None);
+        self.inner.pending.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Delete every document matching a compiled query. Used for retention.
+    ///
+    /// Unlike [`KausIndex::delete_doc`], this cannot be reflected in the
+    /// uncommitted-write cache: an update to a document deleted by a query
+    /// earlier in the same commit window may still see the old document.
+    pub fn delete_by_query(&self, query: Box<dyn tantivy::query::Query>) -> Result<()> {
+        let writer = self.inner.writer.lock();
+        writer.delete_query(query).map_err(tv)?;
+        self.inner.pending.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// The document as the writer currently sees it: uncommitted writes first,
+    /// then the committed index. This is what `update_doc` reads.
+    pub fn get_document(&self, id: &DocId) -> Result<Option<Document>> {
+        if let Some(pending) = self.inner.pending_docs.lock().get(id) {
+            return Ok(pending.clone());
+        }
+        self.reader().get_document(id)
+    }
+
+    /// Writes applied since the last commit. Zero means every write is visible to
+    /// a fresh reader.
+    pub fn pending_writes(&self) -> u64 {
+        self.inner.pending.load(Ordering::Acquire)
+    }
+
+    /// Commits so far. Bumped once per successful commit; a reader carries the
+    /// generation it was taken at.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     /// Make every write so far visible to new readers.
     pub fn commit(&self) -> Result<()> {
-        unimplemented!("kaus-index: commit")
+        self.inner.commit()
+    }
+
+    /// Block until every write so far is visible, committing if needed.
+    ///
+    /// This is the read-your-writes path: a request that must see its own write
+    /// calls this instead of waiting for the commit cadence. It is a real commit,
+    /// so it costs what a commit costs; use it per request, not per document.
+    pub fn wait_for_commit(&self) -> Result<()> {
+        if self.pending_writes() == 0 {
+            return Ok(());
+        }
+        self.commit()
     }
 
     /// Current reader. Cheap: clones an Arc.
     pub fn reader(&self) -> IndexReader {
-        unimplemented!("kaus-index: reader")
+        IndexReader {
+            inner: self.inner.current.load_full(),
+        }
     }
 
     pub fn num_docs(&self) -> u64 {
-        0
+        self.inner.current.load().searcher.num_docs()
+    }
+}
+
+impl std::fmt::Debug for KausIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KausIndex")
+            .field("index", &self.inner.schema.name)
+            .field("num_docs", &self.num_docs())
+            .field("pending_writes", &self.pending_writes())
+            .field("generation", &self.generation())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for IndexReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexReader")
+            .field("index", &self.inner.schema.name)
+            .field("generation", &self.inner.generation)
+            .field("num_docs", &self.num_docs())
+            .finish()
+    }
+}
+
+impl Drop for KausIndex {
+    fn drop(&mut self) {
+        if let Some(mut committer) = self.committer.take() {
+            {
+                let (lock, cv) = &*committer.stop;
+                *lock.lock() = true;
+                cv.notify_all();
+            }
+            if let Some(handle) = committer.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Inner {
+    fn commit(&self) -> Result<()> {
+        // The writer lock covers the counter reset too, so a write racing with a
+        // commit is never counted as committed.
+        let mut writer = self.writer.lock();
+        writer.commit().map_err(tv)?;
+        self.pending.store(0, Ordering::Release);
+        self.pending_docs.lock().clear();
+        self.tantivy_reader.reload().map_err(tv)?;
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.current.store(Arc::new(ReaderInner {
+            searcher: self.tantivy_reader.searcher(),
+            fields: self.fields.clone(),
+            schema: self.schema.clone(),
+            generation,
+        }));
+        Ok(())
+    }
+}
+
+fn spawn_committer(inner: &Arc<Inner>) -> Committer {
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let interval = Duration::from_millis(inner.schema.commit_interval_ms);
+    let name = inner.schema.name.clone();
+    let weak: Weak<Inner> = Arc::downgrade(inner);
+    let stop_for_thread = stop.clone();
+
+    let handle = std::thread::Builder::new()
+        .name(format!("kaus-commit-{name}"))
+        .spawn(move || loop {
+            {
+                let (lock, cv) = &*stop_for_thread;
+                let mut stopped = lock.lock();
+                if !*stopped {
+                    cv.wait_for(&mut stopped, interval);
+                }
+                if *stopped {
+                    break;
+                }
+            }
+            // Weak, so the committer never keeps the index alive.
+            let Some(inner) = weak.upgrade() else { break };
+            if inner.pending.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            if let Err(e) = inner.commit() {
+                tracing::error!(index = %inner.schema.name, error = %e, "background commit failed");
+            }
+        })
+        .expect("spawning the commit thread");
+
+    Committer {
+        stop,
+        handle: Some(handle),
+    }
+}
+
+impl IndexReader {
+    /// The searcher this reader was taken with. Everything in a request reads
+    /// through this one searcher.
+    pub fn searcher(&self) -> &Searcher {
+        &self.inner.searcher
+    }
+
+    pub fn fields(&self) -> &Arc<FieldMap> {
+        &self.inner.fields
+    }
+
+    pub fn schema(&self) -> &IndexSchema {
+        &self.inner.schema
+    }
+
+    pub fn tantivy_schema(&self) -> &tantivy::schema::Schema {
+        self.inner.fields.tantivy_schema()
+    }
+
+    /// The commit this view was taken at.
+    pub fn generation(&self) -> u64 {
+        self.inner.generation
+    }
+
+    pub fn num_docs(&self) -> u64 {
+        self.inner.searcher.num_docs()
+    }
+
+    pub fn segment_readers(&self) -> &[SegmentReader] {
+        self.inner.searcher.segment_readers()
+    }
+
+    /// Open the fast fields of one segment. Called once per segment by the
+    /// collector, then read per document.
+    pub fn segment_fast_fields(&self, segment_ord: u32) -> Result<SegmentFastFields> {
+        let reader = self
+            .inner
+            .searcher
+            .segment_readers()
+            .get(segment_ord as usize)
+            .ok_or_else(|| KausError::Internal(format!("no segment {segment_ord}")))?;
+        SegmentFastFields::open(&self.inner.fields, reader)
+    }
+
+    /// Same, for a `SegmentReader` the caller already has.
+    pub fn open_fast_fields(&self, reader: &SegmentReader) -> Result<SegmentFastFields> {
+        SegmentFastFields::open(&self.inner.fields, reader)
+    }
+
+    /// Address of the document with this id, as of this reader.
+    pub fn doc_address(&self, id: &str) -> Result<Option<DocAddress>> {
+        let query = TermQuery::new(self.inner.fields.id_term(id), IndexRecordOption::Basic);
+        // Tantivy 0.26: `TopDocs` is a builder, not a collector; the ordering has
+        // to be chosen explicitly.
+        let top = self
+            .inner
+            .searcher
+            .search(&query, &TopDocs::with_limit(1).order_by_score())
+            .map_err(tv)?;
+        Ok(top.first().map(|(_, address)| *address))
+    }
+
+    /// Rebuild a Kaus document from the stored fields of the document with this
+    /// id. Fields that are not `stored` do not come back.
+    pub fn get_document(&self, id: &str) -> Result<Option<Document>> {
+        let Some(address) = self.doc_address(id)? else {
+            return Ok(None);
+        };
+        let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
+        Ok(Some(convert::tantivy_to_doc(&self.inner.fields, &td)?))
+    }
+
+    /// Same, by address: the collector path, which already has one.
+    pub fn document_at(&self, address: DocAddress) -> Result<Document> {
+        let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
+        convert::tantivy_to_doc(&self.inner.fields, &td)
+    }
+}
+
+fn tv(e: tantivy::TantivyError) -> KausError {
+    KausError::Storage(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaus_core::schema::{FieldDef, FieldType};
+    use kaus_core::Value;
+    use tempfile::TempDir;
+
+    fn text(name: &str, sayt: bool) -> FieldDef {
+        FieldDef {
+            name: name.into(),
+            ftype: FieldType::Text {
+                analyzer: "standard".into(),
+                search_as_you_type: sayt,
+                positions: true,
+            },
+            stored: true,
+            indexed: true,
+            fast: false,
+            multi: false,
+        }
+    }
+
+    fn keyword(name: &str, lowercase: bool) -> FieldDef {
+        FieldDef {
+            name: name.into(),
+            ftype: FieldType::Keyword { lowercase },
+            stored: true,
+            indexed: true,
+            fast: true,
+            multi: false,
+        }
+    }
+
+    fn numeric(name: &str, ftype: FieldType, multi: bool) -> FieldDef {
+        FieldDef {
+            name: name.into(),
+            ftype,
+            stored: true,
+            indexed: true,
+            fast: true,
+            multi,
+        }
+    }
+
+    fn test_schema() -> IndexSchema {
+        IndexSchema {
+            name: "t".into(),
+            id_field: "id".into(),
+            fields: vec![
+                keyword("id", false),
+                text("title", true),
+                keyword("status", true),
+                numeric("likes", FieldType::I64, false),
+                numeric("score", FieldType::F64, false),
+                numeric("views", FieldType::U64, false),
+                numeric("created", FieldType::Date, false),
+                numeric("active", FieldType::Bool, false),
+                numeric("tags", FieldType::I64, true),
+                FieldDef {
+                    name: "labels".into(),
+                    ftype: FieldType::Keyword { lowercase: false },
+                    stored: true,
+                    indexed: true,
+                    fast: false,
+                    multi: true,
+                },
+            ],
+            counters: vec![],
+            commit_interval_ms: 1000,
+        }
+    }
+
+    fn open(dir: &TempDir) -> KausIndex {
+        // Commits are driven by hand in the tests, so results do not depend on
+        // the cadence thread winning a race.
+        KausIndex::open_with(
+            dir.path(),
+            test_schema(),
+            IndexOptions {
+                background_commit: false,
+                ..IndexOptions::default()
+            },
+        )
+        .expect("open")
+    }
+
+    fn doc(id: &str) -> Document {
+        Document::new(id)
+            .with("title", Value::Str("hello indic world".into()))
+            .with("status", Value::Str("Published".into()))
+            .with("likes", Value::I64(3))
+            .with("score", Value::F64(1.5))
+            .with("views", Value::U64(10))
+            .with("created", Value::Date(1_700_000_000_123))
+            .with("active", Value::Bool(true))
+            .with("tags", Value::Arr(vec![Value::I64(1), Value::I64(2)]))
+    }
+
+    fn term_search(reader: &IndexReader, field: &str, text: &str) -> usize {
+        let field = reader.fields().field(field).expect("field");
+        let query = TermQuery::new(
+            tantivy::Term::from_field_text(field, text),
+            IndexRecordOption::Basic,
+        );
+        reader
+            .searcher()
+            .search(&query, &tantivy::collector::Count)
+            .expect("search")
+    }
+
+    #[test]
+    fn index_commit_search_and_fetch() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.index_doc(&doc("b")).unwrap();
+        assert_eq!(index.pending_writes(), 2);
+        // Nothing is visible before the commit.
+        assert_eq!(index.num_docs(), 0);
+
+        index.commit().unwrap();
+        assert_eq!(index.pending_writes(), 0);
+        assert_eq!(index.num_docs(), 2);
+
+        let reader = index.reader();
+        assert_eq!(term_search(&reader, "title", "indic"), 2);
+        assert_eq!(term_search(&reader, "status", "Published"), 2);
+        // Keyword terms are verbatim; the folded form lives in the subfield.
+        assert_eq!(term_search(&reader, "status", "published"), 0);
+        let lower = reader
+            .fields()
+            .subfield("status", SubField::Lower)
+            .expect("lower");
+        let query = TermQuery::new(
+            tantivy::Term::from_field_text(lower, "published"),
+            IndexRecordOption::Basic,
+        );
+        assert_eq!(
+            reader
+                .searcher()
+                .search(&query, &tantivy::collector::Count)
+                .unwrap(),
+            2
+        );
+
+        let fetched = reader.get_document("a").unwrap().expect("doc a");
+        assert_eq!(fetched.id, "a");
+        assert_eq!(fetched.get("title"), Value::Str("hello indic world".into()));
+        assert_eq!(fetched.get("likes"), Value::I64(3));
+        assert_eq!(fetched.get("score"), Value::F64(1.5));
+        assert_eq!(fetched.get("views"), Value::U64(10));
+        assert_eq!(fetched.get("created"), Value::Date(1_700_000_000_123));
+        assert_eq!(fetched.get("active"), Value::Bool(true));
+        assert_eq!(
+            fetched.get("tags"),
+            Value::Arr(vec![Value::I64(1), Value::I64(2)])
+        );
+        assert!(reader.get_document("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_replaces_rather_than_duplicating() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+        index
+            .index_doc(&doc("a").with("likes", Value::I64(9)))
+            .unwrap();
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 1);
+        assert_eq!(
+            index
+                .reader()
+                .get_document("a")
+                .unwrap()
+                .unwrap()
+                .get("likes"),
+            Value::I64(9)
+        );
+    }
+
+    #[test]
+    fn fast_fields_read_back_per_document() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+
+        let reader = index.reader();
+        let likes = reader.fields().fast_slot("likes").expect("likes is fast");
+        let id_slot = reader.fields().fast_slot("id").expect("id is always fast");
+        let address = reader.doc_address("a").unwrap().unwrap();
+        let fast = reader.segment_fast_fields(address.segment_ord).unwrap();
+        assert_eq!(fast.f64(likes, address.doc_id), Some(3.0));
+        assert_eq!(fast.i64(likes, address.doc_id), Some(3));
+        let mut buf = String::new();
+        assert!(fast.str_into(id_slot, address.doc_id, &mut buf));
+        assert_eq!(buf, "a");
+        assert_eq!(fast.value(likes, address.doc_id), Value::I64(3));
+        // A non-fast field has no slot at all.
+        assert!(reader.fields().fast_slot("title").is_none());
+    }
+
+    #[test]
+    fn update_ops_each_variant() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+        let id = "a".to_string();
+
+        let get = |index: &KausIndex| index.get_document(&id).unwrap().unwrap();
+
+        // Set
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Set {
+                    field: "likes".into(),
+                    value: Value::I64(7),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("likes"), Value::I64(7));
+
+        // SetIfAbsent: present, so no change.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::SetIfAbsent {
+                    field: "likes".into(),
+                    value: Value::I64(100),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("likes"), Value::I64(7));
+
+        // Unset, then SetIfAbsent takes effect.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Unset {
+                    field: "likes".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("likes"), Value::Null);
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::SetIfAbsent {
+                    field: "likes".into(),
+                    value: Value::I64(100),
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("likes"), Value::I64(100));
+
+        // Incr keeps the declared type.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Incr {
+                    field: "likes".into(),
+                    by: 5.0,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("likes"), Value::I64(105));
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Incr {
+                    field: "score".into(),
+                    by: 0.25,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("score"), Value::F64(1.75));
+        // Incr on an absent field starts from zero.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Unset {
+                    field: "views".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Incr {
+                    field: "views".into(),
+                    by: 2.0,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(get(&index).get("views"), Value::U64(2));
+
+        // AppendUnique skips values already present.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::AppendUnique {
+                    field: "tags".into(),
+                    values: vec![Value::I64(2), Value::I64(3)],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            get(&index).get("tags"),
+            Value::Arr(vec![Value::I64(1), Value::I64(2), Value::I64(3)])
+        );
+
+        // RemoveValues
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::RemoveValues {
+                    field: "tags".into(),
+                    values: vec![Value::I64(1)],
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            get(&index).get("tags"),
+            Value::Arr(vec![Value::I64(2), Value::I64(3)])
+        );
+
+        // Trim drops the oldest first.
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::AppendUnique {
+                    field: "tags".into(),
+                    values: vec![Value::I64(4), Value::I64(5)],
+                }],
+                None,
+            )
+            .unwrap();
+        index
+            .update_doc(
+                &id,
+                &[UpdateOp::Trim {
+                    field: "tags".into(),
+                    max: 2,
+                }],
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            get(&index).get("tags"),
+            Value::Arr(vec![Value::I64(4), Value::I64(5)])
+        );
+
+        // Everything survives a commit, including the array shape.
+        index.commit().unwrap();
+        let committed = index.reader().get_document(&id).unwrap().unwrap();
+        assert_eq!(
+            committed.get("tags"),
+            Value::Arr(vec![Value::I64(4), Value::I64(5)])
+        );
+        assert_eq!(committed.get("likes"), Value::I64(105));
+    }
+
+    #[test]
+    fn update_rejects_bad_input() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        let id = "a".to_string();
+
+        // A string into a numeric field.
+        let err = index
+            .update_doc(
+                &id,
+                &[UpdateOp::Set {
+                    field: "likes".into(),
+                    value: Value::Str("x".into()),
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status_code(), 400);
+
+        // Incr on text.
+        let err = index
+            .update_doc(
+                &id,
+                &[UpdateOp::Incr {
+                    field: "title".into(),
+                    by: 1.0,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status_code(), 400);
+
+        // Unknown field: no dynamic mapping.
+        let err = index
+            .update_doc(
+                &id,
+                &[UpdateOp::Set {
+                    field: "nope".into(),
+                    value: Value::I64(1),
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status_code(), 400);
+
+        // An array into a single-valued field.
+        let err = index
+            .update_doc(
+                &id,
+                &[UpdateOp::Set {
+                    field: "likes".into(),
+                    value: Value::Arr(vec![Value::I64(1), Value::I64(2)]),
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(err.status_code(), 400);
+    }
+
+    #[test]
+    fn upsert_path() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        let missing = "ghost".to_string();
+        let ops = [UpdateOp::Incr {
+            field: "likes".into(),
+            by: 1.0,
+        }];
+
+        // Without an upsert the document must not be created.
+        let err = index.update_doc(&missing, &ops, None).unwrap_err();
+        assert!(matches!(err, KausError::DocNotFound(ref id) if id == "ghost"));
+        assert_eq!(err.status_code(), 404);
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 0);
+
+        // With one, it is created from the seed and the ops are applied on top.
+        let seed = Document::new("ignored").with("title", Value::Str("seeded".into()));
+        index.update_doc(&missing, &ops, Some(&seed)).unwrap();
+        index.commit().unwrap();
+        let created = index
+            .reader()
+            .get_document(&missing)
+            .unwrap()
+            .expect("created");
+        assert_eq!(created.id, "ghost");
+        assert_eq!(created.get("title"), Value::Str("seeded".into()));
+        assert_eq!(created.get("likes"), Value::I64(1));
+
+        // A second update now finds it and does not need the seed.
+        index.update_doc(&missing, &ops, None).unwrap();
+        index.commit().unwrap();
+        assert_eq!(
+            index
+                .reader()
+                .get_document(&missing)
+                .unwrap()
+                .unwrap()
+                .get("likes"),
+            Value::I64(2)
+        );
+    }
+
+    #[test]
+    fn update_sees_its_own_uncommitted_write() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        // No commit: the searcher cannot see it, but the writer must.
+        index
+            .update_doc(
+                &"a".to_string(),
+                &[UpdateOp::Incr {
+                    field: "likes".into(),
+                    by: 1.0,
+                }],
+                None,
+            )
+            .unwrap();
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 1);
+        assert_eq!(
+            index
+                .reader()
+                .get_document("a")
+                .unwrap()
+                .unwrap()
+                .get("likes"),
+            Value::I64(4)
+        );
+    }
+
+    #[test]
+    fn delete_then_gone_after_commit() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.index_doc(&doc("b")).unwrap();
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 2);
+
+        index.delete_doc(&"a".to_string()).unwrap();
+        // Still there until the commit.
+        assert_eq!(index.num_docs(), 2);
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 1);
+        let reader = index.reader();
+        assert!(reader.get_document("a").unwrap().is_none());
+        assert!(reader.get_document("b").unwrap().is_some());
+        // A deleted document is not resurrected by a read-modify-write.
+        let err = index
+            .update_doc(
+                &"a".to_string(),
+                &[UpdateOp::Incr {
+                    field: "likes".into(),
+                    by: 1.0,
+                }],
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(err, KausError::DocNotFound(_)));
+    }
+
+    #[test]
+    fn delete_by_query_removes_matches() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index
+            .index_doc(&doc("b").with("status", Value::Str("Draft".into())))
+            .unwrap();
+        index.commit().unwrap();
+
+        let status = index.fields().field("status").unwrap();
+        let query = TermQuery::new(
+            tantivy::Term::from_field_text(status, "Draft"),
+            IndexRecordOption::Basic,
+        );
+        index.delete_by_query(Box::new(query)).unwrap();
+        index.commit().unwrap();
+        assert_eq!(index.num_docs(), 1);
+        assert!(index.reader().get_document("a").unwrap().is_some());
+    }
+
+    #[test]
+    fn reader_is_isolated_from_later_writes() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+
+        let old = index.reader();
+        assert_eq!(old.num_docs(), 1);
+        let generation = old.generation();
+
+        index.index_doc(&doc("b")).unwrap();
+        index.commit().unwrap();
+
+        // The reader taken earlier keeps its view.
+        assert_eq!(old.num_docs(), 1);
+        assert!(old.get_document("b").unwrap().is_none());
+        assert_eq!(old.generation(), generation);
+        // Cloning is an Arc bump and sees the same thing.
+        assert_eq!(old.clone().num_docs(), 1);
+
+        // A fresh reader sees both.
+        let fresh = index.reader();
+        assert_eq!(fresh.num_docs(), 2);
+        assert!(fresh.get_document("b").unwrap().is_some());
+        assert_eq!(fresh.generation(), generation + 1);
+    }
+
+    #[test]
+    fn wait_for_commit_gives_read_your_writes() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index.index_doc(&doc("a")).unwrap();
+        assert_eq!(index.reader().num_docs(), 0);
+        index.wait_for_commit().unwrap();
+        assert_eq!(index.reader().num_docs(), 1);
+        assert_eq!(index.pending_writes(), 0);
+        // A second call with nothing pending is a no-op.
+        let generation = index.generation();
+        index.wait_for_commit().unwrap();
+        assert_eq!(index.generation(), generation);
+    }
+
+    #[test]
+    fn background_committer_commits_and_stops() {
+        let dir = TempDir::new().unwrap();
+        let mut schema = test_schema();
+        schema.commit_interval_ms = 50;
+        let index = KausIndex::open_with(dir.path(), schema, IndexOptions::default()).unwrap();
+        index.index_doc(&doc("a")).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while index.num_docs() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            index.num_docs(),
+            1,
+            "the background committer should have committed"
+        );
+        assert_eq!(index.pending_writes(), 0);
+        // Dropping stops the thread; if it did not join, this test would hang.
+        drop(index);
+    }
+
+    #[test]
+    fn search_as_you_type_builds_three_subfields() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        let fields = index.fields();
+        let [n2, n3, np] = kaus_schema::sayt_subfields("title");
+        assert_eq!(n2, "title._2gram");
+        assert_eq!(n3, "title._3gram");
+        assert_eq!(np, "title._prefix");
+
+        let tantivy_schema = fields.tantivy_schema();
+        for name in [&n2, &n3, &np] {
+            let field = tantivy_schema
+                .get_field(name)
+                .expect("subfield in the tantivy schema");
+            let entry = tantivy_schema.get_field_entry(field);
+            assert!(entry.is_indexed(), "{name} must be indexed");
+            assert!(!entry.is_stored(), "{name} must not be stored");
+        }
+        assert_eq!(
+            fields.subfield("title", SubField::Gram2),
+            tantivy_schema.get_field(&n2).ok()
+        );
+        assert_eq!(
+            fields.subfield("title", SubField::Gram3),
+            tantivy_schema.get_field(&n3).ok()
+        );
+        assert_eq!(
+            fields.subfield("title", SubField::Prefix),
+            tantivy_schema.get_field(&np).ok()
+        );
+        assert_eq!(
+            fields.resolve("title._prefix"),
+            tantivy_schema.get_field(&np).ok()
+        );
+        assert_eq!(fields.resolve("title._lower"), None);
+        assert!(fields.get("title").unwrap().is_sayt());
+
+        // A field without search_as_you_type gets none of them.
+        assert_eq!(fields.subfield("status", SubField::Gram2), None);
+        // A lowercase keyword gets its folded subfield instead.
+        assert!(fields.subfield("status", SubField::Lower).is_some());
+        assert!(fields.resolve("status._lower").is_some());
+
+        // The subfields are populated, not merely declared.
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+        let reader = index.reader();
+        let prefix = fields.subfield("title", SubField::Prefix).unwrap();
+        let query = TermQuery::new(
+            tantivy::Term::from_field_text(prefix, "hel"),
+            IndexRecordOption::Basic,
+        );
+        assert_eq!(
+            reader
+                .searcher()
+                .search(&query, &tantivy::collector::Count)
+                .unwrap(),
+            1
+        );
+
+        // And each shingle subfield holds what its own analyzer produces, so a
+        // query built with the same analyzer finds it.
+        for (sub, analyzer) in [
+            (SubField::Gram2, kaus_analysis::SHINGLE_2),
+            (SubField::Gram3, kaus_analysis::SHINGLE_3),
+        ] {
+            let field = fields.subfield("title", sub).unwrap();
+            let tokens = kaus_analysis::analyze(analyzer, "hello indic world").unwrap();
+            let token = tokens.first().expect("the analyzer emits a shingle");
+            let query = TermQuery::new(
+                tantivy::Term::from_field_text(field, &token.text),
+                IndexRecordOption::Basic,
+            );
+            assert_eq!(
+                reader
+                    .searcher()
+                    .search(&query, &tantivy::collector::Count)
+                    .unwrap(),
+                1,
+                "{analyzer} subfield should match {:?}",
+                token.text
+            );
+        }
+    }
+
+    #[test]
+    fn id_field_is_always_stored_and_fast() {
+        let dir = TempDir::new().unwrap();
+        let mut schema = test_schema();
+        // Declared stored=false, fast=false: the translation must override both.
+        schema.fields[0] = FieldDef {
+            name: "id".into(),
+            ftype: FieldType::Keyword { lowercase: false },
+            stored: false,
+            indexed: false,
+            fast: false,
+            multi: false,
+        };
+        let index = KausIndex::open_with(
+            dir.path(),
+            schema,
+            IndexOptions {
+                background_commit: false,
+                ..IndexOptions::default()
+            },
+        )
+        .unwrap();
+        let fields = index.fields();
+        let entry = fields.tantivy_schema().get_field_entry(fields.id_field());
+        assert!(entry.is_stored());
+        assert!(entry.is_indexed());
+        assert_eq!(fields.fast_slot("id"), Some(0));
+
+        index.index_doc(&doc("a")).unwrap();
+        index.commit().unwrap();
+        assert!(index.reader().get_document("a").unwrap().is_some());
+    }
+
+    #[test]
+    fn id_field_must_be_a_keyword() {
+        let mut schema = test_schema();
+        schema.fields[0] = FieldDef {
+            name: "id".into(),
+            ftype: FieldType::I64,
+            ..schema.fields[0].clone()
+        };
+        let dir = TempDir::new().unwrap();
+        let err = KausIndex::open_with(dir.path(), schema, IndexOptions::default()).unwrap_err();
+        assert!(matches!(err, KausError::Schema(_)));
+    }
+
+    #[test]
+    fn reopening_an_index_keeps_its_documents() {
+        let dir = TempDir::new().unwrap();
+        {
+            let index = open(&dir);
+            index.index_doc(&doc("a")).unwrap();
+            index.commit().unwrap();
+        }
+        let index = open(&dir);
+        assert_eq!(index.num_docs(), 1);
+        assert!(index.reader().get_document("a").unwrap().is_some());
+    }
+
+    #[test]
+    fn empty_strings_are_skipped_not_indexed_as_an_empty_term() {
+        let dir = TempDir::new().unwrap();
+        let index = open(&dir);
+        index
+            .index_doc(&doc("a").with("status", Value::Str(String::new())))
+            .unwrap();
+        index.commit().unwrap();
+
+        let reader = index.reader();
+        // The `keyword` analyzer emits a token even for empty input, so an empty
+        // value must never reach it.
+        assert_eq!(term_search(&reader, "status", ""), 0);
+        // The field is absent from the document, not present and empty.
+        assert_eq!(
+            reader.get_document("a").unwrap().unwrap().get("status"),
+            Value::Null
+        );
+        // Everything else about the document is intact.
+        assert_eq!(index.num_docs(), 1);
+        assert_eq!(term_search(&reader, "title", "indic"), 1);
+    }
+
+    #[test]
+    fn json_fields_are_stored_only() {
+        let dir = TempDir::new().unwrap();
+        let mut schema = test_schema();
+        schema.fields.push(FieldDef {
+            name: "meta".into(),
+            ftype: FieldType::Json,
+            stored: true,
+            indexed: true,
+            fast: true,
+            multi: false,
+        });
+        let index = KausIndex::open_with(
+            dir.path(),
+            schema,
+            IndexOptions {
+                background_commit: false,
+                ..IndexOptions::default()
+            },
+        )
+        .unwrap();
+        let mapped = index.fields().get("meta").unwrap();
+        assert!(
+            !mapped.def.indexed,
+            "json is stored only, whatever was declared"
+        );
+        assert!(!mapped.def.fast);
+        assert!(mapped.fast_slot.is_none());
+
+        let mut obj = std::collections::BTreeMap::new();
+        obj.insert("k".to_string(), Value::Str("v".into()));
+        index
+            .index_doc(&doc("a").with("meta", Value::Obj(obj.clone())))
+            .unwrap();
+        index.commit().unwrap();
+        assert_eq!(
+            index
+                .reader()
+                .get_document("a")
+                .unwrap()
+                .unwrap()
+                .get("meta"),
+            Value::Obj(obj)
+        );
     }
 }

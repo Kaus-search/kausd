@@ -1115,24 +1115,19 @@ name = "kaus-api"
 version = "0.1.0"
 dependencies = [
  "axum",
- "kaus-collect",
  "kaus-core",
- "kaus-counters",
- "kaus-docstore",
- "kaus-expr",
- "kaus-index",
- "kaus-ingest",
- "kaus-query",
- "kaus-schema",
- "kaus-snapshot",
+ "metrics",
+ "metrics-exporter-prometheus",
  "proptest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -1183,7 +1178,6 @@ dependencies = [
  "arc-swap",
  "bincode",
  "kaus-core",
- "kaus-schema",
  "parking_lot",
  "proptest",
  "serde",
@@ -1217,9 +1211,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
- "tracing",
 ]
 
 [[package]]
@@ -1246,16 +1238,10 @@ version = "0.1.0"
 dependencies = [
  "kaus-core",
  "kaus-counters",
- "kaus-docstore",
  "kaus-index",
- "kaus-schema",
  "parking_lot",
- "proptest",
- "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 
@@ -1278,6 +1264,7 @@ version = "0.1.0"
 dependencies = [
  "kaus-analysis",
  "kaus-core",
+ "kaus-counters",
  "kaus-expr",
  "kaus-index",
  "kaus-schema",
@@ -1313,16 +1300,12 @@ dependencies = [
  "clap",
  "kaus-api",
  "kaus-core",
- "kaus-counters",
- "kaus-docstore",
- "kaus-index",
- "kaus-ingest",
- "kaus-schema",
- "kaus-snapshot",
  "metrics",
  "metrics-exporter-prometheus",
+ "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1333,13 +1316,12 @@ name = "kaus-snapshot"
 version = "0.1.0"
 dependencies = [
  "kaus-core",
- "kaus-schema",
- "proptest",
+ "kaus-counters",
+ "kaus-ingest",
+ "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
- "tokio",
  "tracing",
 ]
 

@@ -8,13 +8,12 @@ description = "Consistent snapshot and restore of all stores plus log offsets."
 
 [dependencies]
 kaus-core.workspace = true
+kaus-ingest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
-tokio.workspace = true
-kaus-schema.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
-proptest.workspace = true
+kaus-counters.workspace = true
 tempfile.workspace = true
