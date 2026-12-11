@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.DS_Store
+# Generated into the image by the build itself, from the binary.
+/crds
+# Not needed to build the operator.
+/deploy
+/README.md
+/Dockerfile
+/.dockerignore

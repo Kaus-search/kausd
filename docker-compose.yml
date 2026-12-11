@@ -1,0 +1,86 @@
+# A single kausd node with the demo corpus, so that
+#
+#     docker compose up
+#
+# gives you a working engine on http://localhost:8080 rather than an empty one.
+#
+# This is the shape Kaus is actually built for in v0.1: one process, one full
+# copy of the data, a local write-ahead log. There is no second service here
+# because there is nothing for it to do — there is no leader to elect, no shard
+# to route to and no peer to replicate from. See docs/deployment.md.
+
+services:
+  kausd:
+    build:
+      context: .
+      # Mid-refactor, when Cargo.lock has not caught up with the crate
+      # manifests, add:  args: { CARGO_LOCKED: "" }
+      dockerfile: Dockerfile
+    image: kaus:dev
+    container_name: kausd
+    restart: unless-stopped
+
+    ports:
+      - "8080:8080"
+
+    environment:
+      KAUS_DATA_DIR: /var/lib/kaus
+      KAUS_ADDR: 0.0.0.0:8080
+      # Fast feedback locally. In production this is the knob that trades
+      # freshness for write throughput; see docs/deployment.md.
+      KAUS_COMMIT_INTERVAL_MS: "250"
+      KAUS_SNAPSHOT_INTERVAL_S: "300"
+      # `never` is fine on a laptop and wrong in production: an unclean stop can
+      # lose the tail of the log.
+      KAUS_WAL_SYNC: never
+      KAUS_LOG_FORMAT: text
+      KAUS_LOG_LEVEL: info
+      # Keep serving for 5s after SIGTERM so anything in front notices /readyz
+      # has gone red before the listener closes.
+      KAUS_SHUTDOWN_GRACE_MS: "5000"
+
+    # The seed corpus is loaded on EVERY boot, not just the first. Indices that
+    # already exist are left alone, but the documents and counter ops are
+    # re-applied, which bumps each document's version. For this fixed demo
+    # corpus the content is unchanged, so it is harmless. It is not a way to
+    # load real data — see deploy/seed/README.md.
+    command: ["--seed", "/etc/kaus/seed/demo.json"]
+
+    volumes:
+      - kaus-data:/var/lib/kaus
+      - ./deploy/seed:/etc/kaus/seed:ro
+
+    # The image's own HEALTHCHECK already covers this; repeating it here only to
+    # make `depends_on: { condition: service_healthy }` usable from another
+    # service you might add.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      # Generous: a cold start restores a snapshot and replays the log before
+      # /readyz goes true. /healthz answers sooner, but give it room anyway.
+      start_period: 60s
+
+    # A final commit and snapshot on the way down. Match
+    # terminationGracePeriodSeconds in the Helm chart.
+    stop_grace_period: 120s
+
+    security_opt:
+      - no-new-privileges:true
+    # Same posture as the Helm chart: nothing writable except the data volume
+    # and a scratch tmpfs.
+    read_only: true
+    tmpfs:
+      - /tmp
+
+    ulimits:
+      # Tantivy keeps a file handle per segment, and the default 1024 is easy to
+      # hit once an index has been written to for a while.
+      nofile:
+        soft: 65536
+        hard: 65536
+
+volumes:
+  kaus-data:
+    name: kaus-data

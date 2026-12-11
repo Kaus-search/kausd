@@ -1,0 +1,59 @@
+{{- if .Values.autoscaling.enabled }}
+{{/*
+Autoscaling a Kaus cluster is honest but slow.
+
+Scaling out is genuinely simple — a new replica is just another full copy, so
+there is no rebalancing, no data movement and no handover. But "simple" is not
+"fast": the new pod has to get a PersistentVolume, restore the newest snapshot
+and replay the log from that offset before /readyz goes true. That is minutes.
+
+So this is a reasonable response to load growing over hours and a useless
+response to a traffic spike. If you need to survive spikes, run the replicas
+you need in advance.
+*/}}
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "kaus.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kaus.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: StatefulSet
+    name: {{ include "kaus.fullname" . }}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    {{- if .Values.autoscaling.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }}
+    {{- end }}
+    {{- if .Values.autoscaling.targetMemoryUtilizationPercentage }}
+    {{/*
+    Memory is a poor autoscaling signal here: a search engine's resident set is
+    mostly mapped index data and page cache, which grows with the corpus rather
+    than with load, and does not shrink when traffic does. Enabled only if you
+    ask for it.
+    */}}
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.autoscaling.targetMemoryUtilizationPercentage }}
+    {{- end }}
+  {{- with .Values.autoscaling.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}

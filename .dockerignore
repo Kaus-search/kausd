@@ -1,0 +1,40 @@
+# Keep the build context small and the layer cache stable.
+#
+# Anything listed here is invisible to `docker build .`, so it also cannot
+# invalidate a cached layer. Note what is NOT here: Cargo.lock and crates/ are
+# both required by the Dockerfile.
+
+# Build output — large, host-specific, and never useful inside the image.
+/target
+/operator/target
+**/*.rs.bk
+
+# Local runtime state. Baking someone's local index into an image would be a
+# nasty surprise.
+/data
+*.snapshot
+
+# VCS and CI.
+.git
+.gitignore
+.github
+
+# Editors and OS cruft.
+.DS_Store
+.idea
+.vscode
+*.swp
+
+# Deployment assets. These describe how to run the image; none of them belong
+# inside it. The operator has its own Dockerfile and its own build context
+# (`docker build operator/`), so it is excluded here too.
+/deploy
+/operator
+/docs
+/docker-compose.yml
+/.dockerignore
+/Dockerfile
+
+# SPEC.md and LICENSE are deliberately left in the context: they are tiny, they
+# never change between builds in a way that matters, and keeping them available
+# means a future `COPY LICENSE /` for provenance needs no change here.

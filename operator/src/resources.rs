@@ -1,0 +1,658 @@
+//! Builders that turn a `KausCluster` spec into the Kubernetes objects the
+//! operator owns: a ConfigMap, two Services and a StatefulSet.
+//!
+//! Everything built here is deterministic — the same spec always renders the
+//! same object — because the reconcile loop applies these with server-side
+//! apply on every pass. A non-deterministic field (a timestamp, a random
+//! suffix) would make every reconcile look like a change and roll the pods
+//! forever.
+
+use std::collections::BTreeMap;
+
+use k8s_openapi::api::apps::v1::{StatefulSet, StatefulSetSpec, StatefulSetUpdateStrategy};
+use k8s_openapi::api::core::v1::{
+    Affinity, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EnvVar, HTTPGetAction,
+    KeyToPath, Lifecycle, LifecycleHandler, PersistentVolumeClaim, PersistentVolumeClaimSpec,
+    PodAffinityTerm, PodAntiAffinity, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
+    SeccompProfile, SecurityContext, Service, ServicePort, ServiceSpec, SleepAction,
+    TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
+    WeightedPodAffinityTerm,
+};
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, OwnerReference};
+use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+use kube::{Resource, ResourceExt};
+
+use crate::crd::KausCluster;
+
+/// Field manager used for every server-side apply the operator performs.
+pub const FIELD_MANAGER: &str = "kaus-operator";
+
+/// Mount point for the data directory. Matches the image's `KAUS_DATA_DIR`
+/// default and the `VOLUME` declared in the Dockerfile.
+pub const DATA_DIR: &str = "/var/lib/kaus";
+
+/// Where the rendered ConfigMap lands.
+pub const CONFIG_DIR: &str = "/etc/kaus";
+
+/// The one port kausd listens on: HTTP API, `/healthz`, `/readyz`, `/metrics`.
+pub const HTTP_PORT: i32 = 8080;
+
+/// Long enough for the writer to finish an in-flight commit and write a final
+/// snapshot before SIGKILL. Shorter than this and a replica that was mid-commit
+/// has to replay more of the log on the way back up — it never loses data, it
+/// just takes longer to become ready.
+pub const TERMINATION_GRACE_SECONDS: i64 = 120;
+
+/// Give kausd this long to finish restoring a snapshot and replaying the WAL
+/// before Kubernetes gives up on it: 60 x 10s.
+pub const STARTUP_FAILURE_THRESHOLD: i32 = 60;
+
+pub fn name(cluster: &KausCluster) -> String {
+    cluster.name_any()
+}
+
+pub fn headless_service_name(cluster: &KausCluster) -> String {
+    format!("{}-headless", name(cluster))
+}
+
+pub fn config_map_name(cluster: &KausCluster) -> String {
+    format!("{}-config", name(cluster))
+}
+
+/// Labels on every generated object. `app.kubernetes.io/*` is the standard set;
+/// the selector below uses only the stable subset.
+pub fn labels(cluster: &KausCluster) -> BTreeMap<String, String> {
+    let mut l = BTreeMap::new();
+    l.insert("app.kubernetes.io/name".into(), "kaus".into());
+    l.insert("app.kubernetes.io/instance".into(), name(cluster));
+    l.insert("app.kubernetes.io/component".into(), "search".into());
+    l.insert(
+        "app.kubernetes.io/managed-by".into(),
+        "kaus-operator".into(),
+    );
+    l.insert(
+        "app.kubernetes.io/version".into(),
+        cluster.spec.version.clone(),
+    );
+    for (k, v) in &cluster.spec.labels {
+        l.insert(k.clone(), v.clone());
+    }
+    l
+}
+
+/// Labels used in selectors. Must never include anything that changes on an
+/// upgrade — a StatefulSet's `.spec.selector` is immutable, so putting the
+/// version in here would make every version bump need a delete-and-recreate.
+pub fn selector_labels(cluster: &KausCluster) -> BTreeMap<String, String> {
+    let mut l = BTreeMap::new();
+    l.insert("app.kubernetes.io/name".into(), "kaus".into());
+    l.insert("app.kubernetes.io/instance".into(), name(cluster));
+    l
+}
+
+fn owner_reference(cluster: &KausCluster) -> Vec<OwnerReference> {
+    // `controller_owner_ref` returns None only when the object has no uid,
+    // which cannot happen for an object read back from the API server.
+    cluster
+        .controller_owner_ref(&())
+        .map(|r| vec![r])
+        .unwrap_or_default()
+}
+
+fn meta(cluster: &KausCluster, object_name: String) -> ObjectMeta {
+    ObjectMeta {
+        name: Some(object_name),
+        namespace: cluster.namespace(),
+        labels: Some(labels(cluster)),
+        owner_references: Some(owner_reference(cluster)),
+        ..Default::default()
+    }
+}
+
+/// `KAUS_*` environment for the container, derived from the spec.
+///
+/// These are set as explicit `env` entries rather than `envFrom` a ConfigMap on
+/// purpose: a change to an `env` value changes the pod template and therefore
+/// triggers a rolling update, whereas a ConfigMap edit behind `envFrom` would
+/// silently do nothing until something else restarted the pods.
+pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
+    let cfg = &cluster.spec.config;
+    let snapshot_interval = if cluster.spec.snapshot.enabled {
+        cluster
+            .spec
+            .snapshot
+            .interval_seconds
+            .unwrap_or(cfg.snapshot_interval_s)
+    } else {
+        // kausd reads 0 as "no periodic snapshots"; it still takes one on a
+        // clean shutdown. There is no separate on/off flag, so this is how
+        // `snapshot.enabled: false` is expressed.
+        0
+    };
+
+    let mut vars = vec![
+        ev("KAUS_DATA_DIR", DATA_DIR),
+        ev("KAUS_ADDR", &format!("0.0.0.0:{HTTP_PORT}")),
+        ev(
+            "KAUS_COMMIT_INTERVAL_MS",
+            &cfg.commit_interval_ms.to_string(),
+        ),
+        ev("KAUS_SNAPSHOT_INTERVAL_S", &snapshot_interval.to_string()),
+        ev("KAUS_WAL_SYNC", cfg.wal_sync.as_str()),
+        ev("KAUS_LOG_FORMAT", cfg.log_format.as_str()),
+        ev("KAUS_LOG_LEVEL", &cfg.log_level),
+        ev("KAUS_SEARCH_TIMEOUT_MS", &cfg.search_timeout_ms.to_string()),
+        ev("KAUS_SHUTDOWN_GRACE_MS", &cfg.shutdown_grace_ms.to_string()),
+    ];
+    for (k, v) in &cfg.extra_env {
+        vars.push(ev(k, v));
+    }
+    vars
+}
+
+fn ev(k: &str, v: &str) -> EnvVar {
+    EnvVar {
+        name: k.to_string(),
+        value: Some(v.to_string()),
+        ..Default::default()
+    }
+}
+
+/// ConfigMap holding a human-readable rendering of the effective config plus
+/// any declared index schemas.
+///
+/// v0.1: the index schemas are materialised here and mounted into the pod, but
+/// the operator does not create the indices. See `operator/README.md`.
+pub fn config_map(cluster: &KausCluster) -> ConfigMap {
+    let mut data = BTreeMap::new();
+
+    let rendered: String = env(cluster)
+        .iter()
+        .map(|e| format!("{}={}\n", e.name, e.value.clone().unwrap_or_default()))
+        .collect();
+    data.insert("kaus.env".to_string(), rendered);
+
+    data.insert(
+        "snapshot.retain".to_string(),
+        cluster.spec.snapshot.retain.to_string(),
+    );
+
+    for index in &cluster.spec.indices {
+        data.insert(format!("index.{}.json", index.name), index.schema.clone());
+    }
+
+    ConfigMap {
+        metadata: meta(cluster, config_map_name(cluster)),
+        data: Some(data),
+        ..Default::default()
+    }
+}
+
+/// A stable fingerprint of the ConfigMap contents, stamped onto the pod
+/// template so that editing an index schema actually rolls the pods.
+pub fn config_hash(cm: &ConfigMap) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(data) = &cm.data {
+        for (k, v) in data {
+            k.hash(&mut hasher);
+            v.hash(&mut hasher);
+        }
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// Headless Service: stable per-pod DNS, `<pod>.<svc>.<ns>.svc`.
+///
+/// `publishNotReadyAddresses` is on deliberately. A replica restoring a
+/// snapshot and replaying the log is not ready, but you still want to be able
+/// to reach it by name — to read `/metrics` and watch replay progress, for
+/// instance.
+pub fn headless_service(cluster: &KausCluster) -> Service {
+    Service {
+        metadata: meta(cluster, headless_service_name(cluster)),
+        spec: Some(ServiceSpec {
+            cluster_ip: Some("None".to_string()),
+            publish_not_ready_addresses: Some(true),
+            selector: Some(selector_labels(cluster)),
+            ports: Some(vec![http_port()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// Client-facing Service. Every replica holds a full copy, so any ready replica
+/// can answer any query and plain round-robin is correct. There is nothing to
+/// route by.
+pub fn client_service(cluster: &KausCluster) -> Service {
+    Service {
+        metadata: meta(cluster, name(cluster)),
+        spec: Some(ServiceSpec {
+            type_: Some("ClusterIP".to_string()),
+            selector: Some(selector_labels(cluster)),
+            ports: Some(vec![http_port()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn http_port() -> ServicePort {
+    ServicePort {
+        name: Some("http".to_string()),
+        port: HTTP_PORT,
+        target_port: Some(IntOrString::String("http".to_string())),
+        protocol: Some("TCP".to_string()),
+        ..Default::default()
+    }
+}
+
+pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
+    let spec = &cluster.spec;
+
+    let mut pod_labels = labels(cluster);
+    pod_labels.extend(selector_labels(cluster));
+
+    let mut pod_annotations = BTreeMap::new();
+    pod_annotations.insert("kaus.sh/config-hash".to_string(), config_hash.to_string());
+    pod_annotations.insert("prometheus.io/scrape".to_string(), "true".to_string());
+    pod_annotations.insert("prometheus.io/port".to_string(), HTTP_PORT.to_string());
+    pod_annotations.insert("prometheus.io/path".to_string(), "/metrics".to_string());
+
+    let container = Container {
+        name: "kausd".to_string(),
+        image: Some(format!("{}:{}", spec.image, spec.version)),
+        image_pull_policy: Some(
+            spec.image_pull_policy
+                .clone()
+                .unwrap_or_else(|| "IfNotPresent".to_string()),
+        ),
+        ports: Some(vec![ContainerPort {
+            name: Some("http".to_string()),
+            container_port: HTTP_PORT,
+            protocol: Some("TCP".to_string()),
+            ..Default::default()
+        }]),
+        env: Some(env(cluster)),
+        resources: spec.resources.clone(),
+        // Startup: the replica is restoring a snapshot and replaying the WAL.
+        // This can take minutes on a large dataset, which is why it gets its own
+        // probe with a long failure budget instead of a huge readiness delay —
+        // once startup succeeds, the readiness probe reacts quickly again.
+        startup_probe: Some(Probe {
+            http_get: Some(http_get("/readyz")),
+            period_seconds: Some(10),
+            timeout_seconds: Some(3),
+            failure_threshold: Some(STARTUP_FAILURE_THRESHOLD),
+            ..Default::default()
+        }),
+        readiness_probe: Some(Probe {
+            http_get: Some(http_get("/readyz")),
+            period_seconds: Some(5),
+            timeout_seconds: Some(3),
+            success_threshold: Some(1),
+            // Generous: a replica under a heavy commit can be slow to answer
+            // without being broken, and pulling it out of the Service for a
+            // single slow probe is worse than leaving it in.
+            failure_threshold: Some(6),
+            ..Default::default()
+        }),
+        // Liveness only asks "is the process wedged?". It must NOT be /readyz:
+        // restarting a replica that is simply still replaying would restart it
+        // forever.
+        liveness_probe: Some(Probe {
+            http_get: Some(http_get("/healthz")),
+            period_seconds: Some(10),
+            timeout_seconds: Some(5),
+            failure_threshold: Some(6),
+            ..Default::default()
+        }),
+        lifecycle: Some(Lifecycle {
+            // Pause after the pod leaves the Service endpoints so in-flight
+            // requests drain, then let SIGTERM start the final commit and
+            // snapshot. `sleep` rather than `exec sh -c sleep`: the runtime
+            // image has no shell.
+            pre_stop: Some(LifecycleHandler {
+                sleep: Some(SleepAction { seconds: 10 }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        security_context: Some(SecurityContext {
+            allow_privilege_escalation: Some(false),
+            read_only_root_filesystem: Some(true),
+            run_as_non_root: Some(true),
+            run_as_user: Some(65532),
+            capabilities: Some(k8s_openapi::api::core::v1::Capabilities {
+                drop: Some(vec!["ALL".to_string()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        volume_mounts: Some(vec![
+            VolumeMount {
+                name: "data".to_string(),
+                mount_path: DATA_DIR.to_string(),
+                ..Default::default()
+            },
+            VolumeMount {
+                name: "config".to_string(),
+                mount_path: CONFIG_DIR.to_string(),
+                read_only: Some(true),
+                ..Default::default()
+            },
+            // The root filesystem is read-only, so anything that wants a scratch
+            // file needs somewhere to put it.
+            VolumeMount {
+                name: "tmp".to_string(),
+                mount_path: "/tmp".to_string(),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    };
+
+    let pod_spec = PodSpec {
+        containers: vec![container],
+        service_account_name: Some(name(cluster)),
+        termination_grace_period_seconds: Some(TERMINATION_GRACE_SECONDS),
+        security_context: Some(PodSecurityContext {
+            run_as_non_root: Some(true),
+            run_as_user: Some(65532),
+            run_as_group: Some(65532),
+            fs_group: Some(65532),
+            seccomp_profile: Some(SeccompProfile {
+                type_: "RuntimeDefault".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        affinity: Some(anti_affinity(cluster)),
+        topology_spread_constraints: Some(vec![TopologySpreadConstraint {
+            max_skew: 1,
+            topology_key: spec.scheduling.topology_key.clone(),
+            when_unsatisfiable: "ScheduleAnyway".to_string(),
+            label_selector: Some(LabelSelector {
+                match_labels: Some(selector_labels(cluster)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]),
+        node_selector: if spec.scheduling.node_selector.is_empty() {
+            None
+        } else {
+            Some(spec.scheduling.node_selector.clone())
+        },
+        tolerations: if spec.scheduling.tolerations.is_empty() {
+            None
+        } else {
+            Some(spec.scheduling.tolerations.clone())
+        },
+        volumes: Some(vec![
+            Volume {
+                name: "config".to_string(),
+                config_map: Some(ConfigMapVolumeSource {
+                    name: config_map_name(cluster),
+                    items: Some(config_map_items(cluster)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Volume {
+                name: "tmp".to_string(),
+                empty_dir: Some(Default::default()),
+                ..Default::default()
+            },
+        ]),
+        ..Default::default()
+    };
+
+    let mut storage_requests = BTreeMap::new();
+    storage_requests.insert("storage".to_string(), Quantity(spec.storage.size.clone()));
+
+    StatefulSet {
+        metadata: meta(cluster, name(cluster)),
+        spec: Some(StatefulSetSpec {
+            replicas: Some(spec.replicas),
+            service_name: Some(headless_service_name(cluster)),
+            selector: LabelSelector {
+                match_labels: Some(selector_labels(cluster)),
+                ..Default::default()
+            },
+            // Replicas are independent full copies with no ordering
+            // relationship — none of them is a primary, none bootstraps from
+            // another. Starting them one at a time would just make a cold start
+            // n times slower for no benefit.
+            pod_management_policy: Some("Parallel".to_string()),
+            update_strategy: Some(StatefulSetUpdateStrategy {
+                type_: Some("RollingUpdate".to_string()),
+                ..Default::default()
+            }),
+            template: PodTemplateSpec {
+                metadata: Some(ObjectMeta {
+                    labels: Some(pod_labels),
+                    annotations: Some(pod_annotations),
+                    ..Default::default()
+                }),
+                spec: Some(pod_spec),
+            },
+            volume_claim_templates: Some(vec![PersistentVolumeClaim {
+                metadata: ObjectMeta {
+                    name: Some("data".to_string()),
+                    ..Default::default()
+                },
+                spec: Some(PersistentVolumeClaimSpec {
+                    access_modes: Some(vec!["ReadWriteOnce".to_string()]),
+                    storage_class_name: spec.storage.class_name.clone(),
+                    resources: Some(VolumeResourceRequirements {
+                        requests: Some(storage_requests),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn config_map_items(cluster: &KausCluster) -> Vec<KeyToPath> {
+    let mut items = vec![
+        KeyToPath {
+            key: "kaus.env".to_string(),
+            path: "kaus.env".to_string(),
+            ..Default::default()
+        },
+        KeyToPath {
+            key: "snapshot.retain".to_string(),
+            path: "snapshot.retain".to_string(),
+            ..Default::default()
+        },
+    ];
+    for index in &cluster.spec.indices {
+        items.push(KeyToPath {
+            key: format!("index.{}.json", index.name),
+            path: format!("indices/{}.json", index.name),
+            ..Default::default()
+        });
+    }
+    items
+}
+
+/// Spread the copies over nodes.
+///
+/// There is no correctness argument here, only availability: every replica is a
+/// complete, self-sufficient copy, so two on one node is not *wrong*, it just
+/// means one node failure takes out two copies at once.
+fn anti_affinity(cluster: &KausCluster) -> Affinity {
+    let term = PodAffinityTerm {
+        label_selector: Some(LabelSelector {
+            match_labels: Some(selector_labels(cluster)),
+            ..Default::default()
+        }),
+        topology_key: cluster.spec.scheduling.topology_key.clone(),
+        ..Default::default()
+    };
+
+    let pod_anti_affinity = if cluster.spec.scheduling.require_node_anti_affinity {
+        PodAntiAffinity {
+            required_during_scheduling_ignored_during_execution: Some(vec![term]),
+            ..Default::default()
+        }
+    } else {
+        PodAntiAffinity {
+            preferred_during_scheduling_ignored_during_execution: Some(vec![
+                WeightedPodAffinityTerm {
+                    weight: 100,
+                    pod_affinity_term: term,
+                },
+            ]),
+            ..Default::default()
+        }
+    };
+
+    Affinity {
+        pod_anti_affinity: Some(pod_anti_affinity),
+        ..Default::default()
+    }
+}
+
+fn http_get(path: &str) -> HTTPGetAction {
+    HTTPGetAction {
+        path: Some(path.to_string()),
+        port: IntOrString::String("http".to_string()),
+        scheme: Some("HTTP".to_string()),
+        ..Default::default()
+    }
+}
+
+/// ServiceAccount for the kausd pods. It needs no RBAC of its own: kausd does
+/// not talk to the Kubernetes API.
+pub fn service_account(cluster: &KausCluster) -> k8s_openapi::api::core::v1::ServiceAccount {
+    k8s_openapi::api::core::v1::ServiceAccount {
+        metadata: meta(cluster, name(cluster)),
+        automount_service_account_token: Some(false),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crd::{KausClusterSpec, WalSync};
+
+    fn cluster() -> KausCluster {
+        let mut c = KausCluster::new(
+            "demo",
+            KausClusterSpec {
+                replicas: 3,
+                image: "ghcr.io/kaus-search/kausd".into(),
+                version: "0.1.0".into(),
+                image_pull_policy: None,
+                storage: Default::default(),
+                resources: None,
+                config: Default::default(),
+                indices: vec![],
+                snapshot: Default::default(),
+                scheduling: Default::default(),
+                labels: Default::default(),
+            },
+        );
+        c.metadata.namespace = Some("search".into());
+        c.metadata.uid = Some("1234".into());
+        c
+    }
+
+    #[test]
+    fn statefulset_is_shaped_right() {
+        let c = cluster();
+        let sts = stateful_set(&c, "abc");
+        let spec = sts.spec.unwrap();
+        assert_eq!(spec.replicas, Some(3));
+        assert_eq!(spec.service_name.as_deref(), Some("demo-headless"));
+        assert_eq!(spec.pod_management_policy.as_deref(), Some("Parallel"));
+        assert_eq!(spec.volume_claim_templates.unwrap().len(), 1);
+
+        // The selector must not carry the version: it is immutable, so an
+        // upgrade would otherwise require deleting the StatefulSet.
+        let selector = spec.selector.match_labels.unwrap();
+        assert!(!selector.contains_key("app.kubernetes.io/version"));
+    }
+
+    #[test]
+    fn liveness_is_healthz_and_readiness_is_readyz() {
+        let c = cluster();
+        let sts = stateful_set(&c, "abc");
+        let container = &sts.spec.unwrap().template.spec.unwrap().containers[0];
+        assert_eq!(
+            container
+                .liveness_probe
+                .as_ref()
+                .unwrap()
+                .http_get
+                .as_ref()
+                .unwrap()
+                .path
+                .as_deref(),
+            Some("/healthz")
+        );
+        assert_eq!(
+            container
+                .readiness_probe
+                .as_ref()
+                .unwrap()
+                .http_get
+                .as_ref()
+                .unwrap()
+                .path
+                .as_deref(),
+            Some("/readyz")
+        );
+        assert_eq!(
+            container.startup_probe.as_ref().unwrap().failure_threshold,
+            Some(STARTUP_FAILURE_THRESHOLD)
+        );
+    }
+
+    #[test]
+    fn env_follows_the_spec() {
+        let mut c = cluster();
+        c.spec.config.commit_interval_ms = 250;
+        c.spec.config.wal_sync = WalSync::Always;
+        c.spec.snapshot.enabled = false;
+        let vars: BTreeMap<_, _> = env(&c)
+            .into_iter()
+            .map(|e| (e.name, e.value.unwrap_or_default()))
+            .collect();
+        assert_eq!(vars["KAUS_COMMIT_INTERVAL_MS"], "250");
+        assert_eq!(vars["KAUS_WAL_SYNC"], "always");
+        assert_eq!(vars["KAUS_SNAPSHOT_INTERVAL_S"], "0");
+        assert_eq!(vars["KAUS_DATA_DIR"], DATA_DIR);
+    }
+
+    #[test]
+    fn owner_references_are_set() {
+        let c = cluster();
+        let sts = stateful_set(&c, "abc");
+        let owners = sts.metadata.owner_references.unwrap();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].kind, "KausCluster");
+        assert_eq!(owners[0].controller, Some(true));
+    }
+
+    #[test]
+    fn config_hash_changes_with_index_schemas() {
+        let c = cluster();
+        let before = config_hash(&config_map(&c));
+        let mut c2 = cluster();
+        c2.spec.indices.push(crate::crd::IndexSpec {
+            name: "products".into(),
+            schema: r#"{"fields":[]}"#.into(),
+        });
+        assert_ne!(before, config_hash(&config_map(&c2)));
+    }
+}

@@ -1,0 +1,56 @@
+# Permissions for the Kaus operator.
+#
+# The scope is deliberately narrow: the operator reads KausClusters and writes
+# exactly four kinds of object. It never reads Secrets, never touches Pods and
+# never needs node-level access. If you restrict it to a single namespace with
+# `--namespace`, swap the ClusterRoleBinding below for a RoleBinding in that
+# namespace (the CRD itself is still cluster-scoped and needs the first rule).
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kaus-operator
+  labels:
+    app.kubernetes.io/name: kaus-operator
+    app.kubernetes.io/part-of: kaus
+rules:
+  # The custom resource itself.
+  - apiGroups: ["kaus.sh"]
+    resources: ["kausclusters"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["kaus.sh"]
+    resources: ["kausclusters/status"]
+    verbs: ["get", "patch", "update"]
+
+  # The objects the operator owns and server-side applies.
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["services", "configmaps", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+
+  # Deliberately absent:
+  #   - delete on anything. Owner references let the garbage collector remove
+  #     children when a KausCluster goes away; the operator never deletes a
+  #     PersistentVolumeClaim, which is the one object whose loss is not
+  #     recoverable from the other replicas in a single-node v0.1 deployment.
+  #   - persistentvolumeclaims. The StatefulSet controller creates them from the
+  #     volumeClaimTemplate; the operator has no business touching them.
+  #   - secrets, pods, nodes.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kaus-operator
+  labels:
+    app.kubernetes.io/name: kaus-operator
+    app.kubernetes.io/part-of: kaus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kaus-operator
+subjects:
+  - kind: ServiceAccount
+    name: kaus-operator
+    namespace: kaus-system

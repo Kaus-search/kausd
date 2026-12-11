@@ -1,0 +1,487 @@
+{
+  "indices": [
+    {
+      "name": "products",
+      "id_field": "id",
+      "commit_interval_ms": 250,
+      "fields": [
+        {
+          "name": "id",
+          "type": "keyword",
+          "stored": true,
+          "fast": true
+        },
+        {
+          "name": "title",
+          "type": "text",
+          "analyzer": "standard",
+          "search_as_you_type": true,
+          "positions": true
+        },
+        {
+          "name": "brand",
+          "type": "keyword",
+          "lowercase": true,
+          "fast": true
+        },
+        {
+          "name": "category",
+          "type": "keyword",
+          "fast": true
+        },
+        {
+          "name": "price",
+          "type": "f64",
+          "fast": true
+        },
+        {
+          "name": "rating",
+          "type": "f64",
+          "fast": true
+        },
+        {
+          "name": "in_stock",
+          "type": "bool",
+          "fast": true
+        }
+      ],
+      "counters": [
+        {
+          "name": "views",
+          "type": "i64",
+          "default": 0.0
+        },
+        {
+          "name": "likes",
+          "type": "i64",
+          "default": 0.0
+        },
+        {
+          "name": "shares",
+          "type": "i64",
+          "default": 0.0
+        }
+      ]
+    },
+    {
+      "name": "phrases",
+      "id_field": "id",
+      "fields": [
+        {
+          "name": "id",
+          "type": "keyword",
+          "stored": true,
+          "fast": true
+        },
+        {
+          "name": "text",
+          "type": "text",
+          "analyzer": "standard",
+          "search_as_you_type": true,
+          "positions": true
+        },
+        {
+          "name": "script",
+          "type": "keyword",
+          "fast": true
+        },
+        {
+          "name": "language",
+          "type": "keyword",
+          "fast": true
+        }
+      ],
+      "counters": [
+        {
+          "name": "views",
+          "type": "i64",
+          "default": 0.0
+        }
+      ]
+    }
+  ],
+  "documents": {
+    "products": [
+      {
+        "id": "p1",
+        "title": "Aurora noise cancelling headphones",
+        "brand": "aurora",
+        "category": "audio",
+        "price": 249.0,
+        "rating": 4.6,
+        "in_stock": true
+      },
+      {
+        "id": "p2",
+        "title": "Aurora wireless earbuds mini",
+        "brand": "aurora",
+        "category": "audio",
+        "price": 99.5,
+        "rating": 4.1,
+        "in_stock": true
+      },
+      {
+        "id": "p3",
+        "title": "Borealis mechanical keyboard 75 percent",
+        "brand": "borealis",
+        "category": "input",
+        "price": 139.0,
+        "rating": 4.8,
+        "in_stock": true
+      },
+      {
+        "id": "p4",
+        "title": "Borealis low profile keyboard",
+        "brand": "borealis",
+        "category": "input",
+        "price": 119.0,
+        "rating": 4.3,
+        "in_stock": false
+      },
+      {
+        "id": "p5",
+        "title": "Cirrus ultrawide monitor 34 inch",
+        "brand": "cirrus",
+        "category": "display",
+        "price": 699.0,
+        "rating": 4.5,
+        "in_stock": true
+      },
+      {
+        "id": "p6",
+        "title": "Cirrus portable monitor 16 inch",
+        "brand": "cirrus",
+        "category": "display",
+        "price": 279.0,
+        "rating": 3.9,
+        "in_stock": true
+      },
+      {
+        "id": "p7",
+        "title": "Delta standing desk converter",
+        "brand": "delta",
+        "category": "furniture",
+        "price": 189.0,
+        "rating": 4.0,
+        "in_stock": true
+      },
+      {
+        "id": "p8",
+        "title": "Delta ergonomic task chair",
+        "brand": "delta",
+        "category": "furniture",
+        "price": 429.0,
+        "rating": 4.7,
+        "in_stock": false
+      },
+      {
+        "id": "p9",
+        "title": "Equinox usb c docking station",
+        "brand": "equinox",
+        "category": "accessory",
+        "price": 159.0,
+        "rating": 4.2,
+        "in_stock": true
+      },
+      {
+        "id": "p10",
+        "title": "Equinox braided charging cable two metre",
+        "brand": "equinox",
+        "category": "accessory",
+        "price": 19.0,
+        "rating": 4.4,
+        "in_stock": true
+      }
+    ],
+    "phrases": [
+      {
+        "id": "s1",
+        "text": "the quick brown fox jumps over the lazy dog",
+        "script": "latin",
+        "language": "en"
+      },
+      {
+        "id": "s2",
+        "text": "search as you type should match the last token as a prefix",
+        "script": "latin",
+        "language": "en"
+      },
+      {
+        "id": "s3",
+        "text": "खोज इंजन एक मशीन है जो दस्तावेज़ ढूँढती है",
+        "script": "devanagari",
+        "language": "hi"
+      },
+      {
+        "id": "s4",
+        "text": "भारतीय भाषाओं में टोकनीकरण कठिन है",
+        "script": "devanagari",
+        "language": "hi"
+      },
+      {
+        "id": "s5",
+        "text": "శోధన యంత్రం పత్రాలను వెతుకుతుంది",
+        "script": "telugu",
+        "language": "te"
+      },
+      {
+        "id": "s6",
+        "text": "తెలుగు పదాల విభజన సరిగ్గా జరగాలి",
+        "script": "telugu",
+        "language": "te"
+      },
+      {
+        "id": "s7",
+        "text": "検索エンジンは文書を見つけます",
+        "script": "japanese",
+        "language": "ja"
+      }
+    ]
+  },
+  "counters": {
+    "products": [
+      {
+        "id": "p1",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 18420.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 1203.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 88.0
+          }
+        ]
+      },
+      {
+        "id": "p2",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 9330.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 640.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 31.0
+          }
+        ]
+      },
+      {
+        "id": "p3",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 27110.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 3980.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 402.0
+          }
+        ]
+      },
+      {
+        "id": "p4",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 4120.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 210.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 9.0
+          }
+        ]
+      },
+      {
+        "id": "p5",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 15280.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 1870.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 154.0
+          }
+        ]
+      },
+      {
+        "id": "p6",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 6640.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 430.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 22.0
+          }
+        ]
+      },
+      {
+        "id": "p7",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 3010.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 120.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 4.0
+          }
+        ]
+      },
+      {
+        "id": "p8",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 21950.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 2640.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 301.0
+          }
+        ]
+      },
+      {
+        "id": "p9",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 8870.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 720.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 40.0
+          }
+        ]
+      },
+      {
+        "id": "p10",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 33400.0
+          },
+          {
+            "kind": "set",
+            "name": "likes",
+            "value": 5120.0
+          },
+          {
+            "kind": "set",
+            "name": "shares",
+            "value": 611.0
+          }
+        ]
+      }
+    ],
+    "phrases": [
+      {
+        "id": "s1",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 12.0
+          }
+        ]
+      },
+      {
+        "id": "s3",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 340.0
+          }
+        ]
+      },
+      {
+        "id": "s5",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 77.0
+          }
+        ]
+      },
+      {
+        "id": "s7",
+        "ops": [
+          {
+            "kind": "set",
+            "name": "views",
+            "value": 5.0
+          }
+        ]
+      }
+    ]
+  }
+}

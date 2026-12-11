@@ -1,0 +1,65 @@
+{{/*
+Two Services, because they answer two different questions.
+
+  <fullname>            which replica should serve this query?  -> any of them
+  <fullname>-headless   where is replica N specifically?        -> per-pod DNS
+
+Every ready replica holds a complete copy of the data, so the client-facing
+Service needs no session affinity, no routing rules and no awareness of which
+replica saw which write. Round-robin is correct.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kaus.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kaus.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with (merge (dict) .Values.service.annotations .Values.commonAnnotations) }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- if and .Values.service.externalTrafficPolicy (ne .Values.service.type "ClusterIP") }}
+  externalTrafficPolicy: {{ .Values.service.externalTrafficPolicy }}
+  {{- end }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "kaus.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "kaus.headlessServiceName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "kaus.labels" . | nindent 4 }}
+    # Distinguishes this Service from the client-facing one, which carries the
+    # same selector labels. The ServiceMonitor selects on it so Prometheus
+    # scrapes each replica once, instead of scraping through both Services.
+    kaus.sh/service: headless
+  {{- with (merge (dict) .Values.headlessService.annotations .Values.commonAnnotations) }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  clusterIP: None
+  # On by default: a replica restoring a snapshot and replaying the log is not
+  # ready, but you still want to reach it by name to read /metrics and watch
+  # replay progress.
+  publishNotReadyAddresses: {{ .Values.headlessService.publishNotReadyAddresses }}
+  ports:
+    - name: http
+      port: {{ .Values.config.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "kaus.selectorLabels" . | nindent 4 }}
