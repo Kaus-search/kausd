@@ -540,17 +540,25 @@ jobs:
             -e retainFilesOnExit=false \
             adobe/s3mock:latest
 
+          # ListBuckets at the root, which is a plain 200. A GET on a bucket
+          # path is not: the first attempt here probed `/kaus-test`, `curl -f`
+          # turned that perfectly correct answer into a failure, and the job
+          # declared the server dead while printing logs that said it had been
+          # up for two minutes.
           for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:9090/kaus-test > /dev/null 2>&1; then
+            if curl -fsS http://127.0.0.1:9090/ > /dev/null 2>&1; then
               break
             fi
             sleep 2
           done
-          if ! curl -fsS http://127.0.0.1:9090/kaus-test > /dev/null 2>&1; then
+          if ! curl -fsS http://127.0.0.1:9090/ > /dev/null 2>&1; then
             echo "::error::the S3 server never came up"
             docker logs s3 2>&1 | tail -40
             exit 1
           fi
+          # And prove the bucket is there, rather than trusting that
+          # `initialBuckets` did what it says.
+          aws --endpoint-url http://127.0.0.1:9090 s3 ls s3://kaus-test
 
       - name: round trip
         run: |
