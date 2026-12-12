@@ -30,6 +30,10 @@ maintainers:
   - name: Kaus maintainers
     url: https://github.com/Kaus-search/kausd
 
-# A StatefulSet with a `sleep` lifecycle handler and a startup probe. `sleep`
-# reached GA in 1.29 and `startupProbe` in 1.20.
+# A StatefulSet with a startup probe, which has been there since 1.20. The
+# floor is 1.29 because that is what the rest of the chart is tested against.
+#
+# The `sleep` lifecycle handler needs 1.30 and is rendered only there; see
+# `kaus.supportsSleepHook`. It is deliberately not part of this floor, because
+# losing connection draining is worth a warning, not a refusal to install.
 kubeVersion: ">=1.29.0-0"

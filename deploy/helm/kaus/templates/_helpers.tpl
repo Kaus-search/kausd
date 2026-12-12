@@ -144,3 +144,20 @@ CrashLoopBackOff, or a misunderstanding become quietly diverging data.
 {{- fail "seed.enabled is true but seed.contents is empty" -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Whether this cluster runs the `sleep` lifecycle handler.
+
+`PodLifecycleSleepAction` is alpha and disabled before 1.30. The failure when
+it is off is the worst shape a failure can take: the API server strips the
+field rather than rejecting it, so `helm install` succeeds, the StatefulSet is
+created, and every pod it tries to create is rejected for a `preStop` with no
+handler type. Nothing surfaces it but a StatefulSet event.
+
+Empty string is false to `if`, so callers can use this directly.
+*/}}
+{{- define "kaus.supportsSleepHook" -}}
+{{- if semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version -}}
+true
+{{- end -}}
+{{- end -}}
