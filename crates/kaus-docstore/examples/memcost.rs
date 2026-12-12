@@ -66,6 +66,58 @@ fn doc(i: usize) -> serde_json::Value {
     })
 }
 
+/// Candidate layouts for what a shard holds, so the cost of each is measured
+/// rather than argued about.
+fn candidates(n: usize, raw: usize) {
+    use std::collections::HashMap;
+
+    // (a) id -> version only: the floor, if sources move out of RAM entirely.
+    {
+        let before = footprint_kb();
+        let mut m: HashMap<Box<str>, u64> = HashMap::with_capacity(n);
+        for i in 0..n {
+            m.insert(format!("{i}").into_boxed_str(), i as u64);
+        }
+        report("id -> version only", raw, footprint_kb() - before, m.len());
+    }
+
+    // (b) bodies compressed against a dictionary, swept over level and
+    //     dictionary size, so the setting is chosen from numbers.
+    let samples: Vec<Vec<u8>> = (0..2000)
+        .map(|i| serde_json::to_vec(&doc(i)).unwrap())
+        .collect();
+    for dict_kb in [16usize, 64, 256] {
+        let dict = match zstd::dict::from_samples(&samples, dict_kb * 1024) {
+            Ok(d) => d,
+            Err(e) => {
+                println!("  dict {dict_kb} KB: {e}");
+                continue;
+            }
+        };
+        for level in [3i32, 6, 10, 15] {
+            let enc = zstd::dict::EncoderDictionary::copy(&dict, level);
+            let t0 = std::time::Instant::now();
+            let mut total = 0usize;
+            let probe = n.min(200_000);
+            {
+                let mut c = zstd::bulk::Compressor::with_prepared_dictionary(&enc).unwrap();
+                for i in 0..probe {
+                    total += c
+                        .compress(&serde_json::to_vec(&doc(i)).unwrap())
+                        .unwrap()
+                        .len();
+                }
+            }
+            let per_s = probe as f64 / t0.elapsed().as_secs_f64();
+            println!(
+                "  dict {dict_kb:3} KB  level {level:2}  body {:3} B/doc  compress {:>9.0} docs/s",
+                total / probe,
+                per_s
+            );
+        }
+    }
+}
+
 fn main() {
     let n: usize = std::env::args()
         .nth(1)
@@ -99,4 +151,19 @@ fn main() {
     );
     // Keep the store alive past the measurement.
     println!("count           : {}", store.count());
+    drop(store);
+
+    if std::env::args().any(|a| a == "--candidates") {
+        println!("\n-- candidate layouts --");
+        candidates(n, raw);
+    }
+}
+
+fn report(label: &str, raw: usize, used_kb: u64, n: usize) {
+    let per_doc = used_kb as f64 * 1024.0 / n as f64;
+    println!(
+        "{label:22} {:7.0} MB  {per_doc:6.0} B/doc  ({:.2}x raw)",
+        used_kb as f64 / 1024.0,
+        per_doc / raw as f64
+    );
 }

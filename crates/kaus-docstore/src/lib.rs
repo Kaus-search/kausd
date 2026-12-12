@@ -15,6 +15,22 @@
 //!   Record: { version: Version, json: Box<[u8]> }
 //! ```
 //!
+//! # Why bodies are compressed against a trained dictionary
+//!
+//! These documents are small and alike: every one repeats the same field names,
+//! and often the same handful of values. zstd alone barely dents a 350-byte
+//! payload, because it has no room to build a model before the input ends. A
+//! dictionary trained on the corpus gives it that model up front, and the same
+//! payload falls to about 67 bytes -- near 5x. With the map's own overhead that
+//! is 149 bytes a document against 652 held plain, measured by the `memcost`
+//! example.
+//!
+//! The dictionary is trained once, from the first [`DICT_SAMPLES`] bodies
+//! written. Until then bodies are held plain and kept as samples; when the
+//! sample is full the dictionary is built and every body held so far is
+//! recompressed. Each record remembers which of the two it is, so a write
+//! racing with training is never misread.
+//!
 //! # Why the source is held as bytes, not as a parsed `Value`
 //!
 //! A document is kept as the JSON text it arrived as, and parsed on the way out.
@@ -98,11 +114,38 @@ fn hash_state() -> RandomState {
     RandomState::with_seeds(SEEDS[0], SEEDS[1], SEEDS[2], SEEDS[3])
 }
 
+/// How many bodies are gathered before the dictionary is trained.
+///
+/// zstd's trainer wants a few thousand samples to find the structure; far more
+/// than that buys little and delays the point where compression starts.
+pub const DICT_SAMPLES: usize = 2000;
+
+/// The dictionary's size. Small enough to be free at this scale -- one per
+/// index -- and large enough to hold every field name and the common values.
+pub const DICT_BYTES: usize = 64 * 1024;
+
+/// zstd level for bodies. With a dictionary the gain above level 3 is slight
+/// and the cost on the write path is not, and this runs on every indexed
+/// document.
+const BODY_LEVEL: i32 = 3;
+
+/// A stored body, which is either compressed against the dictionary or not.
+///
+/// Both forms exist at once only until training finishes, but the distinction
+/// is kept per record rather than per store so that a write landing during
+/// training cannot be read back with the wrong decoder.
+#[derive(Debug, Clone)]
+enum Body {
+    /// JSON text as it arrived.
+    Plain(Box<[u8]>),
+    /// zstd frame, to be read back with the store's dictionary.
+    Packed(Box<[u8]>),
+}
+
 #[derive(Debug, Clone)]
 struct Record {
     version: Version,
-    /// The document's source, as the JSON text it was written as.
-    json: Box<[u8]>,
+    body: Body,
 }
 
 /// Parse a stored body back into a `Value`.
@@ -115,6 +158,53 @@ fn parse(json: &[u8]) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(json)?)
 }
 
+/// A trained dictionary, prepared once for both directions.
+///
+/// Preparing is the expensive half of using a dictionary: zstd digests the
+/// 64 KB into its own tables. Doing that per call would cost more than the
+/// compression itself, so it is done once here and every call borrows it.
+struct Prepared {
+    /// The dictionary as trained, kept so a snapshot or a rebuild can reuse it.
+    raw: Vec<u8>,
+    encoder: zstd::dict::EncoderDictionary<'static>,
+    decoder: zstd::dict::DecoderDictionary<'static>,
+}
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prepared")
+            .field("bytes", &self.raw.len())
+            .finish()
+    }
+}
+
+impl Prepared {
+    fn new(raw: Vec<u8>) -> Self {
+        let encoder = zstd::dict::EncoderDictionary::copy(&raw, BODY_LEVEL);
+        let decoder = zstd::dict::DecoderDictionary::copy(&raw);
+        Prepared {
+            raw,
+            encoder,
+            decoder,
+        }
+    }
+}
+
+/// The dictionary, and the samples gathered while there is not one yet.
+#[derive(Debug)]
+enum Dict {
+    Training(Vec<Vec<u8>>),
+    /// A writer has taken the samples and is building the dictionary. Bodies
+    /// written now are held plain, which is always readable, and no second
+    /// writer starts a second training: two dictionaries would make the first
+    /// one's bodies undecodable.
+    Building,
+    Ready(Arc<Prepared>),
+    /// Training was tried and failed, or the corpus was too uniform for zstd to
+    /// build a dictionary from. Bodies stay plain; nothing else changes.
+    Off,
+}
+
 type Shard = HashMap<Arc<str>, Record, RandomState>;
 
 /// Sharded in-memory versioned document store.
@@ -122,6 +212,7 @@ type Shard = HashMap<Arc<str>, Record, RandomState>;
 pub struct MemDocStore {
     shards: Box<[RwLock<Shard>]>,
     hash: RandomState,
+    dict: RwLock<Dict>,
 }
 
 impl Default for MemDocStore {
@@ -136,7 +227,124 @@ impl MemDocStore {
         let shards: Box<[RwLock<Shard>]> = (0..SHARDS)
             .map(|_| RwLock::new(Shard::with_hasher(hash.clone())))
             .collect();
-        MemDocStore { shards, hash }
+        MemDocStore {
+            shards,
+            hash,
+            dict: RwLock::new(Dict::Training(Vec::with_capacity(DICT_SAMPLES))),
+        }
+    }
+
+    /// Encode a body for storage, and feed the trainer while it is still
+    /// gathering. Returns the record's body and whether the sample is now full.
+    fn encode(&self, json: Vec<u8>) -> (Body, bool) {
+        let guard = self.dict.read();
+        match &*guard {
+            Dict::Ready(dict) => {
+                let packed = zstd::bulk::Compressor::with_prepared_dictionary(&dict.encoder)
+                    .and_then(|mut c| c.compress(&json));
+                match packed {
+                    Ok(bytes) => (Body::Packed(bytes.into_boxed_slice()), false),
+                    // A body that will not compress is still a body. Holding it
+                    // plain costs memory; refusing the write would cost data.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "docstore: body kept plain");
+                        (Body::Plain(json.into_boxed_slice()), false)
+                    }
+                }
+            }
+            Dict::Off | Dict::Building => (Body::Plain(json.into_boxed_slice()), false),
+            Dict::Training(samples) => {
+                let full = samples.len() >= DICT_SAMPLES;
+                drop(guard);
+                if !full {
+                    let mut w = self.dict.write();
+                    if let Dict::Training(samples) = &mut *w {
+                        if samples.len() < DICT_SAMPLES {
+                            samples.push(json.clone());
+                        }
+                        let now_full = samples.len() >= DICT_SAMPLES;
+                        return (Body::Plain(json.into_boxed_slice()), now_full);
+                    }
+                }
+                (Body::Plain(json.into_boxed_slice()), full)
+            }
+        }
+    }
+
+    /// Build the dictionary from the gathered samples and repack every body
+    /// held plain. Called once, by whichever writer filled the sample.
+    fn train(&self) {
+        let samples = {
+            let mut w = self.dict.write();
+            match &mut *w {
+                Dict::Training(s) if s.len() >= DICT_SAMPLES => {
+                    let taken = std::mem::take(s);
+                    // Claim the work under the same lock that checked for it,
+                    // so a second writer cannot also start training.
+                    *w = Dict::Building;
+                    taken
+                }
+                // Another writer got there first, or training is off.
+                _ => return,
+            }
+        };
+        let dict = match zstd::dict::from_samples(&samples, DICT_BYTES) {
+            Ok(d) => Arc::new(Prepared::new(d)),
+            Err(e) => {
+                tracing::warn!(error = %e, "docstore: no dictionary, bodies stay plain");
+                *self.dict.write() = Dict::Off;
+                return;
+            }
+        };
+        *self.dict.write() = Dict::Ready(dict.clone());
+
+        // Repack what is already held. A shard at a time, so writers to other
+        // shards keep running, and skipping anything already packed in case a
+        // concurrent write beat us to it.
+        let mut packed = 0usize;
+        for shard in self.shards.iter() {
+            let mut guard = shard.write();
+            let mut comp = match zstd::bulk::Compressor::with_prepared_dictionary(&dict.encoder) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "docstore: repack skipped");
+                    return;
+                }
+            };
+            for rec in guard.values_mut() {
+                if let Body::Plain(json) = &rec.body {
+                    if let Ok(bytes) = comp.compress(json) {
+                        rec.body = Body::Packed(bytes.into_boxed_slice());
+                        packed += 1;
+                    }
+                }
+            }
+        }
+        tracing::debug!(
+            samples = samples.len(),
+            packed,
+            "docstore: dictionary trained"
+        );
+    }
+
+    /// Decode a stored body back to JSON text.
+    fn decode(&self, body: &Body) -> Result<Vec<u8>> {
+        match body {
+            Body::Plain(json) => Ok(json.to_vec()),
+            Body::Packed(bytes) => {
+                let guard = self.dict.read();
+                let Dict::Ready(dict) = &*guard else {
+                    return Err(KausError::Storage(
+                        "docstore: packed body with no dictionary".into(),
+                    ));
+                };
+                // Capacity is a bound, not an allocation of that size; bodies
+                // here are small and this leaves room for the worst case.
+                zstd::bulk::Decompressor::with_prepared_dictionary(&dict.decoder)
+                    .and_then(|mut d| d.decompress(bytes, 16 * 1024 * 1024))
+                    .map_err(|e| KausError::Storage(format!("docstore decompress: {e}")))
+            }
+        }
     }
 
     /// Current version of a document, or 0 when it is absent.
@@ -167,20 +375,20 @@ impl MemDocStore {
     /// rebuild needs, since every document is written independently.
     pub fn for_each(&self, mut f: impl FnMut(DocId, Version, serde_json::Value)) {
         for shard in self.shards.iter() {
-            let batch: Vec<(DocId, Version, Box<[u8]>)> = {
+            let batch: Vec<(DocId, Version, Body)> = {
                 let guard = shard.read();
                 guard
                     .iter()
-                    .map(|(id, r)| (DocId::from(id.to_string()), r.version, r.json.clone()))
+                    .map(|(id, r)| (DocId::from(id.to_string()), r.version, r.body.clone()))
                     .collect()
             };
-            for (id, version, json) in batch {
-                // A body that will not parse cannot be handed to `f`, whose
+            for (id, version, body) in batch {
+                // A body that will not decode cannot be handed to `f`, whose
                 // signature promises a `Value`; skipping it keeps a rebuild
                 // going rather than losing every later document to one bad row.
-                match parse(&json) {
+                match self.decode(&body).and_then(|json| parse(&json)) {
                     Ok(value) => f(id, version, value),
-                    Err(e) => tracing::error!(%id, error = %e, "docstore: unparsable body skipped"),
+                    Err(e) => tracing::error!(%id, error = %e, "docstore: unreadable body skipped"),
                 }
             }
         }
@@ -214,9 +422,9 @@ impl DocStore for MemDocStore {
         let Some(rec) = guard.get(id.as_str()) else {
             return Ok(None);
         };
-        let (version, json) = (rec.version, rec.json.clone());
+        let (version, body) = (rec.version, rec.body.clone());
         drop(guard);
-        Ok(Some((version, parse(&json)?)))
+        Ok(Some((version, parse(&self.decode(&body)?)?)))
     }
 
     fn mget(&self, ids: &[DocId]) -> Result<Vec<Option<(Version, serde_json::Value)>>> {
@@ -226,10 +434,10 @@ impl DocStore for MemDocStore {
         for id in ids {
             let found = {
                 let guard = self.shards[self.shard_of(id)].read();
-                guard.get(id.as_str()).map(|r| (r.version, r.json.clone()))
+                guard.get(id.as_str()).map(|r| (r.version, r.body.clone()))
             };
             out.push(match found {
-                Some((version, json)) => Some((version, parse(&json)?)),
+                Some((version, body)) => Some((version, parse(&self.decode(&body)?)?)),
                 None => None,
             });
         }
@@ -264,15 +472,21 @@ impl DocStore for MemDocStore {
         }
 
         let version = current + 1;
-        let json: Box<[u8]> = serde_json::to_vec(&value)?.into_boxed_slice();
+        let (body, sample_full) = self.encode(serde_json::to_vec(&value)?);
         match guard.get_mut(id.as_str()) {
             Some(rec) => {
                 rec.version = version;
-                rec.json = json;
+                rec.body = body;
             }
             None => {
-                guard.insert(Arc::from(id.as_str()), Record { version, json });
+                guard.insert(Arc::from(id.as_str()), Record { version, body });
             }
+        }
+        // The shard lock is released before training, which takes every shard's
+        // write lock in turn and would otherwise deadlock against this one.
+        drop(guard);
+        if sample_full {
+            self.train();
         }
         Ok(version)
     }
@@ -302,7 +516,7 @@ impl DocStore for MemDocStore {
                 rows.push(PersistedDoc {
                     id: id.to_string(),
                     version: rec.version,
-                    json: String::from_utf8(rec.json.to_vec()).map_err(|e| {
+                    json: String::from_utf8(self.decode(&rec.body)?).map_err(|e| {
                         KausError::Storage(format!("docstore: body not utf-8: {e}"))
                     })?,
                 });
@@ -373,14 +587,18 @@ impl DocStore for MemDocStore {
             // fail here exactly as it did before, but a valid one should not pay
             // to build 59 million `Value`s only to drop them again.
             serde_json::from_str::<serde::de::IgnoredAny>(&doc.json)?;
+            let (body, sample_full) = store.encode(doc.json.into_bytes());
             let shard = store.shard_of(&doc.id);
             store.shards[shard].write().insert(
                 Arc::from(doc.id.as_str()),
                 Record {
                     version: doc.version,
-                    json: doc.json.into_bytes().into_boxed_slice(),
+                    body,
                 },
             );
+            if sample_full {
+                store.train();
+            }
         }
         tracing::debug!(docs = store.count(), dir = %dir.display(), "docstore restored");
         Ok(store)

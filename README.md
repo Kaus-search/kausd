@@ -220,12 +220,13 @@ and needs a roughly fixed heap instead — 1.5 GB as the image ships, still work
 at a 256 MB heap (700 MB in all), though a 128 MB heap trips the circuit breaker
 on an ordinary bulk and 64 MB will not boot.
 
-Kaus's memory tracks the corpus: **560 bytes per document**, plus about 290 MB
+Kaus's memory tracks the corpus: **240 bytes per document**, plus about 320 MB
 fixed. Measured on documents of ~19 fields and ~354 bytes, loaded through the
-bulk API and left to settle: 574 MB at 500k, 1,402 MB at 2M, 2,535 MB at 4M —
-a straight line. So 10M documents is around 6 GB and 100M around 56 GB.
+bulk API and left to settle: 798 MB at 2M, 1,278 MB at 4M — a straight line. So
+10M documents is around 2.7 GB and 100M around 24 GB.
 
-Two things got it there, and **neither works without the other**:
+Three things got it there. The first two are **worth little apart and five
+times together**:
 
 | | memory at 2M documents |
 |---|---|
@@ -244,6 +245,35 @@ batch and the allocator keeps the pages on its free lists, so `vmmap` showed
 5.5 GB sitting dirty-then-swapped in `Malloc Small` with nothing using it.
 jemalloc with a 1-second decay returns those pages. Alone, each change is worth
 4% and 9%; together they are **5.0x**.
+
+The third is compression. These documents are small and alike — every one
+repeats the same field names — and zstd alone barely dents a 350-byte payload,
+having no room to build a model before the input ends. A dictionary trained on
+the first 2,000 bodies gives it that model up front and the same payload falls
+to **73 bytes**, near 5x. Bodies written before training are repacked when it
+finishes; each record remembers which form it is in, so a write racing with
+training is never misread.
+
+That took the store from 652 to 261 bytes a document, and the server from 560
+to **240**. Write throughput is unchanged (17,983 docs/s against 17,772), and so
+is query latency, measured A/B on the same 4M-document index:
+
+| | uncompressed | dictionary |
+|---|---|---|
+| term, 10 hits | 26.9 ms | 27.4 ms |
+| term, 100 hits | 27.0 ms | 27.0 ms |
+| match, 50 hits | 100.3 ms | 100.5 ms |
+| terms aggregation | 64.4 ms | 64.5 ms |
+
+Ten hits and a hundred cost the same, which is the clearest evidence that
+decompressing a `_source` is not on the critical path.
+
+Compression level is not the lever: at level 15 with a 256 KB dictionary the
+body is 63 bytes instead of 73, for a quarter of the throughput. The body is
+only 73 of the 261 bytes a document costs. **The rest is the map** — the id, the
+hash table's own slack, and one heap allocation per body. Holding bodies in a
+slab and keying into it by offset would be the next real saving; an id and a
+version alone cost 69 bytes a document, which is the floor.
 
 **Size a Kaus box by document count**, and watch the field count more than the
 byte count.
@@ -272,7 +302,7 @@ OpenSearch; `_bulk` would close much of that gap.
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
 | **Query latency** | parity at the median, 57-60/60 within 2x | the baseline |
 | **Indexing** | 17.5k docs/s | 33k docs/s |
-| **Memory** | tracks the corpus: ~290 MB fixed plus **560 B per document** (sources held in RAM) | a fixed heap: 1.5 GB as shipped, 700 MB at a 256 MB heap, independent of corpus |
+| **Memory** | tracks the corpus: ~320 MB fixed plus **240 B per document** (sources held in RAM, compressed) | a fixed heap: 1.5 GB as shipped, 700 MB at a 256 MB heap, independent of corpus |
 | **Disk** | comparable; the index is the same size, the rest is log and snapshot policy | comparable |
 | **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
 | **API** | its own, plus Elasticsearch's on the same port (existing clients work unchanged) | the Elasticsearch API |
