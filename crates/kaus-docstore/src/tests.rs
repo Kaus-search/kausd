@@ -399,3 +399,37 @@ fn persist_creates_the_directory_and_restore_reports_a_missing_file() {
     let err = MemDocStore::restore(dir.path()).unwrap_err();
     assert_eq!(err.status_code(), 500);
 }
+
+/// A snapshot taken before the store was compressed must still restore.
+///
+/// The frame magic is what decides, so this writes the old format by hand -- plain
+/// bincode, no zstd frame -- and asserts the current code reads it.
+#[test]
+fn restores_a_store_written_before_compression() {
+    use kaus_core::store::DocStore;
+    let dir = tempfile::tempdir().unwrap();
+
+    let (a, b) = ("a".to_string(), "b".to_string());
+    let live = MemDocStore::new();
+    live.put(&a, serde_json::json!({"n": 1}), None).unwrap();
+    live.put(&b, serde_json::json!({"n": 2}), None).unwrap();
+    live.persist(dir.path()).unwrap();
+
+    // What the compressed file decodes to, re-encoded the old way.
+    let compressed = std::fs::File::open(dir.path().join(DOCS_FILE)).unwrap();
+    let payload: Persisted =
+        bincode::deserialize_from(zstd::Decoder::new(compressed).unwrap()).unwrap();
+    let plain = std::fs::File::create(dir.path().join(DOCS_FILE)).unwrap();
+    bincode::serialize_into(std::io::BufWriter::new(plain), &payload).unwrap();
+
+    let restored = MemDocStore::restore(dir.path()).unwrap();
+    assert_eq!(restored.count(), 2);
+    assert_eq!(
+        restored.get(&a).unwrap().unwrap().1,
+        serde_json::json!({"n": 1})
+    );
+    assert_eq!(
+        restored.get(&b).unwrap().unwrap().1,
+        serde_json::json!({"n": 2})
+    );
+}
