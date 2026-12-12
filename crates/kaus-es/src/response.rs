@@ -134,20 +134,28 @@ pub fn root(cluster_name: &str, version: &str) -> Value {
         "cluster_name": cluster_name,
         "cluster_uuid": "kaus-single-node",
         "version": {
-            // Kaus is not Elasticsearch and does not claim to be. The number is
-            // the Elasticsearch API generation it answers for, which is what
-            // clients branch on; `distribution` and `build_flavor` say plainly
-            // what is really here, for anything that looks.
+            // Kaus is not Elasticsearch or OpenSearch and does not claim to be:
+            // `distribution` says `kaus`, plainly, to anything that looks.
+            //
+            // The number is the API generation Kaus answers for, and 7.10.2 is
+            // the accurate one -- it is the surface implemented here, down to
+            // `hits.total` being an object rather than a bare number. It also
+            // happens to be what strict clients require: opensearch-ruby accepts
+            // any distribution on a 7.x version and refuses anything newer that
+            // is not OpenSearch itself, because a later number would promise
+            // features (runtime fields, the point-in-time API, kNN) that are not
+            // here. Claiming 8.x would be both a lie and a worse experience: the
+            // client would send requests Kaus must refuse.
             "distribution": "kaus",
-            "number": "8.11.0",
+            "number": "7.10.2",
             "build_flavor": "default",
             "build_type": "docker",
             "build_hash": "unknown",
             "build_date": "unknown",
             "build_snapshot": false,
-            "lucene_version": "9.8.0",
-            "minimum_wire_compatibility_version": "7.17.0",
-            "minimum_index_compatibility_version": "7.0.0",
+            "lucene_version": "8.7.0",
+            "minimum_wire_compatibility_version": "6.8.0",
+            "minimum_index_compatibility_version": "6.0.0-beta1",
             "kaus_version": version
         },
         "tagline": "You Know, for Search"

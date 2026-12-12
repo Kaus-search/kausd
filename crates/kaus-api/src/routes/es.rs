@@ -41,6 +41,15 @@ fn bad(msg: impl Into<String>) -> ApiError {
     ApiError::from(KausError::BadRequest(msg.into()))
 }
 
+/// The instant this request began, for resolving date math.
+///
+/// Read once per request so that `now` means the same millisecond in every
+/// clause of it. Two bounds of one range that disagreed about when "now" was
+/// would describe a window nobody asked for.
+fn request_ctx() -> kaus_es::query::Ctx {
+    kaus_es::query::Ctx::default()
+}
+
 /// `GET /_cluster/health` and `GET /_cluster/health/{index}`
 pub async fn cluster_health(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let engine = state.engine.clone();
@@ -370,7 +379,7 @@ pub async fn search(
         serde_json::from_slice(&body)?
     };
     let index = state.aliases.resolve_one(&name)?;
-    let mut req = kaus_es::translate_search(&index, &raw)?;
+    let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     if req.timeout_ms.is_none() {
         req.timeout_ms = Some(state.default_timeout_ms);
     }
@@ -400,7 +409,7 @@ pub async fn count(
     };
     let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
-        Some(q) => kaus_es::translate_query(q)?,
+        Some(q) => kaus_es::query::translate_query_at(q, &request_ctx())?,
         None => kaus_core::Query::MatchAll,
     };
     let engine = state.engine.clone();
@@ -668,7 +677,7 @@ pub async fn delete_by_query(
 ) -> ApiResult<Json<Value>> {
     let raw: Value = serde_json::from_slice(&body)?;
     let query = match raw.get("query") {
-        Some(q) => kaus_es::translate_query(q)?,
+        Some(q) => kaus_es::query::translate_query_at(q, &request_ctx())?,
         None => {
             return Err(bad(
                 "`_delete_by_query` with no query would delete everything; send \

@@ -343,20 +343,65 @@ fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     }
 }
 
-/// Recognise `TYPE name = expr` and `name = expr`, and nothing else.
+/// Recognise `TYPE name = expr`, `name = expr`, and the compound forms.
 ///
-/// `==`, `<=`, `>=`, `!=` and the compound operators are deliberately not
-/// assignments; `+=` and its kin are refused by name rather than mistaken for
-/// one, because treating `x += 1` as `x = 1` would be a silent wrong answer.
+/// `x *= 2` is not mutation in any sense this compiler has to fear: each
+/// statement rebinds a name, and `x = x * (2)` is the same thing written out. It
+/// is spelled out here rather than refused because real scoring scripts use it,
+/// and rejecting a script over its punctuation helps nobody.
+///
+/// What must not happen is reading `x += 1` as `x = 1`, which would be a silent
+/// wrong answer -- so the expansion is explicit and the right-hand side is
+/// parenthesised, since `x *= a + b` means `x * (a + b)` and not `x * a + b`.
+///
+/// `==`, `<=`, `>=` and `!=` are comparisons, not assignments, and are left
+/// alone.
 fn split_assignment(s: &str) -> Result<Option<(String, String)>> {
-    for op in ["+=", "-=", "*=", "/=", "%=", "++", "--"] {
-        if s.contains(op) {
+    let t = s.trim();
+
+    // `x++` and `x--` as whole statements. In an expression they also have a
+    // value, and which value depends on which side the operator is on, so only
+    // the statement form is taken.
+    for (op, arith) in [("++", "+"), ("--", "-")] {
+        if let Some(name) = t.strip_suffix(op) {
+            let name = name.trim();
+            if is_name(name) {
+                return Ok(Some((name.to_string(), format!("{name} {arith} 1"))));
+            }
             return Err(err(format!(
-                "`{op}` is not supported: a Kaus expression has no mutable state. \
-                 Write the value out in full instead"
+                "`{op}` is only supported as a statement on a variable, as `x{op}`"
             )));
         }
+        if let Some(rest) = t.strip_prefix(op) {
+            let name = rest.trim();
+            if is_name(name) {
+                return Ok(Some((name.to_string(), format!("{name} {arith} 1"))));
+            }
+        }
     }
+
+    for (op, arith) in [
+        ("+=", "+"),
+        ("-=", "-"),
+        ("*=", "*"),
+        ("/=", "/"),
+        ("%=", "%"),
+    ] {
+        if let Some(at) = find_at_top_level(t, op) {
+            let name = t[..at].trim();
+            let rhs = t[at + op.len()..].trim();
+            if !is_name(name) {
+                return Err(err(format!(
+                    "`{op}` needs a plain variable on its left, found {name:?}"
+                )));
+            }
+            if rhs.is_empty() {
+                return Err(err(format!("`{op}` has nothing on its right")));
+            }
+            return Ok(Some((name.to_string(), format!("{name} {arith} ({rhs})"))));
+        }
+    }
+
     let bytes = s.as_bytes();
     let mut depth = 0i32;
     let mut i = 0;
@@ -385,6 +430,47 @@ fn split_assignment(s: &str) -> Result<Option<(String, String)>> {
         i += 1;
     }
     Ok(None)
+}
+
+/// A plain identifier, with nothing else in it.
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Where `needle` appears outside any brackets or string.
+fn find_at_top_level(s: &str, needle: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let n = needle.as_bytes();
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i + n.len() <= b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && &b[i..i + n.len()] == n {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// The name a left-hand side declares, with any type in front of it discarded.

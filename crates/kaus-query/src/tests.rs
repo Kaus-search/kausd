@@ -1272,6 +1272,62 @@ fn script_score_reads_fast_fields() {
     assert_eq!(scores.iter().filter(|(_, s)| *s == 0.0).count(), 2);
 }
 
+#[test]
+fn a_wildcard_field_expands_against_the_schema() {
+    let f = fixture();
+    // `title`, `nopos` and `sayt` are the analysed fields in the fixture.
+    let pattern = Query::MultiMatch {
+        fields: vec![FieldBoost {
+            field: "*".into(),
+            boost: 1.0,
+        }],
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    let spelled_out = Query::MultiMatch {
+        fields: ["title", "nopos", "sayt"]
+            .iter()
+            .map(|n| FieldBoost {
+                field: (*n).into(),
+                boost: 1.0,
+            })
+            .collect(),
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    let mut a = f.ids(&pattern);
+    let mut b = f.ids(&spelled_out);
+    a.sort();
+    b.sort();
+    assert_eq!(a, b, "a wildcard should match what it stands for");
+    assert!(!a.is_empty(), "the fixture should have matched something");
+}
+
+/// A pattern that matches nothing is an error. An empty field list searches
+/// nothing and returns nothing, which looks exactly like a search that found
+/// nothing -- so the caller would never learn their pattern was wrong.
+#[test]
+fn a_wildcard_matching_no_field_is_an_error() {
+    let f = fixture();
+    let query = Query::MultiMatch {
+        fields: vec![FieldBoost {
+            field: "*.analyzed".into(),
+            boost: 1.0,
+        }],
+        text: "quick".into(),
+        operator: None,
+        fuzziness: None,
+        tie_breaker: None,
+    };
+    let err = f.compile(&query).expect_err("should not have compiled");
+    let msg = err.to_string();
+    assert!(msg.contains("*.analyzed"), "{msg}");
+}
+
 /// A numeric field declared multi-valued that holds one number must read as
 /// that number.
 ///

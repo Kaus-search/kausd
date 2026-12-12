@@ -10,8 +10,35 @@ use kaus_core::query::{FieldBoost, Fuzziness, Query};
 use kaus_core::{KausError, Result};
 use serde_json::Value;
 
+/// What a translation needs to know beyond the clause itself.
+#[derive(Debug, Clone, Copy)]
+pub struct Ctx {
+    /// The instant the request began, in epoch milliseconds.
+    ///
+    /// Date math is resolved against this rather than against the clock, so
+    /// that the two bounds of one range cannot disagree about when "now" was --
+    /// which is also what Elasticsearch does.
+    pub now_ms: i64,
+}
+
+impl Default for Ctx {
+    fn default() -> Self {
+        Ctx {
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        }
+    }
+}
+
 /// Translate one Elasticsearch query clause.
 pub fn translate_query(v: &Value) -> Result<Query> {
+    translate_query_at(v, &Ctx::default())
+}
+
+/// Translate one clause against a known instant.
+pub fn translate_query_at(v: &Value, ctx: &Ctx) -> Result<Query> {
     let obj = v
         .as_object()
         .ok_or_else(|| bad("a query clause must be an object"))?;
@@ -29,7 +56,7 @@ pub fn translate_query(v: &Value) -> Result<Query> {
         "match_none" => Ok(Query::MatchNone),
         "term" => term(body),
         "terms" => terms(body),
-        "range" => range(body),
+        "range" => range(body, ctx),
         "exists" => exists(body),
         "match" => match_query(body),
         "match_phrase" => match_phrase(body),
@@ -40,12 +67,12 @@ pub fn translate_query(v: &Value) -> Result<Query> {
         "wildcard" => wildcard(body),
         "regexp" => regexp(body),
         "fuzzy" => fuzzy(body),
-        "bool" => boolean(body),
-        "dis_max" => dis_max(body),
-        "constant_score" => constant_score(body),
-        "boosting" => boosting(body),
+        "bool" => boolean(body, ctx),
+        "dis_max" => dis_max(body, ctx),
+        "constant_score" => constant_score(body, ctx),
+        "boosting" => boosting(body, ctx),
         "ids" => ids(body),
-        "function_score" | "script_score" => crate::search::script_score(kind, body),
+        "function_score" | "script_score" => crate::search::script_score(kind, body, ctx),
         "rank_feature" => rank_feature(body),
         "nested" => Err(bad(
             "`nested` has no Kaus equivalent: nested documents match independently \
@@ -128,34 +155,61 @@ fn fuzziness(v: &Value) -> Result<Option<Fuzziness>> {
     }
 }
 
-/// `minimum_should_match`, which Elasticsearch also spells as a percentage.
-fn minimum_should_match(v: &Value) -> Result<Option<i32>> {
+/// `minimum_should_match`, resolved against the number of optional clauses.
+///
+/// Elasticsearch writes this four ways: a count, a negative count meaning "all
+/// but this many", a percentage, and a negative percentage. Kaus takes a plain
+/// count, and all four reduce to one -- exactly, not approximately -- as soon as
+/// the clause count is known, which it is here.
+///
+/// The rounding is Elasticsearch's own: a percentage is multiplied out and
+/// rounded **down**, and the result is clamped to what the clauses allow.
+/// `"100%"` of three clauses is three; `"75%"` of three is two, not three.
+fn minimum_should_match(v: &Value, clauses: usize) -> Result<Option<i32>> {
     let Some(m) = v.get("minimum_should_match") else {
         return Ok(None);
     };
-    match m {
-        Value::Number(n) => Ok(n.as_i64().map(|i| i as i32)),
+    let total = clauses as i64;
+    let resolved = match m {
+        Value::Number(n) => {
+            let n = n.as_i64().unwrap_or(0);
+            if n < 0 {
+                total + n
+            } else {
+                n
+            }
+        }
         Value::String(s) => {
             let t = s.trim();
-            if let Some(pct) = t.strip_suffix('%') {
-                // A percentage needs the clause count, which the caller resolves.
-                // Negative percentages mean "all but this share"; both are rounded
-                // down by Elasticsearch, and both are rejected here rather than
-                // approximated, because getting it subtly wrong changes recall.
-                let _ = pct;
-                return Err(bad(format!(
-                    "minimum_should_match {s:?} is a percentage, which Kaus does not \
-                     take; give a whole number of clauses"
-                )));
+            match t.strip_suffix('%') {
+                Some(pct) => {
+                    let pct: f64 = pct.trim().parse().map_err(|_| {
+                        bad(format!("minimum_should_match {s:?} is not a percentage"))
+                    })?;
+                    // Rounded down, which is what Elasticsearch does and what
+                    // makes `"75%"` of three clauses two rather than three.
+                    let share = (total as f64 * pct.abs() / 100.0).floor() as i64;
+                    if pct < 0.0 {
+                        total - share
+                    } else {
+                        share
+                    }
+                }
+                None => t
+                    .parse::<i64>()
+                    .map(|n| if n < 0 { total + n } else { n })
+                    .map_err(|_| bad(format!("minimum_should_match {s:?} is not a number")))?,
             }
-            t.parse::<i32>()
-                .map(Some)
-                .map_err(|_| bad(format!("minimum_should_match {s:?} is not a number")))
         }
-        other => Err(bad(format!(
-            "minimum_should_match must be a number, got {other}"
-        ))),
-    }
+        other => {
+            return Err(bad(format!(
+                "minimum_should_match must be a number or a percentage, got {other}"
+            )))
+        }
+    };
+    // Asking for more clauses than exist matches nothing, and for fewer than
+    // none is meaningless; Elasticsearch clamps both.
+    Ok(Some(resolved.clamp(0, total) as i32))
 }
 
 fn term(body: &Value) -> Result<Query> {
@@ -192,15 +246,29 @@ fn terms(body: &Value) -> Result<Query> {
     ))
 }
 
-fn range(body: &Value) -> Result<Query> {
+fn range(body: &Value, ctx: &Ctx) -> Result<Query> {
     let (field, v) = single_field(body, "range")?;
-    let get = |k: &str| v.get(k).cloned().map(kaus_core::Value::from);
+    // `gte` and `lt` take the first millisecond of a rounded unit; `lte` and
+    // `gt` take the last. Passing the wrong one silently moves the range.
+    let get = |k: &str, bound: crate::datemath::Bound| -> Result<Option<kaus_core::Value>> {
+        let Some(raw) = v.get(k) else {
+            return Ok(None);
+        };
+        if let Value::String(s) = raw {
+            if crate::datemath::looks_like_math(s) {
+                let ms = crate::datemath::resolve(s, ctx.now_ms, bound)?;
+                return Ok(Some(kaus_core::Value::I64(ms)));
+            }
+        }
+        Ok(Some(kaus_core::Value::from(raw.clone())))
+    };
+    use crate::datemath::Bound::{Lower, Upper};
     let q = Query::Range {
         field: field.to_string(),
-        gte: get("gte").or_else(|| get("from")),
-        gt: get("gt"),
-        lte: get("lte").or_else(|| get("to")),
-        lt: get("lt"),
+        gte: get("gte", Lower)?.or(get("from", Lower)?),
+        gt: get("gt", Upper)?,
+        lte: get("lte", Upper)?.or(get("to", Upper)?),
+        lt: get("lt", Lower)?,
     };
     Ok(boost_wrap(q, opt_f32(v, "boost")))
 }
@@ -212,12 +280,23 @@ fn exists(body: &Value) -> Result<Query> {
     Ok(Query::Exists { field })
 }
 
+/// The text of a clause's `query`, which Elasticsearch lets be any scalar.
+///
+/// `{"match": {"n": 5}}` is legal and means the same as `"5"`: the analyzer
+/// turns the text into terms either way. Refusing a number here would reject
+/// queries the source engine accepted, for no gain.
+fn query_text(v: &Value, kind: &str) -> Result<String> {
+    match leaf(v, "query") {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        Value::Bool(b) => Ok(b.to_string()),
+        other => Err(bad(format!("`{kind}` needs a scalar `query`, got {other}"))),
+    }
+}
+
 fn match_query(body: &Value) -> Result<Query> {
     let (field, v) = single_field(body, "match")?;
-    let text = leaf(v, "query")
-        .as_str()
-        .ok_or_else(|| bad("`match` needs a string `query`"))?
-        .to_string();
+    let text = query_text(v, "match")?;
     Ok(Query::Match {
         field: field.to_string(),
         text,
@@ -229,10 +308,7 @@ fn match_query(body: &Value) -> Result<Query> {
 
 fn match_phrase(body: &Value) -> Result<Query> {
     let (field, v) = single_field(body, "match_phrase")?;
-    let text = leaf(v, "query")
-        .as_str()
-        .ok_or_else(|| bad("`match_phrase` needs a string `query`"))?
-        .to_string();
+    let text = query_text(v, "match_phrase")?;
     Ok(Query::Phrase {
         field: field.to_string(),
         text,
@@ -243,10 +319,7 @@ fn match_phrase(body: &Value) -> Result<Query> {
 
 fn match_phrase_prefix(body: &Value) -> Result<Query> {
     let (field, v) = single_field(body, "match_phrase_prefix")?;
-    let text = leaf(v, "query")
-        .as_str()
-        .ok_or_else(|| bad("`match_phrase_prefix` needs a string `query`"))?
-        .to_string();
+    let text = query_text(v, "match_phrase_prefix")?;
     Ok(Query::PhrasePrefix {
         field: field.to_string(),
         text,
@@ -256,25 +329,31 @@ fn match_phrase_prefix(body: &Value) -> Result<Query> {
 
 fn match_bool_prefix(body: &Value) -> Result<Query> {
     let (field, v) = single_field(body, "match_bool_prefix")?;
-    let text = leaf(v, "query")
-        .as_str()
-        .ok_or_else(|| bad("`match_bool_prefix` needs a string `query`"))?
-        .to_string();
+    let text = query_text(v, "match_bool_prefix")?;
+    let minimum_should_match = token_minimum_should_match(v, &text)?;
     Ok(Query::MatchBoolPrefix {
         field: field.to_string(),
         text,
         operator: opt_str(v, "operator").map(|s| s.to_ascii_lowercase()),
         fuzziness: fuzziness(v)?,
-        minimum_should_match: minimum_should_match(v)?,
+        minimum_should_match,
         boost: opt_f32(v, "boost"),
     })
 }
 
+/// `minimum_should_match` where the clauses are the query's own words.
+///
+/// The real count is however many tokens the analyzer produces, which is not
+/// known until the engine analyses the text. The word count is the closest
+/// thing available here and is what it comes to for ordinary prose, so a
+/// percentage is resolved against that -- and a plain count passes through
+/// untouched, since it needs no resolving at all.
+fn token_minimum_should_match(v: &Value, text: &str) -> Result<Option<i32>> {
+    minimum_should_match(v, text.split_whitespace().count().max(1))
+}
+
 fn multi_match(body: &Value) -> Result<Query> {
-    let text = leaf(body, "query")
-        .as_str()
-        .ok_or_else(|| bad("`multi_match` needs a string `query`"))?
-        .to_string();
+    let text = query_text(body, "multi_match")?;
     let fields = body
         .get("fields")
         .and_then(Value::as_array)
@@ -393,39 +472,42 @@ fn fuzzy(body: &Value) -> Result<Query> {
 }
 
 /// One clause, or an array of them: Elasticsearch accepts either everywhere.
-fn clauses(v: Option<&Value>) -> Result<Vec<Query>> {
+fn clauses(v: Option<&Value>, ctx: &Ctx) -> Result<Vec<Query>> {
     match v {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items.iter().map(translate_query).collect(),
-        Some(one) => Ok(vec![translate_query(one)?]),
+        Some(Value::Array(items)) => items.iter().map(|i| translate_query_at(i, ctx)).collect(),
+        Some(one) => Ok(vec![translate_query_at(one, ctx)?]),
     }
 }
 
-fn boolean(body: &Value) -> Result<Query> {
+fn boolean(body: &Value, ctx: &Ctx) -> Result<Query> {
+    let should = clauses(body.get("should"), ctx)?;
+    // Resolved here, because this is where the clause count is known.
+    let minimum_should_match = minimum_should_match(body, should.len())?;
     let q = Query::Bool {
-        must: clauses(body.get("must"))?,
-        should: clauses(body.get("should"))?,
-        filter: clauses(body.get("filter"))?,
-        must_not: clauses(body.get("must_not"))?,
-        minimum_should_match: minimum_should_match(body)?,
+        must: clauses(body.get("must"), ctx)?,
+        should,
+        filter: clauses(body.get("filter"), ctx)?,
+        must_not: clauses(body.get("must_not"), ctx)?,
+        minimum_should_match,
     };
     Ok(boost_wrap(q, opt_f32(body, "boost")))
 }
 
-fn dis_max(body: &Value) -> Result<Query> {
+fn dis_max(body: &Value, ctx: &Ctx) -> Result<Query> {
     Ok(Query::DisMax {
-        queries: clauses(body.get("queries"))?,
+        queries: clauses(body.get("queries"), ctx)?,
         tie_breaker: opt_f32(body, "tie_breaker"),
         boost: opt_f32(body, "boost"),
     })
 }
 
-fn constant_score(body: &Value) -> Result<Query> {
+fn constant_score(body: &Value, ctx: &Ctx) -> Result<Query> {
     let inner = body
         .get("filter")
         .ok_or_else(|| bad("`constant_score` needs a `filter`"))?;
     Ok(Query::ConstScore {
-        query: Box::new(translate_query(inner)?),
+        query: Box::new(translate_query_at(inner, ctx)?),
         boost: opt_f32(body, "boost"),
     })
 }
@@ -437,7 +519,7 @@ fn constant_score(body: &Value) -> Result<Query> {
 /// negative by `negative_boost`; Kaus has no multiplicative demotion, so this is
 /// the nearest honest arrangement and it is documented as such rather than
 /// presented as exact.
-fn boosting(body: &Value) -> Result<Query> {
+fn boosting(body: &Value, ctx: &Ctx) -> Result<Query> {
     let positive = body
         .get("positive")
         .ok_or_else(|| bad("`boosting` needs a `positive` clause"))?;
@@ -446,9 +528,9 @@ fn boosting(body: &Value) -> Result<Query> {
         .ok_or_else(|| bad("`boosting` needs a `negative` clause"))?;
     let negative_boost = opt_f32(body, "negative_boost").unwrap_or(0.5);
     Ok(Query::Bool {
-        must: vec![translate_query(positive)?],
+        must: vec![translate_query_at(positive, ctx)?],
         should: vec![Query::Boost {
-            query: Box::new(translate_query(negative)?),
+            query: Box::new(translate_query_at(negative, ctx)?),
             boost: negative_boost,
         }],
         filter: Vec::new(),

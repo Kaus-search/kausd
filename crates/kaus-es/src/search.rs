@@ -7,7 +7,7 @@ use kaus_core::search::{Aggregation, SearchRequest, SortKey};
 use kaus_core::{KausError, Result};
 use serde_json::Value;
 
-use crate::query::translate_query;
+use crate::query::{translate_query_at, Ctx};
 
 fn bad(msg: impl Into<String>) -> KausError {
     KausError::Query(msg.into())
@@ -15,11 +15,20 @@ fn bad(msg: impl Into<String>) -> KausError {
 
 /// Translate an `_search` body for `index`.
 pub fn translate_search(index: &str, body: &Value) -> Result<SearchRequest> {
+    translate_search_at(index, body, &Ctx::default())
+}
+
+/// Translate a search body against a known instant.
+///
+/// Taking the instant once, here, is what stops the two bounds of a range --
+/// or two different ranges in one query -- resolving `now` to different
+/// milliseconds and quietly disagreeing about the window they describe.
+pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<SearchRequest> {
     let empty = Value::Object(Default::default());
     let body = if body.is_null() { &empty } else { body };
 
     let query = match body.get("query") {
-        Some(q) => translate_query(q)?,
+        Some(q) => translate_query_at(q, ctx)?,
         None => Query::MatchAll,
     };
 
@@ -52,7 +61,7 @@ pub fn translate_search(index: &str, body: &Value) -> Result<SearchRequest> {
 
     let sort = translate_sort(body.get("sort"))?;
     let aggs = match body.get("aggs").or_else(|| body.get("aggregations")) {
-        Some(a) => translate_aggs(a)?,
+        Some(a) => translate_aggs(a, ctx)?,
         None => BTreeMap::new(),
     };
 
@@ -148,25 +157,25 @@ fn translate_sort(v: Option<&Value>) -> Result<Vec<SortKey>> {
 }
 
 /// Translate an `aggs` object.
-pub fn translate_aggs(v: &Value) -> Result<BTreeMap<String, Aggregation>> {
+pub fn translate_aggs(v: &Value, ctx: &Ctx) -> Result<BTreeMap<String, Aggregation>> {
     let obj = v
         .as_object()
         .ok_or_else(|| bad("`aggs` must be an object"))?;
     let mut out = BTreeMap::new();
     for (name, spec) in obj {
-        out.insert(name.clone(), translate_agg(name, spec)?);
+        out.insert(name.clone(), translate_agg(name, spec, ctx)?);
     }
     Ok(out)
 }
 
-fn translate_agg(name: &str, spec: &Value) -> Result<Aggregation> {
+fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
     let obj = spec
         .as_object()
         .ok_or_else(|| bad(format!("aggregation `{name}` must be an object")))?;
     let sub = obj
         .get("aggs")
         .or_else(|| obj.get("aggregations"))
-        .map(translate_aggs)
+        .map(|a| translate_aggs(a, ctx))
         .transpose()?
         .unwrap_or_default();
     // Only `filter` carries sub-aggregations in Kaus. Saying so is better than
@@ -237,7 +246,7 @@ fn translate_agg(name: &str, spec: &Value) -> Result<Aggregation> {
             })
         }
         "filter" => Ok(Aggregation::Filter {
-            query: Box::new(translate_query(body)?),
+            query: Box::new(translate_query_at(body, ctx)?),
             aggs: sub,
         }),
         "filters" => Err(bad(format!(
@@ -251,9 +260,9 @@ fn translate_agg(name: &str, spec: &Value) -> Result<Aggregation> {
 }
 
 /// `function_score` and `script_score`, which both end up as a Kaus expression.
-pub fn script_score(kind: &str, body: &Value) -> Result<Query> {
+pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
     let inner = match body.get("query") {
-        Some(q) => translate_query(q)?,
+        Some(q) => translate_query_at(q, ctx)?,
         None => Query::MatchAll,
     };
 

@@ -264,8 +264,10 @@ fn doc_access(rest: &str) -> Result<(String, usize)> {
             return Ok((expr, consumed_to_bracket + suffix.len()));
         }
     }
-    // Bare `doc['f']` used as a value is Painless shorthand for its value.
-    Ok((format!("field(\"{name}\")"), consumed_to_bracket))
+    // Bare `doc['f']`, possibly followed by a list method.
+    let inner = format!("field(\"{name}\")");
+    let (expr, extra) = list_method(&inner, after)?;
+    Ok((expr, consumed_to_bracket + extra))
 }
 
 /// `params.x`, `params._source.x`, `params['x']`.
@@ -273,36 +275,103 @@ fn params_access(rest: &str) -> Result<(String, usize)> {
     let trimmed = rest.trim_start();
     let lead = rest.len() - trimmed.len();
 
-    if let Some(after) = trimmed.strip_prefix("._source.") {
-        let end = after
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        let name = &after[..end];
-        if name.is_empty() {
+    let (inner, consumed) = if let Some(after) = trimmed.strip_prefix("._source.") {
+        let end = name_end(after);
+        if end == 0 {
             return Err(err("`params._source.` names no field"));
         }
         // `_source` in a scoring script reads the document, which is what a fast
         // field is for here.
-        return Ok((format!("field(\"{name}\")"), lead + "._source.".len() + end));
-    }
-    if let Some(after) = trimmed.strip_prefix('.') {
-        let end = after
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(after.len());
-        let name = &after[..end];
-        if name.is_empty() {
+        (
+            format!("field(\"{}\")", &after[..end]),
+            lead + "._source.".len() + end,
+        )
+    } else if let Some(after) = trimmed.strip_prefix('.') {
+        let end = name_end(after);
+        if end == 0 {
             return Err(err("`params.` names no parameter"));
         }
-        return Ok((format!("param(\"{name}\")"), lead + 1 + end));
-    }
-    if let Some(after) = trimmed.strip_prefix('[') {
+        (format!("param(\"{}\")", &after[..end]), lead + 1 + end)
+    } else if let Some(after) = trimmed.strip_prefix('[') {
         let close = after
             .find(']')
             .ok_or_else(|| err("`params['name']` is missing its `]`"))?;
         let name = after[..close].trim().trim_matches(['\'', '"']);
-        return Ok((format!("param(\"{name}\")"), lead + 1 + close + 1));
+        (format!("param(\"{name}\")"), lead + 1 + close + 1)
+    } else {
+        return Err(err("`params` must be followed by `.name` or `['name']`"));
+    };
+
+    let (expr, extra) = list_method(&inner, &rest[consumed..])?;
+    Ok((expr, consumed + extra))
+}
+
+/// The end of an identifier at the start of `s`.
+fn name_end(s: &str) -> usize {
+    s.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(s.len())
+}
+
+/// `.length`, `.size()`, `.isEmpty()`, `.empty` and `.contains(x)` on a value
+/// that may be a list.
+///
+/// A parameter carrying a list is ordinary in a scoring script -- a set of ids
+/// to match against, say -- and these are the handful of things scripts do with
+/// one. Anything else is left for the caller to hear about by name.
+fn list_method(inner: &str, rest: &str) -> Result<(String, usize)> {
+    let trimmed = rest.trim_start();
+    let lead = rest.len() - trimmed.len();
+    for (suffix, template) in [
+        (".length", "size({})"),
+        (".size()", "size({})"),
+        (".isEmpty()", "(size({}) == 0)"),
+        (".empty", "(size({}) == 0)"),
+    ] {
+        if let Some(tail) = trimmed.strip_prefix(suffix) {
+            // `.length` must not swallow the start of some longer name.
+            let next = tail.chars().next();
+            if suffix == ".length" && next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            return Ok((template.replace("{}", inner), lead + suffix.len()));
+        }
     }
-    Err(err("`params` must be followed by `.name` or `['name']`"))
+    if let Some(after) = trimmed.strip_prefix(".contains(") {
+        let close = match_paren(after).ok_or_else(|| err("`.contains(` is missing its `)`"))?;
+        // The argument is itself Painless and may be another accessor.
+        let arg = rewrite(&after[..close], &Bindings::new())?;
+        return Ok((
+            format!("contains({inner}, {arg})"),
+            lead + ".contains(".len() + close + 1,
+        ));
+    }
+    Ok((inner.to_string(), 0))
+}
+
+/// The offset of the `)` closing a group that has already been opened.
+fn match_paren(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    for (i, &c) in s.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => quote = Some(c),
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `Math.f(` to the Kaus function of the same meaning.
