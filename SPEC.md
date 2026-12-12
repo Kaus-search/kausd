@@ -88,6 +88,8 @@ GET    /v1/indices/{index}/_doc/{id}  doc store read
 POST   /v1/indices/{index}/_mget
 PUT    /v1/q/{name}                   register a named query template
 GET    /v1/q/{name}?p=...             run it with parameters
+GET    /v1/_logging                  the log filter in force
+PUT    /v1/_logging                  change it without a restart
 GET    /healthz  /readyz  /metrics
 ```
 
