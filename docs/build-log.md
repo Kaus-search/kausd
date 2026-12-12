@@ -177,6 +177,19 @@ Two API notes that cost time: `ObjectStore::put`/`get`/`delete` live on
 `ObjectStoreExt`, which is **not dyn-safe**. Through `Arc<dyn ObjectStore>`
 use `put_opts`, `get_opts` and `delete_stream`.
 
+**And one that nearly shipped a backup target that could not authenticate.**
+`object_store::parse_url` builds its S3 client with `AmazonS3Builder::new()`,
+which reads *nothing* from the environment. Used as-is it ignores
+`AWS_ACCESS_KEY_ID`, `AWS_REGION`, `AWS_ENDPOINT` and the rest, so every real
+bucket fails — at the first backup, months after the repository was registered
+and believed to be working. Use `AmazonS3Builder::from_env().with_url(url)`.
+
+Both in-process stores passed the whole suite with that bug present, because
+`memory://` and `file://` have no credentials to get wrong. That is the
+precise shape of what a fake cannot test, and it is why CI now runs the
+backend against MinIO — and fails the job if those tests *skip* rather than
+run, since a skipped test is a green tick for nothing.
+
 **Wiring: done.** `RepositoryKind::S3 { bucket, base_path }`, and
 `Repository::store_for(index, scratch)` hands back a `SnapshotStore` whichever
 kind it is. Nothing above that knows the difference, which is the whole point:
@@ -275,11 +288,7 @@ found this.
 
 ## 6. What is left
 
-1. **A round trip against a real S3-compatible store.** The backend is tested
-   against `memory://` and `file://`, and the repository wiring against `fs`,
-   but nothing yet runs the whole path against MinIO. That is the gap worth
-   closing next, and it belongs in CI.
-2. **Stage 2** — read replicas.
-3. **Operator** — rollouts with no data loss and no throughput loss.
-4. **The 7.5 GB change** — designed and measured in §1, deliberately not
+1. **Stage 2** — read replicas.
+2. **Operator** — rollouts with no data loss and no throughput loss.
+3. **The 7.5 GB change** — designed and measured in §1, deliberately not
    built yet.

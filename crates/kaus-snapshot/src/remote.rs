@@ -79,8 +79,25 @@ impl RemoteSnapshotStore {
     /// where the error can still reach somebody.
     pub fn open(url: &str, scratch: impl Into<PathBuf>) -> Result<Self> {
         let parsed = url::Url::parse(url).map_err(|e| storage(&format!("bad url {url}"), e))?;
-        let (store, prefix) =
-            object_store::parse_url(&parsed).map_err(|e| storage(&format!("open {url}"), e))?;
+
+        // `parse_url` builds an S3 client with `AmazonS3Builder::new()`, which
+        // reads nothing from the environment. Used as-is it would ignore
+        // AWS_ACCESS_KEY_ID, AWS_REGION, AWS_ENDPOINT and the rest, so every
+        // real bucket would fail to authenticate -- and it would fail at the
+        // first backup, long after the repository was registered and believed
+        // to be working. `from_env` is the whole difference between a backup
+        // target and the appearance of one.
+        let (store, prefix): (Box<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "s3" {
+            let prefix = ObjPath::parse(parsed.path())
+                .map_err(|e| storage(&format!("bad path in {url}"), e))?;
+            let built = object_store::aws::AmazonS3Builder::from_env()
+                .with_url(url)
+                .build()
+                .map_err(|e| storage(&format!("open {url}"), e))?;
+            (Box::new(built), prefix)
+        } else {
+            object_store::parse_url(&parsed).map_err(|e| storage(&format!("open {url}"), e))?
+        };
         let scratch = scratch.into();
         std::fs::create_dir_all(&scratch)?;
         // One worker is right: this does a handful of concurrent uploads from
