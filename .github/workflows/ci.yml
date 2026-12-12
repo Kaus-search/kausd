@@ -104,13 +104,16 @@ jobs:
           fi
           echo "CRD is in sync."
 
+      # `kubectl apply --dry-run=client` is not a client-side check: it still
+      # fetches the OpenAPI schema from a cluster, so on a runner with no
+      # cluster it fails on a connection refused rather than on the manifest.
+      # kubeconform carries the schemas, so this validates the shape for real.
       - name: the emitted CRD is valid Kubernetes YAML
         run: |
           set -euo pipefail
-          curl -fsSL -o /tmp/kubectl \
-            "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-          chmod +x /tmp/kubectl
-          /tmp/kubectl apply --dry-run=client -f crds/kausclusters.kaus.sh.yaml
+          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /tmp kubeconform
+          /tmp/kubeconform -strict -summary crds/kausclusters.kaus.sh.yaml
 
   # -------------------------------------------------------------------------
   # Deployment manifests. Cheap, and the failure mode they catch (a chart that
@@ -136,8 +139,15 @@ jobs:
       - name: helm template renders
         run: helm template kaus deploy/helm/kaus > /tmp/rendered.yaml
 
+      - name: install kubeconform
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /tmp kubeconform
+
+      # See the note in the operator job: --dry-run=client needs a cluster.
       - name: rendered chart is accepted by the API machinery
-        run: kubectl apply --dry-run=client -f /tmp/rendered.yaml
+        run: /tmp/kubeconform -strict -summary /tmp/rendered.yaml
 
       # Non-default values are where charts break: a value referenced in one
       # branch of an `if` and misspelled in the other renders fine by default.
@@ -149,9 +159,10 @@ jobs:
             --set autoscaling.enabled=true \
             --set podDisruptionBudget.enabled=true \
             > /tmp/rendered-all.yaml
-          # The ServiceMonitor CRD is not installed on a bare client, so render
-          # it out of the dry-run and check the rest.
-          kubectl apply --dry-run=client -f /tmp/rendered-all.yaml --validate=false
+          # ServiceMonitor is a CRD, so kubeconform has no schema for it;
+          # -ignore-missing-schemas checks everything it does know and passes
+          # over the rest rather than failing the build.
+          /tmp/kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered-all.yaml
 
       - name: kustomize builds the operator manifests
         run: |
@@ -159,8 +170,8 @@ jobs:
           kubectl kustomize operator/crds  > /tmp/operator-crds.yaml
           kubectl kustomize operator/deploy > /tmp/operator-deploy.yaml
           kubectl kustomize operator        > /tmp/operator-all.yaml
-          kubectl apply --dry-run=client -f /tmp/operator-crds.yaml
-          kubectl apply --dry-run=client -f /tmp/operator-deploy.yaml
+          /tmp/kubeconform -strict -summary /tmp/operator-crds.yaml
+          /tmp/kubeconform -strict -summary -ignore-missing-schemas /tmp/operator-deploy.yaml
 
       - name: the operator's own examples validate against the CRD schema
         run: |
@@ -224,6 +235,31 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+
+      # The Dockerfile names every crate by hand, to copy the manifests before
+      # the sources and keep the dependency build cached. That list is the one
+      # thing in the repo that a new crate silently invalidates: the image then
+      # fails to build, and only the container job notices, long after review.
+      - name: the Dockerfile lists every crate
+        run: |
+          set -euo pipefail
+          listed=$(grep -o 'crates/[a-z0-9-]*/Cargo.toml' Dockerfile \
+            | sed 's|crates/||; s|/Cargo.toml||' | sort -u)
+          actual=$(find crates -mindepth 1 -maxdepth 1 -type d \
+            | sed 's|crates/||' | sort)
+          missing=$(comm -13 <(echo "$listed") <(echo "$actual"))
+          extra=$(comm -23 <(echo "$listed") <(echo "$actual"))
+          if [ -n "$missing" ]; then
+            echo "::error::Dockerfile is missing crates:"
+            echo "$missing" | sed 's/^/  COPY crates\/&\/Cargo.toml  crates\/&\/Cargo.toml/'
+            exit 1
+          fi
+          if [ -n "$extra" ]; then
+            echo "::error::Dockerfile names crates that no longer exist:"
+            echo "$extra" | sed 's/^/  /'
+            exit 1
+          fi
+          echo "Dockerfile lists all $(echo "$actual" | wc -l | tr -d ' ') crates."
 
       - name: shell scripts parse
         run: |
