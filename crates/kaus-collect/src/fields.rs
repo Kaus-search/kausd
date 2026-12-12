@@ -63,6 +63,43 @@ pub fn for_each_key(ff: &SegmentFastFields, slot: usize, doc: u32, f: &mut impl 
     }
 }
 
+/// A key as it travels inside one segment.
+///
+/// Text columns group by term ordinal: an integer compare and a hash of eight bytes,
+/// instead of a dictionary lookup, a block decompression and a `String` allocation for
+/// every value of every matching document. The catch is that an ordinal only means
+/// anything in the segment whose dictionary it indexes, so everything that groups this
+/// way has to call [`SegKey::resolve`] before its groups meet another segment's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SegKey {
+    /// Term ordinal, local to this segment.
+    Ord(u64),
+    /// A numeric or boolean value, already segment-independent.
+    Value(AggKey),
+    Missing,
+}
+
+impl SegKey {
+    /// Turn a segment-local key into one that can be compared and merged globally.
+    pub fn resolve(self, ff: &SegmentFastFields, slot: usize) -> Option<AggKey> {
+        match self {
+            SegKey::Ord(ord) => ord_to_key(ff, slot, ord),
+            SegKey::Value(k) => Some(k),
+            SegKey::Missing => None,
+        }
+    }
+}
+
+/// Every value of `doc` for one slot, as segment-local keys.
+///
+/// The same values [`for_each_key`] yields, but without resolving text: see [`SegKey`].
+pub fn for_each_seg_key(ff: &SegmentFastFields, slot: usize, doc: u32, f: &mut impl FnMut(SegKey)) {
+    match ff.column(slot) {
+        Some(FastColumn::Str(c)) => c.term_ords(doc).for_each(|ord| f(SegKey::Ord(ord))),
+        _ => for_each_key(ff, slot, doc, &mut |k| f(SegKey::Value(k))),
+    }
+}
+
 /// The first value of `doc` for one slot: what a sort key and a collapse group use.
 pub fn first_key(ff: &SegmentFastFields, slot: usize, doc: u32) -> Option<AggKey> {
     match ff.column(slot)? {

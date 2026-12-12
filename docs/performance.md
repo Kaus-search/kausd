@@ -125,6 +125,39 @@ binary people run is the binary that gets profiled.
 
 ---
 
+### 5. Aggregations group by ordinal too
+
+The same mistake, one layer down. A `terms` aggregation counted into a
+`HashMap<AggKey, u64>` keyed by a `String`, so every value of every matching
+document cost a dictionary lookup and an allocation — to produce ten buckets.
+`cardinality` was worse: a `HashSet<String>` with one insert per value.
+
+Both now count by term ordinal and resolve once, at harvest, before the segment's
+counts meet any other segment's. The per-segment key type that collapse already
+used (`SegKey`) moved into `fields` and is now shared by all three.
+
+Measured interleaved, both engines settled at three segments:
+
+| Case | vs previous |
+|---|---|
+| `agg_cardinality` | **0.13x** |
+| `agg_terms_multivalued` | **0.22x** |
+| `agg_terms_keyword` | **0.33x** |
+| `agg_with_query` | 0.40x |
+| `agg_filter_nested` | 0.51x |
+
+Purely numeric aggregations — `stats`, `range`, `value_count` — do not go through
+this path and did not change: they first read 1.10-1.20x slower, which at 400
+repetitions settled to 1.04x, inside the noise, while the new binary was carrying a
+five-against-three segment disadvantage.
+
+What makes this worth writing down is that it was invisible until the other fix
+landed. While every query was paying to materialise the sort key and the id, the
+aggregations' own string handling was a rounding error. It only became the top of
+the profile once the larger cost was gone -- which is the ordinary shape of
+optimisation work, and the reason to re-profile after each change rather than
+working down a list written at the start.
+
 ## What did not change, and why
 
 **No filter cache.** It was the plan until the profile said otherwise. Kaus may still

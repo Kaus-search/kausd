@@ -43,7 +43,7 @@ use crate::cursor::AfterPoint;
 use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
-use crate::fields::{self, AggKey, SegmentFastFields};
+use crate::fields::{self, AggKey, SegKey, SegmentFastFields};
 use crate::sort::{CompiledSort, SegmentSort};
 use kaus_core::search::Collapse;
 use kaus_core::Result;
@@ -75,18 +75,6 @@ pub struct CollapsedHits {
     pub total_groups: usize,
     pub groups: Vec<Group>,
     pub timed_out: bool,
-}
-
-/// Per-segment group key. Text columns group by term ordinal, which is an integer
-/// compare instead of a dictionary lookup per document — and which is why
-/// [`CollapseSegmentCollector::harvest`] has to translate before anything merges.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum SegKey {
-    /// Term ordinal, local to this segment.
-    Ord(u64),
-    /// A numeric or boolean value, already segment-independent.
-    Value(AggKey),
-    Missing,
 }
 
 /// Keeps the best document per group, and optionally the next best few.
@@ -249,11 +237,7 @@ impl SegmentCollector for CollapseSegmentCollector {
             .groups
             .into_iter()
             .map(|(key, top)| {
-                let key = match key {
-                    SegKey::Ord(ord) => fields::ord_to_key(&self.ff, self.group_slot, ord),
-                    SegKey::Value(k) => Some(k),
-                    SegKey::Missing => None,
-                };
+                let key = key.resolve(&self.ff, self.group_slot);
                 let mut docs = top.finish();
                 for c in &mut docs {
                     self.plan.resolve_strings(&mut c.sort, c.doc, &self.eval);
