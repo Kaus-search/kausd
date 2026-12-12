@@ -43,6 +43,12 @@ pub struct Plan {
     pub thresholds: Thresholds,
 }
 
+/// The container `scripts/parity/docker-compose.yml` gives OpenSearch.
+///
+/// Named here rather than discovered, because the compose file fixes it: a
+/// lookup that guessed wrong would report another OpenSearch on the machine.
+const OPENSEARCH_CONTAINER: &str = "kaus-parity-opensearch";
+
 pub struct RunResult {
     pub plan_mode: Mode,
     pub docs: usize,
@@ -53,6 +59,13 @@ pub struct RunResult {
     pub env: Environment,
     pub kaus_load: LoadStats,
     pub os_load: LoadStats,
+    /// What each engine was holding once the corpus was in and merges had
+    /// settled. The shapes differ -- Kaus holds document sources in RAM, so its
+    /// footprint tracks the corpus, while OpenSearch pre-allocates a heap that
+    /// barely moves -- and which is cheaper therefore depends on the document
+    /// count, which is why both are recorded against it.
+    pub kaus_memory: crate::memory::Footprint,
+    pub os_memory: crate::memory::Footprint,
     pub kaus_disk: Option<u64>,
     pub kaus_disk_parts: Option<std::collections::BTreeMap<String, u64>>,
     pub os_disk: Option<u64>,
@@ -151,6 +164,25 @@ pub async fn run(
     // engines here do not ingest at the same speed, so without this wait the
     // comparison is biased against whichever one finished loading first.
     settle(kaus, os).await;
+
+    // Sampled here, after the load and after merges have settled: this is an
+    // engine at rest holding the corpus, which is what a machine has to be
+    // sized for. The peak during indexing is reported alongside where the
+    // platform tracks it, because that is the larger of the two.
+    let kaus_memory = match kaus.pid() {
+        Some(pid) => crate::memory::process(pid),
+        None => crate::memory::Footprint {
+            bytes: None,
+            peak_bytes: None,
+            source: "kausd was not started by this harness".into(),
+        },
+    };
+    let os_memory = crate::memory::container(OPENSEARCH_CONTAINER);
+    eprintln!(
+        "-> memory: kaus {}, opensearch {}",
+        kaus_memory.human(),
+        os_memory.human()
+    );
 
     let kaus_disk_loaded = kaus.disk_bytes();
 
@@ -259,6 +291,8 @@ pub async fn run(
         env,
         kaus_load,
         os_load,
+        kaus_memory,
+        os_memory,
         kaus_disk,
         kaus_disk_parts,
         os_disk,

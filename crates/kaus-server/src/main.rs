@@ -1,5 +1,22 @@
 //! `kausd` — the Kaus server.
 
+/// jemalloc, so freed memory goes back to the operating system.
+///
+/// The default allocator keeps freed small allocations on per-size-class free
+/// lists forever. Indexing frees a great deal: every document is parsed into a
+/// tree, converted, and dropped. Under the system allocator a 2M-document load
+/// left 5.5 GB of such pages dirty-then-swapped, so the process looked several
+/// times larger than the data it held. `dirty_decay_ms`/`muzzy_decay_ms` make
+/// jemalloc hand pages back a second after they fall idle.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(not(target_env = "msvc"))]
+#[allow(non_upper_case_globals)]
+#[export_name = "malloc_conf"]
+pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000\0";
+
 use anyhow::Result;
 use clap::Parser;
 use kaus_server::{config::Config, logging, run};
