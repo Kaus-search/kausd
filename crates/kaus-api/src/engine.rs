@@ -163,6 +163,27 @@ pub trait Engine: Send + Sync + 'static {
     /// Wiring: `kaus_snapshot::LocalSnapshotter::snapshot`.
     fn snapshot(&self) -> Result<String>;
 
+    /// Copy the newest snapshot of every index into `dest_root`, under `name`.
+    ///
+    /// Takes a snapshot first, so what is copied is current. The copy is what a
+    /// *backup* is here, as distinct from the snapshot: a snapshot lives beside
+    /// the data it protects and is what boot restores from, and a backup is a
+    /// copy of one somewhere else. Keeping them distinct means a repository that
+    /// is full, unmounted or misconfigured costs a backup and never the ability
+    /// to restart.
+    ///
+    /// Returns the index names backed up.
+    fn backup_to(&self, _dest_root: &std::path::Path, _name: &str) -> Result<Vec<String>> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine does not support backups".into(),
+        ))
+    }
+
+    /// The data directory, so routes can find the repository registry.
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// Offsets applied so far, for the next snapshot and for `/readyz` reporting.
     fn checkpoint(&self) -> Checkpoint;
 }

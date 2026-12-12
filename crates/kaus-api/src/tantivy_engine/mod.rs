@@ -755,6 +755,50 @@ impl Engine for TantivyEngine {
         Ok(ids.join(","))
     }
 
+    fn backup_to(&self, dest_root: &std::path::Path, name: &str) -> Result<Vec<String>> {
+        use kaus_core::store::Snapshotter;
+        let mut done = Vec::new();
+        for ctx in self.all() {
+            // Snapshot first, so the backup carries the current state rather than
+            // whatever the last scheduled snapshot happened to catch.
+            let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
+            {
+                let mut source = ctx.release.lock().expect("release lock");
+                ctx.writer.release_log(&mut *source)?;
+            }
+            let from = ctx.snapshotter.snapshot_path(&id).ok_or_else(|| {
+                kaus_core::KausError::Storage(format!(
+                    "snapshot {id} has no local path to copy from"
+                ))
+            })?;
+            let into = dest_root.join(&ctx.name).join(name);
+            if into.exists() {
+                return Err(kaus_core::KausError::AlreadyExists(format!(
+                    "backup {name} of index {} already exists in this repository",
+                    ctx.name
+                )));
+            }
+            // Staged under a name `list` does not recognise, then renamed, so a
+            // crash mid-copy cannot leave a half-written backup that looks whole.
+            let staging = dest_root.join(&ctx.name).join(format!(".staging-{name}"));
+            if staging.exists() {
+                std::fs::remove_dir_all(&staging)?;
+            }
+            // A plain copy, not the hard-linking one: a repository is meant to be
+            // on different storage, where a link is impossible, and sharing an
+            // inode with the live index would defeat the point even where it is not.
+            kaus_ingest::fsutil::copy_dir_all(&from, &staging)?;
+            kaus_ingest::fsutil::fsync_tree(&staging)?;
+            std::fs::rename(&staging, &into)?;
+            done.push(ctx.name.clone());
+        }
+        Ok(done)
+    }
+
+    fn data_dir(&self) -> Option<&std::path::Path> {
+        Some(&self.opts.data_dir)
+    }
+
     fn checkpoint(&self) -> Checkpoint {
         let mut offsets = BTreeMap::new();
         for ctx in self.all() {
