@@ -248,7 +248,7 @@ impl AggsPlan {
                     });
                 }
                 (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
-                    fields::for_each_key(ff, *slot, doc, &mut |_| *n += 1);
+                    *n += fields::count_values(ff, *slot, doc);
                 }
                 (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
                     fields::for_each_num(ff, *slot, doc, |v| acc.push(v));

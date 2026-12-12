@@ -107,6 +107,8 @@ pub struct TopHitsSegmentCollector {
     segment: u32,
     total: usize,
     timed_out: bool,
+    /// Scratch for the sort key, refilled per document. See `collect`.
+    key_buf: Vec<SortValue>,
 }
 
 impl TopHitsSegmentCollector {
@@ -126,6 +128,7 @@ impl TopHitsSegmentCollector {
             segment,
             total: 0,
             timed_out: false,
+            key_buf: Vec::new(),
         }
     }
 }
@@ -148,15 +151,20 @@ impl SegmentCollector for TopHitsSegmentCollector {
         // at harvest for the few that survive. A cursor has to compare against text
         // the client sent, which did not come from this segment's dictionary, so
         // that path resolves as it goes.
-        let key = if self.after.is_some() {
-            self.plan.key(doc, score, &self.eval)
+        // Filled into a buffer this collector owns and reuses: a document that loses
+        // to the current threshold is the common case and must not allocate.
+        if self.after.is_some() {
+            self.plan
+                .key_into_buf(&mut self.key_buf, doc, score, &self.eval);
         } else {
-            self.plan.segment_key(doc, score, &self.eval)
-        };
+            self.plan
+                .segment_key_into(&mut self.key_buf, doc, score, &self.eval);
+        }
+        let key = &self.key_buf;
         let (top, eval, segment) = (&mut self.top, &self.eval, self.segment);
 
         if let Some(after) = &self.after {
-            match self.plan.sort().compare(&key, &after.sort) {
+            match self.plan.sort().compare(key, &after.sort) {
                 // Ranks before the cursor: already returned on an earlier page.
                 Ordering::Less => return,
                 // A tie on the sort values alone; only the id can decide, and it is
@@ -166,13 +174,13 @@ impl SegmentCollector for TopHitsSegmentCollector {
                     if id.as_str() <= after.id.as_str() {
                         return;
                     }
-                    top.offer(key, score, segment, doc, eval.doc_id_ord(doc));
+                    top.offer_ref(key, score, segment, doc, eval.doc_id_ord(doc));
                     return;
                 }
                 Ordering::Greater => {}
             }
         }
-        top.offer(key, score, segment, doc, eval.doc_id_ord(doc));
+        top.offer_ref(key, score, segment, doc, eval.doc_id_ord(doc));
     }
 
     fn harvest(self) -> Self::Fruit {

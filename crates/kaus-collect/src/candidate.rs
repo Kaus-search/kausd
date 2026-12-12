@@ -84,16 +84,54 @@ impl BoundedTop {
         doc: u32,
         id_ord: Option<u64>,
     ) {
-        if self.k == 0 {
+        if !self.admits(&sort) {
             return;
         }
-        if let Some(threshold) = &self.threshold {
+        self.push(sort, score, segment, doc, id_ord);
+    }
+
+    /// Offer a key the caller owns and will reuse.
+    ///
+    /// Collection runs once per *matching* document but admits only the few that beat
+    /// the current threshold. Testing the threshold against a borrowed key means a
+    /// rejected document -- nearly all of them, once the top-k is warm -- costs no
+    /// allocation at all; only an admitted key is copied.
+    pub fn offer_ref(
+        &mut self,
+        sort: &[SortValue],
+        score: f32,
+        segment: u32,
+        doc: u32,
+        id_ord: Option<u64>,
+    ) {
+        if !self.admits(sort) {
+            return;
+        }
+        self.push(sort.to_vec(), score, segment, doc, id_ord);
+    }
+
+    /// Whether this key could still make the top `k`.
+    #[inline]
+    fn admits(&self, sort: &[SortValue]) -> bool {
+        if self.k == 0 {
+            return false;
+        }
+        match &self.threshold {
             // Only a strict loss on the sort values can be decided without the
             // tie-break; an exact tie is admitted and settled during the prune.
-            if self.sort.compare(&sort, threshold) == Ordering::Greater {
-                return;
-            }
+            Some(threshold) => self.sort.compare(sort, threshold) != Ordering::Greater,
+            None => true,
         }
+    }
+
+    fn push(
+        &mut self,
+        sort: Vec<SortValue>,
+        score: f32,
+        segment: u32,
+        doc: u32,
+        id_ord: Option<u64>,
+    ) {
         self.buf.push(Candidate {
             sort,
             id: String::new(),

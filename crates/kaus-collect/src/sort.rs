@@ -379,6 +379,22 @@ impl SegmentSort {
     /// dictionary lookup, a possible ZSTD block decompression and a `String`
     /// allocation. Call [`SegmentSort::resolve_strings`] on whatever survives before
     /// it leaves the segment.
+    /// [`SegmentSort::segment_key`] into a buffer the caller reuses.
+    pub fn segment_key_into(
+        &self,
+        out: &mut Vec<SortValue>,
+        doc: u32,
+        score: f32,
+        eval: &SegmentEval,
+    ) {
+        self.key_into(out, doc, score, eval, false);
+    }
+
+    /// [`SegmentSort::key`] into a buffer the caller reuses.
+    pub fn key_into_buf(&self, out: &mut Vec<SortValue>, doc: u32, score: f32, eval: &SegmentEval) {
+        self.key_into(out, doc, score, eval, true);
+    }
+
     pub fn segment_key(&self, doc: u32, score: f32, eval: &SegmentEval) -> Vec<SortValue> {
         self.key_inner(doc, score, eval, false)
     }
@@ -390,8 +406,27 @@ impl SegmentSort {
         eval: &SegmentEval,
         resolve_text: bool,
     ) -> Vec<SortValue> {
-        let mut positioned = false;
         let mut out = Vec::with_capacity(self.sort.specs.len());
+        self.key_into(&mut out, doc, score, eval, resolve_text);
+        out
+    }
+
+    /// Build a sort key into a buffer the caller owns and reuses.
+    ///
+    /// A collection loop runs this once per *matching* document while admitting only
+    /// the few that beat the current threshold, so allocating a fresh `Vec` per
+    /// document means throwing nearly all of them away. The buffer is cleared and
+    /// refilled instead, and only a key that is actually admitted is copied.
+    pub fn key_into(
+        &self,
+        out: &mut Vec<SortValue>,
+        doc: u32,
+        score: f32,
+        eval: &SegmentEval,
+        resolve_text: bool,
+    ) {
+        out.clear();
+        let mut positioned = false;
         for (spec, slot) in self.sort.specs.iter().zip(self.slots.iter()) {
             let value = match &spec.source {
                 SortSource::Score => SortValue::num(score as f64),
@@ -426,7 +461,6 @@ impl SegmentSort {
             };
             out.push(value);
         }
-        out
     }
 
     /// Replace every [`SortValue::StrOrd`] in `key` with the document's text.
