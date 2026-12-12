@@ -40,9 +40,11 @@ COPY crates/kaus-collect/Cargo.toml   crates/kaus-collect/Cargo.toml
 COPY crates/kaus-core/Cargo.toml      crates/kaus-core/Cargo.toml
 COPY crates/kaus-counters/Cargo.toml  crates/kaus-counters/Cargo.toml
 COPY crates/kaus-docstore/Cargo.toml  crates/kaus-docstore/Cargo.toml
+COPY crates/kaus-es/Cargo.toml        crates/kaus-es/Cargo.toml
 COPY crates/kaus-expr/Cargo.toml      crates/kaus-expr/Cargo.toml
 COPY crates/kaus-index/Cargo.toml     crates/kaus-index/Cargo.toml
 COPY crates/kaus-ingest/Cargo.toml    crates/kaus-ingest/Cargo.toml
+COPY crates/kaus-painless/Cargo.toml  crates/kaus-painless/Cargo.toml
 COPY crates/kaus-parity/Cargo.toml    crates/kaus-parity/Cargo.toml
 COPY crates/kaus-query/Cargo.toml     crates/kaus-query/Cargo.toml
 COPY crates/kaus-schema/Cargo.toml    crates/kaus-schema/Cargo.toml
