@@ -513,6 +513,15 @@ pub fn markdown(r: &RunResult, reproduce: &str) -> String {
     );
     let _ = writeln!(
         m,
+        "| Memory holding the corpus | {} | {} |",
+        r.kaus_memory.human(),
+        r.os_memory.human()
+    );
+    if let (Some(k), Some(o)) = (r.kaus_memory.per_doc(r.docs), r.os_memory.per_doc(r.docs)) {
+        let _ = writeln!(m, "| Memory per document | {k:.0} B | {o:.0} B |");
+    }
+    let _ = writeln!(
+        m,
         "| On disk after load, everything | {} | {} |",
         r.kaus_disk.map(human_bytes).unwrap_or_else(|| {
             "not measured (the harness did not start kausd and so does not know its data \
@@ -568,6 +577,15 @@ pub fn markdown(r: &RunResult, reproduce: &str) -> String {
          - **Neither index was force-merged.** A force-merge would flatter whichever engine \
          has the worse merge policy and no live system does it, so the sizes are post-load \
          with background merging wherever it happened to be.\n\
+         - **Memory is two different shapes, not one number.** Kaus holds every \
+         document's source in RAM, so its footprint tracks the corpus; OpenSearch keeps \
+         its document store on disk and pre-allocates a heap instead, so its footprint is \
+         mostly a setting and barely moves with the data. Which is cheaper therefore \
+         depends entirely on the document count, and the per-document row is the one that \
+         says where the crossover falls. Kaus's figure is a physical footprint including \
+         compressed pages, not resident set size, which on macOS under-reports an idle \
+         process by an order of magnitude; OpenSearch's is the whole container, because a \
+         heap setting is not what the machine has to find.
          - **The two on-disk figures do not measure the same thing.** See the breakdown \
          below; the row labelled *inverted index only* is the comparable pair."
     );

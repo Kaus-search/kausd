@@ -212,11 +212,49 @@ because those are the two ways the two engines can serve this request.
 
 **Where OpenSearch still wins:** indexing, at roughly 33,000 documents per second
 against 17,500 — a gap that is mostly Lucene's indexing being faster than Tantivy's,
-and not something a few hours of profiling will close. And disk: 17.0 MiB against
-58 MiB for the whole Kaus data directory after a checkpoint, of which 23 MiB is the
-inverted index and the rest is the log, the document store and a retained snapshot.
-OpenSearch's 17 MiB counts neither its translog nor any snapshot, so the honest
-comparison is closer than 3.4x — but it is still a loss.
+and not something a few hours of profiling will close.
+
+**Memory** is the one that decides whether Kaus fits at all, because Kaus holds
+every document's source in RAM while OpenSearch keeps its document store on disk
+and needs a roughly fixed heap instead — 1.5 GB as the image ships, still working
+at a 256 MB heap (700 MB in all), though a 128 MB heap trips the circuit breaker
+on an ordinary bulk and 64 MB will not boot.
+
+Kaus's memory tracks the corpus: **560 bytes per document**, plus about 290 MB
+fixed. Measured on documents of ~19 fields and ~354 bytes, loaded through the
+bulk API and left to settle: 574 MB at 500k, 1,402 MB at 2M, 2,535 MB at 4M —
+a straight line. So 10M documents is around 6 GB and 100M around 56 GB.
+
+Two things got it there, and **neither works without the other**:
+
+| | memory at 2M documents |
+|---|---|
+| Sources as `serde_json::Value`, system allocator | 6,974 MB |
+| Sources as bytes, system allocator | 6,722 MB |
+| Sources as `serde_json::Value`, jemalloc | 6,343 MB |
+| **Sources as bytes, jemalloc** | **1,402 MB** |
+
+A parsed `Value` costs about 2.7 KB for a 354-byte document, because its cost
+scales with *field count* rather than size — every field name is its own
+allocation. Holding the source as bytes and parsing on read costs 652 bytes
+instead, a 4.2x saving measured directly on the store
+(`cargo run --release -p kaus-docstore --example memcost`). But under the system
+allocator that saving is invisible: indexing frees millions of small objects per
+batch and the allocator keeps the pages on its free lists, so `vmmap` showed
+5.5 GB sitting dirty-then-swapped in `Malloc Small` with nothing using it.
+jemalloc with a 1-second decay returns those pages. Alone, each change is worth
+4% and 9%; together they are **5.0x**.
+
+**Size a Kaus box by document count**, and watch the field count more than the
+byte count.
+
+**On disk they are closer than this document used to claim.** For the same 500k
+documents the inverted index is 209 MiB on *both*; everything else is each
+engine's logging policy. Kaus's write-ahead log was 408 MiB until a checkpoint
+released it to 8 MiB, leaving 288 MiB including a retained snapshot; OpenSearch
+sat at 606 MiB with 380 MiB of that an unflushed translog. Measure after a
+checkpoint on one side and before a flush on the other and you can get almost
+any ratio you like, in either direction.
 
 **Read the caveats.** This is one laptop, one process of each engine, 50k documents,
 and a machine that was not idle. OpenSearch is a distributed engine being measured on
@@ -234,7 +272,8 @@ OpenSearch; `_bulk` would close much of that gap.
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
 | **Query latency** | parity at the median, 57-60/60 within 2x | the baseline |
 | **Indexing** | 17.5k docs/s | 33k docs/s |
-| **Disk** | 3.4x larger (log, document store and a snapshot kept alongside) | smaller |
+| **Memory** | tracks the corpus: ~290 MB fixed plus **560 B per document** (sources held in RAM) | a fixed heap: 1.5 GB as shipped, 700 MB at a 256 MB heap, independent of corpus |
+| **Disk** | comparable; the index is the same size, the rest is log and snapshot policy | comparable |
 | **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
 | **API** | its own, plus Elasticsearch's on the same port (existing clients work unchanged) | the Elasticsearch API |
 | **High availability** | **none** — single node, no replication | native, mature |

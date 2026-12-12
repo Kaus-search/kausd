@@ -34,6 +34,15 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 
+# A search server allocates in bursts -- a bulk batch parses, converts and frees
+# millions of small objects -- and the system allocator on macOS and glibc keeps
+# those freed pages on its own free lists rather than returning them. Measured on
+# a 2M-document load, that retention held 5.5 GB that nothing was using. jemalloc
+# returns pages on a decay timer, so the process tracks live data instead of its
+# own high-water mark.
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.6"
+
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true

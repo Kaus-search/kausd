@@ -24,6 +24,7 @@ pub mod compare;
 pub mod corpus;
 pub mod engines;
 pub mod env;
+pub mod memory;
 pub mod metrics;
 pub mod report;
 pub mod run;
