@@ -39,12 +39,12 @@ pub struct ServerWal {
 
 impl ServerWal {
     /// Open or create the log under `dir/wal`.
-    pub fn open(dir: &Path, sync: WalSync) -> Result<Self> {
+    pub fn open(dir: &Path, sync: WalSync, segment_bytes: u64) -> Result<Self> {
         let wal = Wal::open(
             dir.join("wal"),
             WalConfig {
                 sync: sync.into(),
-                ..WalConfig::default()
+                segment_max_bytes: segment_bytes,
             },
         )?;
         Ok(ServerWal { wal: Arc::new(wal) })
@@ -89,7 +89,12 @@ mod tests {
     #[test]
     fn appends_assign_offsets_and_survive_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let wal = ServerWal::open(dir.path(), WalSync::Never).unwrap();
+        let wal = ServerWal::open(
+            dir.path(),
+            WalSync::Never,
+            kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
+        )
+        .unwrap();
         let mut a = event("1");
         let mut b = event("2");
         assert_eq!(wal.append(&mut a).unwrap(), 0);
@@ -98,7 +103,12 @@ mod tests {
         WriteLog::sync(&wal).unwrap();
         drop(wal);
 
-        let wal = ServerWal::open(dir.path(), WalSync::Never).unwrap();
+        let wal = ServerWal::open(
+            dir.path(),
+            WalSync::Never,
+            kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
+        )
+        .unwrap();
         assert_eq!(wal.next_offset(), 2);
         let replayed: Vec<WriteEvent> = wal
             .inner()

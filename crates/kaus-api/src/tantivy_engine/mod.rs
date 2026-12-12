@@ -76,6 +76,9 @@ pub struct EngineOptions {
     pub data_dir: PathBuf,
     /// When an append is handed to the OS and when it is fsynced.
     pub wal_sync: SyncPolicy,
+    /// Size at which the log rolls to a new segment, and so the granularity at
+    /// which a checkpoint can give log space back.
+    pub wal_segment_bytes: u64,
     /// Tantivy writer heap, per index.
     pub writer_heap_bytes: usize,
     /// How often each index snapshots. `None` disables the scheduler — which
@@ -100,6 +103,7 @@ impl Default for EngineOptions {
         EngineOptions {
             data_dir: PathBuf::from("./data"),
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
+            wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
             snapshot_interval: Some(Duration::from_secs(300)),
             snapshot_retain: 3,
@@ -335,7 +339,7 @@ impl TantivyEngine {
             dir.join("wal"),
             WalConfig {
                 sync: self.opts.wal_sync,
-                ..WalConfig::default()
+                segment_max_bytes: self.opts.wal_segment_bytes,
             },
         )?);
         let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));

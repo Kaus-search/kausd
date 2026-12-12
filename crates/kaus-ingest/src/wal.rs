@@ -91,12 +91,24 @@ pub enum SyncPolicy {
     Never,
 }
 
+/// Default segment size: the floor on an index's steady-state log usage.
+///
+/// 64 MiB was the original value and meant that an index which had written less than
+/// that reclaimed nothing at all, however often it snapshotted -- a 27 MiB log stayed
+/// 27 MiB forever. 8 MiB keeps the file count sane while letting a checkpoint
+/// actually give space back.
+pub const DEFAULT_SEGMENT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct WalConfig {
     pub sync: SyncPolicy,
-    /// Roll to a new segment once the active one reaches this size. Smaller
-    /// segments make truncation after a checkpoint more granular; larger ones
-    /// mean fewer files.
+    /// Roll to a new segment once the active one reaches this size.
+    ///
+    /// This is the granularity at which log space comes back. A checkpoint retires
+    /// whole *closed* segments, never part of one and never the active one, so an
+    /// index can never hold less than one segment of log however often it snapshots.
+    /// Larger segments mean fewer files and coarser reclamation; the default trades
+    /// a few more files for log that is actually released.
     pub segment_max_bytes: u64,
 }
 
@@ -104,7 +116,7 @@ impl Default for WalConfig {
     fn default() -> Self {
         WalConfig {
             sync: SyncPolicy::Interval(Duration::from_millis(200)),
-            segment_max_bytes: 64 * 1024 * 1024,
+            segment_max_bytes: DEFAULT_SEGMENT_MAX_BYTES,
         }
     }
 }
