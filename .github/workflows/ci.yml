@@ -506,9 +506,11 @@ jobs:
     name: snapshots against a real S3 server (MinIO)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # Started with `docker run` rather than as a service container: the
-    # official image needs a `server /data` command, and a service container
-    # cannot override one. Bitnami's image, which could, no longer exists.
+    # MinIO is run from its own binary, not a container. Both image routes
+    # failed: `bitnami/minio` no longer exists, and `quay.io/minio/minio:latest`
+    # answers 401. A service container cannot help either, because the official
+    # image needs a `server /data` command and `services:` cannot set one.
+    # The vendor's binary has none of those problems.
     env:
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -523,10 +525,14 @@ jobs:
       - name: start MinIO and create the bucket
         run: |
           set -euo pipefail
-          docker run -d --name minio -p 9000:9000 \
-            -e MINIO_ROOT_USER=minioadmin \
-            -e MINIO_ROOT_PASSWORD=minioadmin \
-            quay.io/minio/minio:latest server /data
+          curl -fsSLo /tmp/minio \
+            https://dl.min.io/server/minio/release/linux-amd64/minio
+          chmod +x /tmp/minio
+          mkdir -p /tmp/minio-data
+
+          MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin \
+            /tmp/minio server /tmp/minio-data --address :9000 \
+            > /tmp/minio.log 2>&1 &
 
           for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:9000/minio/health/live > /dev/null 2>&1; then
@@ -536,7 +542,7 @@ jobs:
           done
           if ! curl -fsS http://127.0.0.1:9000/minio/health/live > /dev/null 2>&1; then
             echo "::error::MinIO never became healthy"
-            docker logs minio | tail -30
+            tail -30 /tmp/minio.log
             exit 1
           fi
 
