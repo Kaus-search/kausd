@@ -1,0 +1,339 @@
+//! Translating an OpenSearch or Elasticsearch mapping into a Kaus schema.
+//!
+//! This exists so that adopting Kaus does not begin with transcribing a mapping by
+//! hand. It takes what `GET /<index>/_mapping` returns and produces a schema Kaus
+//! will accept, together with a list of everything it could not carry across.
+//!
+//! The list is the important half. A mapping translator that silently approximates
+//! is worse than none: the index builds, the queries run, and the difference turns
+//! up as wrong results months later. So every field this cannot represent is
+//! reported by name and reason, and nothing is guessed. A caller that wants the
+//! schema anyway can take it and accept the named gaps; a caller that does not can
+//! stop. What this never does is quietly drop a field or substitute a type.
+//!
+//! What it cannot do, and no amount of work here would change: read an OpenSearch
+//! *snapshot*. Those hold Lucene codec files -- BlockTree term dictionaries, BKD
+//! trees, compressed stored fields -- and Tantivy shares none of those formats.
+//! Moving the documents means reading them from a running cluster and writing them
+//! through `_bulk`, which is what the migration path does with this schema in hand.
+
+use kaus_core::schema::{CounterDef, FieldDef, FieldType, IndexSchema};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Something in the source mapping that the Kaus schema does not carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Unsupported {
+    /// The field's path in the source mapping, dotted for nested objects.
+    pub field: String,
+    /// The OpenSearch type, where there was one.
+    pub source_type: String,
+    /// Why it could not be translated, in words an operator can act on.
+    pub reason: String,
+}
+
+/// The result of translating a mapping: a schema, and what it leaves behind.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Translation {
+    pub schema: IndexSchema,
+    /// Fields that could not be represented at all. These will not be searchable.
+    pub unsupported: Vec<Unsupported>,
+    /// Fields that were translated, but not exactly. Each says what differs.
+    pub approximations: Vec<Unsupported>,
+}
+
+impl Translation {
+    /// Whether everything in the source mapping came across exactly.
+    pub fn is_exact(&self) -> bool {
+        self.unsupported.is_empty() && self.approximations.is_empty()
+    }
+}
+
+/// Translate a mapping body into a Kaus schema.
+///
+/// `body` is what `GET /<index>/_mapping` returns, either the whole response
+/// (`{"my-index": {"mappings": {...}}}`) or the `mappings` object alone. `name` is
+/// the Kaus index to create; `id_field` names the field holding the document id,
+/// since OpenSearch keeps `_id` outside the mapping and Kaus does not.
+pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation, String> {
+    let mappings = locate_mappings(body)?;
+    let properties = mappings
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "mapping has no `properties` object".to_string())?;
+
+    let mut fields = Vec::new();
+    let mut unsupported = Vec::new();
+    let mut approximations = Vec::new();
+
+    for (key, spec) in properties {
+        walk(
+            key,
+            spec,
+            &mut fields,
+            &mut unsupported,
+            &mut approximations,
+        );
+    }
+
+    // Every other field is allowed to hold an array, because an OpenSearch mapping
+    // never says it does not. The id field is the exception: Kaus requires it to be
+    // single-valued, and a document with two ids has no meaning anyway.
+    if let Some(f) = fields.iter_mut().find(|f| f.name == id_field) {
+        f.multi = false;
+        f.indexed = true;
+        f.fast = true;
+    }
+
+    // Kaus needs an id field and OpenSearch does not carry `_id` in the mapping, so
+    // if the named one was not in the properties it is added as a plain keyword.
+    if !fields.iter().any(|f| f.name == id_field) {
+        fields.push(FieldDef {
+            name: id_field.to_string(),
+            ftype: FieldType::Keyword { lowercase: false },
+            stored: true,
+            indexed: true,
+            fast: true,
+            multi: false,
+        });
+    }
+
+    fields.sort_by(|a, b| a.name.cmp(&b.name));
+
+    Ok(Translation {
+        schema: IndexSchema {
+            name: name.to_string(),
+            id_field: id_field.to_string(),
+            commit_interval_ms: 1000,
+            fields,
+            counters: Vec::<CounterDef>::new(),
+        },
+        unsupported,
+        approximations,
+    })
+}
+
+fn locate_mappings(body: &Value) -> Result<&serde_json::Map<String, Value>, String> {
+    if let Some(m) = body.get("mappings").and_then(Value::as_object) {
+        return Ok(m);
+    }
+    // The whole `_mapping` response: one key per index.
+    if let Some(obj) = body.as_object() {
+        if obj.len() == 1 {
+            if let Some(m) = obj
+                .values()
+                .next()
+                .and_then(|v| v.get("mappings"))
+                .and_then(Value::as_object)
+            {
+                return Ok(m);
+            }
+        }
+        if obj.contains_key("properties") {
+            return Ok(obj);
+        }
+    }
+    Err("could not find a `mappings` object in the body".to_string())
+}
+
+fn walk(
+    path: &str,
+    spec: &Value,
+    fields: &mut Vec<FieldDef>,
+    unsupported: &mut Vec<Unsupported>,
+    approximations: &mut Vec<Unsupported>,
+) {
+    // An `object` has properties and no type of its own. Kaus's schema is flat, so
+    // its leaves become dotted names -- which is also how OpenSearch addresses them
+    // in queries, so existing query field names keep working.
+    if let Some(props) = spec.get("properties").and_then(Value::as_object) {
+        if spec.get("type").and_then(Value::as_str) == Some("nested") {
+            unsupported.push(Unsupported {
+                field: path.to_string(),
+                source_type: "nested".into(),
+                reason: "nested documents are queried independently of their parent; \
+                         Kaus has no equivalent, and flattening would silently change \
+                         which documents match"
+                    .into(),
+            });
+            return;
+        }
+        for (key, child) in props {
+            walk(
+                &format!("{path}.{key}"),
+                child,
+                fields,
+                unsupported,
+                approximations,
+            );
+        }
+        return;
+    }
+
+    let Some(ty) = spec.get("type").and_then(Value::as_str) else {
+        unsupported.push(Unsupported {
+            field: path.to_string(),
+            source_type: "(none)".into(),
+            reason: "no `type` and no `properties`: nothing to translate".into(),
+        });
+        return;
+    };
+
+    let indexed = spec.get("index").and_then(Value::as_bool).unwrap_or(true);
+    // `doc_values` is what makes a field sortable and aggregatable in OpenSearch;
+    // `fast` is the same idea in Kaus.
+    let fast = spec
+        .get("doc_values")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let stored = true;
+
+    let field_type = match ty {
+        "keyword" | "constant_keyword" => {
+            if ty == "constant_keyword" {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: ty.into(),
+                    reason: "translated as a plain keyword; Kaus stores the value per \
+                             document instead of once for the index"
+                        .into(),
+                });
+            }
+            Some(FieldType::Keyword { lowercase: false })
+        }
+        "text" | "match_only_text" => {
+            let analyzer = spec
+                .get("analyzer")
+                .and_then(Value::as_str)
+                .unwrap_or("standard");
+            if analyzer != "standard" {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: format!("text, analyzer `{analyzer}`"),
+                    reason: format!(
+                        "the `{analyzer}` analyzer has no Kaus equivalent registered; \
+                         `standard` is used, so tokenisation will differ. Register a \
+                         matching analyzer before loading documents if this matters"
+                    ),
+                });
+            }
+            // A `.keyword` subfield is the usual way to sort or aggregate on text.
+            // OpenSearch derives it from the parent automatically; Kaus has no
+            // multi-fields, so it becomes an ordinary field that the migration must
+            // fill with a copy of the parent's value. Left unfilled it is not an
+            // error -- aggregations on it simply come back empty, which is the kind
+            // of silent wrongness this report exists to prevent.
+            if let Some(subs) = spec.get("fields").and_then(Value::as_object) {
+                for (sub, sub_spec) in subs {
+                    if sub_spec.get("type").and_then(Value::as_str) == Some("keyword") {
+                        let name = format!("{path}.{sub}");
+                        approximations.push(Unsupported {
+                            field: name.clone(),
+                            source_type: format!("multi-field of `{path}`"),
+                            reason: format!(
+                                "Kaus has no multi-fields, so this is a separate field. \
+                                 Copy `{path}` into `{name}` for each document as it is \
+                                 migrated; if you do not, it stays empty and \
+                                 aggregating or sorting on it returns nothing rather \
+                                 than failing"
+                            ),
+                        });
+                        fields.push(FieldDef {
+                            name,
+                            ftype: FieldType::Keyword { lowercase: false },
+                            stored: true,
+                            indexed: true,
+                            fast: true,
+                            multi: false,
+                        });
+                    }
+                }
+            }
+            Some(FieldType::Text {
+                analyzer: "standard".into(),
+                search_as_you_type: false,
+                positions: true,
+            })
+        }
+        "long" | "integer" | "short" | "byte" | "integer_range" => {
+            if ty == "integer_range" {
+                unsupported.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: ty.into(),
+                    reason: "range fields hold an interval per document; Kaus holds a \
+                             single value"
+                        .into(),
+                });
+                None
+            } else {
+                Some(FieldType::I64)
+            }
+        }
+        "unsigned_long" => Some(FieldType::U64),
+        "double" | "float" | "half_float" | "scaled_float" => Some(FieldType::F64),
+        "boolean" => Some(FieldType::Bool),
+        "date" | "date_nanos" => {
+            if ty == "date_nanos" {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: ty.into(),
+                    reason: "Kaus dates are epoch milliseconds; sub-millisecond \
+                             precision is lost"
+                        .into(),
+                });
+            }
+            // Always reported, whatever the mapping's format: Kaus takes epoch
+            // milliseconds and nothing else, while OpenSearch returns dates in
+            // whatever form they were indexed -- ISO 8601 by default. Every date
+            // field therefore needs converting on the way across, and finding that
+            // out from a rejected bulk load halfway through a migration is worse
+            // than reading it here.
+            let fmt = spec
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("strict_date_optional_time||epoch_millis");
+            approximations.push(Unsupported {
+                field: path.to_string(),
+                source_type: format!("date, format `{fmt}`"),
+                reason: "Kaus dates are epoch milliseconds only. Convert this field \
+                         as the documents are migrated; an ISO 8601 string will be \
+                         rejected"
+                    .into(),
+            });
+            Some(FieldType::Date)
+        }
+        "object" | "flattened" => Some(FieldType::Json),
+        other => {
+            unsupported.push(Unsupported {
+                field: path.to_string(),
+                source_type: other.into(),
+                reason: format!("Kaus has no `{other}` field type"),
+            });
+            None
+        }
+    };
+
+    if let Some(ftype) = field_type {
+        let is_json = matches!(ftype, FieldType::Json);
+        // Analysed text is never a fast field. Kaus refuses it outright, because
+        // sorting or aggregating on it would rank by an arbitrary token, and
+        // OpenSearch agrees by not giving `text` doc values either -- which is why
+        // a `.keyword` subfield is the usual way to sort on an analysed field.
+        let is_text = matches!(ftype, FieldType::Text { .. });
+        fields.push(FieldDef {
+            name: path.to_string(),
+            ftype,
+            stored,
+            indexed: indexed && !is_json,
+            fast: fast && !is_json && !is_text,
+            // OpenSearch lets any field hold an array, and never says so in the
+            // mapping. Allowing many values is the safe reading: a single-valued
+            // field loaded into a multi-valued one behaves the same, where the
+            // reverse would reject documents the source cluster accepted.
+            multi: !is_json,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests;

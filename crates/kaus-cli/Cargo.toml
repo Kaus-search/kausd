@@ -11,6 +11,7 @@ name = "kausctl"
 path = "src/main.rs"
 
 [dependencies]
+kaus-schema.workspace = true
 kaus-core.workspace = true
 clap = { workspace = true, features = ["env"] }
 reqwest.workspace = true

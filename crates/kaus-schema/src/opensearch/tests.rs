@@ -1,0 +1,202 @@
+use super::*;
+use serde_json::json;
+
+fn translate_props(props: Value) -> Translation {
+    translate("t", "id", &json!({ "mappings": { "properties": props } })).unwrap()
+}
+
+fn field<'a>(t: &'a Translation, name: &str) -> &'a FieldDef {
+    t.schema
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("no field {name}"))
+}
+
+#[test]
+fn translates_the_ordinary_types() {
+    let t = translate_props(json!({
+        "sku":     { "type": "keyword" },
+        "title":   { "type": "text" },
+        "count":   { "type": "long" },
+        "price":   { "type": "double" },
+        "active":  { "type": "boolean" },
+        "created": { "type": "date" },
+    }));
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+    // The only thing not exact is the date, which always needs converting.
+    assert_eq!(
+        t.approximations
+            .iter()
+            .map(|a| a.field.as_str())
+            .collect::<Vec<_>>(),
+        ["created"]
+    );
+    assert_eq!(
+        field(&t, "sku").ftype,
+        FieldType::Keyword { lowercase: false }
+    );
+    assert_eq!(field(&t, "count").ftype, FieldType::I64);
+    assert_eq!(field(&t, "price").ftype, FieldType::F64);
+    assert_eq!(field(&t, "active").ftype, FieldType::Bool);
+    assert_eq!(field(&t, "created").ftype, FieldType::Date);
+    assert!(matches!(field(&t, "title").ftype, FieldType::Text { .. }));
+}
+
+#[test]
+fn an_id_field_is_added_because_opensearch_keeps_it_out_of_the_mapping() {
+    let t = translate_props(json!({ "title": { "type": "text" } }));
+    assert_eq!(t.schema.id_field, "id");
+    assert_eq!(
+        field(&t, "id").ftype,
+        FieldType::Keyword { lowercase: false }
+    );
+    assert!(field(&t, "id").fast);
+}
+
+#[test]
+fn objects_are_flattened_to_the_dotted_names_queries_already_use() {
+    let t = translate_props(json!({
+        "author": { "properties": {
+            "name": { "type": "text" },
+            "id":   { "type": "keyword" },
+        }},
+    }));
+    assert!(matches!(
+        field(&t, "author.name").ftype,
+        FieldType::Text { .. }
+    ));
+    assert_eq!(
+        field(&t, "author.id").ftype,
+        FieldType::Keyword { lowercase: false }
+    );
+}
+
+#[test]
+fn a_keyword_subfield_of_a_text_field_becomes_its_own_field() {
+    let t = translate_props(json!({
+        "title": { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+    }));
+    assert!(matches!(field(&t, "title").ftype, FieldType::Text { .. }));
+    assert!(field(&t, "title.keyword").fast);
+    // And the caller is told it will not fill itself. Found by migrating a real
+    // document and watching the aggregation come back with no buckets.
+    let a = t
+        .approximations
+        .iter()
+        .find(|a| a.field == "title.keyword")
+        .expect("a multi-field must be reported, it is not derived automatically");
+    assert!(a.reason.contains("Copy `title` into `title.keyword`"));
+}
+
+#[test]
+fn index_false_and_doc_values_false_carry_across() {
+    let t = translate_props(json!({
+        "blob": { "type": "keyword", "index": false },
+        "note": { "type": "keyword", "doc_values": false },
+    }));
+    assert!(!field(&t, "blob").indexed);
+    assert!(!field(&t, "note").fast);
+}
+
+#[test]
+fn nested_is_refused_rather_than_flattened() {
+    // Flattening would change which documents match, silently.
+    let t = translate_props(json!({
+        "items": { "type": "nested", "properties": { "sku": { "type": "keyword" } } },
+    }));
+    assert!(!t.is_exact());
+    let u = t.unsupported.iter().find(|u| u.field == "items").unwrap();
+    assert_eq!(u.source_type, "nested");
+    assert!(t.schema.fields.iter().all(|f| !f.name.starts_with("items")));
+}
+
+#[test]
+fn types_with_no_equivalent_are_named_not_dropped() {
+    let t = translate_props(json!({
+        "where": { "type": "geo_point" },
+        "addr":  { "type": "ip" },
+        "vec":   { "type": "dense_vector" },
+    }));
+    let named: Vec<&str> = t.unsupported.iter().map(|u| u.field.as_str()).collect();
+    for f in ["where", "addr", "vec"] {
+        assert!(named.contains(&f), "{f} was dropped without being reported");
+    }
+}
+
+#[test]
+fn a_non_standard_analyzer_is_reported_as_an_approximation() {
+    let t = translate_props(json!({
+        "body": { "type": "text", "analyzer": "english" },
+    }));
+    assert!(t.unsupported.is_empty());
+    let a = t.approximations.iter().find(|a| a.field == "body").unwrap();
+    assert!(a.reason.contains("tokenisation will differ"));
+    assert!(matches!(field(&t, "body").ftype, FieldType::Text { .. }));
+}
+
+#[test]
+fn every_date_field_is_reported_because_kaus_takes_epoch_millis_only() {
+    // OpenSearch hands back ISO 8601 by default and Kaus rejects it. Learning that
+    // from a failed bulk load halfway through a migration is the bad outcome this
+    // report exists to prevent.
+    let t = translate_props(json!({ "created": { "type": "date" } }));
+    let a = t
+        .approximations
+        .iter()
+        .find(|a| a.field == "created")
+        .expect("a plain date field must still be reported");
+    assert!(a.reason.contains("epoch milliseconds"));
+}
+
+#[test]
+fn fields_allow_many_values_because_a_mapping_never_says_otherwise() {
+    let t = translate_props(json!({ "tags": { "type": "keyword" } }));
+    assert!(field(&t, "tags").multi);
+}
+
+#[test]
+fn reads_a_whole_mapping_response_as_well_as_a_bare_mappings_object() {
+    let whole = json!({
+        "my-index": { "mappings": { "properties": { "a": { "type": "keyword" } } } },
+    });
+    let t = translate("t", "id", &whole).unwrap();
+    assert_eq!(
+        field(&t, "a").ftype,
+        FieldType::Keyword { lowercase: false }
+    );
+}
+
+#[test]
+fn the_id_field_is_single_valued_even_when_the_mapping_declares_it_a_keyword() {
+    // Kaus requires it, and a document with two ids has no meaning. Caught by
+    // feeding a translated schema to a running server, not by reading the code.
+    let t = translate(
+        "t",
+        "sku",
+        &json!({ "mappings": { "properties": { "sku": { "type": "keyword" } } } }),
+    )
+    .unwrap();
+    assert!(!field(&t, "sku").multi);
+    crate::validate::validate(&t.schema).expect("must validate");
+}
+
+#[test]
+fn the_translated_schema_is_one_kaus_accepts() {
+    // The translator is useless if what it emits has to be hand-corrected before
+    // `PUT /v1/indices/<name>` will take it.
+    let t = translate_props(json!({
+        "sku":     { "type": "keyword" },
+        "title":   { "type": "text", "fields": { "keyword": { "type": "keyword" } } },
+        "price":   { "type": "double" },
+        "created": { "type": "date" },
+        "author":  { "properties": { "name": { "type": "text" } } },
+    }));
+    crate::validate::validate(&t.schema).expect("translated schema must validate");
+}
+
+#[test]
+fn a_mapping_without_properties_is_an_error_not_an_empty_schema() {
+    assert!(translate("t", "id", &json!({ "mappings": {} })).is_err());
+    assert!(translate("t", "id", &json!({ "nonsense": 1 })).is_err());
+}

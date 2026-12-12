@@ -35,6 +35,7 @@
 //! assert_eq!(registry.list(), ["posts"]);
 //! ```
 
+pub mod opensearch;
 pub mod registry;
 pub mod sayt;
 pub mod validate;

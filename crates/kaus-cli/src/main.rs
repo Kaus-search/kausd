@@ -91,6 +91,20 @@ enum Command {
     Health,
     /// Take a snapshot now.
     Snapshot,
+
+    /// Translate an OpenSearch or Elasticsearch mapping into a Kaus schema.
+    ///
+    /// Reads what `GET /<index>/_mapping` returns and writes a schema `kaus index
+    /// create` will take, with a report of everything it could not carry across.
+    /// Nothing is guessed: a field with no Kaus equivalent is named, not dropped.
+    ///
+    /// This does not read an OpenSearch *snapshot*. Those hold Lucene codec files
+    /// that Tantivy cannot read. Move the documents by reading them from the live
+    /// cluster and writing them through `kaus bulk`.
+    Migrate {
+        #[command(subcommand)]
+        cmd: MigrateCmd,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -108,6 +122,29 @@ enum IndexCmd {
         name: String,
     },
     List,
+}
+
+#[derive(Debug, Subcommand)]
+enum MigrateCmd {
+    /// Turn a mapping into a schema and say what will not survive the move.
+    Schema {
+        /// Mapping JSON: a file path, or `-` for standard input.
+        mapping: String,
+        /// Name for the Kaus index.
+        #[arg(long)]
+        name: String,
+        /// Field holding the document id. OpenSearch keeps `_id` outside the
+        /// mapping, so it cannot be inferred.
+        #[arg(long, default_value = "id")]
+        id_field: String,
+        /// Write the schema here instead of to standard output. The report always
+        /// goes to standard error, so it cannot end up inside the schema.
+        #[arg(long)]
+        out: Option<String>,
+        /// Exit non-zero unless every field translated exactly.
+        #[arg(long)]
+        strict: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -427,6 +464,62 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
+        Command::Migrate { cmd } => {
+            let MigrateCmd::Schema {
+                mapping,
+                name,
+                id_field,
+                out,
+                strict,
+            } = cmd;
+            let text = if mapping == "-" {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                buf
+            } else {
+                std::fs::read_to_string(&mapping)?
+            };
+            let body: serde_json::Value = serde_json::from_str(&text)?;
+            let t = kaus_schema::opensearch::translate(&name, &id_field, &body)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+            let schema = serde_json::to_string_pretty(&t.schema)?;
+            match &out {
+                Some(path) => std::fs::write(path, format!("{schema}\n"))?,
+                None => println!("{schema}"),
+            }
+
+            // To standard error, so redirecting the schema to a file cannot capture
+            // the report, and so a pipeline cannot quietly swallow it.
+            for a in &t.approximations {
+                eprintln!(
+                    "approximate  {}  ({}): {}",
+                    a.field, a.source_type, a.reason
+                );
+            }
+            for u in &t.unsupported {
+                eprintln!(
+                    "DROPPED      {}  ({}): {}",
+                    u.field, u.source_type, u.reason
+                );
+            }
+            if t.is_exact() {
+                eprintln!("every field translated exactly.");
+            } else {
+                eprintln!(
+                    "{} field(s) dropped, {} approximated. Read the list above before \
+                     loading any documents.",
+                    t.unsupported.len(),
+                    t.approximations.len()
+                );
+                if strict {
+                    anyhow::bail!("mapping did not translate exactly and --strict was given");
+                }
+            }
+            Ok(())
+        }
+
         Command::Snapshot => {
             let (status, res) = ctx.send(Method::POST, "/v1/_snapshot", None).await?;
             ctx.check(status, &res)?;
