@@ -15,6 +15,7 @@ tracing.workspace = true
 parking_lot.workspace = true
 ahash.workspace = true
 bincode.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

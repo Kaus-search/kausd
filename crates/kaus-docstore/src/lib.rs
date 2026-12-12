@@ -50,7 +50,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufRead, BufReader, BufWriter};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,6 +62,14 @@ pub const DOCS_FILE: &str = "docstore.bin";
 
 /// Bumped when the on-disk layout changes incompatibly.
 const FORMAT_VERSION: u32 = 1;
+
+/// zstd's default level. Higher levels buy little on this shape and cost time on
+/// a path that holds the write lock.
+const ZSTD_LEVEL: i32 = 3;
+
+/// The zstd frame magic, which tells a compressed store from one written before
+/// compression existed.
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 /// Fixed hasher seeds: shard placement must not vary run to run.
 const SEEDS: [u64; 4] = [
@@ -235,9 +243,20 @@ impl DocStore for MemDocStore {
         let final_path = dir.join(DOCS_FILE);
         {
             let file = std::fs::File::create(&tmp)?;
-            let mut w = BufWriter::new(file);
+            // Compressed, because this file is the largest thing a Kaus deployment
+            // keeps and the most repetitive: it holds every document's source JSON,
+            // so every record repeats the same field names. It is also copied whole
+            // into each snapshot -- the index's segments can be hard-linked and this
+            // cannot -- which makes it the dominant cost of retaining snapshots.
+            // Level 3 is zstd's default and compresses this shape several-fold for a
+            // cost that is small beside the serialisation itself.
+            let mut w = zstd::Encoder::new(BufWriter::new(file), ZSTD_LEVEL)
+                .map_err(|e| KausError::Storage(format!("docstore compress: {e}")))?;
             bincode::serialize_into(&mut w, &payload)
                 .map_err(|e| KausError::Storage(format!("docstore encode: {e}")))?;
+            let mut w = w
+                .finish()
+                .map_err(|e| KausError::Storage(format!("docstore compress finish: {e}")))?;
             use std::io::Write;
             w.flush()?;
         }
@@ -250,8 +269,22 @@ impl DocStore for MemDocStore {
         let path = dir.join(DOCS_FILE);
         let file = std::fs::File::open(&path)
             .map_err(|e| KausError::Storage(format!("docstore open {}: {e}", path.display())))?;
-        let payload: Persisted = bincode::deserialize_from(BufReader::new(file))
-            .map_err(|e| KausError::Storage(format!("docstore decode: {e}")))?;
+        // A snapshot written before the store was compressed is still a valid one to
+        // restore from, so the frame magic decides how to read it rather than a
+        // version field inside a payload we cannot reach without deciding first.
+        let mut reader = BufReader::new(file);
+        let compressed = {
+            let head = reader.fill_buf()?;
+            head.starts_with(&ZSTD_MAGIC)
+        };
+        let payload: Persisted = if compressed {
+            let dec = zstd::Decoder::new(reader)
+                .map_err(|e| KausError::Storage(format!("docstore decompress: {e}")))?;
+            bincode::deserialize_from(dec)
+        } else {
+            bincode::deserialize_from(reader)
+        }
+        .map_err(|e| KausError::Storage(format!("docstore decode: {e}")))?;
         if payload.format != FORMAT_VERSION {
             return Err(KausError::Storage(format!(
                 "docstore: unsupported format {} (expected {FORMAT_VERSION})",
