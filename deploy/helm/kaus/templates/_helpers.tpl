@@ -116,6 +116,12 @@ unrelated restart.
 - name: KAUS_SEED
   value: {{ include "kaus.seedPath" . | quote }}
 {{- end }}
+{{- if .Values.replication.enabled }}
+- name: KAUS_KAFKA_BROKERS
+  value: {{ join "," .Values.replication.brokers | quote }}
+- name: KAUS_KAFKA_TOPIC_PREFIX
+  value: {{ .Values.replication.topicPrefix | quote }}
+{{- end }}
 {{- range $key, $value := .Values.config.extraEnv }}
 - name: {{ $key }}
   value: {{ $value | quote }}
@@ -133,6 +139,17 @@ CrashLoopBackOff, or a misunderstanding become quietly diverging data.
 {{- end -}}
 {{- if not (has .Values.config.logFormat (list "text" "json")) -}}
 {{- fail (printf "config.logFormat must be text or json, got %q" .Values.config.logFormat) -}}
+{{- end -}}
+{{- if .Values.replication.enabled -}}
+{{- if not .Values.replication.brokers -}}
+{{- fail "replication.enabled needs replication.brokers: a follower with no log to follow refuses every write and never receives any" -}}
+{{- end -}}
+{{- if not .Values.replication.topicPrefix -}}
+{{- fail "replication.topicPrefix must not be empty" -}}
+{{- end -}}
+{{- end -}}
+{{- if and (not .Values.replication.enabled) (gt (int .Values.replicaCount) 1) -}}
+{{- fail (printf "replicaCount is %v but replication is off. Each replica would open its own private write log and they would diverge on the first write. Set replication.enabled with replication.brokers, or run a single replica." .Values.replicaCount) -}}
 {{- end -}}
 {{- if and .Values.podAntiAffinity.enabled (not (has .Values.podAntiAffinity.type (list "soft" "hard"))) -}}
 {{- fail (printf "podAntiAffinity.type must be soft or hard, got %q" .Values.podAntiAffinity.type) -}}

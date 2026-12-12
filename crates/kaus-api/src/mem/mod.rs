@@ -562,6 +562,7 @@ impl Engine for MemEngine {
             index: index.to_string(),
             ts: now_ms(),
             op,
+            epoch: kaus_core::Epoch::none(),
         };
         // Append first: the log is the source of truth, and the offset it hands
         // back is what `?refresh=wait_for` waits on.
