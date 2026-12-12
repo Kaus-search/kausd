@@ -89,6 +89,44 @@ moved, and a counters view that bumps a counter and shows the score change
 with the index untouched. It needs no build step and no network. Turn it off
 with `--dashboard=false`; the API is unaffected either way.
 
+### What it looks like
+
+Every screenshot below is the dashboard running against the 60-document
+`examples/demo-corpus.json`, which is multilingual on purpose.
+
+**Counters — the thing Kaus is for.** A like, a view or a share mutates a
+column in place, and the next query sees it. Here `p1` scores 5.558 at rank
+#7, `likes` is bumped by 100, and the same query scores it 6.611 at rank #1 —
+with the doc store version, the indexed document count and the counter row
+count all unchanged. Nothing was reindexed and nothing was committed.
+
+![The counters view: a counter bump changes the score with no reindex](docs/images/dashboard-counters.png)
+
+**Ranking playground.** The expression compiles once and is evaluated per
+document over fast fields, counters and request params. Edit it and run again
+and the view diffs the two, showing how far each document moved.
+
+![The ranking playground, scoring with an expression over a live counter](docs/images/dashboard-ranking.png)
+
+**Search explorer.** Every example query is the real `kaus_core::query::Query`
+AST, built from the index actually loaded, so nothing shown can drift from what
+the engine accepts.
+
+![The search explorer, running a query against the demo corpus](docs/images/dashboard-search.png)
+
+**Analyzer.** Tokens, positions and byte offsets. The offsets matter here: in
+Indic scripts one token spans several bytes per character, which is exactly the
+case that quietly breaks highlighting elsewhere.
+
+![The analyzer, showing tokens and byte offsets for Telugu text](docs/images/dashboard-analyzer.png)
+
+**Aggregations** and **overview** — buckets with their share of the corpus, and
+the node's liveness, readiness, replay checkpoint and request-path latency.
+
+![The aggregations view](docs/images/dashboard-aggs.png)
+
+![The overview: health, replay state, per-index stores and request latency](docs/images/dashboard-overview.png)
+
 ```bash
 # create an index
 curl -XPUT localhost:8080/v1/indices/posts -d @examples/posts-schema.json
@@ -172,7 +210,16 @@ ignored by default so the suite stays green while the divergence stays visible:
 
 ## What is not built yet
 
-Being specific, because "early" is not useful on its own:
+Being specific, because "early" is not useful on its own.
+
+Two things that used to be on this list are now done, and are worth naming because
+the list is only useful if it is current: there **are** published benchmarks, in
+[docs/benchmarks.md](docs/benchmarks.md), measured against OpenSearch 2.17.1 by a
+harness that brings both engines up itself; and `crates/kaus-parity` is that harness,
+not the placeholder it once was. [docs/performance.md](docs/performance.md) records
+how the engine was profiled and what the measurements got wrong along the way.
+
+What is genuinely still missing:
 
 - **Multi-replica mode.** The `EventSource` trait is there and the local write-ahead log
   implements it; a Kafka/Redpanda source is not written. Today Kaus is single-node.
@@ -180,11 +227,6 @@ Being specific, because "early" is not useful on its own:
   storage is not wired.
 - **Authentication and authorization.** None. Do not expose this to a network you do not
   control.
-- **Benchmarks.** No published numbers yet. Claims about latency in this README are
-  design intent, not measurements — treat them as such until the benchmark suite lands.
-- **Differential testing against OpenSearch.** `crates/kaus-parity` is a placeholder:
-  its `main` prints `kaus-parity: not wired yet` and does nothing else. There is no
-  harness, no corpus and no CI gate.
 - **Authorization, TLS, rate limiting and query cost limits**, each separately from
   authentication above. There is no concept of a user or a role, kausd serves plain
   HTTP, and an expensive-but-valid query is bounded only by its deadline.
