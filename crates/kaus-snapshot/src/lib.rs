@@ -81,6 +81,7 @@
 //! see the module docs on `kaus_ingest::writer` for the other half of the
 //! argument.
 
+pub mod remote;
 pub mod repository;
 pub mod store;
 
