@@ -1,5 +1,8 @@
 //! The router: every route in SPEC.md, plus the operational endpoints.
 
+mod es;
+
+pub use es::envelope as es_envelope;
 mod indices;
 mod queries;
 mod read;
@@ -27,6 +30,8 @@ use tower_http::trace::TraceLayer;
 pub struct AppState {
     pub engine: Arc<dyn Engine>,
     pub queries: Arc<NamedQueries>,
+    /// Index aliases, which only the Elasticsearch-compatible routes use.
+    pub aliases: Arc<crate::es_aliases::Aliases>,
     pub metrics: Option<PrometheusHandle>,
     /// Applied when a `SearchRequest` does not set `timeout_ms`.
     pub default_timeout_ms: u64,
@@ -36,9 +41,11 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(engine: Arc<dyn Engine>) -> Self {
+        let aliases = Arc::new(crate::es_aliases::Aliases::load(engine.data_dir()));
         AppState {
             engine,
             queries: Arc::new(NamedQueries::new()),
+            aliases,
             metrics: obs::install(),
             default_timeout_ms: 5_000,
             wait_for_timeout_ms: 10_000,
@@ -105,6 +112,50 @@ pub fn router(state: AppState) -> Router {
                 .get(repositories::list_backups)
                 .delete(repositories::delete_backup),
         )
+        // The Elasticsearch-compatible surface. Fixed paths first: `/{index}`
+        // would otherwise swallow `/_cluster/health` and its kin.
+        .route("/_cluster/health", get(es::cluster_health))
+        .route("/_cluster/health/{index}", get(es::cluster_health))
+        .route("/_alias", get(es::get_aliases))
+        .route("/_alias/{name}", get(es::get_alias).head(es::head_alias))
+        .route("/_aliases", post(es::post_aliases))
+        .route("/_bulk", post(es::bulk))
+        .route("/_search", post(es::search_all).get(es::search_all))
+        .route(
+            "/{index}",
+            put(es::put_index)
+                .get(es::get_index)
+                .head(es::head_index)
+                .delete(es::delete_index),
+        )
+        .route("/{index}/_alias", get(es::get_aliases))
+        .route(
+            "/{index}/_mapping",
+            get(es::get_mapping).put(es::put_mapping),
+        )
+        .route(
+            "/{index}/_mappings",
+            get(es::get_mapping).put(es::put_mapping),
+        )
+        .route(
+            "/{index}/_settings",
+            get(es::get_settings).put(es::put_settings),
+        )
+        .route("/{index}/_refresh", post(es::refresh).get(es::refresh))
+        .route("/{index}/_flush", post(es::refresh))
+        .route("/{index}/_search", post(es::search).get(es::search))
+        .route("/{index}/_count", post(es::count).get(es::count))
+        .route("/{index}/_bulk", post(es::bulk_for_index))
+        .route("/{index}/_delete_by_query", post(es::delete_by_query))
+        .route(
+            "/{index}/_doc/{id}",
+            get(es::get_doc)
+                .put(es::put_doc)
+                .post(es::put_doc)
+                .delete(es::delete_doc),
+        )
+        .route("/{index}/_doc", post(es::post_doc))
+        .route("/{index}/_update/{id}", post(es::put_doc))
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))

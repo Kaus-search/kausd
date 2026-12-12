@@ -71,6 +71,37 @@ pub enum Query {
         #[serde(default)]
         boost: Option<f32>,
     },
+    /// Every token must match, and the last one matches as a prefix -- but in any
+    /// order, unlike [`Query::PhrasePrefix`], which requires them adjacent.
+    ///
+    /// This is what a search-as-you-type box wants while someone is still typing:
+    /// the words they have finished are terms, the word under the cursor is a
+    /// prefix, and they may have typed them in any order.
+    MatchBoolPrefix {
+        field: String,
+        text: String,
+        #[serde(default)]
+        operator: Option<String>,
+        #[serde(default)]
+        fuzziness: Option<Fuzziness>,
+        #[serde(default)]
+        minimum_should_match: Option<i32>,
+        #[serde(default)]
+        boost: Option<f32>,
+    },
+    /// Score by the best-matching clause rather than the sum of all of them.
+    ///
+    /// A document that matches one clause very well should not be beaten by one
+    /// that matches several clauses poorly -- which is what [`Query::Bool`]'s
+    /// `should` does, because it adds. `tie_breaker` adds back that fraction of
+    /// the other clauses, so near-ties can still be separated.
+    DisMax {
+        queries: Vec<Query>,
+        #[serde(default)]
+        tie_breaker: Option<f32>,
+        #[serde(default)]
+        boost: Option<f32>,
+    },
     Prefix {
         field: String,
         value: String,

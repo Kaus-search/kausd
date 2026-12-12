@@ -60,6 +60,25 @@ fn kaus_schema() -> IndexSchema {
             field("tag", FieldType::Keyword { lowercase: true }, true),
             field("sku", FieldType::Keyword { lowercase: false }, false),
             field("num", FieldType::I64, true),
+            // Declared multi-valued, but every document puts one number in it.
+            // This is the shape a translated Elasticsearch mapping always takes,
+            // because a mapping never says a field holds only one value.
+            FieldDef {
+                name: "scores".to_string(),
+                ftype: FieldType::I64,
+                stored: true,
+                indexed: true,
+                fast: true,
+                multi: true,
+            },
+            FieldDef {
+                name: "many".to_string(),
+                ftype: FieldType::I64,
+                stored: true,
+                indexed: true,
+                fast: true,
+                multi: true,
+            },
             field("price", FieldType::F64, true),
             field("when", FieldType::Date, true),
             field("flag", FieldType::Bool, true),
@@ -209,6 +228,11 @@ fn fixture_with(tune: impl FnOnce(QueryCtx) -> QueryCtx) -> Fixture {
             .with("tag", Value::Str(row.tag.into()))
             .with("sku", Value::Str(row.sku.into()))
             .with("num", Value::I64(row.num))
+            .with("scores", Value::I64(row.num))
+            .with(
+                "many",
+                Value::Arr(vec![Value::I64(row.num), Value::I64(row.num * 2)]),
+            )
             .with("price", Value::F64(row.price))
             .with("when", Value::Date(row.when))
             .with("flag", Value::Bool(row.flag));
@@ -1246,6 +1270,66 @@ fn script_score_reads_fast_fields() {
     let scores = f.scored(&sparse);
     assert_eq!(scores.len(), ROWS.len());
     assert_eq!(scores.iter().filter(|(_, s)| *s == 0.0).count(), 2);
+}
+
+/// A numeric field declared multi-valued that holds one number must read as
+/// that number.
+///
+/// It used to read as a one-element array, which is not a number, so arithmetic
+/// on it failed and the scoring helpers turned the failure into 0.0. Every
+/// document then scored the same and nothing in the response said the field was
+/// the reason. Translated Elasticsearch mappings make every numeric field
+/// multi-valued, so this was not an edge case there -- it was all of them.
+#[test]
+fn a_multi_valued_field_holding_one_number_reads_as_that_number() {
+    let f = fixture();
+    let query = script_score(
+        Query::MatchAll,
+        "field(\"scores\") * 2",
+        ScoreMode::Replace,
+        None,
+    );
+    let mut scored = f.scored(&query);
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        scored,
+        vec![
+            ("1".into(), 20.0),
+            ("2".into(), 40.0),
+            ("3".into(), 60.0),
+            ("4".into(), 80.0),
+            ("5".into(), 100.0),
+            ("6".into(), 120.0),
+        ]
+    );
+}
+
+/// A field that really does hold several values still reads as all of them, so
+/// `size` and the set functions keep working.
+#[test]
+fn a_field_holding_several_numbers_still_reads_as_all_of_them() {
+    let f = fixture();
+    let query = script_score(
+        Query::MatchAll,
+        "size(field(\"many\"))",
+        ScoreMode::Replace,
+        None,
+    );
+    let scored = f.scored(&query);
+    assert_eq!(scored.len(), ROWS.len());
+    assert!(scored.iter().all(|(_, s)| *s == 2.0), "{scored:?}");
+
+    let summed = script_score(
+        Query::MatchAll,
+        "sum(field(\"many\"))",
+        ScoreMode::Replace,
+        None,
+    );
+    let mut scored = f.scored(&summed);
+    scored.sort_by(|a, b| a.0.cmp(&b.0));
+    // Each document holds n and 2n.
+    assert_eq!(scored[0], ("1".into(), 30.0));
+    assert_eq!(scored[5], ("6".into(), 180.0));
 }
 
 #[test]

@@ -21,6 +21,8 @@ kaus-collect   = { path = "crates/kaus-collect" }
 kaus-ingest    = { path = "crates/kaus-ingest" }
 kaus-snapshot  = { path = "crates/kaus-snapshot" }
 kaus-api       = { path = "crates/kaus-api" }
+kaus-painless  = { path = "crates/kaus-painless" }
+kaus-es        = { path = "crates/kaus-es" }
 
 tantivy    = "0.26"
 serde      = { version = "1", features = ["derive"] }

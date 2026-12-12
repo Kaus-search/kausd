@@ -20,7 +20,8 @@ use crate::patterns::{check_pattern_len, prefix_to_regex, wildcard_to_regex};
 use crate::script::{ScriptQuery, ScriptRuntime};
 use crate::terms_bitmap::{TermsBitmapQuery, TERMS_BITMAP_THRESHOLD};
 use crate::text::{
-    apply_boost, compile_match, compile_multi_match, compile_phrase, compile_phrase_prefix,
+    apply_boost, compile_match, compile_match_bool_prefix, compile_multi_match, compile_phrase,
+    compile_phrase_prefix,
 };
 
 /// Compile a Kaus query into a Tantivy query against one index.
@@ -98,6 +99,40 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
 
         Query::PhrasePrefix { field, text, boost } => {
             compile_phrase_prefix(ctx, field, text, *boost)
+        }
+        Query::MatchBoolPrefix {
+            field,
+            text,
+            operator,
+            fuzziness,
+            minimum_should_match,
+            boost,
+        } => compile_match_bool_prefix(
+            ctx,
+            field,
+            text,
+            operator.as_deref(),
+            fuzziness.as_ref(),
+            *minimum_should_match,
+            *boost,
+        ),
+        Query::DisMax {
+            queries,
+            tie_breaker,
+            boost,
+        } => {
+            let compiled = queries
+                .iter()
+                .map(|q| compile(q, ctx))
+                .collect::<Result<Vec<_>>>()?;
+            if compiled.is_empty() {
+                return Ok(Box::new(tantivy::query::EmptyQuery));
+            }
+            let dis_max = tantivy::query::DisjunctionMaxQuery::with_tie_breaker(
+                compiled,
+                tie_breaker.unwrap_or(0.0),
+            );
+            Ok(crate::text::apply_boost(Box::new(dis_max), *boost))
         }
 
         Query::Prefix {
@@ -399,7 +434,7 @@ fn pattern_target(ctx: &QueryCtx, name: &str, case_insensitive: bool) -> Result<
 /// Build a regex query, turning every automaton-compiler complaint into
 /// `KausError::Query`. Tantivy rejects a pattern whose DFA would exceed its size
 /// budget, so a hostile pattern fails fast instead of running away.
-fn regex_query(pattern: &str, field: Field) -> Result<Box<dyn TQuery>> {
+pub(crate) fn regex_query(pattern: &str, field: Field) -> Result<Box<dyn TQuery>> {
     check_pattern_len(pattern)?;
     RegexQuery::from_pattern(pattern, field)
         .map(|q| Box::new(q) as Box<dyn TQuery>)

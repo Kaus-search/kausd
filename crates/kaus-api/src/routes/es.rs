@@ -1,0 +1,904 @@
+//! The Elasticsearch-compatible surface.
+//!
+//! These routes exist so that a client written for Elasticsearch -- a framework
+//! integration, an official language client, whatever tooling is already in
+//! place -- can be pointed at Kaus without being rewritten first. They are a
+//! translation, not a second engine: every one of them reduces to the same calls
+//! the native `/v1` routes make.
+//!
+//! Two things are worth knowing about the shape of this file.
+//!
+//! The first is that **every path here is unprefixed**, because that is where
+//! Elasticsearch clients look: `POST /things/_search`, not `/v1/...`. That makes
+//! `/{index}` a very greedy route, so the fixed paths are registered first and
+//! the catch-alls check for a leading underscore before treating a segment as an
+//! index name.
+//!
+//! The second is that **nothing here is allowed to guess**. Where Kaus cannot
+//! express what was asked, the request fails with a message naming the clause.
+//! A compatibility layer that drops an unrecognised filter returns a plausible
+//! page of the wrong documents, and the caller has no way to tell.
+
+use std::time::Instant;
+
+use axum::body::Bytes;
+use axum::extract::{Path, Query as UrlQuery, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use kaus_core::{DocId, KausError, WriteOp};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{blocking, AppState};
+use crate::error::{ApiError, ApiResult};
+use crate::es_aliases::{self, AliasAction};
+
+/// Kaus's own name for the document id when a schema does not say otherwise.
+const DEFAULT_ID_FIELD: &str = "id";
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError::from(KausError::BadRequest(msg.into()))
+}
+
+/// `GET /_cluster/health` and `GET /_cluster/health/{index}`
+pub async fn cluster_health(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let engine = state.engine.clone();
+    let indices = blocking(move || engine.list_indices()).await?;
+    Ok(Json(kaus_es::response::cluster_health(
+        "kaus",
+        indices.len(),
+    )))
+}
+
+/// `HEAD /{index}` -- does this index, or an alias to it, exist?
+pub async fn head_index(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<StatusCode> {
+    if name.starts_with('_') {
+        return Err(bad(format!("`{name}` is not an index name")));
+    }
+    Ok(if exists(&state, &name).await? {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    })
+}
+
+async fn exists(state: &AppState, name: &str) -> ApiResult<bool> {
+    if state.aliases.is_alias(name) {
+        return Ok(true);
+    }
+    let engine = state.engine.clone();
+    let want = name.to_string();
+    let indices = blocking(move || engine.list_indices()).await?;
+    Ok(indices.contains(&want))
+}
+
+/// `PUT /{index}` -- create an index from an Elasticsearch mapping.
+///
+/// The mapping is translated by `kaus_schema::opensearch`, which refuses what it
+/// cannot represent rather than dropping it. Anything it could only approximate
+/// is reported in the response under `kaus_notes`, so a caller that looks learns
+/// what changed and one that does not is still not misled about what matched.
+pub async fn put_index(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    if name.starts_with('_') {
+        return Err(bad(format!("`{name}` is not an index name")));
+    }
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+
+    // Searchkick and friends send `{"settings": ..., "mappings": {...}}`.
+    let id_field = raw
+        .get("kaus")
+        .and_then(|k| k.get("id_field"))
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_ID_FIELD)
+        .to_string();
+
+    let translation = kaus_schema::opensearch::translate(&name, &id_field, &raw)
+        .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
+
+    let notes: Vec<Value> = translation
+        .unsupported
+        .iter()
+        .map(|u| json!({"field": u.field, "type": u.source_type, "dropped": true, "reason": u.reason}))
+        .chain(translation.approximations.iter().map(|u| {
+            json!({"field": u.field, "type": u.source_type, "dropped": false, "reason": u.reason})
+        }))
+        .collect();
+
+    // Aliases given at creation time, which is how an index is born live.
+    let alias_names: Vec<String> = raw
+        .get("aliases")
+        .and_then(Value::as_object)
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let engine = state.engine.clone();
+    let schema = translation.schema;
+    let created = blocking(move || engine.create_index(schema)).await?;
+
+    if !alias_names.is_empty() {
+        let actions: Vec<AliasAction> = alias_names
+            .into_iter()
+            .map(|alias| AliasAction::Add {
+                index: name.clone(),
+                alias,
+            })
+            .collect();
+        state.aliases.apply(&actions)?;
+    }
+
+    let mut out = json!({
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": name,
+    });
+    if !notes.is_empty() {
+        // Named so it cannot be mistaken for something Elasticsearch returns.
+        out["kaus_notes"] = Value::Array(notes);
+    }
+    let _ = created;
+    Ok((StatusCode::OK, Json(out)).into_response())
+}
+
+/// `DELETE /{index}`
+pub async fn delete_index(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if name.starts_with('_') {
+        return Err(bad(format!("`{name}` is not an index name")));
+    }
+    for index in state.aliases.resolve(&name) {
+        let engine = state.engine.clone();
+        let target = index.clone();
+        blocking(move || engine.delete_index(&target)).await?;
+        state.aliases.drop_index(&index)?;
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// `GET /{index}` -- settings, mappings and aliases together.
+pub async fn get_index(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut out = serde_json::Map::new();
+    for index in state.aliases.resolve(&name) {
+        let engine = state.engine.clone();
+        let target = index.clone();
+        let info = blocking(move || engine.index_info(&target)).await?;
+        let aliases: serde_json::Map<String, Value> = state
+            .aliases
+            .for_index(&index)
+            .into_iter()
+            .map(|a| (a, json!({})))
+            .collect();
+        out.insert(
+            index.clone(),
+            json!({
+                "aliases": aliases,
+                "mappings": mappings_of(&info.schema),
+                "settings": settings_of(&index),
+            }),
+        );
+    }
+    if out.is_empty() {
+        return Err(not_found(&name));
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+/// `GET /{index}/_mapping`
+pub async fn get_mapping(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut out = serde_json::Map::new();
+    for index in state.aliases.resolve(&name) {
+        let engine = state.engine.clone();
+        let target = index.clone();
+        let info = blocking(move || engine.index_info(&target)).await?;
+        out.insert(index, json!({"mappings": mappings_of(&info.schema)}));
+    }
+    if out.is_empty() {
+        return Err(not_found(&name));
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+/// `GET /{index}/_settings`
+pub async fn get_settings(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut out = serde_json::Map::new();
+    for index in state.aliases.resolve(&name) {
+        // Asked for before a reindex, to copy the old index's settings onto the
+        // new one. Kaus has no shards or replicas, but the numbers must be there
+        // and must be honest: one of each, because there is one machine.
+        out.insert(index.clone(), json!({"settings": settings_of(&index)}));
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+fn settings_of(index: &str) -> Value {
+    json!({
+        "index": {
+            "number_of_shards": "1",
+            "number_of_replicas": "0",
+            "provided_name": index,
+        }
+    })
+}
+
+/// Kaus's schema written back out as an Elasticsearch mapping.
+///
+/// This is read by clients deciding whether a field can be aggregated or sorted,
+/// so the types have to reflect what Kaus will actually do, not what was
+/// originally sent.
+fn mappings_of(schema: &kaus_core::IndexSchema) -> Value {
+    let mut props = serde_json::Map::new();
+    for def in &schema.fields {
+        props.insert(def.name.clone(), json!({"type": es_type(def)}));
+    }
+    json!({"properties": props})
+}
+
+fn es_type(def: &kaus_core::FieldDef) -> &'static str {
+    use kaus_core::FieldType;
+    match &def.ftype {
+        FieldType::Text { .. } => "text",
+        FieldType::Keyword { .. } => "keyword",
+        FieldType::I64 => "long",
+        FieldType::U64 => "unsigned_long",
+        FieldType::F64 => "double",
+        FieldType::Bool => "boolean",
+        FieldType::Date => "date",
+        FieldType::Json => "object",
+    }
+}
+
+fn not_found(name: &str) -> ApiError {
+    ApiError::from(KausError::IndexNotFound(format!("no such index [{name}]")))
+}
+
+/// `GET /_alias`, `GET /_alias/{name}`, `GET /{index}/_alias`
+pub async fn get_aliases(State(state): State<AppState>) -> Json<Value> {
+    // Keyed by index, each with its aliases: the shape clients expect.
+    let mut by_index: serde_json::Map<String, Value> = serde_json::Map::new();
+    for (alias, targets) in state.aliases.all() {
+        for index in targets {
+            let entry = by_index
+                .entry(index)
+                .or_insert_with(|| json!({"aliases": {}}));
+            entry["aliases"][&alias] = json!({});
+        }
+    }
+    Json(Value::Object(by_index))
+}
+
+/// `GET /_alias/{name}` -- only the indices that alias points at.
+pub async fn get_alias(
+    State(state): State<AppState>,
+    Path(alias): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let mut out = serde_json::Map::new();
+    for index in state.aliases.all().get(&alias).cloned().unwrap_or_default() {
+        out.insert(index, json!({"aliases": {alias.clone(): {}}}));
+    }
+    if out.is_empty() {
+        return Err(ApiError::from(KausError::IndexNotFound(format!(
+            "alias [{alias}] missing"
+        ))));
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+/// `HEAD /_alias/{name}`
+pub async fn head_alias(State(state): State<AppState>, Path(alias): Path<String>) -> StatusCode {
+    if state.aliases.is_alias(&alias) {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+/// `POST /_aliases` -- the atomic swap a reindex turns on.
+pub async fn post_aliases(State(state): State<AppState>, body: Bytes) -> ApiResult<Json<Value>> {
+    let raw: Value = serde_json::from_slice(&body)?;
+    let actions = es_aliases::parse_actions(&raw)?;
+
+    // `remove_index` deletes the index as well as the alias entry.
+    let to_delete: Vec<String> = actions
+        .iter()
+        .filter_map(|a| match a {
+            AliasAction::RemoveIndex { index } => Some(index.clone()),
+            _ => None,
+        })
+        .collect();
+
+    state.aliases.apply(&actions)?;
+    for index in to_delete {
+        let engine = state.engine.clone();
+        // An index already gone is not a failure here: the caller asked for it
+        // to be absent, and it is.
+        let _ = blocking(move || engine.delete_index(&index)).await;
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RefreshParams {
+    #[serde(default)]
+    pub refresh: Option<String>,
+}
+
+/// `POST /{index}/_refresh`
+pub async fn refresh(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    for index in state.aliases.resolve(&name) {
+        let engine = state.engine.clone();
+        blocking(move || engine.refresh(&index)).await?;
+    }
+    Ok(Json(json!({
+        "_shards": {"total": 1, "successful": 1, "failed": 0}
+    })))
+}
+
+/// `POST /{index}/_search` and `GET /{index}/_search`
+pub async fn search(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let index = state.aliases.resolve_one(&name)?;
+    let mut req = kaus_es::translate_search(&index, &raw)?;
+    if req.timeout_ms.is_none() {
+        req.timeout_ms = Some(state.default_timeout_ms);
+    }
+    // Elasticsearch always reports a total; Kaus only counts past the window
+    // when asked, so a client reading `hits.total.value` gets the real number.
+    req.track_total_hits = true;
+
+    let engine = state.engine.clone();
+    let started = Instant::now();
+    let deadline = req
+        .timeout_ms
+        .map(|ms| started + std::time::Duration::from_millis(ms));
+    let resp = blocking(move || engine.search(&req, deadline)).await?;
+    Ok(Json(kaus_es::response::search(&name, &resp)))
+}
+
+/// `POST /{index}/_count`
+pub async fn count(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let index = state.aliases.resolve_one(&name)?;
+    let query = match raw.get("query") {
+        Some(q) => kaus_es::translate_query(q)?,
+        None => kaus_core::Query::MatchAll,
+    };
+    let engine = state.engine.clone();
+    let total = blocking(move || engine.count(&index, &query)).await?;
+    Ok(Json(json!({
+        "count": total,
+        "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0}
+    })))
+}
+
+/// `POST /_bulk` -- every action must name its own index.
+pub async fn bulk(
+    State(state): State<AppState>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    bulk_inner(state, None, params, body).await
+}
+
+/// `POST /{index}/_bulk` -- actions may leave the index to the path.
+pub async fn bulk_for_index(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    bulk_inner(state, Some(index), params, body).await
+}
+
+async fn bulk_inner(
+    state: AppState,
+    default_index: Option<String>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let text =
+        std::str::from_utf8(&body).map_err(|e| bad(format!("the bulk body is not UTF-8: {e}")))?;
+    let ops = kaus_es::bulk::parse(text)?;
+
+    let started = Instant::now();
+    let mut items = Vec::with_capacity(ops.len());
+    let mut errored = false;
+    let mut touched: Vec<String> = Vec::new();
+
+    for op in ops {
+        let named = op
+            .index
+            .clone()
+            .or_else(|| default_index.clone())
+            .ok_or_else(|| bad("a bulk action names no index, and neither did the path"))?;
+        let target = state.aliases.resolve_one(&named)?;
+        if !touched.contains(&target) {
+            touched.push(target.clone());
+        }
+
+        let result = apply_one(&state, &target, &op).await;
+        let action = op.action.as_str();
+        match result {
+            Ok(id) => items.push(json!({action: {
+                "_index": named, "_id": id, "_version": 1,
+                "result": result_word(op.action),
+                "status": if op.action == kaus_es::bulk::Action::Delete { 200 } else { 201 },
+                "_shards": {"total": 1, "successful": 1, "failed": 0}
+            }})),
+            Err(e) => {
+                errored = true;
+                let reason = e.0.to_string();
+                items.push(json!({action: {
+                    "_index": named,
+                    "_id": op.id,
+                    "status": 400,
+                    "error": {"type": "illegal_argument_exception", "reason": reason}
+                }}));
+            }
+        }
+    }
+
+    // `?refresh=true` means the caller wants to search what it just wrote.
+    if matches!(
+        params.refresh.as_deref(),
+        Some("true") | Some("wait_for") | Some("")
+    ) {
+        for index in touched {
+            let engine = state.engine.clone();
+            blocking(move || engine.refresh(&index)).await?;
+        }
+    }
+
+    Ok(Json(json!({
+        "took": started.elapsed().as_millis() as u64,
+        "errors": errored,
+        "items": items
+    })))
+}
+
+fn result_word(action: kaus_es::bulk::Action) -> &'static str {
+    use kaus_es::bulk::Action;
+    match action {
+        Action::Index | Action::Create => "created",
+        Action::Update => "updated",
+        Action::Delete => "deleted",
+    }
+}
+
+/// Turn one bulk operation into a Kaus write.
+async fn apply_one(state: &AppState, index: &str, op: &kaus_es::bulk::BulkOp) -> ApiResult<String> {
+    use kaus_es::bulk::Action;
+
+    let id_field = {
+        let engine = state.engine.clone();
+        let target = index.to_string();
+        let info = blocking(move || engine.index_info(&target)).await?;
+        info.schema.id_field.clone()
+    };
+
+    match op.action {
+        Action::Delete => {
+            let id = op
+                .id
+                .clone()
+                .ok_or_else(|| bad("a bulk delete needs an `_id`"))?;
+            let engine = state.engine.clone();
+            let target = index.to_string();
+            let did = DocId::from(id.clone());
+            blocking(move || engine.apply(&target, WriteOp::Delete { id: did })).await?;
+            Ok(id)
+        }
+        Action::Index | Action::Create | Action::Update => {
+            let doc = op
+                .doc
+                .clone()
+                .ok_or_else(|| bad("this bulk action needs a document"))?;
+            let obj = doc
+                .as_object()
+                .ok_or_else(|| bad("a bulk document must be an object"))?;
+
+            // The id may be on the action line, in the document under the
+            // schema's id field, or under Elasticsearch's `_id`.
+            let id = op
+                .id
+                .clone()
+                .or_else(|| obj.get(&id_field).and_then(value_as_id))
+                .or_else(|| obj.get("_id").and_then(value_as_id))
+                .ok_or_else(|| {
+                    bad(format!(
+                        "this bulk action has no id: give `_id` on the action line, \
+                         or `{id_field}` in the document"
+                    ))
+                })?;
+
+            let mut fields = std::collections::BTreeMap::new();
+            for (k, v) in obj {
+                // Elasticsearch's own metadata is not document content.
+                if k.starts_with('_') {
+                    continue;
+                }
+                fields.insert(k.clone(), kaus_core::Value::from(v.clone()));
+            }
+            // The id must also be present as the schema's id field, which is
+            // what Kaus searches and sorts on.
+            fields.insert(id_field.clone(), kaus_core::Value::Str(id.clone()));
+
+            let document = kaus_core::doc::Document {
+                id: DocId::from(id.clone()),
+                fields,
+            };
+            let engine = state.engine.clone();
+            let target = index.to_string();
+            blocking(move || {
+                engine.apply(
+                    &target,
+                    WriteOp::Index {
+                        doc: document,
+                        if_version: None,
+                    },
+                )
+            })
+            .await?;
+            Ok(id)
+        }
+    }
+}
+
+fn value_as_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// `GET /{index}/_doc/{id}`
+pub async fn get_doc(
+    State(state): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    let index = state.aliases.resolve_one(&name)?;
+    let engine = state.engine.clone();
+    let target = index.clone();
+    let did = DocId::from(id.clone());
+    let found = blocking(move || engine.doc_get(&target, &did)).await?;
+    Ok(match found {
+        Some(doc) => (
+            StatusCode::OK,
+            Json(json!({
+                "_index": name, "_id": id, "_version": doc.version,
+                "found": true, "_source": doc.source
+            })),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"_index": name, "_id": id, "found": false})),
+        )
+            .into_response(),
+    })
+}
+
+/// `PUT /{index}/_doc/{id}` and `POST /{index}/_doc/{id}`
+pub async fn put_doc(
+    State(state): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let doc: Value = serde_json::from_slice(&body)?;
+    let index = state.aliases.resolve_one(&name)?;
+    let op = kaus_es::bulk::BulkOp {
+        action: kaus_es::bulk::Action::Index,
+        index: Some(index.clone()),
+        id: Some(id.clone()),
+        doc: Some(doc),
+    };
+    apply_one(&state, &index, &op).await?;
+    if params.refresh.is_some() {
+        let engine = state.engine.clone();
+        blocking(move || engine.refresh(&index)).await?;
+    }
+    Ok(Json(json!({
+        "_index": name, "_id": id, "_version": 1, "result": "created",
+        "_shards": {"total": 1, "successful": 1, "failed": 0}
+    })))
+}
+
+/// `DELETE /{index}/_doc/{id}`
+pub async fn delete_doc(
+    State(state): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult<Json<Value>> {
+    let index = state.aliases.resolve_one(&name)?;
+    let engine = state.engine.clone();
+    let did = DocId::from(id.clone());
+    blocking(move || engine.apply(&index, WriteOp::Delete { id: did })).await?;
+    Ok(Json(json!({
+        "_index": name, "_id": id, "result": "deleted",
+        "_shards": {"total": 1, "successful": 1, "failed": 0}
+    })))
+}
+
+/// `POST /{index}/_delete_by_query`
+pub async fn delete_by_query(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = serde_json::from_slice(&body)?;
+    let query = match raw.get("query") {
+        Some(q) => kaus_es::translate_query(q)?,
+        None => {
+            return Err(bad(
+                "`_delete_by_query` with no query would delete everything; send \
+                 `{\"query\": {\"match_all\": {}}}` if that is what you mean",
+            ))
+        }
+    };
+    let index = state.aliases.resolve_one(&name)?;
+    let engine = state.engine.clone();
+    let before = {
+        let e = state.engine.clone();
+        let i = index.clone();
+        let q = query.clone();
+        blocking(move || e.count(&i, &q)).await?
+    };
+    blocking(move || engine.apply(&index, WriteOp::DeleteByQuery { query })).await?;
+    Ok(Json(json!({
+        "took": 0, "timed_out": false, "deleted": before,
+        "total": before, "failures": []
+    })))
+}
+
+/// `POST /_search` -- a search across every index.
+///
+/// Elasticsearch searches all indices when none is named. Kaus searches one
+/// index at a time, and quietly searching only the first would be a wrong
+/// answer rather than a missing feature, so this says what to do instead.
+pub async fn search_all(State(state): State<AppState>) -> ApiResult<Json<Value>> {
+    let engine = state.engine.clone();
+    let indices = blocking(move || engine.list_indices()).await?;
+    Err(bad(format!(
+        "Kaus searches one index at a time, so `/_search` across all of them is \
+         not supported. Name the index: /<index>/_search. Available: {}",
+        if indices.is_empty() {
+            "none yet".to_string()
+        } else {
+            indices.join(", ")
+        }
+    )))
+}
+
+/// `PUT /{index}/_mapping` -- adding fields to an index that already exists.
+///
+/// Kaus fixes a schema when the index is created: the field types decide how
+/// documents were tokenised and stored, and nothing already written can be
+/// reinterpreted under a new type. Elasticsearch allows new fields to be added,
+/// and a client that relies on it would quietly index into fields that are not
+/// searchable, so this refuses and names the way round it.
+pub async fn put_mapping(Path(name): Path<String>) -> ApiResult<Json<Value>> {
+    Err(bad(format!(
+        "Kaus cannot add fields to `{name}` after it exists: a field's type \
+         decides how its documents were written, and what is already on disk \
+         cannot be reread under a new one. Create a new index with the full \
+         mapping, fill it, and move the alias across -- which is what a reindex \
+         does in Elasticsearch too"
+    )))
+}
+
+/// `PUT /{index}/_settings`
+///
+/// Every setting Elasticsearch takes here is about shards, replicas, refresh
+/// intervals or allocation. Kaus is one machine that refreshes when asked, so
+/// there is nothing to set -- and accepting the call silently would let a caller
+/// believe it had changed something.
+pub async fn put_settings(Path(name): Path<String>, body: Bytes) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    // The settings a reindex copies across are about shard counts, which are
+    // already what they are going to be. Accepting those is honest; anything
+    // else is not.
+    let harmless = [
+        "number_of_replicas",
+        "refresh_interval",
+        "max_result_window",
+    ];
+    let settings = raw.get("index").unwrap_or(&raw);
+    if let Some(obj) = settings.as_object() {
+        let unknown: Vec<&String> = obj
+            .keys()
+            .filter(|k| !harmless.contains(&k.as_str()))
+            .collect();
+        if !unknown.is_empty() {
+            return Err(bad(format!(
+                "`{name}`: Kaus has no {} setting. It runs on one machine with one \
+                 shard and no replicas, and refreshes when you ask it to",
+                unknown
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// `POST /{index}/_doc` -- index a document and let the server pick the id.
+pub async fn post_doc(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let doc: Value = serde_json::from_slice(&body)?;
+    let index = state.aliases.resolve_one(&name)?;
+    let op = kaus_es::bulk::BulkOp {
+        action: kaus_es::bulk::Action::Index,
+        index: Some(index.clone()),
+        id: None,
+        doc: Some(doc),
+    };
+    // No id on the line and none in the document is an error here rather than a
+    // generated one: a document Kaus cannot be asked for again is not useful,
+    // and a client that meant to send an id should hear about it.
+    let id = apply_one(&state, &index, &op).await?;
+    if params.refresh.is_some() {
+        let engine = state.engine.clone();
+        blocking(move || engine.refresh(&index)).await?;
+    }
+    Ok(Json(json!({
+        "_index": name, "_id": id, "_version": 1, "result": "created",
+        "_shards": {"total": 1, "successful": 1, "failed": 0}
+    })))
+}
+
+/// Rewrite error bodies on the Elasticsearch surface into Elasticsearch's shape.
+///
+/// Kaus answers an error with `{"error": {"type": ..., "message": ...}}`. Every
+/// Elasticsearch client reads `error.type` and `error.reason` instead, and
+/// several decide what to do from `error.type` alone -- Searchkick tells an
+/// index that does not exist apart from a query it cannot parse that way. A
+/// client that finds neither key treats the failure as unknown and often as
+/// retryable, so a clear message would be turned into a retry loop.
+///
+/// Rather than make every handler in this file return a second envelope, the
+/// translation happens once, here, on the way out -- and only for paths this
+/// module serves, so the native API keeps its own shape.
+pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let is_native = {
+        let p = req.uri().path();
+        p.starts_with("/v1/")
+            || p == "/healthz"
+            || p == "/readyz"
+            || p == "/metrics"
+            || p == "/openapi.yaml"
+    };
+    let resp = next.run(req).await;
+    if is_native || resp.status().is_success() || resp.status().is_redirection() {
+        return resp;
+    }
+
+    let (parts, body) = resp.into_parts();
+    let status = parts.status;
+    let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+        Ok(b) => b,
+        // The body could not be read back. Returning the original status with an
+        // empty body is worse than saying what happened.
+        Err(_) => {
+            return (
+                status,
+                Json(kaus_es::response::error(
+                    status.as_u16(),
+                    "internal_error",
+                    "the error body could not be read",
+                )),
+            )
+                .into_response()
+        }
+    };
+
+    let (kind, reason) = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v) => {
+            let e = v.get("error");
+            let kind = e
+                .and_then(|e| e.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("illegal_argument_exception")
+                .to_string();
+            let reason = e
+                .and_then(|e| e.get("message"))
+                .or_else(|| e.and_then(|e| e.get("reason")))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed"))
+                .to_string();
+            (es_error_type(&kind), reason)
+        }
+        // Not our envelope at all -- a body from somewhere else, or empty.
+        Err(_) => (
+            es_error_type(""),
+            String::from_utf8_lossy(&bytes).trim().to_string(),
+        ),
+    };
+
+    let reason = if reason.is_empty() {
+        status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_string()
+    } else {
+        reason
+    };
+    (
+        status,
+        Json(kaus_es::response::error(status.as_u16(), kind, &reason)),
+    )
+        .into_response()
+}
+
+/// Kaus's error names in Elasticsearch's vocabulary.
+///
+/// Clients branch on these. `index_not_found_exception` in particular is how a
+/// client tells "this index has not been created yet", which it recovers from by
+/// creating it, apart from "your request was wrong", which it must not retry.
+fn es_error_type(kaus_type: &str) -> &'static str {
+    match kaus_type {
+        "index_not_found" => "index_not_found_exception",
+        // A path that matched no handler at all. Deliberately not
+        // `index_not_found_exception`: a client that sees that one creates the
+        // index and tries again, which would turn a misspelt endpoint into a
+        // silent loop.
+        "not_found" => "resource_not_found_exception",
+        "doc_not_found" => "document_missing_exception",
+        "already_exists" => "resource_already_exists_exception",
+        "version_conflict" => "version_conflict_engine_exception",
+        "timeout" => "search_phase_execution_exception",
+        "bad_request" | "schema" | "query" | "expr" => "illegal_argument_exception",
+        "internal" | "storage" => "internal_error",
+        _ => "illegal_argument_exception",
+    }
+}

@@ -472,6 +472,8 @@ fn query_kind(q: &Query) -> &'static str {
         Query::MultiMatch { .. } => "multi_match",
         Query::Phrase { .. } => "phrase",
         Query::PhrasePrefix { .. } => "phrase_prefix",
+        Query::MatchBoolPrefix { .. } => "match_bool_prefix",
+        Query::DisMax { .. } => "dis_max",
         Query::Prefix { .. } => "prefix",
         Query::Fuzzy { .. } => "fuzzy",
         Query::Regexp { .. } => "regexp",

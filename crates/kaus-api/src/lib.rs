@@ -23,6 +23,7 @@
 pub mod dashboard;
 pub mod engine;
 pub mod error;
+pub mod es_aliases;
 pub mod exprs;
 pub mod mem;
 pub mod named;
@@ -55,7 +56,16 @@ pub use tantivy_engine::{EngineOptions, Recovered, TantivyEngine};
 /// [`DashboardConfig::from_process`]: `--dashboard`/`KAUS_DASHBOARD` and
 /// `--dashboard-dir`/`KAUS_DASHBOARD_DIR`, declared as flags on `kausd`.
 pub fn router(state: AppState) -> axum::Router {
-    dashboard::mount(routes::router(state), DashboardConfig::from_process())
+    // The Elasticsearch error envelope is applied outside the dashboard mount,
+    // because the dashboard owns the fallback: a misspelt `_search` is answered
+    // there, and a client reading that answer needs it in the shape it expects
+    // just as much as one that reached a real handler.
+    axum::Router::new()
+        .merge(dashboard::mount(
+            routes::router(state),
+            DashboardConfig::from_process(),
+        ))
+        .layer(axum::middleware::from_fn(routes::es_envelope))
 }
 
 /// The OpenAPI 3 document, also served at `GET /openapi.yaml`.

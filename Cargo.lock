@@ -1120,6 +1120,7 @@ dependencies = [
  "kaus-core",
  "kaus-counters",
  "kaus-docstore",
+ "kaus-es",
  "kaus-expr",
  "kaus-index",
  "kaus-ingest",
@@ -1218,6 +1219,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaus-es"
+version = "0.1.0"
+dependencies = [
+ "kaus-core",
+ "kaus-painless",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kaus-expr"
 version = "0.1.0"
 dependencies = [
@@ -1258,6 +1269,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "kaus-painless"
+version = "0.1.0"
+dependencies = [
+ "kaus-core",
 ]
 
 [[package]]

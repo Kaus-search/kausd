@@ -303,6 +303,39 @@ fn walk(
             Some(FieldType::Date)
         }
         "object" | "flattened" => Some(FieldType::Json),
+        // A rank feature is a number used to rank, which is a fast float field
+        // and nothing more exotic. OpenSearch hides the number behind a field
+        // type so it can store it compactly and apply a saturation curve at
+        // query time; Kaus applies the same curve in an expression, where it is
+        // visible and adjustable. The value crosses unchanged.
+        "rank_feature" => {
+            approximations.push(Unsupported {
+                field: path.to_string(),
+                source_type: "rank_feature".into(),
+                reason: format!(
+                    "stored as a fast number. A `rank_feature` query on `{path}` is \
+                     translated to the matching saturation, log or sigmoid \
+                     expression, but it must name which -- OpenSearch's default \
+                     pivot is derived from the indexed data and cannot be \
+                     reproduced"
+                ),
+            });
+            Some(FieldType::F64)
+        }
+        // `rank_features` is a map of name to number, which has no Kaus shape:
+        // the names are data, and Kaus fields are declared. Saying so beats
+        // flattening it into fields that the query side would not find.
+        "rank_features" => {
+            unsupported.push(Unsupported {
+                field: path.to_string(),
+                source_type: "rank_features".into(),
+                reason: "a `rank_features` map holds its feature names as data, and \
+                         Kaus fields are declared in the schema. Give each feature \
+                         its own numeric field"
+                    .into(),
+            });
+            None
+        }
         other => {
             unsupported.push(Unsupported {
                 field: path.to_string(),

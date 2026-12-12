@@ -292,6 +292,67 @@ impl Matcher<'_> {
                 let needles: Vec<String> = tokenize(text).into_iter().map(|(t, _, _)| t).collect();
                 phrase_hit(&haystack, &needles, 0, true).then(|| boost.unwrap_or(1.0))
             }
+            Query::MatchBoolPrefix {
+                field,
+                text,
+                operator,
+                fuzziness,
+                minimum_should_match,
+                boost,
+            } => {
+                // Every token is a term except the last, which matches as a
+                // prefix -- the word still under the typist's cursor.
+                let haystack = terms_of(&doc.get(field));
+                let needles = tokenize(text);
+                if needles.is_empty() {
+                    return Ok(None);
+                }
+                let last = needles.len() - 1;
+                let mut hits = 0usize;
+                for (i, (needle, _, _)) in needles.iter().enumerate() {
+                    let hit = if i == last {
+                        haystack.iter().any(|h| h.starts_with(needle))
+                    } else {
+                        haystack.iter().any(|h| match fuzziness {
+                            Some(f) => {
+                                let d = f.distance_for(needle.chars().count()) as usize;
+                                h == needle || levenshtein(h, needle) <= d
+                            }
+                            None => h == needle,
+                        })
+                    };
+                    if hit {
+                        hits += 1;
+                    }
+                }
+                let required = if operator.as_deref() == Some("and") {
+                    needles.len()
+                } else {
+                    minimum_should_match.unwrap_or(1).max(1) as usize
+                };
+                (hits >= required).then(|| boost.unwrap_or(1.0) * hits as f32)
+            }
+            Query::DisMax {
+                queries,
+                tie_breaker,
+                boost,
+            } => {
+                // The best clause sets the score; the rest contribute only
+                // `tie_breaker` of theirs, which is what separates near-ties
+                // without letting a pile of weak matches beat one strong one.
+                let mut scores: Vec<f32> = Vec::new();
+                for q in queries {
+                    if let Some(sc) = self.score(doc, q)? {
+                        scores.push(sc);
+                    }
+                }
+                if scores.is_empty() {
+                    return Ok(None);
+                }
+                let best = scores.iter().cloned().fold(f32::MIN, f32::max);
+                let rest: f32 = scores.iter().sum::<f32>() - best;
+                Some((best + tie_breaker.unwrap_or(0.0) * rest) * boost.unwrap_or(1.0))
+            }
             Query::Prefix {
                 field,
                 value,
@@ -516,6 +577,8 @@ fn query_kind(q: &Query) -> &'static str {
         Query::MultiMatch { .. } => "multi_match",
         Query::Phrase { .. } => "phrase",
         Query::PhrasePrefix { .. } => "phrase_prefix",
+        Query::MatchBoolPrefix { .. } => "match_bool_prefix",
+        Query::DisMax { .. } => "dis_max",
         Query::Prefix { .. } => "prefix",
         Query::Fuzzy { .. } => "fuzzy",
         Query::Regexp { .. } => "regexp",
