@@ -14,11 +14,10 @@
 //! Run it locally with:
 //!
 //! ```text
-//! docker run -d -p 4566:4566 -e SERVICES=s3 localstack/localstack:latest
+//! docker run -d -p 9090:9090 -e initialBuckets=kaus-test adobe/s3mock:latest
 //! export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
-//! export AWS_ENDPOINT=http://127.0.0.1:4566 AWS_ALLOW_HTTP=true
+//! export AWS_ENDPOINT=http://127.0.0.1:9090 AWS_ALLOW_HTTP=true
 //! export AWS_REGION=us-east-1 KAUS_S3_TEST_URL=s3://kaus-test
-//! aws --endpoint-url http://127.0.0.1:4566 s3 mb s3://kaus-test
 //! cargo test -p kaus-snapshot --test s3_round_trip
 //! ```
 
