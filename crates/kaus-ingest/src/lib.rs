@@ -59,7 +59,7 @@ pub mod wal;
 pub mod writer;
 
 pub use source::{EventSource, VecSource, WalSource};
-pub use wal::{SyncPolicy, Wal, WalConfig, WalReplay};
+pub use wal::{SyncPolicy, Wal, WalConfig, WalReplay, DEFAULT_SEGMENT_MAX_BYTES};
 pub use writer::{
     now_ms, ApplyGate, ApplyGuard, ApplyOutcome, IndexSink, KausIndexSink, RunConfig, Writer,
     WriterConfig, WriterStats,

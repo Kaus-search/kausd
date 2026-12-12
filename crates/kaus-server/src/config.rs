@@ -63,6 +63,14 @@ pub struct Config {
     pub snapshot_interval_s: u64,
 
     /// WAL durability.
+    /// Size at which the write-ahead log rolls to a new segment.
+    ///
+    /// A checkpoint retires whole closed segments, never part of one and never the
+    /// active one, so this is also the floor on how much log an index holds however
+    /// often it snapshots. Smaller means more files and finer reclamation.
+    #[arg(long, env = "KAUS_WAL_SEGMENT_BYTES", default_value_t = kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES)]
+    pub wal_segment_bytes: u64,
+
     #[arg(long, env = "KAUS_WAL_SYNC", value_enum, default_value_t = WalSync::Interval)]
     pub wal_sync: WalSync,
 
@@ -146,6 +154,7 @@ impl Config {
             commit_interval_ms: 50,
             snapshot_interval_s: 0,
             wal_sync: WalSync::Never,
+            wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             log_format: LogFormat::Text,
             log_level: "warn".to_string(),
             engine: EngineKind::Tantivy,

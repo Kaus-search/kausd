@@ -200,6 +200,7 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
             let engine = TantivyEngine::open(EngineOptions {
                 data_dir: cfg.data_dir.clone(),
                 wal_sync: cfg.wal_sync.into(),
+                wal_segment_bytes: cfg.wal_segment_bytes,
                 // Not optional in a long-running deployment: `kaus-ingest` only
                 // retires WAL segments at the last *published snapshot*, so an
                 // index that never snapshots never releases log.
@@ -219,7 +220,7 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
         }
         EngineKind::Mem => {
             let wal = Arc::new(
-                ServerWal::open(&cfg.data_dir, cfg.wal_sync)
+                ServerWal::open(&cfg.data_dir, cfg.wal_sync, cfg.wal_segment_bytes)
                     .with_context(|| format!("opening WAL in {}", cfg.data_dir.display()))?,
             );
             // Not ready: recovery has not run yet.
