@@ -242,7 +242,7 @@ OpenSearch; `_bulk` would close much of that gap.
 | **Aggregations** | terms, range, stats, cardinality, value_count, filter + nested | far richer: date histogram, percentiles, pipelines, arbitrary nesting |
 | **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
 | **Backup** | repositories in OpenSearch's shape, `fs` only, restore is offline | repositories, `fs` and `s3`, online restore |
-| **Migration in** | mapping translator + bulk load from a live cluster, or point an existing client at it | — |
+| **Migration in** | mapping translator + bulk load, snapshot import, or point an existing client at it and reindex | — |
 | **Operational maturity** | v0.1, one author, no production users | years of production use |
 
 **Choose Kaus** when your dataset fits one machine, your ranking depends on numbers

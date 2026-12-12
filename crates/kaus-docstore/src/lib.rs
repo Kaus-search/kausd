@@ -132,6 +132,33 @@ impl MemDocStore {
         self.shards.iter().all(|s| s.read().is_empty())
     }
 
+    /// Hand every document to `f`, one shard at a time.
+    ///
+    /// A shard's lock is held only while that shard is walked, and the records
+    /// are cloned out before `f` sees them, so a caller that writes back into
+    /// the same store cannot deadlock against itself. The order is arbitrary --
+    /// it is the sharding's order, not insertion order -- which is all a
+    /// rebuild needs, since every document is written independently.
+    pub fn for_each(&self, mut f: impl FnMut(DocId, Version, serde_json::Value)) {
+        for shard in self.shards.iter() {
+            let batch: Vec<(DocId, Version, serde_json::Value)> = {
+                let guard = shard.read();
+                guard
+                    .iter()
+                    .map(|(id, r)| (DocId::from(id.to_string()), r.version, r.value.clone()))
+                    .collect()
+            };
+            for (id, version, value) in batch {
+                f(id, version, value);
+            }
+        }
+    }
+
+    /// How many documents the store holds.
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.read().len()).sum()
+    }
+
     /// Drop every document. Used when an index is recreated.
     pub fn clear(&self) {
         for shard in self.shards.iter() {

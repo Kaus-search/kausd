@@ -1223,6 +1223,7 @@ name = "kaus-es"
 version = "0.1.0"
 dependencies = [
  "kaus-core",
+ "kaus-expr",
  "kaus-painless",
  "serde",
  "serde_json",

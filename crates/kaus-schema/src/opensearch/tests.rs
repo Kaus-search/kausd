@@ -79,14 +79,54 @@ fn a_keyword_subfield_of_a_text_field_becomes_its_own_field() {
     }));
     assert!(matches!(field(&t, "title").ftype, FieldType::Text { .. }));
     assert!(field(&t, "title.keyword").fast);
-    // And the caller is told it will not fill itself. Found by migrating a real
-    // document and watching the aggregation come back with no buckets.
+    // And the caller is told it is a field of its own now. Found by migrating a
+    // real document and watching the aggregation come back with no buckets.
     let a = t
         .approximations
         .iter()
         .find(|a| a.field == "title.keyword")
-        .expect("a multi-field must be reported, it is not derived automatically");
-    assert!(a.reason.contains("Copy `title` into `title.keyword`"));
+        .expect("a multi-field must be reported, it is not a multi-field any more");
+    assert!(a.reason.contains("no multi-fields"), "{}", a.reason);
+}
+
+/// The other way round, which is how a search library usually writes it: the
+/// stored value is a keyword and the analysed view hangs off it.
+#[test]
+fn a_text_subfield_of_a_keyword_field_becomes_its_own_field() {
+    let t = translate_props(json!({
+        "name": {
+            "type": "keyword",
+            "fields": {
+                "analyzed": { "type": "text", "analyzer": "standard" },
+                "word_start": { "type": "text", "analyzer": "standard" },
+            },
+        },
+    }));
+    assert_eq!(
+        field(&t, "name").ftype,
+        FieldType::Keyword { lowercase: false }
+    );
+    assert!(matches!(
+        field(&t, "name.analyzed").ftype,
+        FieldType::Text { .. }
+    ));
+    assert!(matches!(
+        field(&t, "name.word_start").ftype,
+        FieldType::Text { .. }
+    ));
+    // Analysed text is never fast, subfield or not.
+    assert!(!field(&t, "name.analyzed").fast);
+}
+
+/// A subfield of a type Kaus cannot represent is reported once, as unsupported,
+/// rather than twice.
+#[test]
+fn an_unrepresentable_subfield_is_reported_as_unsupported() {
+    let t = translate_props(json!({
+        "name": { "type": "keyword", "fields": { "odd": { "type": "histogram" } } },
+    }));
+    assert!(t.unsupported.iter().any(|u| u.field == "name.odd"));
+    assert!(!t.approximations.iter().any(|a| a.field == "name.odd"));
 }
 
 #[test]

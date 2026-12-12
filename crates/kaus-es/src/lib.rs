@@ -18,7 +18,10 @@
 //! worked, which is the single worst thing a search engine can do.
 
 pub mod bulk;
+pub mod coerce;
 pub mod datemath;
+pub mod dynamic;
+pub mod functions;
 pub mod query;
 pub mod response;
 pub mod search;

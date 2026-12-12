@@ -41,6 +41,20 @@ fn bad(msg: impl Into<String>) -> KausError {
     KausError::BadRequest(msg.into())
 }
 
+/// An id as it may be written: a string, a number, or a boolean.
+///
+/// An empty string is treated as absent, because it is: an id nothing can be
+/// fetched by is not an id, and saying so beats storing a document under one.
+fn scalar_as_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 /// Parse a bulk body into its operations.
 pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
     let mut out = Vec::new();
@@ -76,7 +90,11 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
             .get("_index")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let id = meta.get("_id").and_then(Value::as_str).map(str::to_string);
+        // `_id` is whatever the record's key was. A client indexing rows keyed
+        // by an integer sends `"_id": 7`, not `"_id": "7"`, and reading only
+        // strings here dropped the id and failed the write -- for `"_id": 0`
+        // most visibly of all, since that is the first row of a fresh table.
+        let id = meta.get("_id").and_then(scalar_as_id);
 
         let doc = if action == Action::Delete {
             None
@@ -146,6 +164,26 @@ mod tests {
     fn an_update_is_unwrapped() {
         let ops = parse("{\"update\":{\"_id\":\"1\"}}\n{\"doc\":{\"a\":1}}\n").unwrap();
         assert_eq!(ops[0].doc, Some(serde_json::json!({"a": 1})));
+    }
+
+    #[test]
+    fn a_numeric_id_is_read() {
+        // A client indexing rows keyed by an integer sends the number.
+        let ops = parse("{\"index\":{\"_id\":7}}\n{\"a\":1}\n").unwrap();
+        assert_eq!(ops[0].id.as_deref(), Some("7"));
+    }
+
+    /// Zero is a real id, and it is the one a naive truthiness check loses.
+    #[test]
+    fn an_id_of_zero_is_read() {
+        let ops = parse("{\"index\":{\"_id\":0}}\n{\"a\":1}\n").unwrap();
+        assert_eq!(ops[0].id.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn an_empty_id_counts_as_absent() {
+        let ops = parse("{\"index\":{\"_id\":\"\"}}\n{\"a\":1}\n").unwrap();
+        assert_eq!(ops[0].id, None);
     }
 
     #[test]
