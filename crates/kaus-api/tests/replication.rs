@@ -150,8 +150,10 @@ fn a_follower_sees_what_the_leader_wrote() {
             .expect("leader writes");
     }
 
-    // The leader has them immediately: it appended and applied in one step.
-    assert_eq!(leader.search(&match_all(), None).unwrap().total, 5);
+    // The leader has them once it commits. Search here is near-real-time, not
+    // immediate, on a leader exactly as on a follower -- so this waits too,
+    // rather than asserting and calling a commit cadence a replication bug.
+    wait_for(&leader, 5, "the leader's own writes");
 
     // The follower gets them by reading the same log, having never spoken to
     // the leader.
