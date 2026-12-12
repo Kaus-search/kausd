@@ -45,7 +45,7 @@
 use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
-use crate::fields::{self, AggKey, SegmentFastFields};
+use crate::fields::{self, AggKey, SegKey, SegmentFastFields};
 use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
 use kaus_core::search::{Aggregation, RangeBucket};
 use kaus_core::Result;
@@ -225,7 +225,7 @@ impl AggsPlan {
         for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
             match (node, spec) {
                 (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
-                    fields::for_each_key(ff, *slot, doc, &mut |k| {
+                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
                         *counts.entry(k).or_insert(0) += 1
                     });
                 }
@@ -243,7 +243,7 @@ impl AggsPlan {
                     });
                 }
                 (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot }) => {
-                    fields::for_each_key(ff, *slot, doc, &mut |k| {
+                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
                         seen.insert(k);
                     });
                 }
@@ -436,10 +436,23 @@ impl AggFruit {
     }
 }
 
+impl SegAgg {
+    fn kind(&self) -> &'static str {
+        match self {
+            SegAgg::Terms(_) => "terms",
+            SegAgg::Range(_) => "range",
+            SegAgg::Cardinality(_) => "cardinality",
+            SegAgg::ValueCount(_) => "value_count",
+            SegAgg::Stats(_) => "stats",
+            SegAgg::Filter { .. } => "filter",
+        }
+    }
+}
+
 enum SegAgg {
-    Terms(HashMap<AggKey, u64>),
+    Terms(HashMap<SegKey, u64>),
     Range(Vec<u64>),
-    Cardinality(HashSet<AggKey>),
+    Cardinality(HashSet<SegKey>),
     ValueCount(u64),
     Stats(StatsAcc),
     Filter {
@@ -454,25 +467,57 @@ pub struct SegAggs {
     nodes: Vec<SegAgg>,
 }
 
-impl SegAggs {
-    fn harvest(self) -> AggFruits {
+impl AggsPlan {
+    /// Turn one segment's state into fruit the other segments' can be merged with.
+    ///
+    /// This is where term ordinals stop being segment-local: `terms` and `cardinality`
+    /// count by ordinal while collecting, so every one of them has to be resolved
+    /// against the dictionary that produced it before it can meet another segment's.
+    /// Two ordinals never name the same term, so resolution cannot merge buckets --
+    /// but it is still summed rather than inserted, so that a term a dictionary cannot
+    /// resolve loses its bucket instead of silently replacing another.
+    fn harvest_segment(&self, state: SegAggs, ff: &SegmentFastFields) -> AggFruits {
         AggFruits(
-            self.nodes
+            state
+                .nodes
                 .into_iter()
-                .map(|node| match node {
-                    SegAgg::Terms(counts) => AggFruit::Terms(counts),
-                    SegAgg::Range(counts) => AggFruit::Range(counts),
-                    SegAgg::Cardinality(seen) => AggFruit::Cardinality(seen),
-                    SegAgg::ValueCount(n) => AggFruit::ValueCount(n),
-                    SegAgg::Stats(acc) => AggFruit::Stats(acc),
-                    SegAgg::Filter {
+                .zip(self.specs.iter())
+                .map(|(node, (_, spec))| match (node, spec) {
+                    (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
+                        let mut out: HashMap<AggKey, u64> = HashMap::with_capacity(counts.len());
+                        for (k, n) in counts {
+                            if let Some(k) = k.resolve(ff, *slot) {
+                                *out.entry(k).or_insert(0) += n;
+                            }
+                        }
+                        AggFruit::Terms(out)
+                    }
+                    (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot }) => {
+                        AggFruit::Cardinality(
+                            seen.into_iter()
+                                .filter_map(|k| k.resolve(ff, *slot))
+                                .collect(),
+                        )
+                    }
+                    (SegAgg::Range(counts), _) => AggFruit::Range(counts),
+                    (SegAgg::ValueCount(n), _) => AggFruit::ValueCount(n),
+                    (SegAgg::Stats(acc), _) => AggFruit::Stats(acc),
+                    (
+                        SegAgg::Filter {
+                            doc_count,
+                            children,
+                            ..
+                        },
+                        AggSpec::Filter { children: plan, .. },
+                    ) => AggFruit::Filter {
                         doc_count,
-                        children,
-                        ..
-                    } => AggFruit::Filter {
-                        doc_count,
-                        children: children.harvest(),
+                        children: plan.harvest_segment(*children, ff),
                     },
+                    // `for_segment` builds one node per spec, in order, so the pairs
+                    // above are exhaustive in practice.
+                    (node, _) => {
+                        unreachable!("aggregation state {} does not match its spec", node.kind())
+                    }
                 })
                 .collect(),
         )
@@ -555,7 +600,11 @@ impl SegmentCollector for AggsSegmentCollector {
     }
 
     fn harvest(self) -> Self::Fruit {
-        (self.state.harvest(), self.timed_out)
+        let AggsSegmentCollector {
+            plan, state, ff, ..
+        } = self;
+        let fruits = plan.harvest_segment(state, &ff);
+        (fruits, self.timed_out)
     }
 }
 
