@@ -37,6 +37,8 @@ metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 
 [dev-dependencies]
+# The replication test creates its own topic, so it needs the client directly.
+rskafka = "0.6.0"
 proptest.workspace = true
 tempfile.workspace = true
 # Test-only: `tower::ServiceExt::oneshot` drives the router without a socket.

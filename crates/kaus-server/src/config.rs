@@ -105,6 +105,33 @@ pub struct Config {
     #[arg(long, env = "KAUS_CURSOR_SECRET")]
     pub cursor_secret: Option<String>,
 
+    /// Brokers to put the write log on, comma-separated, e.g.
+    /// `redpanda-0:9092,redpanda-1:9092`.
+    ///
+    /// Unset keeps the log on this machine, which is standalone mode: durable,
+    /// but not replicable, because a second node would have no way to see this
+    /// one's writes.
+    #[arg(long, env = "KAUS_KAFKA_BROKERS", value_delimiter = ',')]
+    pub kafka_brokers: Option<Vec<String>>,
+
+    /// Prefix for each index's topic, which is `{prefix}.{index}`.
+    ///
+    /// One topic per index, so offsets and checkpoints stay per index exactly
+    /// as they are with a local log. Each must exist with exactly one
+    /// partition: records in different partitions have no order relative to
+    /// each other, and replicas would diverge without reporting anything.
+    #[arg(long, env = "KAUS_KAFKA_TOPIC_PREFIX", default_value = "kaus")]
+    pub kafka_topic_prefix: String,
+
+    /// Run as a follower: serve reads, follow the log, refuse writes.
+    ///
+    /// Not a degraded leader. Exactly one node per index appends, however many
+    /// are running, which is how one-writer-per-index survives being more than
+    /// one process. Needs `--kafka-brokers`: there is nothing to follow on a
+    /// log only this machine can see.
+    #[arg(long, env = "KAUS_FOLLOWER", default_value_t = false)]
+    pub follower: bool,
+
     /// JSON corpus to load at boot, so `docker run` gives a working demo.
     #[arg(long, env = "KAUS_SEED")]
     pub seed: Option<PathBuf>,
@@ -146,6 +173,29 @@ pub struct Config {
 }
 
 impl Config {
+    /// Reject a configuration that cannot mean what it says, before anything
+    /// is opened.
+    pub fn check(&self) -> Result<(), String> {
+        if self.follower && self.kafka_brokers.is_none() {
+            return Err(
+                "--follower needs --kafka-brokers: a follower applies what it finds in \
+                 the shared log, and a log on this machine's disk is not one. Without \
+                 brokers this node would refuse every write and never receive any, \
+                 which is a server that does nothing"
+                    .to_string(),
+            );
+        }
+        if let Some(brokers) = &self.kafka_brokers {
+            if brokers.iter().all(|b| b.trim().is_empty()) {
+                return Err("--kafka-brokers was given but is empty".to_string());
+            }
+        }
+        if self.kafka_topic_prefix.trim().is_empty() {
+            return Err("--kafka-topic-prefix must not be empty".to_string());
+        }
+        Ok(())
+    }
+
     /// A config suitable for tests: ephemeral port, no snapshots on a timer.
     pub fn for_test(data_dir: PathBuf) -> Self {
         Config {
@@ -161,6 +211,9 @@ impl Config {
             snapshot_retain: 3,
             search_threads: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
+            kafka_brokers: None,
+            kafka_topic_prefix: "kaus".to_string(),
+            follower: false,
             seed: None,
             seed_index: None,
             search_timeout_ms: 5_000,
@@ -216,5 +269,41 @@ mod tests {
         assert_eq!(c.addr, "127.0.0.1:9");
         assert_eq!(c.wal_sync, WalSync::Always);
         assert_eq!(c.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn a_follower_without_brokers_is_refused() {
+        // Otherwise this node refuses every write and never receives any: a
+        // server that answers searches about nothing, forever, without
+        // complaining once.
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.follower = true;
+        cfg.kafka_brokers = None;
+        let err = cfg.check().unwrap_err();
+        assert!(err.contains("--kafka-brokers"), "{err}");
+    }
+
+    #[test]
+    fn a_follower_with_brokers_is_fine() {
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.follower = true;
+        cfg.kafka_brokers = Some(vec!["localhost:9092".into()]);
+        assert!(cfg.check().is_ok());
+    }
+
+    #[test]
+    fn empty_broker_lists_and_prefixes_are_refused() {
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.kafka_brokers = Some(vec!["".into(), "  ".into()]);
+        assert!(cfg.check().is_err());
+
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.kafka_topic_prefix = "  ".into();
+        assert!(cfg.check().is_err());
+    }
+
+    #[test]
+    fn a_standalone_default_passes() {
+        assert!(Config::for_test(PathBuf::from("/tmp/x")).check().is_ok());
     }
 }
