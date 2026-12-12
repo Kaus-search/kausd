@@ -193,7 +193,15 @@ pub(crate) fn compile_phrase(
                 .iter()
                 .map(|t| (t.position, Term::from_field_text(field, &t.text)))
                 .collect();
-            Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))
+            if slop > 0 {
+                // Tantivy's sloppy path lets one occurrence of a repeated term
+                // fill two slots of the phrase, and does not charge a
+                // transposition. Ours enforces the span itself. An exact phrase
+                // still goes to Tantivy, which is correct there and faster.
+                Box::new(crate::sloppy_phrase::SloppyPhraseQuery::new(terms, slop))
+            } else {
+                Box::new(PhraseQuery::new_with_offset_and_slop(terms, slop))
+            }
         }
     };
     Ok(apply_boost(query, boost))
