@@ -151,6 +151,7 @@ fn workload(n: u64) -> Vec<WriteEvent> {
             index: "posts".into(),
             ts: i as i64,
             op,
+            epoch: Default::default(),
         });
     }
     events
@@ -358,6 +359,7 @@ fn retention_keeps_the_newest_and_deletes_the_rest() {
                     doc: Document::new(format!("d{i}")),
                     if_version: None,
                 },
+                epoch: Default::default(),
             })
             .unwrap();
         ids.push(s.snapshot_now().unwrap());
@@ -411,6 +413,7 @@ fn scheduler_takes_snapshots_and_shuts_down_cleanly() {
                 doc: Document::new("d0"),
                 if_version: None,
             },
+            epoch: Default::default(),
         })
         .unwrap();
 
