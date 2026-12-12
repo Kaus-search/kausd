@@ -128,6 +128,9 @@ pub struct EngineOptions {
     /// the newest it has seen -- which is how a deposed leader's writes are
     /// discarded without the two nodes ever speaking to each other.
     pub epoch: Epoch,
+    /// This node's name, used to break a tie between two promotions against
+    /// the same log offset. Must differ between nodes; a hostname does.
+    pub node_id: String,
 }
 
 /// Whether a node writes to the log or only follows it.
@@ -155,6 +158,7 @@ impl Default for EngineOptions {
             kafka_topic_prefix: "kaus".to_string(),
             role: Role::Leader,
             epoch: Epoch::none(),
+            node_id: "kaus".to_string(),
         }
     }
 }
@@ -202,9 +206,10 @@ struct IndexCtx {
     /// there, and dropping records because this node has applied them would be
     /// wrong while another replica is still behind.
     release: Option<Mutex<WalSource>>,
-    /// Present only on a follower. Dropping it stops the thread.
-    #[allow(dead_code)]
-    follower: Option<follower::Follower>,
+    /// Present only while this node follows. Dropping it stops the thread,
+    /// which is how a promotion stops following: there is no "please stop"
+    /// flag to get out of step with the thread's actual state.
+    follower: Mutex<Option<follower::Follower>>,
     /// SPEC non-negotiable 4: one writer per index. `Writer::apply` refuses an
     /// out-of-order offset, so appending and applying are one critical section
     /// rather than two.
@@ -236,8 +241,22 @@ impl IndexCtx {
     }
 }
 
+/// Who this node thinks it is, and under which leadership it writes.
+///
+/// One lock for both, because they are one fact. A role without its epoch is
+/// a leader that cannot stamp its writes; an epoch without its role is a
+/// number nobody uses. Read together on every write, and changed together or
+/// not at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leadership {
+    pub role: Role,
+    pub epoch: Epoch,
+}
+
 pub struct TantivyEngine {
     opts: EngineOptions,
+    /// Changed by `promote` and `demote`, read on every write.
+    leadership: RwLock<Leadership>,
     schemas: SchemaRegistry,
     indices: RwLock<BTreeMap<String, Arc<IndexCtx>>>,
     tokenizers: TokenizerManager,
@@ -266,6 +285,10 @@ impl TantivyEngine {
 
         let engine = TantivyEngine {
             tokenizers: kaus_index::default_tokenizers(),
+            leadership: RwLock::new(Leadership {
+                role: opts.role,
+                epoch: opts.epoch.clone(),
+            }),
             opts,
             schemas,
             indices: RwLock::new(BTreeMap::new()),
@@ -387,7 +410,11 @@ impl TantivyEngine {
         // every write passes through: the Elasticsearch-compatible routes, the
         // bulk path and `kausctl` all arrive here, and a guard per entry point
         // is a guard that eventually gets forgotten at one of them.
-        if self.opts.role == Role::Follower {
+        // One read, held across the stamping below: a promotion landing between
+        // the guard and the stamp would write a leader's event under the old
+        // follower's epoch, which every applier would then fence.
+        let leadership = self.leadership.read().expect("leadership lock").clone();
+        if leadership.role == Role::Follower {
             return Err(KausError::BadRequest(
                 "this node is a follower and does not accept writes. Send them to the \
                  leader, which appends to the shared log; this node applies what it \
@@ -424,7 +451,7 @@ impl TantivyEngine {
             // Which leadership this was written under. A single-writer
             // deployment leaves it unclaimed and nothing is ever fenced,
             // which is right: there is only one writer to fence.
-            epoch: self.opts.epoch.clone(),
+            epoch: leadership.epoch.clone(),
         };
 
         // Append and apply as one critical section: the writer refuses an offset
@@ -442,6 +469,106 @@ impl TantivyEngine {
             version: version.filter(|v| *v > 0),
             created: version.is_some() && !existed,
         })
+    }
+
+    /// What this node currently is.
+    pub fn leadership(&self) -> Leadership {
+        self.leadership.read().expect("leadership lock").clone()
+    }
+
+    /// Take leadership of every index on this node.
+    ///
+    /// The epoch is the log's end offset at this moment, paired with this
+    /// node's name. A later promotion always reads a larger end offset than
+    /// an earlier one unless nothing was written in between, and the name
+    /// settles that case -- not in anyone's favour, but in the same way on
+    /// every node, which is the only property that matters.
+    ///
+    /// Promotion does not wait for this node to be caught up, and deliberately
+    /// so: a node that cannot reach the end of the log is exactly the node you
+    /// are promoting away from. What makes this safe is not that the new
+    /// leader is ahead, but that the old one's writes stop counting the moment
+    /// this epoch appears in the log.
+    ///
+    /// Idempotent. Promoting a leader again re-reads the end offset and takes
+    /// a fresh epoch, which is harmless: a larger epoch from the same node
+    /// fences nothing of its own that has already been applied.
+    pub fn promote(&self) -> Result<Leadership> {
+        let mut at = 0;
+        for ctx in self.all() {
+            if let Some(end) = ctx.log.end_offset()? {
+                at = at.max(end);
+            }
+        }
+
+        let next = Leadership {
+            role: Role::Leader,
+            epoch: Epoch {
+                at,
+                by: self.opts.node_id.clone(),
+            },
+        };
+
+        // Stop following before accepting writes, not after. A node that is
+        // both applying the log and appending to it would hand its own writer
+        // two sources for one offset space.
+        for ctx in self.all() {
+            ctx.follower.lock().expect("follower lock").take();
+        }
+
+        *self.leadership.write().expect("leadership lock") = next.clone();
+        tracing::warn!(
+            at = next.epoch.at,
+            by = %next.epoch.by,
+            "promoted to leader"
+        );
+        Ok(next)
+    }
+
+    /// Give up leadership and go back to reading the log.
+    ///
+    /// Stops accepting writes first, then starts following from wherever this
+    /// node's writer has got to. In between, this node is neither writing nor
+    /// reading, which is correct: it is not the leader any more and it has not
+    /// missed anything yet.
+    ///
+    /// On a node with no shared log this is refused. There is nothing to
+    /// follow, so a demoted node would refuse every write and never receive
+    /// another -- a silent outage dressed as a successful API call.
+    pub fn demote(&self) -> Result<Leadership> {
+        if self.opts.kafka_brokers.is_none() {
+            return Err(KausError::BadRequest(
+                "this node has no shared log to follow, so it cannot be demoted: it would \
+                 refuse every write and never receive another. Start it with \
+                 --kafka-brokers to run it as a replica"
+                    .into(),
+            ));
+        }
+
+        let next = Leadership {
+            role: Role::Follower,
+            // The epoch is kept rather than cleared. It is a record of the
+            // last leadership this node held, and clearing it would let a
+            // re-promotion look like a first one.
+            epoch: self.leadership().epoch,
+        };
+        *self.leadership.write().expect("leadership lock") = next.clone();
+
+        for ctx in self.all() {
+            let mut slot = ctx.follower.lock().expect("follower lock");
+            if slot.is_none() {
+                *slot = Some(follower::Follower::start(
+                    ctx.name.clone(),
+                    KAFKA_SOURCE,
+                    ctx.log.clone(),
+                    Arc::clone(&ctx.writer),
+                    ctx.writer.next_offset(),
+                ));
+            }
+        }
+
+        tracing::warn!("demoted to follower");
+        Ok(next)
     }
 
     fn open_index(&self, schema: IndexSchema, recovered: &mut Recovered) -> Result<Arc<IndexCtx>> {
@@ -618,7 +745,7 @@ impl TantivyEngine {
             writer,
             snapshotter,
             release,
-            follower,
+            follower: Mutex::new(follower),
             write_lock: Mutex::new(()),
             scheduler: Mutex::new(scheduler),
         }))
@@ -723,6 +850,18 @@ fn now_ms() -> i64 {
 }
 
 impl Engine for TantivyEngine {
+    fn leadership(&self) -> Leadership {
+        TantivyEngine::leadership(self)
+    }
+
+    fn promote(&self) -> Result<Leadership> {
+        TantivyEngine::promote(self)
+    }
+
+    fn demote(&self) -> Result<Leadership> {
+        TantivyEngine::demote(self)
+    }
+
     fn ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }

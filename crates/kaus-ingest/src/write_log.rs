@@ -79,6 +79,21 @@ impl WriteLog {
 
     /// Read `max` events from `from`, for replaying a tail or following a
     /// leader.
+    /// The offset one past the last record, or `None` for a local WAL.
+    ///
+    /// Only a shared log has an end that means anything to another node. A
+    /// local WAL's end is a fact about this process, and leadership is not a
+    /// question a single-writer deployment asks.
+    pub fn end_offset(&self) -> Result<Option<LogOffset>> {
+        match self {
+            WriteLog::Local(_) => Ok(None),
+            WriteLog::Remote(k) => {
+                let source = k.lock().expect("kafka source lock");
+                source.end_offset().map(Some)
+            }
+        }
+    }
+
     pub fn read_from(&self, name: &str, from: LogOffset, max: usize) -> Result<Vec<WriteEvent>> {
         match self {
             WriteLog::Local(wal) => {
