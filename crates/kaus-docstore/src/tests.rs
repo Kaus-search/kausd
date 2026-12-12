@@ -433,3 +433,94 @@ fn restores_a_store_written_before_compression() {
         serde_json::json!({"n": 2})
     );
 }
+
+/// A body written before the dictionary existed must still read back after
+/// training recompresses it, and one written after must read back too. This is
+/// the boundary the two `Body` forms exist to make safe.
+#[test]
+fn documents_round_trip_across_the_training_boundary() {
+    let store = MemDocStore::new();
+    let doc = |i: usize| serde_json::json!({"id": i, "name": format!("name {i}"), "tag": "x"});
+
+    // Well under the sample size, so these are stored plain.
+    for i in 0..10 {
+        store
+            .put(&DocId::from(i.to_string()), doc(i), None)
+            .unwrap();
+    }
+    assert!(matches!(&*store.dict.read(), Dict::Training(_)));
+
+    // Cross the threshold, which trains and repacks.
+    for i in 10..(DICT_SAMPLES + 10) {
+        store
+            .put(&DocId::from(i.to_string()), doc(i), None)
+            .unwrap();
+    }
+    assert!(matches!(&*store.dict.read(), Dict::Ready(_)));
+
+    // Everything written before training repacked, and still reads.
+    for i in 0..10 {
+        let (version, value) = store.get(&DocId::from(i.to_string())).unwrap().unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(value, doc(i), "document {i} written before training");
+    }
+    // And a write after training.
+    store
+        .put(&DocId::from("later".to_string()), doc(99_999), None)
+        .unwrap();
+    assert_eq!(
+        store
+            .get(&DocId::from("later".to_string()))
+            .unwrap()
+            .unwrap()
+            .1,
+        doc(99_999)
+    );
+}
+
+/// Training must leave nothing plain, or the saving is not real.
+#[test]
+fn training_repacks_every_body() {
+    let store = MemDocStore::new();
+    for i in 0..(DICT_SAMPLES + 50) {
+        let v = serde_json::json!({"id": i, "field_one": "aaaa", "field_two": "bbbb"});
+        store.put(&DocId::from(i.to_string()), v, None).unwrap();
+    }
+    let plain: usize = store
+        .shards
+        .iter()
+        .map(|s| {
+            s.read()
+                .values()
+                .filter(|r| matches!(r.body, Body::Plain(_)))
+                .count()
+        })
+        .sum();
+    assert_eq!(plain, 0, "every body should be packed after training");
+}
+
+/// A snapshot taken after training restores to the same documents. The file
+/// holds JSON text either way, so a store that trained and one that did not
+/// are interchangeable on disk.
+#[test]
+fn persist_and_restore_survive_compression() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemDocStore::new();
+    let doc = |i: usize| serde_json::json!({"id": i, "body": format!("text {i}"), "ok": true});
+    for i in 0..(DICT_SAMPLES + 25) {
+        store
+            .put(&DocId::from(i.to_string()), doc(i), None)
+            .unwrap();
+    }
+    store.persist(dir.path()).unwrap();
+
+    let back = MemDocStore::restore(dir.path()).unwrap();
+    assert_eq!(back.count(), DICT_SAMPLES + 25);
+    for i in [0, 1, DICT_SAMPLES - 1, DICT_SAMPLES + 24] {
+        assert_eq!(
+            back.get(&DocId::from(i.to_string())).unwrap().unwrap().1,
+            doc(i),
+            "document {i} after restore"
+        );
+    }
+}
