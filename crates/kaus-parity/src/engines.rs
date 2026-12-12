@@ -231,6 +231,35 @@ impl Kaus {
         &self.base
     }
 
+    /// Number of Tantivy segments, counted from the data directory this handle
+    /// started `kausd` on. `None` when the harness did not start the process and
+    /// so does not know where its files are.
+    ///
+    /// Tantivy names every file of a segment `<uuid>.<ext>`, so distinct stems
+    /// count segments.
+    pub fn segment_count(&self) -> Option<usize> {
+        let root = self.data_dir.as_deref()?;
+        let mut stems = std::collections::BTreeSet::new();
+        for index in std::fs::read_dir(root.join("indices")).ok()?.flatten() {
+            let dir = index.path().join("index");
+            for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if let Some((stem, ext)) = name.rsplit_once('.') {
+                    if stem.len() == 32 && ext != "json" {
+                        stems.insert(stem.to_string());
+                    }
+                }
+            }
+        }
+        Some(stems.len())
+    }
+
+    /// Process id of the kausd this handle started, if it started one.
+    /// Only useful for attaching a profiler.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
     pub async fn wait_ready(&mut self, within: Duration) -> Result<()> {
         let deadline = Instant::now() + within;
         let mut last = String::from("no attempt made");
@@ -685,6 +714,17 @@ impl OpenSearch {
     }
 
     /// Primary-shard store size in bytes, from `_stats`.
+    /// Number of Lucene segments in the benchmark index, from `_cat/segments`.
+    pub async fn segment_count(&self) -> Option<usize> {
+        let url = format!("{}/_cat/segments/{}?format=json", self.base, self.index);
+        let r = self.http.get(&url).send().await.ok()?;
+        if !r.status().is_success() {
+            return None;
+        }
+        let rows: Vec<Value> = r.json().await.ok()?;
+        Some(rows.len())
+    }
+
     pub async fn disk_bytes(&self) -> Result<u64> {
         let r = self
             .http

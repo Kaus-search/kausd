@@ -588,13 +588,14 @@ Kubernetes probes are wired the way they are.
 
 One binary, configured by flags that each have a matching `KAUS_*` environment
 variable (the flag wins). The full list is in `crates/kaus-server/src/config.rs`.
-`docs/deployment.md` has a table of the ten you will normally set; four more exist
+`docs/deployment.md` has a table of the ten you will normally set; five more exist
 and are worth knowing about:
 
 | Flag | Env | Default | What it is |
 |---|---|---|---|
 | `--engine` | `KAUS_ENGINE` | `tantivy` | `mem` selects the in-memory reference engine. It exists so the HTTP contract can be tested against two implementations; it is not a deployment option. |
 | `--snapshot-retain` | `KAUS_SNAPSHOT_RETAIN` | `3` | snapshots kept per index |
+| `--search-threads` | `KAUS_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets throughput come from answering many at once; a higher number cuts one query's latency at the cost of cores other queries would have used, and `0` means one per available core. Left at `1` by default, and by the benchmarks, because the engines Kaus is measured against answer one shard on one thread. |
 | `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors. |
 | `--seed-index` | `KAUS_SEED_INDEX` | unset | which index a bare-array seed file loads into |
 

@@ -8,6 +8,13 @@ locally.
 | `docker-compose.yml` | Single-node OpenSearch 2.17.1, security plugin disabled, demo config not installed. The harness runs `docker compose up -d` against this itself unless you pass `--no-manage-opensearch`. |
 | `thresholds.json` | The pass/fail rules, as data. Pass it with `--thresholds` so a CI gate can be tightened without editing Rust. |
 | `run.sh` | Build both binaries and run the harness. `run.sh quick` or `run.sh full`. |
+
+`kaus-parity` is the honest comparison and it needs Docker and about seventeen
+minutes. For optimisation work that is the wrong loop to sit in: use `kaus-bench`,
+which runs the same corpus and the same query shapes against Kaus alone, and with
+`--compare-bin` against a second Kaus binary **interleaved** — both answering each
+case alternately so a noisy machine hits both. See
+[`docs/performance.md`](../../docs/performance.md).
 | `.opensearch-data/`, `.opensearch-logs/` | Created at run time, gitignored. |
 
 ## Why the compose file looks the way it does

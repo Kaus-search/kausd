@@ -448,6 +448,17 @@ pub fn markdown(r: &RunResult, reproduce: &str) -> String {
     let _ = writeln!(m);
     let _ = writeln!(
         m,
+        "**Both engines are allowed to finish merging before anything is timed.** A \
+         background merge rewrites postings and term dictionaries, so it competes with the \
+         queries being measured while staying invisible from outside except as latency. The \
+         harness waits until neither engine's segment count has changed for several seconds. \
+         Without that wait the error has a vicious sign: the faster an engine ingests, the \
+         likelier its merge is still running when timing starts, so an ingest improvement \
+         reads as a query regression — and these two engines do not ingest at the same speed."
+    );
+    let _ = writeln!(m);
+    let _ = writeln!(
+        m,
         "A p99 drawn from {} samples is the {}th-slowest observation of {}; it is a real \
          measurement and not an interpolation, but it is a coarse one, and a single \
          scheduling hiccup moves it. The p50 is the figure to trust most here.",
