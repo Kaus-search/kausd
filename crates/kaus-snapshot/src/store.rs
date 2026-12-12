@@ -164,14 +164,20 @@ impl SnapshotStore for LocalDirStore {
     }
 }
 
-/// Where the S3 / object-storage backend goes.
+/// Historical note: the object-storage backend now exists.
 ///
-/// **Not implemented, and deliberately not stubbed.** The workspace carries no
-/// object-storage client (`object_store` and the AWS SDK are not in
-/// `[workspace.dependencies]`), and a fake would be actively dangerous here:
-/// SPEC.md says a booting replica restores from object storage, so an
-/// implementation that quietly wrote nowhere would look like working disaster
-/// recovery right up to the disaster.
+/// See [`crate::remote::RemoteSnapshotStore`]. This module is kept only so the
+/// reasoning below — why the checkpoint has to be uploaded last — stays next
+/// to the trait it constrains.
+///
+///
+/// It is implemented over `object_store`, which covers `s3://` and anything
+/// speaking the S3 API, plus `file://` and `memory://`. Those last two are not
+/// toys: they are what its tests run against, so the code under test is the
+/// real backend and not a fake. A fake would have been actively dangerous
+/// here, because SPEC.md says a booting replica restores from object storage,
+/// and an implementation that quietly wrote nowhere would look like working
+/// disaster recovery right up to the disaster.
 ///
 /// It is a [`SnapshotStore`], nothing more — no consistency logic moves into it:
 ///
