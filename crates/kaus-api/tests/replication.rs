@@ -118,18 +118,26 @@ fn match_all() -> SearchRequest {
 ///
 /// Replication is asynchronous by construction, so a test that reads once and
 /// asserts would be testing the speed of a broker. It waits, with a bound: a
-/// follower that never catches up must fail rather than hang.
+/// node that never catches up must fail rather than hang.
+///
+/// `commit_tick` stands in for the server's commit timer, which these tests
+/// do not have: they build an engine directly, and a leader's writes are made
+/// searchable by that timer rather than by the write path. A follower commits
+/// its own batches, so it does not need this -- which is exactly why the
+/// first version of these tests passed for the follower and hung for the
+/// leader, and why the stand-in belongs here rather than in one test.
 fn wait_for(engine: &TantivyEngine, want: usize, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = usize::MAX;
     while Instant::now() < deadline {
+        engine.commit_tick();
         last = engine.search(&match_all(), None).expect("search").total;
         if last == want {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("{what}: wanted {want} documents, the follower had {last} after 30s");
+    panic!("{what}: wanted {want} documents, had {last} after 30s");
 }
 
 #[test]
