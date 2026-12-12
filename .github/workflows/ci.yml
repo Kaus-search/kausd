@@ -501,7 +501,7 @@ jobs:
   # several partitions is caught. All three are broker behaviour.
   # -------------------------------------------------------------------------
   kafka-source:
-    name: the write log on a real broker (Redpanda)
+    name: replication on a real broker (Redpanda)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -550,6 +550,29 @@ jobs:
           fi
           grep -q "6 passed" /tmp/kafka.log || {
             echo "::error::expected six Kafka tests to run"
+            exit 1
+          }
+
+      - name: two nodes, one log
+        run: |
+          set -euo pipefail
+          # The claim Stage 2 actually makes. Everything else checks a part:
+          # that a follower refuses writes, that the source returns what the
+          # broker gave it. Neither would notice if the halves never met.
+          #
+          # Single-threaded: each test runs two engines with their own
+          # follower threads and waits on real replication, and several of
+          # those in parallel on a two-core runner makes a timeout mean
+          # "the runner was busy" rather than "replication is broken".
+          cargo test -p kaus-api --test replication -- --test-threads=1 --nocapture \
+            2>&1 | tee /tmp/repl.log
+
+          if grep -q "KAUS_KAFKA_BROKERS not set" /tmp/repl.log; then
+            echo "::error::the replication tests skipped themselves"
+            exit 1
+          fi
+          grep -q "4 passed" /tmp/repl.log || {
+            echo "::error::expected four replication tests to run"
             exit 1
           }
 
