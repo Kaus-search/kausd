@@ -157,11 +157,17 @@ spec:
             timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
           {{- end }}
-          {{- if gt (int .Values.lifecycle.preStopSleepSeconds) 0 }}
+          {{- if and (gt (int .Values.lifecycle.preStopSleepSeconds) 0) (include "kaus.supportsSleepHook" .) }}
           lifecycle:
             # Wait for the endpoint removal to propagate before SIGTERM, so
             # in-flight requests are not cut off. `sleep` rather than
             # `exec sh -c sleep`: the runtime image has no shell.
+            #
+            # Only rendered on 1.30 and later. Below that `PodLifecycleSleepAction`
+            # is alpha and off, and the API server does not reject the field -- it
+            # strips it, storing `preStop: {}`. The StatefulSet is then accepted
+            # and every pod it tries to create is rejected for a preStop with no
+            # handler type, so the install looks successful and no pod ever runs.
             preStop:
               sleep:
                 seconds: {{ .Values.lifecycle.preStopSleepSeconds }}
