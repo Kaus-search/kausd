@@ -180,18 +180,23 @@ itself and writes [docs/benchmarks.md](docs/benchmarks.md). 50,000 documents, bo
 engines given the same corpus and the same queries written twice, both allowed to
 finish merging before anything is timed.
 
-**Against OpenSearch 2.17.1, 60 query shapes:**
+**Against OpenSearch 2.17.1, 60 query shapes, four full runs:**
 
 | | |
 |---|---|
-| Median p95 | **1.54x slower** than OpenSearch |
-| Within 2x | **52 of 60** shapes |
-| Worst case | 5.35x (`agg_value_count_multivalued`) |
-| Slowest shape, absolute | **12.6 ms p99** — every shape is under the 100 ms target |
+| Median p95 | **parity** — the four runs' medians were 0.42x, 1.01x, 1.01x, 1.03x |
+| Shapes Kaus wins | **28-29 of 60** in three runs, 56 in the fourth |
+| Within 2x | **57-60 of 60** |
+| Worst case | 1.9x-3.1x depending on the run |
+| Slowest shape, absolute | **4.4 ms p99** — every shape far under the 100 ms target |
 | Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
 
-Typical p95, Kaus against OpenSearch: `match` 1.95 ms vs 1.68, `term` 5.65 vs 4.60,
-`fuzzy` 3.58 vs 2.41, deep pagination 6.17 vs 3.15.
+Four runs are quoted rather than one because the spread between them is wider than
+most of the differences inside any one of them. The 0.42x run had the same corpus,
+the same segment counts on both sides and the same load times as the others; it is
+the machine, not the engine. Treat the headline as *parity at the median*, and
+treat any single-run number — including one you measure yourself — with the same
+suspicion.
 
 **Where Kaus wins, and it is the case it was built for** — incrementing a like:
 
@@ -205,10 +210,13 @@ Kaus mutates one slot. OpenSearch has no in-place counter, so it reads the docum
 merges and reindexes it. That is not a rigged comparison; it is the comparison,
 because those are the two ways the two engines can serve this request.
 
-**Where OpenSearch wins:** indexing (16,782 docs/s against 27,441) and disk
-(22.9 MiB of inverted index against 17.0 MiB, and 61.6 MiB for the whole Kaus data
-directory once the WAL is counted). Aggregations are the weakest query family, at
-2.2x-5.4x.
+**Where OpenSearch still wins:** indexing, at roughly 33,000 documents per second
+against 17,500 — a gap that is mostly Lucene's indexing being faster than Tantivy's,
+and not something a few hours of profiling will close. And disk: 17.0 MiB against
+58 MiB for the whole Kaus data directory after a checkpoint, of which 23 MiB is the
+inverted index and the rest is the log, the document store and a retained snapshot.
+OpenSearch's 17 MiB counts neither its translog nor any snapshot, so the honest
+comparison is closer than 3.4x — but it is still a loss.
 
 **Read the caveats.** This is one laptop, one process of each engine, 50k documents,
 and a machine that was not idle. OpenSearch is a distributed engine being measured on
@@ -224,14 +232,16 @@ OpenSearch; `_bulk` would close much of that gap.
 |---|---|---|
 | **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
-| **Query latency** | 1.54x slower at the median, 52/60 within 2x | the baseline |
-| **Indexing** | 16.8k docs/s | 27.4k docs/s |
-| **Disk** | larger (WAL + doc store kept alongside) | smaller |
+| **Query latency** | parity at the median, 57-60/60 within 2x | the baseline |
+| **Indexing** | 17.5k docs/s | 33k docs/s |
+| **Disk** | 3.4x larger (log, document store and a snapshot kept alongside) | smaller |
 | **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
 | **High availability** | **none** — single node, no replication | native, mature |
 | **Auth / TLS / rate limiting** | **none** | native |
 | **Aggregations** | terms, range, stats, cardinality, value_count, filter + nested | far richer: date histogram, percentiles, pipelines, arbitrary nesting |
 | **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
+| **Backup** | repositories in OpenSearch's shape, `fs` only, restore is offline | repositories, `fs` and `s3`, online restore |
+| **Migration in** | mapping translator + bulk load from a live cluster | — |
 | **Operational maturity** | v0.1, one author, no production users | years of production use |
 
 **Choose Kaus** when your dataset fits one machine, your ranking depends on numbers
@@ -353,7 +363,10 @@ check when comparing against an existing system.
 The query DSL is also not compatible — Kaus's AST is externally tagged, so every node
 carries a `"type"`. That is deliberate and there is no compatibility layer planned; see
 [COMPARISON.md](COMPARISON.md#migrating-from-opensearch) for the rest of the
-differences and for the OpenSearch features that have no Kaus equivalent.
+differences and for the OpenSearch features that have no Kaus equivalent, and
+[docs/migrating-from-opensearch.md](docs/migrating-from-opensearch.md) for the
+move itself — `kausctl migrate schema` translates a mapping and tells you, field
+by field, what will not survive the trip.
 
 **Sloppy phrases diverge, and one case is a bug.** Differential testing against
 OpenSearch 2.17.1 found two differences, both in Tantivy's phrase scorer:
@@ -387,8 +400,18 @@ What is genuinely still missing:
 
 - **Multi-replica mode.** The `EventSource` trait is there and the local write-ahead log
   implements it; a Kafka/Redpanda source is not written. Today Kaus is single-node.
-- **S3 snapshots.** Snapshots work against a local filesystem behind a trait; object
-  storage is not wired.
+- **S3 repositories.** Snapshot repositories work in OpenSearch's shape against a
+  filesystem (`kausctl` and `PUT /v1/_snapshot/{repo}`); `s3` is refused by name
+  rather than half-implemented, because a backup target that silently does not work
+  is worse than one that is openly missing.
+- **Online restore.** Restoring is an offline act: copy a backup into the index's
+  snapshot directory and start the server. An online `_restore` would have to
+  quiesce the index, swap its files and reopen it, and getting that wrong costs
+  data rather than uptime.
+- **Loading an OpenSearch snapshot.** Not possible and not planned — those hold
+  Lucene codec files that Tantivy cannot read. Moving an index means translating
+  the mapping and bulk-loading from a live cluster; see
+  [docs/migrating-from-opensearch.md](docs/migrating-from-opensearch.md).
 - **Authentication and authorization.** None. Do not expose this to a network you do not
   control.
 - **Authorization, TLS, rate limiting and query cost limits**, each separately from
