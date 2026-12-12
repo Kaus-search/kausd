@@ -336,3 +336,22 @@ extraVolumeMounts: []
 # Extra containers in the pod (log shippers, proxies).
 sidecars: []
 initContainers: []
+
+# Replication: several nodes serving one index.
+#
+# Off by default, and off means exactly one node. With it off, raising
+# replicaCount is refused at template time rather than at three in the
+# morning: each replica would open its own private write log, and they would
+# diverge on the very first write with nothing to say they had.
+#
+# On, every node reads one Kafka partition per index. Pod 0 is the leader and
+# the only node that writes to it; the rest follow. Reads are served by all of
+# them.
+replication:
+  enabled: false
+  # Kafka or Redpanda brokers, as host:port. Required when enabled.
+  brokers: []
+  # One topic per index, named "<prefix>.<index>". Must match across the nodes
+  # serving the same data, and must NOT match another cluster's: two clusters
+  # sharing a prefix would read each other's writes.
+  topicPrefix: kaus

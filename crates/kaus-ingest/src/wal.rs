@@ -674,6 +674,7 @@ mod tests {
                 doc: Document::new(id).with("title", Value::Str(format!("doc {id}"))),
                 if_version: None,
             },
+            epoch: Default::default(),
         }
     }
 
