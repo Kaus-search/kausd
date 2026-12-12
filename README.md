@@ -220,10 +220,10 @@ and needs a roughly fixed heap instead — 1.5 GB as the image ships, still work
 at a 256 MB heap (700 MB in all), though a 128 MB heap trips the circuit breaker
 on an ordinary bulk and 64 MB will not boot.
 
-Kaus's memory tracks the corpus: **240 bytes per document**, plus about 320 MB
+Kaus's memory tracks the corpus: **196 bytes per document**, plus about 270 MB
 fixed. Measured on documents of ~19 fields and ~354 bytes, loaded through the
-bulk API and left to settle: 798 MB at 2M, 1,278 MB at 4M — a straight line. So
-10M documents is around 2.7 GB and 100M around 24 GB.
+bulk API and left to settle: 662 MB at 2M, 1,055 MB at 4M — a straight line. So
+10M documents is around 2.2 GB and 100M around 20 GB.
 
 Three things got it there. The first two are **worth little apart and five
 times together**:
@@ -275,6 +275,31 @@ hash table's own slack, and one heap allocation per body. Holding bodies in a
 slab and keying into it by offset would be the next real saving; an id and a
 version alone cost 69 bytes a document, which is the floor.
 
+The fourth is that bodies left the heap. They are the larger half of what the
+store holds and the half it almost never looks at — a query reads the sources
+of the handful of documents it returns, not of the corpus — and holding one
+cost a separate 80-byte allocation for 73 bytes of data. They now live in an
+append-only file beside the index, and the record keeps an offset and a length.
+That hands the caching decision to the operating system, which is better placed
+to make it: the page cache keeps what is read and drops the rest under
+pressure, where a heap cannot.
+
+Appends are buffered, because one body is far smaller than a syscall is worth,
+and a body not yet written is served from the buffer so a reader cannot tell.
+An overwritten or deleted body leaves its bytes behind, so the store tracks how
+much of the file is still reachable and rewrites it when half is waste.
+
+That took the server from 240 to **196 bytes a document**. Query latency did not
+move, measured A/B on the same 4M index; writes run at 17,601 docs/s against
+17,879, about 2% slower.
+
+**The remaining cost is the map, not the data.** An id and a version alone cost
+67 bytes a document, which is the floor; the body itself is 73. A slab
+allocator for bodies was measured and rejected — it came out at 216 bytes
+against 213 for the boxed layout it would have replaced, because jemalloc's
+size classes already pack a 73-byte body into 80 and the arena's own slack
+cancels the gain.
+
 **Size a Kaus box by document count**, and watch the field count more than the
 byte count.
 
@@ -302,7 +327,7 @@ OpenSearch; `_bulk` would close much of that gap.
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
 | **Query latency** | parity at the median, 57-60/60 within 2x | the baseline |
 | **Indexing** | 17.5k docs/s | 33k docs/s |
-| **Memory** | tracks the corpus: ~320 MB fixed plus **240 B per document** (sources held in RAM, compressed) | a fixed heap: 1.5 GB as shipped, 700 MB at a 256 MB heap, independent of corpus |
+| **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** (compressed sources in a file, map in RAM) | a fixed heap: 1.5 GB as shipped, 700 MB at a 256 MB heap, independent of corpus |
 | **Disk** | comparable; the index is the same size, the rest is log and snapshot policy | comparable |
 | **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
 | **API** | its own, plus Elasticsearch's on the same port (existing clients work unchanged) | the Elasticsearch API |

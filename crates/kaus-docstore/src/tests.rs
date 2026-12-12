@@ -524,3 +524,351 @@ fn persist_and_restore_survive_compression() {
         );
     }
 }
+
+// --------------------------------------------------------------------------
+// bodies in a file rather than the heap
+// --------------------------------------------------------------------------
+
+/// A store whose bodies live in a file, plus the directory holding it.
+fn spilled() -> (MemDocStore, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = MemDocStore::with_spill(dir.path().join("bodies.dat")).unwrap();
+    (store, dir)
+}
+
+#[test]
+fn a_spilled_store_behaves_exactly_like_a_heap_one() {
+    let (s, _dir) = spilled();
+    let d = id("doc1");
+
+    // Versions.
+    assert_eq!(s.put(&d, json!({"n": 1}), None).unwrap(), 1);
+    assert_eq!(s.put(&d, json!({"n": 2}), None).unwrap(), 2);
+    assert_eq!(s.get(&d).unwrap(), Some((2, json!({"n": 2}))));
+    assert_eq!(s.version(&d), 2);
+
+    // Create-if-absent conflicts on an existing document.
+    assert!(matches!(
+        s.put(&d, json!({"n": 9}), Some(0)),
+        Err(KausError::AlreadyExists(_))
+    ));
+
+    // Compare-and-set, stale then current.
+    assert!(matches!(
+        s.put(&d, json!({"n": 9}), Some(1)),
+        Err(KausError::VersionConflict {
+            expected: 1,
+            actual: 2,
+            ..
+        })
+    ));
+    assert_eq!(s.put(&d, json!({"n": 3}), Some(2)).unwrap(), 3);
+
+    // mget keeps input order and holds misses in place.
+    let other = id("doc2");
+    s.put(&other, json!({"k": "v"}), None).unwrap();
+    let got = s.mget(&[other.clone(), id("absent"), d.clone()]).unwrap();
+    assert_eq!(got[0], Some((1, json!({"k": "v"}))));
+    assert_eq!(got[1], None);
+    assert_eq!(got[2], Some((3, json!({"n": 3}))));
+
+    // Delete, and count.
+    assert_eq!(s.count(), 2);
+    assert!(s.delete(&d).unwrap());
+    assert!(!s.delete(&d).unwrap());
+    assert_eq!(s.get(&d).unwrap(), None);
+    assert_eq!(s.count(), 1);
+}
+
+#[test]
+fn a_spilled_store_keeps_no_body_in_the_heap() {
+    let (s, _dir) = spilled();
+    for i in 0..64 {
+        s.put(&id(&format!("d{i}")), json!({"i": i, "s": "text"}), None)
+            .unwrap();
+    }
+    let heap: usize = s
+        .shards
+        .iter()
+        .map(|sh| {
+            sh.read()
+                .values()
+                .filter(|r| !matches!(r.body, Body::Spilled { .. }))
+                .count()
+        })
+        .sum();
+    assert_eq!(heap, 0, "every body should be in the file");
+    assert!(s.spill_bytes().unwrap() > 0);
+}
+
+#[test]
+fn spilled_bodies_round_trip_across_the_training_boundary() {
+    let (s, _dir) = spilled();
+    let doc = |i: usize| json!({"i": i, "name": format!("name-{i}"), "tag": "x"});
+
+    for i in 0..10 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    assert!(matches!(&*s.dict.read(), Dict::Training(_)));
+
+    for i in 10..DICT_SAMPLES + 25 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    assert!(matches!(&*s.dict.read(), Dict::Ready(_)));
+
+    // Written before the dictionary existed, read after: these were repacked
+    // in place, which means read from the file, compressed, appended again.
+    for i in 0..10 {
+        assert_eq!(
+            s.get(&id(&format!("d{i}"))).unwrap(),
+            Some((1, doc(i))),
+            "document {i} written before training"
+        );
+    }
+    // And one written after.
+    let later = DICT_SAMPLES + 100;
+    s.put(&id(&format!("d{later}")), doc(later), None).unwrap();
+    assert_eq!(
+        s.get(&id(&format!("d{later}"))).unwrap(),
+        Some((1, doc(later)))
+    );
+
+    // Every body is packed now, and still in the file.
+    let unpacked: usize = s
+        .shards
+        .iter()
+        .map(|sh| {
+            sh.read()
+                .values()
+                .filter(|r| !matches!(r.body, Body::Spilled { packed: true, .. }))
+                .count()
+        })
+        .sum();
+    assert_eq!(unpacked, 0);
+}
+
+#[test]
+fn overwrites_and_deletes_leave_accounted_garbage() {
+    let (s, _dir) = spilled();
+    for i in 0..50 {
+        s.put(&id(&format!("d{i}")), json!({"i": i}), None).unwrap();
+    }
+    assert_eq!(s.spill_live_ratio(), Some(1.0));
+
+    // Overwriting appends a new body and strands the old one.
+    for i in 0..50 {
+        s.put(&id(&format!("d{i}")), json!({"i": i, "more": "x"}), None)
+            .unwrap();
+    }
+    let after_overwrite = s.spill_live_ratio().unwrap();
+    assert!(
+        after_overwrite < 1.0,
+        "overwritten bodies should count as garbage, ratio was {after_overwrite}"
+    );
+
+    // So does deleting.
+    for i in 0..50 {
+        s.delete(&id(&format!("d{i}"))).unwrap();
+    }
+    let after_delete = s.spill_live_ratio().unwrap();
+    assert!(
+        after_delete < after_overwrite,
+        "deletes should strand more, {after_delete} vs {after_overwrite}"
+    );
+    assert_eq!(s.count(), 0);
+}
+
+#[test]
+fn clearing_gives_the_body_file_space_back() {
+    let (s, _dir) = spilled();
+    for i in 0..50 {
+        s.put(&id(&format!("d{i}")), json!({"i": i}), None).unwrap();
+    }
+    assert!(s.spill_bytes().unwrap() > 0);
+    s.clear();
+    assert_eq!(s.spill_bytes(), Some(0));
+    assert_eq!(s.count(), 0);
+}
+
+#[test]
+fn a_spilled_store_persists_and_restores_into_a_fresh_body_file() {
+    let (s, _dir) = spilled();
+    let doc = |i: usize| json!({"i": i, "name": format!("name-{i}"), "tag": "y"});
+    // Past the training boundary, so the snapshot is written from packed
+    // bodies that live in the file.
+    for i in 0..DICT_SAMPLES + 25 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+
+    let snap = tempfile::tempdir().unwrap();
+    s.persist(snap.path()).unwrap();
+
+    let other = tempfile::tempdir().unwrap();
+    let back =
+        MemDocStore::restore_with_spill(snap.path(), other.path().join("bodies.dat")).unwrap();
+
+    assert_eq!(back.count(), s.count());
+    for i in [0usize, 1, DICT_SAMPLES - 1, DICT_SAMPLES + 24] {
+        assert_eq!(
+            back.get(&id(&format!("d{i}"))).unwrap(),
+            Some((1, doc(i))),
+            "document {i} after restore"
+        );
+    }
+    // The restored store spills too, rather than quietly holding bodies in
+    // the heap after a restart.
+    assert!(back.spill_bytes().unwrap() > 0);
+}
+
+#[test]
+fn a_snapshot_is_the_same_whether_bodies_were_spilled_or_not() {
+    let doc = |i: usize| json!({"i": i, "name": format!("name-{i}")});
+    let heap = MemDocStore::new();
+    let (file, _dir) = spilled();
+    for i in 0..200 {
+        heap.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+        file.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    heap.persist(a.path()).unwrap();
+    file.persist(b.path()).unwrap();
+    assert_eq!(
+        std::fs::read(a.path().join(DOCS_FILE)).unwrap(),
+        std::fs::read(b.path().join(DOCS_FILE)).unwrap(),
+        "where a body was held must not change the snapshot"
+    );
+}
+
+#[test]
+fn a_body_is_readable_before_it_reaches_the_disk() {
+    let (s, dir) = spilled();
+    let d = id("fresh");
+    s.put(&d, json!({"written": "just now"}), None).unwrap();
+    // Far below the buffer threshold, so nothing has been written yet.
+    let on_disk = std::fs::metadata(dir.path().join("bodies.dat"))
+        .unwrap()
+        .len();
+    assert_eq!(on_disk, 0, "the body should still be buffered");
+    assert_eq!(
+        s.get(&d).unwrap(),
+        Some((1, json!({"written": "just now"}))),
+        "a buffered body must read back like any other"
+    );
+}
+
+#[test]
+fn compacting_reclaims_what_overwrites_left_behind() {
+    let (s, _dir) = spilled();
+    let doc = |i: usize, n: usize| json!({"i": i, "gen": n, "pad": "x".repeat(64)});
+    for i in 0..200 {
+        s.put(&id(&format!("d{i}")), doc(i, 0), None).unwrap();
+    }
+    // Ten more generations: every earlier body becomes garbage.
+    for gen in 1..=10 {
+        for i in 0..200 {
+            s.put(&id(&format!("d{i}")), doc(i, gen), None).unwrap();
+        }
+    }
+    let before = s.spill_bytes().unwrap();
+    assert!(s.spill_live_ratio().unwrap() < 0.2);
+
+    let reclaimed = s.compact_bodies().unwrap();
+    let after = s.spill_bytes().unwrap();
+    assert!(reclaimed > 0, "compaction should have reclaimed something");
+    assert!(after < before, "{after} should be below {before}");
+    assert_eq!(reclaimed, before - after);
+    assert!(
+        s.spill_live_ratio().unwrap() > 0.99,
+        "a freshly rewritten file is all live"
+    );
+
+    // And every document survived, at its latest generation.
+    assert_eq!(s.count(), 200);
+    for i in 0..200 {
+        assert_eq!(
+            s.get(&id(&format!("d{i}"))).unwrap(),
+            Some((11, doc(i, 10))),
+            "document {i} after compaction"
+        );
+    }
+}
+
+#[test]
+fn compacting_survives_a_mix_of_packed_and_plain_bodies() {
+    let (s, _dir) = spilled();
+    let doc = |i: usize| json!({"i": i, "name": format!("name-{i}")});
+    // Across the training boundary, so the file holds both forms, then churn
+    // so there is something to reclaim.
+    for i in 0..DICT_SAMPLES + 50 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    for i in 0..500 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    for i in 500..700 {
+        s.delete(&id(&format!("d{i}"))).unwrap();
+    }
+    let n = s.count();
+
+    s.compact_bodies().unwrap();
+
+    assert_eq!(s.count(), n);
+    for i in [0usize, 499, 700, DICT_SAMPLES + 49] {
+        let want = s.version(&id(&format!("d{i}")));
+        assert_eq!(
+            s.get(&id(&format!("d{i}"))).unwrap(),
+            Some((want, doc(i))),
+            "document {i} after compaction"
+        );
+    }
+    for i in 500..700 {
+        assert_eq!(s.get(&id(&format!("d{i}"))).unwrap(), None);
+    }
+}
+
+#[test]
+fn compacting_an_emptied_store_empties_the_file() {
+    let (s, _dir) = spilled();
+    for i in 0..100 {
+        s.put(&id(&format!("d{i}")), json!({"i": i}), None).unwrap();
+    }
+    for i in 0..100 {
+        s.delete(&id(&format!("d{i}"))).unwrap();
+    }
+    assert!(s.spill_bytes().unwrap() > 0);
+    s.compact_bodies().unwrap();
+    assert_eq!(s.spill_bytes(), Some(0));
+    assert_eq!(s.count(), 0);
+}
+
+#[test]
+fn compacting_a_store_with_no_body_file_does_nothing() {
+    let s = MemDocStore::new();
+    s.put(&id("d"), json!({"a": 1}), None).unwrap();
+    assert_eq!(s.compact_bodies().unwrap(), 0);
+    assert_eq!(s.get(&id("d")).unwrap(), Some((1, json!({"a": 1}))));
+}
+
+#[test]
+fn a_compacted_store_still_persists_and_restores() {
+    let (s, _dir) = spilled();
+    let doc = |i: usize| json!({"i": i, "pad": "y".repeat(32)});
+    for i in 0..300 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    for i in 0..300 {
+        s.put(&id(&format!("d{i}")), doc(i), None).unwrap();
+    }
+    s.compact_bodies().unwrap();
+
+    let snap = tempfile::tempdir().unwrap();
+    s.persist(snap.path()).unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let back =
+        MemDocStore::restore_with_spill(snap.path(), other.path().join("bodies.dat")).unwrap();
+    assert_eq!(back.count(), 300);
+    for i in [0usize, 150, 299] {
+        assert_eq!(back.get(&id(&format!("d{i}"))).unwrap(), Some((2, doc(i))));
+    }
+}

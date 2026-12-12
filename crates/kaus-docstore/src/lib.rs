@@ -83,6 +83,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Number of independent lock-protected maps the keyspace is split into.
@@ -129,6 +130,17 @@ pub const DICT_BYTES: usize = 64 * 1024;
 /// document.
 const BODY_LEVEL: i32 = 3;
 
+/// Rewrite the body file when this much of it or less is still reachable.
+const COMPACT_BELOW: f64 = 0.5;
+
+/// ...but never for a file smaller than this. Rewriting takes every shard's
+/// write lock, which is not worth doing to reclaim a few megabytes.
+const COMPACT_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
+
+mod spill;
+
+use spill::{Loc, Spill};
+
 /// A stored body, which is either compressed against the dictionary or not.
 ///
 /// Both forms exist at once only until training finishes, but the distinction
@@ -140,6 +152,10 @@ enum Body {
     Plain(Box<[u8]>),
     /// zstd frame, to be read back with the store's dictionary.
     Packed(Box<[u8]>),
+    /// In the body file rather than the heap. `packed` says whether the bytes
+    /// there are a zstd frame or JSON text, because a body can be spilled
+    /// before the dictionary exists and is not rewritten when it arrives.
+    Spilled { loc: Loc, packed: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +229,10 @@ pub struct MemDocStore {
     shards: Box<[RwLock<Shard>]>,
     hash: RandomState,
     dict: RwLock<Dict>,
+    /// Where bodies live, when they do not live in the heap.
+    spill: Option<Spill>,
+    /// Set while the body file is being rewritten.
+    compacting: AtomicBool,
 }
 
 impl Default for MemDocStore {
@@ -231,12 +251,167 @@ impl MemDocStore {
             shards,
             hash,
             dict: RwLock::new(Dict::Training(Vec::with_capacity(DICT_SAMPLES))),
+            spill: None,
+            compacting: AtomicBool::new(false),
         }
+    }
+
+    /// A store that keeps bodies in a file at `path` instead of the heap.
+    ///
+    /// This is the shape to run a large corpus in: the map stays in memory,
+    /// where it is needed for versioning and for deciding whether a document
+    /// exists, and the bodies go to the page cache, which can evict them.
+    ///
+    /// `path` must not be inside a directory that snapshots copy, or every
+    /// snapshot would carry the body file, garbage included.
+    pub fn with_spill(path: impl AsRef<Path>) -> Result<Self> {
+        let spill = Spill::create(path.as_ref()).map_err(|e| {
+            KausError::Storage(format!("docstore spill {}: {e}", path.as_ref().display()))
+        })?;
+        Ok(MemDocStore {
+            spill: Some(spill),
+            ..Self::new()
+        })
+    }
+
+    /// Restore from a snapshot directory into a store that spills.
+    ///
+    /// The trait's `restore` cannot do this: it is handed the snapshot
+    /// directory, and the body file must live outside it.
+    pub fn restore_with_spill(dir: &Path, spill: impl AsRef<Path>) -> Result<Self> {
+        let store = Self::with_spill(spill)?;
+        store.load_snapshot(dir)?;
+        Ok(store)
+    }
+
+    /// Give a body's space back, if it had any.
+    fn release(&self, body: &Body) {
+        if let (Some(spill), Body::Spilled { loc, .. }) = (&self.spill, body) {
+            spill.released(loc.len);
+        }
+    }
+
+    /// Rewrite the body file, dropping the bytes no record points at.
+    ///
+    /// Overwrites and deletes leave their bodies behind, so a store that is
+    /// churned grows a file far larger than the documents in it. This copies
+    /// the live bodies to a new file and repoints every record at them.
+    ///
+    /// Every shard is held for the duration, so writes wait. It is called
+    /// when the waste is large enough to be worth that, and returns the bytes
+    /// reclaimed. `Ok(0)` means there was nothing to do.
+    pub fn compact_bodies(&self) -> Result<u64> {
+        let Some(spill) = &self.spill else {
+            return Ok(0);
+        };
+        // One compaction at a time. A second would rewrite a file the first is
+        // still reading, and repoint records at offsets that are about to move.
+        if self.compacting.swap(true, Ordering::AcqRel) {
+            return Ok(0);
+        }
+        let result = self.compact_inner(spill);
+        self.compacting.store(false, Ordering::Release);
+        result
+    }
+
+    fn compact_inner(&self, spill: &Spill) -> Result<u64> {
+        let before = spill.len();
+        // Every shard, held at once: a body cannot move while a reader is
+        // following the location that describes where it used to be.
+        let mut guards: Vec<_> = self.shards.iter().map(|s| s.write()).collect();
+
+        // Collect in a fixed order, then write back in that same order, so a
+        // returned location belongs to the record that produced it.
+        let mut locs = Vec::new();
+        let mut owners = Vec::new();
+        for (si, guard) in guards.iter().enumerate() {
+            for (id, rec) in guard.iter() {
+                if let Body::Spilled { loc, packed } = &rec.body {
+                    locs.push(*loc);
+                    owners.push((si, Arc::clone(id), *packed));
+                }
+            }
+        }
+        if locs.is_empty() {
+            drop(guards);
+            spill
+                .clear()
+                .map_err(|e| KausError::Storage(format!("docstore compact: {e}")))?;
+            return Ok(before);
+        }
+
+        let moved = spill
+            .rewrite(&locs)
+            .map_err(|e| KausError::Storage(format!("docstore compact: {e}")))?;
+        if moved.len() != owners.len() {
+            return Err(KausError::Storage(
+                "docstore compact: rewrote a different number of bodies".into(),
+            ));
+        }
+        for ((si, id, packed), loc) in owners.into_iter().zip(moved) {
+            if let Some(rec) = guards[si].get_mut(&id) {
+                rec.body = Body::Spilled { loc, packed };
+            }
+        }
+        drop(guards);
+        let after = spill.len();
+        tracing::debug!(before, after, "docstore: body file rewritten");
+        Ok(before.saturating_sub(after))
+    }
+
+    /// Rewrite the body file if enough of it is waste to be worth the pause.
+    ///
+    /// The size floor keeps a small store from compacting constantly: half of
+    /// a few megabytes is not worth stopping writes for.
+    fn maybe_compact(&self) {
+        let Some(spill) = &self.spill else { return };
+        if spill.len() < COMPACT_FLOOR_BYTES || spill.live_ratio() > COMPACT_BELOW {
+            return;
+        }
+        if let Err(e) = self.compact_bodies() {
+            tracing::warn!(error = %e, "docstore: body file not rewritten");
+        }
+    }
+
+    /// How much of the body file is still reachable, or `None` without one.
+    ///
+    /// Overwrites and deletes leave their bytes behind, so this falls as a
+    /// store is churned and is what a caller would watch to decide to rewrite.
+    pub fn spill_live_ratio(&self) -> Option<f64> {
+        self.spill.as_ref().map(|s| s.live_ratio())
+    }
+
+    /// Bytes in the body file, garbage included, or `None` without one.
+    pub fn spill_bytes(&self) -> Option<u64> {
+        self.spill.as_ref().map(|s| s.len())
     }
 
     /// Encode a body for storage, and feed the trainer while it is still
     /// gathering. Returns the record's body and whether the sample is now full.
-    fn encode(&self, json: Vec<u8>) -> (Body, bool) {
+    fn encode(&self, json: Vec<u8>) -> Result<(Body, bool)> {
+        let (body, full) = self.encode_in_heap(json);
+        let body = match (&self.spill, body) {
+            (Some(spill), Body::Plain(bytes)) => Body::Spilled {
+                loc: spill
+                    .append(&bytes)
+                    .map_err(|e| KausError::Storage(format!("docstore spill write: {e}")))?,
+                packed: false,
+            },
+            (Some(spill), Body::Packed(bytes)) => Body::Spilled {
+                loc: spill
+                    .append(&bytes)
+                    .map_err(|e| KausError::Storage(format!("docstore spill write: {e}")))?,
+                packed: true,
+            },
+            (_, body) => body,
+        };
+        Ok((body, full))
+    }
+
+    /// Compress the body if there is a dictionary, and feed the trainer if
+    /// there is not yet one. The result is always in the heap; `encode` moves
+    /// it to the body file when the store has one.
+    fn encode_in_heap(&self, json: Vec<u8>) -> (Body, bool) {
         let guard = self.dict.read();
         match &*guard {
             Dict::Ready(dict) => {
@@ -312,12 +487,32 @@ impl MemDocStore {
                 }
             };
             for rec in guard.values_mut() {
-                if let Body::Plain(json) = &rec.body {
-                    if let Ok(bytes) = comp.compress(json) {
-                        rec.body = Body::Packed(bytes.into_boxed_slice());
-                        packed += 1;
+                let plain = match &rec.body {
+                    Body::Plain(json) => Some(json.to_vec()),
+                    // A spilled body written before the dictionary existed is
+                    // read back, compressed, and appended again. Its old bytes
+                    // stay in the file as garbage.
+                    Body::Spilled { loc, packed: false } => match &self.spill {
+                        Some(spill) => spill.read(*loc).ok(),
+                        None => None,
+                    },
+                    _ => None,
+                };
+                let Some(plain) = plain else { continue };
+                let Ok(bytes) = comp.compress(&plain) else {
+                    continue;
+                };
+                match &self.spill {
+                    Some(spill) => {
+                        let Ok(loc) = spill.append(&bytes) else {
+                            continue;
+                        };
+                        self.release(&rec.body);
+                        rec.body = Body::Spilled { loc, packed: true };
                     }
+                    None => rec.body = Body::Packed(bytes.into_boxed_slice()),
                 }
+                packed += 1;
             }
         }
         tracing::debug!(
@@ -329,8 +524,25 @@ impl MemDocStore {
 
     /// Decode a stored body back to JSON text.
     fn decode(&self, body: &Body) -> Result<Vec<u8>> {
+        // Read a spilled body back first, then treat it exactly as a heap one.
+        if let Body::Spilled { loc, packed } = body {
+            let Some(spill) = &self.spill else {
+                return Err(KausError::Storage(
+                    "docstore: spilled body with no body file".into(),
+                ));
+            };
+            let bytes = spill
+                .read(*loc)
+                .map_err(|e| KausError::Storage(format!("docstore spill read: {e}")))?;
+            return if *packed {
+                self.decode(&Body::Packed(bytes.into_boxed_slice()))
+            } else {
+                Ok(bytes)
+            };
+        }
         match body {
             Body::Plain(json) => Ok(json.to_vec()),
+            Body::Spilled { .. } => unreachable!("handled above"),
             Body::Packed(bytes) => {
                 let guard = self.dict.read();
                 let Dict::Ready(dict) = &*guard else {
@@ -404,6 +616,12 @@ impl MemDocStore {
         for shard in self.shards.iter() {
             shard.write().clear();
         }
+        if let Some(spill) = &self.spill {
+            if let Err(e) = spill.clear() {
+                tracing::warn!(error = %e, path = %spill.path().display(),
+                    "docstore: body file not truncated");
+            }
+        }
     }
 
     /// Shard index from the *high* bits of the hash; the per-shard map uses the
@@ -472,9 +690,12 @@ impl DocStore for MemDocStore {
         }
 
         let version = current + 1;
-        let (body, sample_full) = self.encode(serde_json::to_vec(&value)?);
+        let (body, sample_full) = self.encode(serde_json::to_vec(&value)?)?;
         match guard.get_mut(id.as_str()) {
             Some(rec) => {
+                // The body being replaced is now unreachable; if it was in the
+                // file, its bytes are garbage from here on.
+                self.release(&rec.body);
                 rec.version = version;
                 rec.body = body;
             }
@@ -488,12 +709,24 @@ impl DocStore for MemDocStore {
         if sample_full {
             self.train();
         }
+        // After the lock, for the same reason training is: rewriting takes
+        // every shard's write lock and would deadlock against this one.
+        self.maybe_compact();
         Ok(version)
     }
 
     fn delete(&self, id: &DocId) -> Result<bool> {
         let mut guard = self.shards[self.shard_of(id)].write();
-        Ok(guard.remove(id.as_str()).is_some())
+        let existed = match guard.remove(id.as_str()) {
+            Some(rec) => {
+                self.release(&rec.body);
+                true
+            }
+            None => false,
+        };
+        drop(guard);
+        self.maybe_compact();
+        Ok(existed)
     }
 
     fn count(&self) -> usize {
@@ -502,6 +735,14 @@ impl DocStore for MemDocStore {
 
     fn persist(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
+        // Bodies are read back below. Anything still buffered is served from
+        // the buffer, but flushing first means a snapshot is written from a
+        // file that is complete on disk.
+        if let Some(spill) = &self.spill {
+            spill
+                .flush()
+                .map_err(|e| KausError::Storage(format!("docstore spill flush: {e}")))?;
+        }
         // bincode is not self-describing and `serde_json::Value` deserialises
         // through `deserialize_any`, so the document body is carried as its JSON
         // text. JSON is a lossless round trip for a `Value` that came from JSON,
@@ -556,6 +797,15 @@ impl DocStore for MemDocStore {
     }
 
     fn restore(dir: &Path) -> Result<Self> {
+        let store = MemDocStore::new();
+        store.load_snapshot(dir)?;
+        Ok(store)
+    }
+}
+
+impl MemDocStore {
+    /// Fill this store from a snapshot directory.
+    fn load_snapshot(&self, dir: &Path) -> Result<()> {
         let path = dir.join(DOCS_FILE);
         let file = std::fs::File::open(&path)
             .map_err(|e| KausError::Storage(format!("docstore open {}: {e}", path.display())))?;
@@ -581,15 +831,14 @@ impl DocStore for MemDocStore {
                 payload.format
             )));
         }
-        let store = MemDocStore::new();
         for doc in payload.docs {
             // Validated, not parsed into a tree: a corrupt snapshot must still
             // fail here exactly as it did before, but a valid one should not pay
             // to build 59 million `Value`s only to drop them again.
             serde_json::from_str::<serde::de::IgnoredAny>(&doc.json)?;
-            let (body, sample_full) = store.encode(doc.json.into_bytes());
-            let shard = store.shard_of(&doc.id);
-            store.shards[shard].write().insert(
+            let (body, sample_full) = self.encode(doc.json.into_bytes())?;
+            let shard = self.shard_of(&doc.id);
+            self.shards[shard].write().insert(
                 Arc::from(doc.id.as_str()),
                 Record {
                     version: doc.version,
@@ -597,11 +846,11 @@ impl DocStore for MemDocStore {
                 },
             );
             if sample_full {
-                store.train();
+                self.train();
             }
         }
-        tracing::debug!(docs = store.count(), dir = %dir.display(), "docstore restored");
-        Ok(store)
+        tracing::debug!(docs = self.count(), dir = %dir.display(), "docstore restored");
+        Ok(())
     }
 }
 

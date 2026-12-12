@@ -390,10 +390,16 @@ impl TantivyEngine {
         } else {
             MemCounterStore::from_schema(&schema)?
         });
+        // Document bodies go in a file beside the live directories, not inside
+        // one: `docs/` is copied wholesale into every snapshot, and the body
+        // file holds garbage from overwrites that a snapshot has no use for.
+        // It is rebuilt on open either way, from the snapshot and the log, so
+        // whatever a previous run left there is not state.
+        let bodies = dir.join("bodies.dat");
         let docs = Arc::new(if has_files(&live.docs) {
-            MemDocStore::restore(&live.docs)?
+            MemDocStore::restore_with_spill(&live.docs, &bodies)?
         } else {
-            MemDocStore::new()
+            MemDocStore::with_spill(&bodies)?
         });
         let index = Arc::new(KausIndex::open_with(
             &live.index,
