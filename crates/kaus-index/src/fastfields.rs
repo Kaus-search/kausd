@@ -108,6 +108,29 @@ impl SegmentFastFields {
         }
     }
 
+    /// How many values `doc` holds for one slot, without materialising any of them.
+    ///
+    /// `value_count` only ever wanted the number. Counting through a key callback made
+    /// a text column resolve every ordinal to a `String` -- a dictionary lookup, a
+    /// block decompression and an allocation per value -- and then drop it, which is
+    /// why counting the values of a multi-valued text field was the slowest
+    /// aggregation in the suite.
+    #[inline]
+    pub fn value_count(&self, slot: usize, doc: DocId) -> u64 {
+        let Some(column) = self.columns.get(slot) else {
+            return 0;
+        };
+        match column {
+            FastColumn::Str(c) => c.term_ords(doc).count() as u64,
+            FastColumn::I64(c) => c.values_for_doc(doc).count() as u64,
+            FastColumn::U64(c) => c.values_for_doc(doc).count() as u64,
+            FastColumn::F64(c) => c.values_for_doc(doc).count() as u64,
+            FastColumn::Bool(c) => c.values_for_doc(doc).count() as u64,
+            FastColumn::Date(c) => c.values_for_doc(doc).count() as u64,
+            FastColumn::Missing => 0,
+        }
+    }
+
     /// Every value of a multi-valued numeric fast field, without allocating.
     #[inline]
     pub fn for_each_f64(&self, slot: usize, doc: DocId, mut f: impl FnMut(f64)) {

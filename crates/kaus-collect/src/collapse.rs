@@ -44,7 +44,7 @@ use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
 use crate::fields::{self, AggKey, SegKey, SegmentFastFields};
-use crate::sort::{CompiledSort, SegmentSort};
+use crate::sort::{CompiledSort, SegmentSort, SortValue};
 use kaus_core::search::Collapse;
 use kaus_core::Result;
 use std::collections::HashMap;
@@ -158,6 +158,8 @@ pub struct CollapseSegmentCollector {
     segment: u32,
     total: usize,
     timed_out: bool,
+    /// Scratch for the sort key, refilled per document.
+    key_buf: Vec<SortValue>,
 }
 
 impl CollapseSegmentCollector {
@@ -182,6 +184,7 @@ impl CollapseSegmentCollector {
             segment,
             total: 0,
             timed_out: false,
+            key_buf: Vec::new(),
         }
     }
 
@@ -215,7 +218,8 @@ impl SegmentCollector for CollapseSegmentCollector {
         // Text sort keys stay as segment-local ordinals through collection and are
         // resolved at harvest, like the group key above and for the same reason:
         // one dictionary lookup per surviving document beats one per match.
-        let sort_key = self.plan.segment_key(doc, score, &self.eval);
+        self.plan
+            .segment_key_into(&mut self.key_buf, doc, score, &self.eval);
 
         let (eval, segment, per_group, sort) = (
             &self.eval,
@@ -226,7 +230,7 @@ impl SegmentCollector for CollapseSegmentCollector {
         self.groups
             .entry(key)
             .or_insert_with(|| BoundedTop::new(sort, per_group))
-            .offer(sort_key, score, segment, doc, eval.doc_id_ord(doc));
+            .offer_ref(&self.key_buf, score, segment, doc, eval.doc_id_ord(doc));
     }
 
     fn harvest(self) -> Self::Fruit {

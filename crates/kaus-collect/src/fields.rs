@@ -123,6 +123,11 @@ pub fn for_each_num(ff: &SegmentFastFields, slot: usize, doc: u32, f: impl FnMut
     ff.for_each_f64(slot, doc, f);
 }
 
+/// How many values `doc` holds for one slot. Counts without materialising.
+pub fn count_values(ff: &SegmentFastFields, slot: usize, doc: u32) -> u64 {
+    ff.value_count(slot, doc)
+}
+
 /// Turn a per-segment term ordinal back into the value it names.
 ///
 /// Term ordinals are only meaningful inside the segment that produced them, so
