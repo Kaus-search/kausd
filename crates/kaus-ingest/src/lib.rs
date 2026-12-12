@@ -53,6 +53,7 @@
 
 pub mod crc;
 pub mod fsutil;
+pub mod kafka;
 pub mod source;
 pub mod testing;
 pub mod wal;

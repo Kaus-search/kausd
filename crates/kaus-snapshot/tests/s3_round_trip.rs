@@ -9,16 +9,16 @@
 //! finds that, because it is the one difference the fakes do not have.
 //!
 //! Skipped unless `KAUS_S3_TEST_URL` is set, so the normal `cargo test` stays
-//! offline. CI sets it, pointing at a MinIO service container.
+//! offline. CI sets it, pointing at an S3 server it starts.
 //!
-//! Run it locally against MinIO with:
+//! Run it locally with:
 //!
 //! ```text
-//! docker run -d -p 9000:9000 -e MINIO_ROOT_USER=minioadmin \
-//!   -e MINIO_ROOT_PASSWORD=minioadmin minio/minio server /data
-//! export AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin
-//! export AWS_ENDPOINT=http://127.0.0.1:9000 AWS_ALLOW_HTTP=true
+//! docker run -d -p 4566:4566 -e SERVICES=s3 localstack/localstack:latest
+//! export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
+//! export AWS_ENDPOINT=http://127.0.0.1:4566 AWS_ALLOW_HTTP=true
 //! export AWS_REGION=us-east-1 KAUS_S3_TEST_URL=s3://kaus-test
+//! aws --endpoint-url http://127.0.0.1:4566 s3 mb s3://kaus-test
 //! cargo test -p kaus-snapshot --test s3_round_trip
 //! ```
 
