@@ -158,5 +158,14 @@ fn read_and_apply(
     };
     let through = last.offset;
     writer.apply_batch(&batch)?;
+    // Applying is not the same as being searchable. Without this the follower
+    // holds every event the leader sent and can find none of them, which from
+    // outside is indistinguishable from replication not working at all -- and
+    // it is quiet, because the node is healthy, caught up, and wrong.
+    //
+    // `commit_now` rather than `maybe_commit`: a follower has no write path to
+    // drive the cadence, so a batch that arrives during a lull would sit
+    // uncommitted until the next one happened along.
+    writer.commit_now()?;
     Ok(Some(through))
 }
