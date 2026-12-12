@@ -413,10 +413,16 @@ anywhere that Kaus is faster than anything else.
 
 Measured results live in [docs/benchmarks.md](docs/benchmarks.md). Until a number
 appears there with a reproducible method attached, treat every performance
-statement about Kaus — including the "p99 under 100 ms on the request path" target
-in `SPEC.md` — as **unmeasured design intent**. `CONTRIBUTING.md` makes this a rule
-for the project: "Do not write performance claims into docs without a reproducible
-benchmark behind them."
+statement about Kaus as **unmeasured design intent**. `CONTRIBUTING.md` makes this a
+rule for the project: "Do not write performance claims into docs without a
+reproducible benchmark behind them."
+
+The `SPEC.md` target of "p99 under 100 ms on the request path" has since been
+measured rather than asserted: every one of the sixty query shapes in
+`docs/benchmarks.md` meets it, the slowest at 12.6 ms. It is worth knowing that it
+did not always — deep pagination sat at 120.9 ms until the dictionary work recorded
+in [docs/performance.md](docs/performance.md), and nobody would have known, because
+the target had never been checked against a measurement.
 
 What can be said without measuring anything is architectural, and cuts both ways:
 
