@@ -44,3 +44,21 @@ metrics    = "0.24"
 metrics-exporter-prometheus = "0.16"
 proptest   = "1"
 tempfile   = "3"
+
+# Kaus is a single binary whose hot loops cross crate boundaries: the collector is
+# in `kaus-collect`, the columnar reads in `kaus-index`, the postings in `tantivy`.
+# Without cross-crate inlining the per-document path pays a real call at each seam,
+# so fat LTO and a single codegen unit are worth the longer link.
+#
+# `panic` is deliberately left at `unwind`: integration tests run against this
+# profile and some of them assert on a panic.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Release-with-debug-info, for profiling the binary people actually run.
+#   cargo build --profile profiling --bin kausd
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

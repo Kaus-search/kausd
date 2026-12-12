@@ -56,6 +56,18 @@ pub struct IndexOptions {
     /// Run the background committer. Turn it off to drive commits by hand, which
     /// is what the tests and the log-replay path want.
     pub background_commit: bool,
+    /// Threads one search may spread its segments across.
+    ///
+    /// `1` keeps Tantivy's default single-threaded searcher: one query occupies
+    /// one core, and the box's throughput comes from answering many queries at
+    /// once. Above `1`, a single query fans its segments out across a pool, which
+    /// cuts the latency of a query that touches many segments and costs cores that
+    /// concurrent queries would otherwise have used.
+    ///
+    /// It is deliberately not the default. A loaded server has no spare cores to
+    /// spend, and the engines Kaus is compared against answer one shard on one
+    /// thread; turning this on quietly would make that comparison dishonest.
+    pub search_threads: usize,
 }
 
 impl Default for IndexOptions {
@@ -64,6 +76,7 @@ impl Default for IndexOptions {
             writer_heap_bytes: DEFAULT_WRITER_HEAP_BYTES,
             tokenizers: None,
             background_commit: true,
+            search_threads: 1,
         }
     }
 }
@@ -145,6 +158,11 @@ impl KausIndex {
 
         let writer: IndexWriter<TantivyDocument> =
             index.writer(options.writer_heap_bytes).map_err(tv)?;
+        if options.search_threads > 1 {
+            index
+                .set_multithread_executor(options.search_threads)
+                .map_err(tv)?;
+        }
         let tantivy_reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)

@@ -207,6 +207,10 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                     .then(|| Duration::from_secs(cfg.snapshot_interval_s)),
                 snapshot_retain: cfg.snapshot_retain,
                 cursor_secret: cfg.cursor_secret.clone(),
+                search_threads: match cfg.search_threads {
+                    0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    n => n,
+                },
                 ..EngineOptions::default()
             })
             .context("opening the index directory")?;
