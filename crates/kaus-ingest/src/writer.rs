@@ -202,7 +202,7 @@ impl IndexSink for KausIndexSink {
     fn persist(&self, dir: &Path) -> Result<()> {
         self.index.commit()?;
         std::fs::create_dir_all(dir)?;
-        crate::fsutil::copy_dir_all(&self.dir, dir)
+        crate::fsutil::link_or_copy_dir_all(&self.dir, dir)
     }
 }
 
