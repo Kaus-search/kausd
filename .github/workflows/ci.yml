@@ -556,8 +556,11 @@ jobs:
             docker logs s3 2>&1 | tail -40
             exit 1
           fi
-          # And prove the bucket is there, rather than trusting that
-          # `initialBuckets` did what it says.
+          # Create it, rather than trusting `initialBuckets`, which this
+          # image did not act on: the probe passed and the first call came
+          # back NoSuchBucket. One explicit command is cheaper than knowing
+          # which spelling of that setting a given tag honours.
+          aws --endpoint-url http://127.0.0.1:9090 s3 mb s3://kaus-test || true
           aws --endpoint-url http://127.0.0.1:9090 s3 ls s3://kaus-test
 
       - name: round trip
