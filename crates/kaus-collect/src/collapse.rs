@@ -224,7 +224,10 @@ impl SegmentCollector for CollapseSegmentCollector {
     fn collect(&mut self, doc: u32, score: f32) {
         self.total += 1;
         let key = self.group_of(doc);
-        let sort_key = self.plan.key(doc, score, &self.eval);
+        // Text sort keys stay as segment-local ordinals through collection and are
+        // resolved at harvest, like the group key above and for the same reason:
+        // one dictionary lookup per surviving document beats one per match.
+        let sort_key = self.plan.segment_key(doc, score, &self.eval);
 
         let (eval, segment, per_group, sort) = (
             &self.eval,
@@ -235,7 +238,7 @@ impl SegmentCollector for CollapseSegmentCollector {
         self.groups
             .entry(key)
             .or_insert_with(|| BoundedTop::new(sort, per_group))
-            .offer(sort_key, score, segment, doc, || eval.doc_id(doc));
+            .offer(sort_key, score, segment, doc, eval.doc_id_ord(doc));
     }
 
     fn harvest(self) -> Self::Fruit {
@@ -251,7 +254,12 @@ impl SegmentCollector for CollapseSegmentCollector {
                     SegKey::Value(k) => Some(k),
                     SegKey::Missing => None,
                 };
-                (key, top.finish())
+                let mut docs = top.finish();
+                for c in &mut docs {
+                    self.plan.resolve_strings(&mut c.sort, c.doc, &self.eval);
+                    c.id = self.eval.doc_id(c.doc);
+                }
+                (key, docs)
             })
             .filter(|(_, docs)| !docs.is_empty())
             .collect();

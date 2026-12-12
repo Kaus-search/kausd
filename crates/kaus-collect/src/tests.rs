@@ -1498,3 +1498,52 @@ fn collapse_and_aggregations_share_one_pass() {
     );
     assert_eq!(resp.total, 5);
 }
+
+#[test]
+fn an_exact_tie_is_broken_by_document_id_however_the_segments_fall() {
+    // The tie-break is the one piece of ordering that collection no longer does
+    // with the id itself: inside a segment it compares the id's term ordinal, and
+    // the text is only put back at harvest. Ordinals from two segments index two
+    // different dictionaries, so the thing this test is really asking is whether
+    // the ordinal ever escapes the segment that produced it.
+    //
+    // Every document here has the same sort value, so *only* the tie-break decides
+    // the order, and the answer must not depend on how the corpus was split.
+    let docs = ["m", "c", "z", "a", "q", "b"];
+    let build = |chunk: usize| {
+        let f = Fixture::default();
+        for batch in docs.chunks(chunk) {
+            f.segment(
+                batch
+                    .iter()
+                    .map(|id| doc(id, vec![("n", Value::I64(1))]))
+                    .collect(),
+            );
+        }
+        let reader = f.reader();
+        let mut req = request();
+        req.size = docs.len();
+        req.sort = vec![SortKey {
+            field: "n".into(),
+            desc: true,
+            expr: None,
+            missing_last: false,
+        }];
+        let q = testfix::all();
+        ids(&run(&reader, &req, q.as_ref()))
+    };
+
+    let one_segment = build(docs.len());
+    assert_eq!(
+        one_segment,
+        vec!["a", "b", "c", "m", "q", "z"],
+        "a tie falls back to the document id, ascending"
+    );
+    for chunk in [1, 2, 3, 4] {
+        assert_eq!(
+            build(chunk),
+            one_segment,
+            "{chunk} documents per segment must give the same order"
+        );
+    }
+}

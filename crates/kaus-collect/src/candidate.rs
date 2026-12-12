@@ -10,9 +10,16 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub sort: Vec<SortValue>,
-    /// The Kaus document id. Also the final sort tie-break, which is why it is
-    /// resolved during collection rather than at the end.
+    /// The Kaus document id, and the final sort tie-break.
+    ///
+    /// Empty while the candidate is still inside the segment that produced it: the
+    /// tie-break uses [`Candidate::id_ord`] there, and the text is resolved at
+    /// harvest for the few documents that survive. Resolving it during collection
+    /// is an sstable dictionary lookup per *matching* document — profiling put 86%
+    /// of a scored query's time in exactly that call.
     pub id: String,
+    /// The id's segment-local term ordinal. Only comparable within `segment`.
+    pub id_ord: Option<u64>,
     pub score: f32,
     pub segment: u32,
     pub doc: u32,
@@ -67,29 +74,30 @@ impl BoundedTop {
         self.buf.is_empty()
     }
 
-    /// Offer a document. `resolve_id` is only called when the document might make
-    /// the cut.
+    /// Offer a document. `id_ord` is the id's segment-local term ordinal, used as
+    /// the tie-break; the id text is resolved later, by the collector's harvest.
     pub fn offer(
         &mut self,
         sort: Vec<SortValue>,
         score: f32,
         segment: u32,
         doc: u32,
-        resolve_id: impl FnOnce() -> String,
+        id_ord: Option<u64>,
     ) {
         if self.k == 0 {
             return;
         }
         if let Some(threshold) = &self.threshold {
-            // Only a strict loss on the sort values can be decided without the id;
-            // an exact tie has to be resolved by id, so it is admitted and pruned.
+            // Only a strict loss on the sort values can be decided without the
+            // tie-break; an exact tie is admitted and settled during the prune.
             if self.sort.compare(&sort, threshold) == Ordering::Greater {
                 return;
             }
         }
         self.buf.push(Candidate {
             sort,
-            id: resolve_id(),
+            id: String::new(),
+            id_ord,
             score,
             segment,
             doc,
@@ -99,9 +107,21 @@ impl BoundedTop {
         }
     }
 
+    /// Order two candidates of the same segment: sort values, then id ordinal.
+    ///
+    /// Sound only within one segment, which is where `BoundedTop` lives. Ordinals
+    /// from two segments name terms in two different dictionaries; the cross-segment
+    /// order is settled by [`crate::candidate::rank`], after harvest has put the
+    /// text back.
+    fn compare_in_segment(sort: &CompiledSort, a: &Candidate, b: &Candidate) -> Ordering {
+        sort.compare(&a.sort, &b.sort)
+            .then_with(|| a.id_ord.cmp(&b.id_ord))
+    }
+
     fn prune(&mut self) {
         let sort = self.sort.clone();
-        self.buf.sort_by(|a, b| sort.compare_full(a.key(), b.key()));
+        self.buf
+            .sort_by(|a, b| Self::compare_in_segment(&sort, a, b));
         self.buf.truncate(self.k);
         if self.buf.len() == self.k {
             self.threshold = self.buf.last().map(|c| c.sort.clone());
@@ -111,7 +131,8 @@ impl BoundedTop {
     /// The best `k`, in order.
     pub fn finish(mut self) -> Vec<Candidate> {
         let sort = self.sort.clone();
-        self.buf.sort_by(|a, b| sort.compare_full(a.key(), b.key()));
+        self.buf
+            .sort_by(|a, b| Self::compare_in_segment(&sort, a, b));
         self.buf.truncate(self.k);
         self.buf
     }
@@ -148,6 +169,9 @@ mod tests {
         Candidate {
             sort: vec![SortValue::Num(n)],
             id: id.to_string(),
+            // A merged candidate: its text is already resolved, so the ordinal is
+            // spent and `rank` compares the ids themselves.
+            id_ord: None,
             score: n as f32,
             segment: 0,
             doc: 0,
@@ -163,30 +187,50 @@ mod tests {
             // A cheap deterministic shuffle: arrival order must not matter.
             order.sort_by_key(|v| (v * 37 + seed * 11) % 50);
             for v in order {
-                let id = format!("d{v:02}");
+                // Ids `d00..d49` sort the same way their ordinals do, which is the
+                // property the segment-local tie-break relies on.
                 top.offer(
                     vec![SortValue::Num(v as f64)],
                     v as f32,
                     0,
                     v as u32,
-                    || id.clone(),
+                    Some(v),
                 );
             }
-            let got: Vec<String> = top.finish().into_iter().map(|c| c.id).collect();
-            assert_eq!(got, vec!["d49", "d48", "d47"], "seed {seed}");
+            let got: Vec<u32> = top.finish().into_iter().map(|c| c.doc).collect();
+            assert_eq!(got, vec![49, 48, 47], "seed {seed}");
         }
     }
 
     #[test]
-    fn exact_ties_are_resolved_by_id_not_by_arrival() {
+    fn exact_ties_are_resolved_by_id_ordinal_not_by_arrival() {
+        // Inside a segment the id's term ordinal stands in for the id: the
+        // dictionary is sorted, so ordinal order is id order. The ids below are
+        // offered out of order with the ordinals their text would have.
         let sort = sort_desc();
         let mut top = BoundedTop::new(sort, 2);
-        for id in ["zz", "aa", "mm", "bb"] {
-            let owned = id.to_string();
-            top.offer(vec![SortValue::Num(1.0)], 1.0, 0, 0, || owned.clone());
+        for (doc, (_id, ord)) in [("zz", 3u64), ("aa", 0), ("mm", 2), ("bb", 1)]
+            .into_iter()
+            .enumerate()
+        {
+            top.offer(vec![SortValue::Num(1.0)], 1.0, 0, doc as u32, Some(ord));
         }
-        let got: Vec<String> = top.finish().into_iter().map(|c| c.id).collect();
-        assert_eq!(got, vec!["aa", "bb"]);
+        let got: Vec<Option<u64>> = top.finish().into_iter().map(|c| c.id_ord).collect();
+        assert_eq!(
+            got,
+            vec![Some(0), Some(1)],
+            "the two lowest ids win the tie"
+        );
+    }
+
+    #[test]
+    fn a_document_with_no_id_sorts_before_every_real_one() {
+        let sort = sort_desc();
+        let mut top = BoundedTop::new(sort, 2);
+        top.offer(vec![SortValue::Num(1.0)], 1.0, 0, 0, Some(5));
+        top.offer(vec![SortValue::Num(1.0)], 1.0, 0, 1, None);
+        let got: Vec<Option<u64>> = top.finish().into_iter().map(|c| c.id_ord).collect();
+        assert_eq!(got, vec![None, Some(5)]);
     }
 
     #[test]
@@ -202,7 +246,7 @@ mod tests {
     #[test]
     fn size_zero_collects_nothing() {
         let mut top = BoundedTop::new(sort_desc(), 0);
-        top.offer(vec![SortValue::Num(1.0)], 1.0, 0, 0, || "a".into());
+        top.offer(vec![SortValue::Num(1.0)], 1.0, 0, 0, Some(0));
         assert!(top.is_empty());
     }
 }

@@ -64,6 +64,7 @@ impl Fixture {
             dir.path(),
             schema,
             IndexOptions {
+                search_threads: 1,
                 writer_heap_bytes: 15_000_000,
                 tokenizers: None,
                 // Tests drive commits by hand: a background committer would make

@@ -27,6 +27,7 @@ use crate::fields::{self, AggKey};
 use kaus_core::search::SortKey;
 use kaus_core::store::EvalContext;
 use kaus_core::{IndexSchema, KausError, Result, Value};
+use kaus_index::fastfields::FastColumn;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
@@ -43,6 +44,22 @@ pub enum SortValue {
     Bool(bool),
     Num(f64),
     Str(String),
+    /// A **segment-local** term ordinal standing in for a string.
+    ///
+    /// Resolving a term ordinal to its text costs an sstable dictionary lookup and,
+    /// when the block is compressed, a ZSTD decompression — per document. A query
+    /// that matches fifty thousand documents and sorts on a keyword field used to
+    /// pay that fifty thousand times to find the ten it would return.
+    ///
+    /// A segment's dictionary is sorted, so within one segment ordinal order *is*
+    /// lexicographic order and the comparison can be done on `u64` alone. The text
+    /// is then materialised only for the documents that survive into the top-k, in
+    /// [`SegmentSort::resolve`](crate::sort::SegmentSort::resolve_strings).
+    ///
+    /// Ordinals from different segments are not comparable, so this variant must
+    /// never leave the segment that produced it: every collector resolves it at
+    /// harvest, before any merge, and [`SortValue::to_value`] refuses to render it.
+    StrOrd(u64),
 }
 
 impl SortValue {
@@ -66,7 +83,7 @@ impl SortValue {
             SortValue::Missing => 0,
             SortValue::Bool(_) => 1,
             SortValue::Num(_) => 2,
-            SortValue::Str(_) => 3,
+            SortValue::Str(_) | SortValue::StrOrd(_) => 3,
         }
     }
 
@@ -75,6 +92,21 @@ impl SortValue {
         match (self, other) {
             (SortValue::Num(a), SortValue::Num(b)) => a.total_cmp(b),
             (SortValue::Str(a), SortValue::Str(b)) => a.cmp(b),
+            // Same segment, so the dictionary is the same and ordinal order is
+            // lexicographic order.
+            (SortValue::StrOrd(a), SortValue::StrOrd(b)) => a.cmp(b),
+            // An ordinal against a text value means an unresolved key escaped its
+            // segment. Comparing them would silently mis-order a page, so say so in
+            // a debug build and fall back to the type order in a release one.
+            (SortValue::StrOrd(_), SortValue::Str(_))
+            | (SortValue::Str(_), SortValue::StrOrd(_)) => {
+                debug_assert!(
+                    false,
+                    "a segment-local term ordinal reached a comparison against text: \
+                     it should have been resolved at harvest"
+                );
+                Ordering::Equal
+            }
             (SortValue::Bool(a), SortValue::Bool(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -86,7 +118,19 @@ impl SortValue {
             SortValue::Bool(b) => Value::Bool(*b),
             SortValue::Num(n) => Value::F64(*n),
             SortValue::Str(s) => Value::Str(s.clone()),
+            // Unreachable by construction: harvest resolves every ordinal. Rendering
+            // one as a number would put a meaningless integer in a cursor, so this
+            // reports "no value" instead, and complains in a debug build.
+            SortValue::StrOrd(_) => {
+                debug_assert!(false, "an unresolved term ordinal reached the response");
+                Value::Null
+            }
         }
+    }
+
+    /// Whether this value is a segment-local ordinal awaiting resolution.
+    pub fn is_term_ord(&self) -> bool {
+        matches!(self, SortValue::StrOrd(_))
     }
 
     /// The inverse of [`SortValue::to_value`], used when a cursor is decoded.
@@ -318,13 +362,38 @@ impl SegmentSort {
         &self.sort
     }
 
-    /// The sort key of one document. `eval` is positioned on the document first, so
-    /// expression keys see the right fields, counters and score.
+    /// The sort key of one document, with text resolved. `eval` is positioned on the
+    /// document first, so expression keys see the right fields, counters and score.
+    ///
+    /// Prefer [`SegmentSort::segment_key`] inside a collection loop: this one pays an
+    /// sstable lookup per string key per document.
     pub fn key(&self, doc: u32, score: f32, eval: &SegmentEval) -> Vec<SortValue> {
+        self.key_inner(doc, score, eval, true)
+    }
+
+    /// The sort key of one document, leaving text fields as segment-local term
+    /// ordinals ([`SortValue::StrOrd`]).
+    ///
+    /// This is what a collection loop should use. The ordinals order correctly
+    /// against each other within the segment, and cost a columnar read instead of a
+    /// dictionary lookup, a possible ZSTD block decompression and a `String`
+    /// allocation. Call [`SegmentSort::resolve_strings`] on whatever survives before
+    /// it leaves the segment.
+    pub fn segment_key(&self, doc: u32, score: f32, eval: &SegmentEval) -> Vec<SortValue> {
+        self.key_inner(doc, score, eval, false)
+    }
+
+    fn key_inner(
+        &self,
+        doc: u32,
+        score: f32,
+        eval: &SegmentEval,
+        resolve_text: bool,
+    ) -> Vec<SortValue> {
         let mut positioned = false;
         let mut out = Vec::with_capacity(self.sort.specs.len());
         for (spec, slot) in self.sort.specs.iter().zip(self.slots.iter()) {
-            out.push(match &spec.source {
+            let value = match &spec.source {
                 SortSource::Score => SortValue::num(score as f64),
                 SortSource::Scorer(scorer) => {
                     if !positioned {
@@ -336,15 +405,63 @@ impl SegmentSort {
                         None => SortValue::Missing,
                     }
                 }
-                SortSource::Field(_) => {
-                    match slot.and_then(|s| fields::first_key(eval.fast_fields(), s, doc)) {
-                        Some(k) => SortValue::from(k),
-                        None => SortValue::Missing,
+                SortSource::Field(_) => match *slot {
+                    None => SortValue::Missing,
+                    Some(s) => {
+                        let ff = eval.fast_fields();
+                        let is_text = matches!(ff.column(s), Some(FastColumn::Str(_)));
+                        if is_text && !resolve_text {
+                            match ff.term_ord(s, doc) {
+                                Some(ord) => SortValue::StrOrd(ord),
+                                None => SortValue::Missing,
+                            }
+                        } else {
+                            match fields::first_key(ff, s, doc) {
+                                Some(k) => SortValue::from(k),
+                                None => SortValue::Missing,
+                            }
+                        }
                     }
-                }
-            });
+                },
+            };
+            out.push(value);
         }
         out
+    }
+
+    /// Replace every [`SortValue::StrOrd`] in `key` with the document's text.
+    ///
+    /// Called once per surviving candidate, not once per matching document: that
+    /// difference is the point of the ordinal. `doc` must be the document the key
+    /// came from, in this segment.
+    pub fn resolve_strings(&self, key: &mut [SortValue], doc: u32, eval: &SegmentEval) {
+        let mut buf = String::new();
+        for (value, slot) in key.iter_mut().zip(self.slots.iter()) {
+            if !value.is_term_ord() {
+                continue;
+            }
+            let resolved = match slot {
+                Some(s) => {
+                    buf.clear();
+                    eval.fast_fields().str_into(*s, doc, &mut buf)
+                }
+                None => false,
+            };
+            *value = if resolved {
+                SortValue::Str(std::mem::take(&mut buf))
+            } else {
+                SortValue::Missing
+            };
+        }
+    }
+
+    /// Whether any key of this sort reads a text fast field, and so produces
+    /// ordinals that must be resolved.
+    pub fn has_text_key(&self, eval: &SegmentEval) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|s| matches!(eval.fast_fields().column(*s), Some(FastColumn::Str(_))))
     }
 }
 
