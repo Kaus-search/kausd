@@ -84,6 +84,62 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether a file inside a Tantivy index directory is write-once.
+///
+/// Tantivy names every file of a segment `<32 hex>.<ext>`, writes it once and never
+/// touches it again: a merge produces *new* segments and unlinks the old names. Those
+/// files can therefore be hard-linked into a snapshot instead of copied, and the
+/// snapshot's link keeps the data alive after the live index drops its own.
+///
+/// `meta.json` and `.managed.json` are the exception -- they are rewritten on every
+/// commit, so a snapshot must own a separate copy of them. Anything this function is
+/// not sure about is copied, which is always correct and merely slower.
+fn is_write_once(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) => {
+            ext != "json" && stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
+/// Copy a directory, hard-linking the files that are safe to share.
+///
+/// This is what makes snapshots incremental. A full copy of an index costs its whole
+/// size every time and three retained snapshots cost three copies; linking means a
+/// snapshot pays only for the segments that have actually changed since the last one,
+/// which is the same thing OpenSearch's repositories do by de-duplicating segment
+/// files.
+///
+/// Falls back to a copy whenever a link cannot be made -- most usually because the
+/// destination is on another filesystem -- so behaviour is unchanged, just slower,
+/// wherever linking is not available.
+pub fn link_or_copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ftype.is_dir() {
+            link_or_copy_dir_all(&from, &to)?;
+        } else if ftype.is_file() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if is_write_once(&name) && fs::hard_link(&from, &to).is_ok() {
+                continue;
+            }
+            fs::copy(&from, &to)?;
+        } else {
+            return Err(KausError::Storage(format!(
+                "refusing to copy non-regular file {}",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Replace `dst` wholesale with a copy of `src`.
 ///
 /// Used on restore: the live store directories are scratch, rebuilt from the
@@ -153,5 +209,53 @@ mod tests {
         atomic_write(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
         assert!(!p.with_extension("tmp-write").exists());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn only_write_once_names_are_linkable() {
+        let uuid = "fc8f3356600547b380502f5ee801f862";
+        assert!(is_write_once(&format!("{uuid}.idx")));
+        assert!(is_write_once(&format!("{uuid}.store")));
+        assert!(is_write_once(&format!("{uuid}.term")));
+        // Rewritten on every commit: a snapshot must own its own copy.
+        assert!(!is_write_once("meta.json"));
+        assert!(!is_write_once(".managed.json"));
+        assert!(!is_write_once(&format!("{uuid}.json")));
+        // Not a segment name at all.
+        assert!(!is_write_once("README"));
+        assert!(!is_write_once("short.idx"));
+        assert!(!is_write_once(&format!("{}.idx", "z".repeat(32))));
+    }
+
+    #[test]
+    fn a_snapshot_keeps_its_data_after_the_live_index_unlinks_a_segment() {
+        // The property that makes linking safe to do at all: a merge deletes the
+        // live *name*, not the bytes, so long as the snapshot still holds a link.
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("live");
+        let snap = dir.path().join("snap");
+        fs::create_dir_all(&live).unwrap();
+        let seg = format!("{}.store", "a".repeat(32));
+        fs::write(live.join(&seg), b"segment payload").unwrap();
+        fs::write(live.join("meta.json"), b"{\"v\":1}").unwrap();
+
+        link_or_copy_dir_all(&live, &snap).unwrap();
+
+        // What a merge does.
+        fs::remove_file(live.join(&seg)).unwrap();
+        // And what a commit does to the file we deliberately did not link.
+        fs::write(live.join("meta.json"), b"{\"v\":2}").unwrap();
+
+        assert_eq!(fs::read(snap.join(&seg)).unwrap(), b"segment payload");
+        assert_eq!(
+            fs::read(snap.join("meta.json")).unwrap(),
+            b"{\"v\":1}",
+            "meta.json is copied, so rewriting the live one must not reach the snapshot"
+        );
     }
 }
