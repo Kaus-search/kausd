@@ -112,6 +112,21 @@ impl SegmentEval {
     /// Collectors call this for every candidate that might make the cut — it is the
     /// final sort tie-break as well as the value `Hit::id` returns — so the result
     /// is memoised for the document the context is currently positioned on.
+    /// The document id's **segment-local** term ordinal.
+    ///
+    /// The id is a keyword fast field, so its column is dictionary-encoded and the
+    /// dictionary is sorted: inside one segment, ordinal order is exactly id order.
+    /// That makes the ordinal a stand-in for the id in the one place the id is
+    /// needed during collection — the final tie-break — at the cost of a columnar
+    /// read instead of an sstable lookup, a possible ZSTD block decompression and a
+    /// `String` allocation.
+    ///
+    /// `None` is a document with no id in this column, which sorts before every
+    /// real id, matching how [`SegmentEval::doc_id`] yields an empty string.
+    pub fn doc_id_ord(&self, doc: u32) -> Option<u64> {
+        self.ff.term_ord(self.id_slot, doc)
+    }
+
     pub fn doc_id(&self, doc: u32) -> String {
         let mut cache = self.cached_id.borrow_mut();
         if let Some((cached_doc, id)) = cache.as_ref() {

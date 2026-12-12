@@ -144,7 +144,15 @@ impl SegmentCollector for TopHitsSegmentCollector {
         // query, not how many are left on this page.
         self.total += 1;
 
-        let key = self.plan.key(doc, score, &self.eval);
+        // With no cursor, text keys stay as segment-local ordinals and are resolved
+        // at harvest for the few that survive. A cursor has to compare against text
+        // the client sent, which did not come from this segment's dictionary, so
+        // that path resolves as it goes.
+        let key = if self.after.is_some() {
+            self.plan.key(doc, score, &self.eval)
+        } else {
+            self.plan.segment_key(doc, score, &self.eval)
+        };
         let (top, eval, segment) = (&mut self.top, &self.eval, self.segment);
 
         if let Some(after) = &self.after {
@@ -158,17 +166,26 @@ impl SegmentCollector for TopHitsSegmentCollector {
                     if id.as_str() <= after.id.as_str() {
                         return;
                     }
-                    top.offer(key, score, segment, doc, || id);
+                    top.offer(key, score, segment, doc, eval.doc_id_ord(doc));
                     return;
                 }
                 Ordering::Greater => {}
             }
         }
-        top.offer(key, score, segment, doc, || eval.doc_id(doc));
+        top.offer(key, score, segment, doc, eval.doc_id_ord(doc));
     }
 
     fn harvest(self) -> Self::Fruit {
-        (self.total, self.top.finish(), self.timed_out)
+        let mut hits = self.top.finish();
+        // Ordinals are only meaningful inside the segment that produced them, and
+        // the next thing that happens to these candidates is a merge across
+        // segments. Resolve here, and only here -- for the survivors, not for every
+        // document that matched.
+        for c in &mut hits {
+            self.plan.resolve_strings(&mut c.sort, c.doc, &self.eval);
+            c.id = self.eval.doc_id(c.doc);
+        }
+        (self.total, hits, self.timed_out)
     }
 }
 

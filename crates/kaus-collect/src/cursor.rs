@@ -192,6 +192,7 @@ mod tests {
         Candidate {
             sort: vec![SortValue::Num(42.5), SortValue::Str("tail".into())],
             id: "doc-7".into(),
+            id_ord: None,
             score: 1.0,
             segment: 2,
             doc: 9,
