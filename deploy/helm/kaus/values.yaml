@@ -67,7 +67,21 @@ config:
 
   # --log-format: text | json. json for a log pipeline.
   logFormat: json
-  # --log-level: a level, or a full RUST_LOG-style filter.
+  # --log-level: a level, or a full RUST_LOG-style filter, e.g.
+  # `warn,kaus_api=debug`. This is the level the pod starts with.
+  #
+  # To chase something on a running server, do NOT change this and upgrade:
+  # that restarts the pod, which reopens the index, replays the log and throws
+  # away warm readers -- and usually destroys the thing you were chasing. Use
+  # the endpoint instead, which takes effect on the next event:
+  #
+  #   kubectl exec -n <ns> <pod> -- \
+  #     curl -sX PUT localhost:8080/v1/_logging \
+  #       -H 'content-type: application/json' -d '{"level":"kaus_api=debug"}'
+  #
+  # That change lasts until the process ends, deliberately: a level someone
+  # raised at 3am should not survive into the next deploy. This value is the
+  # only durable one.
   logLevel: info
 
   # --search-timeout-ms: deadline for a search that does not set timeout_ms.
