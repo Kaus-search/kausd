@@ -112,6 +112,16 @@ impl StatsAcc {
     }
 }
 
+/// Per-segment aggregation maps, hashed with aHash rather than SipHash.
+///
+/// These are keyed by a term ordinal or a number and are written once per *value per
+/// document*, which made hashing the single largest cost of a terms aggregation after
+/// the sort key: SipHash is built to resist hash-flooding from untrusted keys, and
+/// these keys come from the index's own dictionary, not from a caller. The fruit that
+/// leaves the segment keeps the standard hasher, because it is built once.
+type SegMap<K, V> = HashMap<K, V, ahash::RandomState>;
+type SegSet<K> = HashSet<K, ahash::RandomState>;
+
 /// One compiled aggregation. Field names are already resolved to fast slots.
 enum AggSpec {
     Terms {
@@ -206,9 +216,9 @@ impl AggsPlan {
         let mut nodes = Vec::with_capacity(self.specs.len());
         for (_, spec) in &self.specs {
             nodes.push(match spec {
-                AggSpec::Terms { .. } => SegAgg::Terms(HashMap::new()),
+                AggSpec::Terms { .. } => SegAgg::Terms(SegMap::default()),
                 AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
-                AggSpec::Cardinality { .. } => SegAgg::Cardinality(HashSet::new()),
+                AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
                 AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
                 AggSpec::Filter { factory, children } => SegAgg::Filter {
@@ -450,9 +460,9 @@ impl SegAgg {
 }
 
 enum SegAgg {
-    Terms(HashMap<SegKey, u64>),
+    Terms(SegMap<SegKey, u64>),
     Range(Vec<u64>),
-    Cardinality(HashSet<SegKey>),
+    Cardinality(SegSet<SegKey>),
     ValueCount(u64),
     Stats(StatsAcc),
     Filter {

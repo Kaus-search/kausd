@@ -231,6 +231,25 @@ impl Kaus {
         &self.base
     }
 
+    /// Take a snapshot of every index, as a long-running deployment's scheduler does.
+    ///
+    /// Worth doing before measuring disk: a checkpoint is what lets Kaus retire the
+    /// write-ahead log it no longer needs, so an index that has only ever been loaded
+    /// is carrying log that a running system would already have released.
+    pub async fn snapshot(&self) -> Result<()> {
+        let url = format!("{}/v1/_snapshot", self.base);
+        let r = self
+            .http
+            .post(&url)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            anyhow::bail!("snapshot failed: {}", r.status());
+        }
+        Ok(())
+    }
+
     /// Number of Tantivy segments, counted from the data directory this handle
     /// started `kausd` on. `None` when the harness did not start the process and
     /// so does not know where its files are.

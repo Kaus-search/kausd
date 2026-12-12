@@ -151,6 +151,14 @@ impl SegmentCollector for TopHitsSegmentCollector {
         // at harvest for the few that survive. A cursor has to compare against text
         // the client sent, which did not come from this segment's dictionary, so
         // that path resolves as it goes.
+        // `size: 0` -- an aggregation-only or count-only request -- admits nothing, so
+        // building its sort key is pure waste. It was the single largest cost of a
+        // terms aggregation: 50,000 keys built and dropped to return no hits at all.
+        // A cursor still needs the key, because it decides what the page skips.
+        if self.top.wants_nothing() && self.after.is_none() {
+            return;
+        }
+
         // Filled into a buffer this collector owns and reuses: a document that loses
         // to the current threshold is the common case and must not allocate.
         if self.after.is_some() {
