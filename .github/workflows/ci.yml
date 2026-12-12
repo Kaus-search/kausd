@@ -492,6 +492,67 @@ jobs:
             echo "::endgroup::"
           done
 
+  # -------------------------------------------------------------------------
+  # The Kafka source against a real broker.
+  #
+  # There is no in-process Kafka worth testing against, and a fake would be a
+  # second implementation of the very guesses being checked: who assigns
+  # offsets, what a fetch past the end of the log does, whether a topic with
+  # several partitions is caught. All three are broker behaviour.
+  # -------------------------------------------------------------------------
+  kafka-source:
+    name: the write log on a real broker (Redpanda)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      KAUS_KAFKA_BROKERS: 127.0.0.1:9092
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: start Redpanda
+        run: |
+          set -euo pipefail
+          docker run -d --name redpanda -p 9092:9092 \
+            docker.redpanda.com/redpandadata/redpanda:latest \
+            redpanda start \
+              --overprovisioned --smp 1 --memory 1G --reserve-memory 0M \
+              --node-id 0 --check=false \
+              --kafka-addr PLAINTEXT://0.0.0.0:9092 \
+              --advertise-kafka-addr PLAINTEXT://127.0.0.1:9092
+
+          for i in $(seq 1 60); do
+            if docker exec redpanda rpk cluster health 2>/dev/null \
+                 | grep -q "Healthy:.*true"; then
+              break
+            fi
+            sleep 2
+          done
+          if ! docker exec redpanda rpk cluster health 2>/dev/null \
+               | grep -q "Healthy:.*true"; then
+            echo "::error::Redpanda never became healthy"
+            docker logs redpanda 2>&1 | tail -40
+            exit 1
+          fi
+          docker exec redpanda rpk cluster info
+
+      - name: the log round trips
+        run: |
+          set -euo pipefail
+          cargo test -p kaus-ingest --test kafka_source -- --nocapture \
+            2>&1 | tee /tmp/kafka.log
+
+          # A skipped test passes, and this job exists precisely to not be
+          # skipped.
+          if grep -q "KAUS_KAFKA_BROKERS not set" /tmp/kafka.log; then
+            echo "::error::the Kafka tests skipped themselves; the broker address did not reach them"
+            exit 1
+          fi
+          grep -q "6 passed" /tmp/kafka.log || {
+            echo "::error::expected six Kafka tests to run"
+            exit 1
+          }
+
   advisories:
     name: cargo-deny (advisories, bans, licences, sources)
     runs-on: ubuntu-latest

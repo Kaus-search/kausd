@@ -16,7 +16,14 @@ kaus-query.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+rskafka = "0.6.0"
+tokio.workspace = true
 
 [dev-dependencies]
 kaus-counters.workspace = true
 tempfile.workspace = true
+# The Kafka integration test creates its own topics, so it needs the client
+# and a runtime of its own. Both are already dependencies of the crate; these
+# entries only make them visible to tests.
+rskafka = "0.6.0"
+tokio.workspace = true
