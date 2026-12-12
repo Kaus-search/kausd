@@ -35,12 +35,20 @@ codebase because there is nothing for it to do.
 
 Be clear about this before deploying anything:
 
-- **kausd v0.1 implements the single-node local WAL path only.** The
-  Kafka/Redpanda-sourced replicated mode in `SPEC.md` does not exist. If you
-  set `spec.replicas > 1` you get N independent engines, each with its own WAL,
-  each holding only the writes that happened to reach it. They will diverge.
-  The operator sets a `ReplicationSupported: False` condition to say so, but it
-  cannot stop you.
+- **Nothing elects a leader.** Replica 0 leads because of its ordinal, and
+  nothing changes that. A rolling update replaces replica 0 last, so there is
+  a window -- the length of one pod restart -- in which no node accepts
+  writes. Writes **fail** during it.
+
+  They are not silently dropped, and they are not taken by a second writer: a
+  node that is not the leader refuses writes outright, and any event written
+  under a superseded leadership is discarded by every applier that reads it,
+  including the node that wrote it. So the failure mode is a write that
+  returns an error, not two versions of the truth.
+
+  Closing the window means promoting a follower before replica 0 goes down.
+  That needs a `Lease` and a controller that watches the rollout, and it is
+  not built. See "Rolling updates" below.
 - **`spec.indices` is materialised, not reconciled.** The operator writes each
   declared schema into the cluster's ConfigMap at `indices/<name>.json` and
   mounts it at `/etc/kaus/indices/`. It does not call
@@ -102,8 +110,39 @@ kubectl -n search patch kauscluster demo --type merge -p '{"spec":{"replicas":2}
 
 That changes the StatefulSet's replica count. The new pod gets its own
 PersistentVolume, restores the newest snapshot and replays the log from that
-offset. Nothing is moved off the existing replica. (And in v0.1 the two will
-then diverge — see above.)
+offset. Nothing is moved off the existing replica.
+
+With `replication.enabled` the new pod is a follower and converges on the
+leader's data. Without it, the operator refuses the spec: two replicas with
+no shared log would diverge on the first write, with nothing in their data to
+say they had.
+
+## Rolling updates
+
+A StatefulSet updates from the highest ordinal down, so the followers restart
+first and replica 0 -- the leader -- last. That ordering is right by accident
+rather than by design, and it is worth knowing what it buys and what it does
+not.
+
+What it buys: reads keep working throughout. A follower that restarts is one
+of several, and the Service routes around it while it replays.
+
+What it does not: the last step of every rollout takes the only writer down.
+Writes fail from the moment replica 0 terminates until it is ready again.
+That is a real outage for writers, bounded by one pod's startup -- which, on
+a large index, is a snapshot restore plus a log replay rather than a process
+start.
+
+Two things make it survivable in the meantime. A `preStop` sleep lets
+in-flight requests finish before the process goes away. And whatever is
+sending the writes has to be able to retry, because during that window it
+will get errors -- which is a lower bar than it sounds, since the index is
+derived data and its source of truth is somewhere else.
+
+The fix is promotion: make a follower the leader before replica 0 goes down,
+so the window closes to the length of a promotion rather than a restart. The
+fencing it needs already exists in the engine; the controller that drives it
+does not.
 
 Delete:
 

@@ -2,21 +2,42 @@
 //!
 //! # What a KausCluster is
 //!
-//! A Kaus cluster is *n* interchangeable full copies of the same data. There is
-//! no sharding, no leader election and no consensus protocol: every replica
-//! replays the same ordered write log and holds everything. So this CRD has no
-//! notion of shards, shard counts, replica roles, primaries or rebalancing, and
-//! it never will — `spec.replicas` is simply how many full copies you want.
+//! A Kaus cluster is *n* full copies of the same data. There is no sharding,
+//! no consensus protocol and no rebalancing: every replica replays the same
+//! ordered write log and holds everything. So this CRD has no notion of
+//! shards, shard counts or primaries, and `spec.replicas` is simply how many
+//! copies you want.
 //!
-//! # v0.1 honesty
+//! The replicas are not quite interchangeable, and this document used to say
+//! they were. Exactly one of them appends to the log; the rest read it. That
+//! is the whole of the difference, and it exists because two writers on one
+//! log is the one thing the design does not survive.
 //!
-//! kausd v0.1 implements the **single-node local WAL** path only. The
-//! Kafka/Redpanda-sourced multi-replica mode described in `SPEC.md` is not
-//! built. That means `spec.replicas > 1` gives you several independent
-//! processes each with their own local WAL, each fed by whatever writes it
-//! personally receives — they do **not** converge. Until the shared log exists,
-//! treat `replicas: 1` as the only correct production value; the operator emits
-//! a warning condition when you ask for more.
+//! # What replication does and does not give you
+//!
+//! With `replication.enabled`, replicas share one Kafka partition per index.
+//! Replica 0 leads and accepts writes; the rest follow and refuse them,
+//! saying so rather than forwarding. Reads are served by every replica.
+//!
+//! Without it, `replicas` above 1 gives you that many independent processes,
+//! each with its own private write log, each holding whatever writes it
+//! personally received. They do not converge, and nothing in their data says
+//! so -- you find out weeks later from someone reporting that search
+//! "sometimes" misses a document. The operator refuses that spec with a
+//! condition rather than letting it run.
+//!
+//! # What is still missing
+//!
+//! Nothing elects a leader. Replica 0 leads because of its ordinal, and a
+//! rolling update replaces it last, so there is a window -- the length of one
+//! pod restart -- in which no node accepts writes. Writes fail during it.
+//! They are not silently dropped, and they are not taken by a second writer:
+//! a deposed or not-yet-promoted node's events are fenced by every applier
+//! that reads them.
+//!
+//! Closing that window means promoting a follower before replica 0 goes down,
+//! which needs a `Lease` and a controller that watches the rollout. It is not
+//! built. `operator/README.md` has the detail.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +45,85 @@ use k8s_openapi::api::core::v1::ResourceRequirements;
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// Several nodes serving one index, over one Kafka partition per index.
+///
+/// Replica 0 is the leader and the only node that appends to the log; the
+/// rest follow it and refuse writes. Reads are served by all of them.
+///
+/// There is no election here. Which node leads is decided by its ordinal and
+/// nothing changes it, so a rollout has a window -- while replica 0 is being
+/// replaced -- during which no node accepts writes. Writes fail during that
+/// window; they are not silently dropped, and they are not accepted by a
+/// second writer. See `operator/README.md`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplicationSpec {
+    /// Whether replicas share a write log. Off by default.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Kafka or Redpanda brokers, as `host:port`. Required when enabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brokers: Vec<String>,
+
+    /// One topic per index, named `<prefix>.<index>`.
+    ///
+    /// Must match across the nodes serving the same data, and must not match
+    /// another cluster's: two clusters sharing a prefix would read each
+    /// other's writes and each think the other's documents were its own.
+    #[serde(default = "default_topic_prefix")]
+    pub topic_prefix: String,
+}
+
+fn default_topic_prefix() -> String {
+    "kaus".to_string()
+}
+
+// Written out rather than derived. A derived `Default` gives `topic_prefix`
+// an empty string, and that value becomes the CRD's own structural default --
+// so the API server would stamp `topicPrefix: ""` onto every cluster that
+// never mentioned it, and the spec would then be rejected as invalid for a
+// field nobody set. serde's `default` attribute does not help: it runs when
+// deserializing, which is not when Kubernetes applies a default.
+impl Default for ReplicationSpec {
+    fn default() -> Self {
+        ReplicationSpec {
+            enabled: false,
+            brokers: Vec::new(),
+            topic_prefix: default_topic_prefix(),
+        }
+    }
+}
+
+impl ReplicationSpec {
+    /// Why this spec cannot be deployed, if it cannot.
+    ///
+    /// Returned rather than logged: the controller puts it in a condition, so
+    /// `kubectl describe` says what is wrong instead of a pod crash-looping
+    /// with the reason three levels down in its logs.
+    pub fn problem(&self, replicas: i32) -> Option<String> {
+        if self.enabled && self.brokers.iter().all(|b| b.trim().is_empty()) {
+            return Some(
+                "replication.enabled needs replication.brokers: a follower with no log to \
+                 follow refuses every write and never receives any"
+                    .to_string(),
+            );
+        }
+        if self.enabled && self.topic_prefix.trim().is_empty() {
+            return Some("replication.topicPrefix must not be empty".to_string());
+        }
+        if !self.enabled && replicas > 1 {
+            return Some(format!(
+                "replicas is {replicas} but replication is off. Each replica would open its \
+                 own private write log and they would diverge on the first write, with \
+                 nothing in their data to say they had. Set replication.enabled with \
+                 replication.brokers, or run replicas: 1"
+            ));
+        }
+        None
+    }
+}
 
 /// Desired state of a Kaus deployment.
 // clippy sees the repeated `type_ = ...` inside separate `printcolumn(...)`
@@ -97,6 +197,15 @@ pub struct KausClusterSpec {
     /// Container resource requests and limits, passed through verbatim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceRequirements>,
+
+    /// Replication: several nodes serving one index over one shared log.
+    ///
+    /// Off means exactly one node. With it off, `replicas` above 1 gives you
+    /// that many independent processes, each with its own private write log,
+    /// each fed by whatever writes it personally received. They do not
+    /// converge, and nothing in their data says so.
+    #[serde(default)]
+    pub replication: ReplicationSpec,
 
     /// kausd runtime configuration. Rendered into a ConfigMap and consumed as
     /// `KAUS_*` environment variables.
