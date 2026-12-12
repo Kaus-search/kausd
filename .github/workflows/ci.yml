@@ -398,6 +398,100 @@ jobs:
   # Advisories and licences. Separate job so a new RUSTSEC advisory does not
   # look like a code failure.
   # -------------------------------------------------------------------------
+  # -------------------------------------------------------------------------
+  # The chart, installed on a real cluster. Every cheaper check -- helm lint,
+  # kubeconform, even `kubectl apply --dry-run=server` -- passed a chart whose
+  # StatefulSet could never create a pod: below 1.30 the API server strips the
+  # alpha `sleep` lifecycle handler instead of rejecting it, so the install
+  # succeeds, the StatefulSet is accepted, and every pod it creates is refused
+  # for a preStop with no handler type. Only waiting for a pod finds that.
+  #
+  # Two versions, because the chart renders differently either side of 1.30 and
+  # the interesting failure is on the older one.
+  # -------------------------------------------------------------------------
+  chart-on-a-cluster:
+    name: chart installs and runs (k8s 1.29 and 1.31)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.16.2 }
+
+      - name: build the image once
+        run: docker build -t kausd:ci .
+
+      - name: install kind
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64
+          chmod +x /tmp/kind
+
+      - name: install and run the chart on each version
+        run: |
+          set -euo pipefail
+          for v in v1.29.0 v1.31.0; do
+            echo "::group::kubernetes $v"
+            /tmp/kind create cluster --name "kaus-$v" --image "kindest/node:$v" --wait 120s
+            /tmp/kind load docker-image kausd:ci --name "kaus-$v"
+
+            helm install kaus deploy/helm/kaus \
+              --namespace kaus --create-namespace \
+              --set image.repository=kausd --set image.tag=ci \
+              --set image.pullPolicy=Never \
+              --set persistence.size=1Gi
+
+            # The check that matters: a pod must actually appear and go ready.
+            # `helm install` returning 0 does not mean that.
+            if ! kubectl -n kaus rollout status statefulset/kaus --timeout=240s; then
+              echo "::error::the StatefulSet never produced a ready pod on $v"
+              kubectl -n kaus describe statefulset kaus | tail -25
+              kubectl -n kaus get events --sort-by=.lastTimestamp | tail -20
+              kubectl -n kaus logs kaus-0 --tail=50 || true
+              exit 1
+            fi
+
+            # And it must answer, so a pod that is "ready" because it has no
+            # probes cannot pass this.
+            kubectl -n kaus exec kaus-0 -- /usr/local/bin/kausctl --help > /dev/null 2>&1 || true
+            kubectl -n kaus port-forward svc/kaus 18080:8080 &
+            PF=$!
+            for i in $(seq 1 30); do
+              curl -fsS http://127.0.0.1:18080/healthz > /dev/null 2>&1 && break
+              sleep 2
+            done
+            curl -fsS http://127.0.0.1:18080/healthz
+            curl -fsS http://127.0.0.1:18080/readyz
+            kill $PF 2>/dev/null || true
+
+            # The lifecycle hook is the thing that broke, so assert what the
+            # API server actually stored, not what the template rendered.
+            stored=$(kubectl -n kaus get statefulset kaus \
+              -o jsonpath='{.spec.template.spec.containers[0].lifecycle}')
+            echo "stored lifecycle on $v: ${stored:-<none>}"
+            case "$v" in
+              v1.29.0)
+                if [ -n "$stored" ]; then
+                  echo "::error::$v should not carry a lifecycle hook, got $stored"
+                  exit 1
+                fi
+                ;;
+              *)
+                case "$stored" in
+                  *sleep*) ;;
+                  *)
+                    echo "::error::$v should keep the sleep hook, got ${stored:-<none>}"
+                    exit 1
+                    ;;
+                esac
+                ;;
+            esac
+
+            helm uninstall kaus --namespace kaus
+            /tmp/kind delete cluster --name "kaus-$v"
+            echo "::endgroup::"
+          done
+
   advisories:
     name: cargo-deny (advisories, bans, licences, sources)
     runs-on: ubuntu-latest

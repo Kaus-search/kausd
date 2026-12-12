@@ -70,6 +70,19 @@ Configuration in effect
   pods by annotation.
 {{- end }}
 
+{{- if and (gt (int .Values.lifecycle.preStopSleepSeconds) 0) (not (include "kaus.supportsSleepHook" .)) }}
+
+Connection draining is OFF on this cluster
+------------------------------------------
+  This is Kubernetes {{ .Capabilities.KubeVersion.Version }}. The `sleep` preStop
+  handler needs 1.30 or later, so it has been left out: on an older cluster the
+  API server strips it and no pod is ever created.
+
+  A replica therefore takes SIGTERM as soon as it is deleted, without waiting
+  for its removal from Service endpoints to propagate, so a rolling restart can
+  cut off requests already in flight. Upgrade to 1.30+ to get it back.
+{{- end }}
+
 What to watch
 -------------
   - /readyz per replica. False for long after a restart means replay is slow;
