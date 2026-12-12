@@ -122,6 +122,15 @@ impl SegmentEval {
     /// `String` allocation.
     ///
     /// `None` is a document with no id in this column, which sorts before every
+    /// Resolve many documents' ids in one pass over the id dictionary.
+    ///
+    /// Same contract as [`SegmentFastFields::resolve_term_ords`]: `batch` is
+    /// `(ordinal, index)`, ids land in `out[index]`, and false means the caller should
+    /// fall back to [`SegmentEval::doc_id`] per document.
+    pub fn resolve_doc_ids(&self, batch: &mut [(u64, usize)], out: &mut [String]) -> bool {
+        self.ff.resolve_term_ords(self.id_slot, batch, out)
+    }
+
     /// real id, matching how [`SegmentEval::doc_id`] yields an empty string.
     pub fn doc_id_ord(&self, doc: u32) -> Option<u64> {
         self.ff.term_ord(self.id_slot, doc)

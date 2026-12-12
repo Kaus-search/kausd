@@ -153,6 +153,49 @@ impl SegmentFastFields {
         }
     }
 
+    /// Resolve many term ordinals of one column in a single pass over its dictionary.
+    ///
+    /// `ord_to_str` locates the sstable block holding its ordinal and decompresses it,
+    /// every time. Resolving a page of results in ranking order therefore decompresses
+    /// one block per result, and the blocks repeat: a thousand results over a dictionary
+    /// of a few hundred blocks decompresses the same blocks again and again. Deep
+    /// pagination made that visible -- `from=1000` spent most of its time in ZSTD.
+    ///
+    /// Sorting the ordinals first lets the dictionary stream instead: each block is
+    /// opened once and read through in order.
+    ///
+    /// `batch` is `(ordinal, index)` pairs and is sorted in place. Each resolved term is
+    /// written to `out[index]`, so the caller gets results back in its own order.
+    /// Returns false, having written nothing it can rely on, if the slot is not a text
+    /// column or the dictionary does not hold every ordinal -- the caller is expected to
+    /// fall back to the per-document path.
+    pub fn resolve_term_ords(
+        &self,
+        slot: usize,
+        batch: &mut [(u64, usize)],
+        out: &mut [String],
+    ) -> bool {
+        let Some(FastColumn::Str(column)) = self.columns.get(slot) else {
+            return false;
+        };
+        batch.sort_unstable_by_key(|(ord, _)| *ord);
+        let mut seen = 0usize;
+        let complete = column
+            .dictionary()
+            .sorted_ords_to_term_cb(batch.iter().map(|(ord, _)| *ord), |bytes| {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if let Some(slot) = batch.get(seen).and_then(|(_, i)| out.get_mut(*i)) {
+                        slot.clear();
+                        slot.push_str(text);
+                    }
+                }
+                seen += 1;
+                Ok(())
+            })
+            .unwrap_or(false);
+        complete && seen == batch.len()
+    }
+
     /// Allocating convenience: the first value as a `Value`. Off the hot path.
     pub fn value(&self, slot: usize, doc: DocId) -> Value {
         match self.columns.get(slot) {

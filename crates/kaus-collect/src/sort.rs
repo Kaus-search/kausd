@@ -455,6 +455,18 @@ impl SegmentSort {
         }
     }
 
+    /// Each sort key that reads a fast field, as `(position in the key, slot)`.
+    ///
+    /// Used to resolve a whole page's text keys one column at a time rather than one
+    /// document at a time. Numeric columns are included and simply yield nothing to
+    /// resolve, which keeps the caller from having to ask what type each slot is.
+    pub fn keyed_slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| slot.map(|s| (i, s)))
+    }
+
     /// Whether any key of this sort reads a text fast field, and so produces
     /// ordinals that must be resolved.
     pub fn has_text_key(&self, eval: &SegmentEval) -> bool {

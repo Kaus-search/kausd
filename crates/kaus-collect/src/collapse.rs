@@ -233,20 +233,53 @@ impl SegmentCollector for CollapseSegmentCollector {
         // Resolve every per-segment term ordinal into the value it names, here,
         // before the fruit leaves the segment. Ordinals from two segments are not
         // comparable and merging them directly is the collapse bug.
-        let groups = self
+        let entries: Vec<(SegKey, Vec<Candidate>)> = self
             .groups
             .into_iter()
-            .map(|(key, top)| {
-                let key = key.resolve(&self.ff, self.group_slot);
-                let mut docs = top.finish();
-                for c in &mut docs {
-                    self.plan.resolve_strings(&mut c.sort, c.doc, &self.eval);
-                    c.id = self.eval.doc_id(c.doc);
-                }
-                (key, docs)
-            })
+            .map(|(key, top)| (key, top.finish()))
             .filter(|(_, docs)| !docs.is_empty())
             .collect();
+
+        // One pass over the group column for every group, rather than a dictionary
+        // lookup -- and the block decompression behind it -- per group. A collapse over
+        // a high-cardinality field produces thousands of these.
+        let mut batch: Vec<(u64, usize)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _))| match key {
+                SegKey::Ord(ord) => Some((*ord, i)),
+                _ => None,
+            })
+            .collect();
+        let mut text = vec![String::new(); entries.len()];
+        let batched = !batch.is_empty()
+            && self
+                .ff
+                .resolve_term_ords(self.group_slot, &mut batch, &mut text);
+
+        let mut groups: Vec<(GroupKey, Vec<Candidate>)> = Vec::with_capacity(entries.len());
+        let mut sizes: Vec<usize> = Vec::with_capacity(entries.len());
+        for (i, (key, docs)) in entries.into_iter().enumerate() {
+            let resolved = match key {
+                SegKey::Ord(_) if batched => Some(AggKey::Str(std::mem::take(&mut text[i]))),
+                key => key.resolve(&self.ff, self.group_slot),
+            };
+            sizes.push(docs.len());
+            groups.push((resolved, docs));
+        }
+
+        // And one pass for the documents, across every group at once: resolving them
+        // group by group would go back to reading the dictionary out of order.
+        let mut flat: Vec<Candidate> = groups
+            .iter_mut()
+            .flat_map(|(_, docs)| std::mem::take(docs))
+            .collect();
+        crate::top_hits::resolve_page(&self.plan, &mut flat, &self.eval);
+        let mut rest = flat.into_iter();
+        for ((_, docs), n) in groups.iter_mut().zip(sizes) {
+            *docs = rest.by_ref().take(n).collect();
+        }
+
         (self.total, groups, self.timed_out)
     }
 }

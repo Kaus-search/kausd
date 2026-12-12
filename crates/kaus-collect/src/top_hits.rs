@@ -6,7 +6,7 @@ use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
 use crate::fields::SegmentFastFields;
-use crate::sort::{CompiledSort, SegmentSort};
+use crate::sort::{CompiledSort, SegmentSort, SortValue};
 use kaus_core::Result;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -181,10 +181,7 @@ impl SegmentCollector for TopHitsSegmentCollector {
         // the next thing that happens to these candidates is a merge across
         // segments. Resolve here, and only here -- for the survivors, not for every
         // document that matched.
-        for c in &mut hits {
-            self.plan.resolve_strings(&mut c.sort, c.doc, &self.eval);
-            c.id = self.eval.doc_id(c.doc);
-        }
+        resolve_page(&self.plan, &mut hits, &self.eval);
         (self.total, hits, self.timed_out)
     }
 }
@@ -235,5 +232,73 @@ impl Collector for TopHitsCollector {
             hits: rank(self.plan.sort(), pool, self.from, self.size),
             timed_out,
         })
+    }
+}
+
+/// Put the text back on a page of survivors: sort keys first, then ids.
+///
+/// Column by column rather than document by document. Resolving an ordinal means
+/// finding and decompressing the dictionary block that holds it, so a page resolved in
+/// ranking order decompresses one block per result and revisits the same blocks over and
+/// over -- which is what made `from=1000` spend most of its time in ZSTD. Resolved as a
+/// batch, each block is opened once.
+///
+/// The per-document path stays as the fallback, and still runs for anything the batch
+/// could not resolve, so this is a change of order and not of meaning.
+pub(crate) fn resolve_page(plan: &SegmentSort, hits: &mut [Candidate], eval: &SegmentEval) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut batch: Vec<(u64, usize)> = Vec::new();
+    let mut text: Vec<String> = Vec::new();
+
+    for (key, slot) in plan.keyed_slots() {
+        batch.clear();
+        batch.extend(
+            hits.iter()
+                .enumerate()
+                .filter_map(|(i, c)| match c.sort.get(key) {
+                    Some(SortValue::StrOrd(ord)) => Some((*ord, i)),
+                    _ => None,
+                }),
+        );
+        if batch.is_empty() {
+            continue;
+        }
+        text.clear();
+        text.resize(hits.len(), String::new());
+        if eval
+            .fast_fields()
+            .resolve_term_ords(slot, &mut batch, &mut text)
+        {
+            for (i, c) in hits.iter_mut().enumerate() {
+                if matches!(c.sort.get(key), Some(SortValue::StrOrd(_))) {
+                    c.sort[key] = SortValue::Str(std::mem::take(&mut text[i]));
+                }
+            }
+        }
+    }
+
+    // Whatever the batch left as an ordinal -- a column it could not read, a dictionary
+    // missing an entry -- is resolved the original way, one document at a time.
+    for c in hits.iter_mut() {
+        plan.resolve_strings(&mut c.sort, c.doc, eval);
+    }
+
+    batch.clear();
+    batch.extend(
+        hits.iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.id_ord.map(|ord| (ord, i))),
+    );
+    text.clear();
+    text.resize(hits.len(), String::new());
+    let batched = !batch.is_empty() && eval.resolve_doc_ids(&mut batch, &mut text);
+    for (i, c) in hits.iter_mut().enumerate() {
+        c.id = if batched {
+            std::mem::take(&mut text[i])
+        } else {
+            eval.doc_id(c.doc)
+        };
     }
 }
