@@ -81,6 +81,7 @@
 //! see the module docs on `kaus_ingest::writer` for the other half of the
 //! argument.
 
+pub mod repository;
 pub mod store;
 
 use kaus_core::event::Checkpoint;
@@ -228,6 +229,14 @@ impl LocalSnapshotter {
     }
 
     /// Read the checkpoint recorded with a snapshot without restoring it.
+    /// Where snapshot `id` sits on this filesystem, if the backend keeps it here.
+    ///
+    /// `None` for a backend that does not -- object storage, once there is one --
+    /// in which case a caller that needs the bytes must `fetch` them instead.
+    pub fn snapshot_path(&self, id: &str) -> Option<PathBuf> {
+        self.backend.local_path(id)
+    }
+
     pub fn checkpoint_of(&self, id: &str) -> Result<Checkpoint> {
         match self.backend.local_path(id) {
             Some(dir) => read_checkpoint(&dir),

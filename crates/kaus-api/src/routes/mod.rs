@@ -3,6 +3,7 @@
 mod indices;
 mod queries;
 mod read;
+mod repositories;
 mod write;
 
 use crate::engine::Engine;
@@ -91,7 +92,19 @@ pub fn router(state: AppState) -> Router {
                 .delete(queries::delete),
         )
         // Operations.
-        .route("/v1/_snapshot", post(snapshot))
+        .route("/v1/_snapshot", post(snapshot).get(repositories::list))
+        .route(
+            "/v1/_snapshot/{repo}",
+            put(repositories::put)
+                .get(repositories::get)
+                .delete(repositories::delete),
+        )
+        .route(
+            "/v1/_snapshot/{repo}/{name}",
+            put(repositories::backup)
+                .get(repositories::list_backups)
+                .delete(repositories::delete_backup),
+        )
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
