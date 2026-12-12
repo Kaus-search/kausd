@@ -41,18 +41,11 @@ mostly cost.
 
 ## How it works
 
-Three stores per index, in one process:
-
-| Store | Holds | Why it is separate |
-|---|---|---|
-| **Tantivy index** | Text, filters, columnar fast fields | The inverted index. Rewritten when a document changes. |
-| **Counter store** | Hot numbers and small sets | Mutated **in place**. A like must not cost a reindex. |
-| **Doc store** | Versioned records | Served from a map, so reads are immediately consistent. |
-
-Writes become events in an ordered log. A single writer per index applies them, so no
-code path in the engine needs retry-on-conflict. Snapshots capture all three stores
-plus the log offset together, so a booting process restores and replays from exactly
-the right place.
+Three stores per index in one process — a Tantivy index for text and filters, a
+counter store mutated in place, and a versioned document store — fed by an ordered
+log that a single writer per index applies. Snapshots capture all three plus the log
+offset together, so a booting process restores and replays from exactly the right
+place. [Architecture](#architecture) has the diagrams and the detail.
 
 The design extends to replicas that each replay the same shared log and hold a full
 copy, which would make them interchangeable and scale-out a matter of adding a copy.
@@ -76,6 +69,177 @@ Change the ranking, not the binary. Register it under a name and clients just ca
 PUT /v1/q/home_feed      # template: filters + ranking + collapse + sort
 GET /v1/q/home_feed?user_id=42
 ```
+
+## Architecture
+
+### High level
+
+One process, one machine, three stores per index. Every mutation — a document, a
+counter bump, a delete — becomes an event in an ordered log, and **one writer per
+index** applies it. Nothing in the engine needs retry-on-conflict, because nothing
+else writes.
+
+```mermaid
+flowchart TB
+    C[clients] -->|HTTP| API[kaus-api<br/>routes · named queries · OpenAPI]
+    API -->|writes| WAL[(kaus-ingest<br/>write-ahead log<br/>CRC, segmented)]
+    WAL --> W[single writer per index<br/>idempotent on replay]
+    W --> IDX[(Tantivy index<br/>postings · fast fields)]
+    W --> CNT[(counter store<br/>64 shards, in place)]
+    W --> DOC[(doc store<br/>versioned, immediate)]
+    API -->|reads| R[kaus-collect<br/>top-k · collapse · aggs]
+    R --> IDX
+    R --> CNT
+    API -->|get/mget| DOC
+    SNAP[kaus-snapshot] -.->|captures all three<br/>plus the log offset| IDX
+    SNAP -.-> CNT
+    SNAP -.-> DOC
+    DASH[dashboard] --> API
+```
+
+**Why three stores and not one.** Their update costs are incompatible, and merging
+them would make every store pay the most expensive one's price:
+
+| Store | Holds | Update cost | Visible |
+|---|---|---|---|
+| Tantivy index | text, filters, columnar fast fields | rewrite the document | at the next commit (1000 ms default) |
+| Counter store | hot numbers, small sets | mutate a slot **in place** | immediately |
+| Doc store | versioned JSON records | replace one map entry | immediately |
+
+A like is a counter write: one slot, no reindex, no commit. That is the whole design
+in one sentence, and it is why the `_counters` path is ~6x faster than the closest
+thing OpenSearch can do (a scripted partial update, which reads, merges and reindexes
+the document).
+
+### Low level: the read path
+
+```
+POST /v1/indices/posts/_search
+   │
+   ├─ kaus-api         parse SearchRequest, resolve the index, take ONE reader
+   │                   (an Arc bump — the whole request sees one commit, whatever
+   │                    the writer does meanwhile)
+   │
+   ├─ kaus-query       Query AST ──► Tantivy query
+   │                   kaus-expr compiles script_score / script_filter / _expr ONCE
+   │
+   ├─ kaus-collect     per segment, in parallel only if --search-threads > 1:
+   │                     drive_segment ──► for each matching doc:
+   │                       · sort key   → term ORDINAL (u64), not text
+   │                       · tie-break  → id ORDINAL (u64), not text
+   │                       · counters   → slot index, allocation-free
+   │                       · BoundedTop keeps k, prunes at 2k
+   │                   harvest (survivors only):
+   │                       · resolve ordinals → text, one pass per column,
+   │                         sorted so each dictionary block is read once
+   │
+   └─ merge across segments ──► SearchResponse
+```
+
+The two ideas that make it quick are both about **not doing work per document that
+only the results need**. Ordinals are compared as integers during collection and
+turned into text only for the page that survives; and that page is resolved column by
+column rather than row by row, so the term dictionary is streamed instead of being
+randomly seeked. Getting the second one wrong cost 118 ms on a deep page; the full
+story, including two measurements that lied, is in
+[docs/performance.md](docs/performance.md).
+
+### Low level: the write path
+
+```
+POST /v1/indices/posts/_doc            POST /v1/indices/posts/_counters
+   │                                      │
+   └──────────────┬───────────────────────┘
+                  │
+            append to WAL          CRC per record, segmented,
+                  │                --wal-sync always | interval | never
+                  │
+            ApplyGate              mutual exclusion with snapshotting, and
+                  │                holder of the authoritative log offset
+                  │
+            single writer          idempotent on replay: re-applying an event
+                  │                after a crash cannot double-count
+         ┌────────┼────────┐
+         ▼        ▼        ▼
+     index    counters   docstore
+         │
+   commit every commit_interval_ms (or forced by ?refresh=true)
+         │
+   atomic reader swap (arc_swap) — readers never block, never see a half-commit
+```
+
+Recovery is the same path with the source rewound: restore the snapshot, seek the
+log to the checkpoint it recorded, replay the tail. A torn final record is detected
+by its CRC and discarded. `/readyz` stays red until that has finished, so a client
+cannot observe a half-recovered node.
+
+## How fast it is
+
+Measured, not estimated — `cargo run -p kaus-parity -- --full` brings OpenSearch up
+itself and writes [docs/benchmarks.md](docs/benchmarks.md). 50,000 documents, both
+engines given the same corpus and the same queries written twice, both allowed to
+finish merging before anything is timed.
+
+**Against OpenSearch 2.17.1, 60 query shapes:**
+
+| | |
+|---|---|
+| Median p95 | **1.54x slower** than OpenSearch |
+| Within 2x | **52 of 60** shapes |
+| Worst case | 5.35x (`agg_value_count_multivalued`) |
+| Slowest shape, absolute | **12.6 ms p99** — every shape is under the 100 ms target |
+| Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
+
+Typical p95, Kaus against OpenSearch: `match` 1.95 ms vs 1.68, `term` 5.65 vs 4.60,
+`fuzzy` 3.58 vs 2.41, deep pagination 6.17 vs 3.15.
+
+**Where Kaus wins, and it is the case it was built for** — incrementing a like:
+
+| 1000 single-document counter bumps | Kaus `_counters` | OpenSearch scripted `_update` |
+|---|---:|---:|
+| p50 | **0.06 ms** | 0.40 ms |
+| p99 | **0.11 ms** | 0.92 ms |
+| Throughput | **13,354 ops/s** | 2,247 ops/s |
+
+Kaus mutates one slot. OpenSearch has no in-place counter, so it reads the document,
+merges and reindexes it. That is not a rigged comparison; it is the comparison,
+because those are the two ways the two engines can serve this request.
+
+**Where OpenSearch wins:** indexing (16,782 docs/s against 27,441) and disk
+(22.9 MiB of inverted index against 17.0 MiB, and 61.6 MiB for the whole Kaus data
+directory once the WAL is counted). Aggregations are the weakest query family, at
+2.2x-5.4x.
+
+**Read the caveats.** This is one laptop, one process of each engine, 50k documents,
+and a machine that was not idle. OpenSearch is a distributed engine being measured on
+a workload that does not need distribution — exactly the case Kaus is built for and
+exactly where OpenSearch carries machinery it is not paid for here. It says nothing
+about either engine at 10x the corpus, under production traffic, or across nodes. The
+counter benchmark uses serial single-document requests, the worst case for
+OpenSearch; `_bulk` would close much of that gap.
+
+## Kaus vs OpenSearch, in short
+
+| | Kaus v0.1 | OpenSearch |
+|---|---|---|
+| **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
+| **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
+| **Query latency** | 1.54x slower at the median, 52/60 within 2x | the baseline |
+| **Indexing** | 16.8k docs/s | 27.4k docs/s |
+| **Disk** | larger (WAL + doc store kept alongside) | smaller |
+| **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
+| **High availability** | **none** — single node, no replication | native, mature |
+| **Auth / TLS / rate limiting** | **none** | native |
+| **Aggregations** | terms, range, stats, cardinality, value_count, filter + nested | far richer: date histogram, percentiles, pipelines, arbitrary nesting |
+| **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
+| **Operational maturity** | v0.1, one author, no production users | years of production use |
+
+**Choose Kaus** when your dataset fits one machine, your ranking depends on numbers
+that change far more often than the documents do, and you would rather operate one
+binary than a cluster.
+
+**Choose OpenSearch** when you need high availability today, your corpus outgrows one
+machine, or you need the aggregation and analysis surface that is honestly not here.
 
 ## Quick start
 
@@ -261,7 +425,7 @@ crates/
   kaus-api         HTTP API and named queries
   kaus-server      the kausd binary
   kaus-cli         kausctl
-  kaus-parity      placeholder for a differential harness; not implemented
+  kaus-parity      differential + benchmark harness vs OpenSearch, and kaus-bench
 operator/          Kubernetes operator (KausCluster CRD)
 deploy/helm/kaus/  Helm chart
 ```
