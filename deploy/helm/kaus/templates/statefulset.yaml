@@ -1,11 +1,14 @@
 {{/*
 A StatefulSet, not a Deployment.
 
-Not because the replicas have roles — they do not, they are interchangeable
-full copies — but because each one keeps local state that is expensive to
-rebuild: its index segments, its write-ahead log and its restored snapshot. A
-stable identity and a volume that survives a restart turn a pod restart into a
-short replay instead of a full rebuild from the beginning of the log.
+Firstly because each pod keeps local state that is expensive to rebuild: its
+index segments, its write-ahead log and its restored snapshot. A stable
+identity and a volume that survives a restart turn a pod restart into a short
+replay instead of a full rebuild from the beginning of the log.
+
+And, once replication is on, because the pods are no longer interchangeable.
+Pod 0 writes and the rest follow, and a pod that comes back under a different
+name would come back in a different role.
 */}}
 apiVersion: apps/v1
 kind: StatefulSet
@@ -114,6 +117,28 @@ spec:
         - name: kausd
           image: {{ include "kaus.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if .Values.replication.enabled }}
+          # Pod 0 leads, the rest follow.
+          #
+          # A StatefulSet gives every pod the same spec, so the role cannot be
+          # set per pod from here. The ordinal is in the pod's own name, which
+          # is stable across restarts and rescheduling, so the pod works out
+          # its own role from it -- and works out the same one every time,
+          # which a label or an annotation patched in afterwards would not.
+          #
+          # A StatefulSet's rolling update goes from the highest ordinal down,
+          # so the followers restart first and the leader last. That is the
+          # right order by accident rather than by design, and it still leaves
+          # a window with no leader at the end of the rollout; closing that
+          # window is the operator's job, not the chart's.
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              if [ "${HOSTNAME##*-}" != "0" ]; then
+                export KAUS_FOLLOWER=true
+              fi
+              exec /usr/local/bin/kausd
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.config.port }}
