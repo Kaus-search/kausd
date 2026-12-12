@@ -91,7 +91,7 @@ use crate::source::EventSource;
 use kaus_core::event::{Checkpoint, UpdateOp};
 use kaus_core::store::{CounterStore, DocStore};
 use kaus_core::{
-    DocId, Document, KausError, LogOffset, Query, Result, Version, WriteEvent, WriteOp,
+    DocId, Document, Epoch, KausError, LogOffset, Query, Result, Version, WriteEvent, WriteOp,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::path::Path;
@@ -394,6 +394,13 @@ pub struct WriterStats {
     pub skipped: u64,
     /// Events for a different index, which this writer does not own.
     pub foreign: u64,
+    /// Events written under a leadership that has since been superseded.
+    ///
+    /// Zero everywhere except for a stretch after a handover, and a number
+    /// that keeps climbing means a deposed leader is still writing and has not
+    /// noticed. Worth an alert: it is harmless to the data and nothing at all
+    /// to the node that thinks it is in charge.
+    pub fenced: u64,
     /// Events whose store operation returned an error.
     pub failed: u64,
     /// Index commits performed.
@@ -450,6 +457,12 @@ pub enum ApplyOutcome {
     Skipped(LogOffset),
     /// Belongs to a different index.
     Foreign(LogOffset),
+    /// Written under a leadership that has since been superseded.
+    ///
+    /// The event is in the log and cannot be taken out of it. It is simply not
+    /// applied, by this node or any other, because they all read the same
+    /// order and reach the same conclusion.
+    Fenced(LogOffset),
 }
 
 /// The one writer for one index. See the module docs.
@@ -461,6 +474,8 @@ pub struct Writer {
     gate: Arc<ApplyGate>,
     vis: Arc<Visibility>,
     index_dirty: AtomicBool,
+    /// Newest leadership seen in the log, which is what the fence compares to.
+    max_epoch: Mutex<Epoch>,
     last_commit: Mutex<Instant>,
     stats: Mutex<WriterStats>,
 }
@@ -480,6 +495,7 @@ impl Writer {
             vis: Arc::new(Visibility::new(cfg.resume_from)),
             gate,
             index_dirty: AtomicBool::new(false),
+            max_epoch: Mutex::new(Epoch::none()),
             last_commit: Mutex::new(Instant::now()),
             stats: Mutex::new(WriterStats::default()),
             cfg,
@@ -537,6 +553,45 @@ impl Writer {
             drop(guard);
             self.stats.lock().foreign += 1;
             return Ok(ApplyOutcome::Foreign(event.offset));
+        }
+
+        // Fencing. A deposed leader's events still reach the log -- nothing
+        // can stop that, because the broker offers no fencing of its own --
+        // so they are stopped here instead, on the way in, by every node that
+        // reads them.
+        //
+        // The fence advances like any other: the event is accounted for and
+        // never applied. Skipping the fence instead would turn a stale write
+        // into a gap, and the next good event would be refused as one.
+        {
+            let mut seen = self.max_epoch.lock();
+            if event.epoch < *seen {
+                let fenced = event.epoch.clone();
+                let current = seen.clone();
+                drop(seen);
+                guard.set_next_offset(event.offset + 1);
+                self.vis.set_applied(event.offset + 1);
+                drop(guard);
+                self.stats.lock().fenced += 1;
+                tracing::warn!(
+                    offset = event.offset,
+                    fenced_at = fenced.at,
+                    fenced_by = %fenced.by,
+                    current_at = current.at,
+                    current_by = %current.by,
+                    "writer: event from a superseded leader, dropping"
+                );
+                return Ok(ApplyOutcome::Fenced(event.offset));
+            }
+            if event.epoch > *seen {
+                tracing::info!(
+                    offset = event.offset,
+                    at = event.epoch.at,
+                    by = %event.epoch.by,
+                    "writer: a newer leadership is writing to this log"
+                );
+                *seen = event.epoch.clone();
+            }
         }
 
         let routed = self.route(&event.op);
@@ -830,6 +885,7 @@ mod tests {
             index: "posts".into(),
             ts: 0,
             op,
+            epoch: Default::default(),
         }
     }
 
@@ -1282,5 +1338,139 @@ mod tests {
         h.writer.gate().set_durable(h.writer.next_offset());
         h.writer.release_log(&mut source).unwrap();
         assert_eq!(source.committed(), Some(4));
+    }
+
+    // --- Fencing -------------------------------------------------------
+    //
+    // A deposed leader's events still reach the log: the broker offers no
+    // fencing of its own, and nothing in this process can reach across and
+    // stop another node from producing. They are stopped on the way in
+    // instead, by every node that reads them, which is why these tests are
+    // about what the applier does rather than about what a leader does.
+
+    fn ev_at(offset: LogOffset, at: LogOffset, by: &str, op: WriteOp) -> WriteEvent {
+        WriteEvent {
+            offset,
+            index: "posts".into(),
+            ts: 0,
+            op,
+            epoch: Epoch { at, by: by.into() },
+        }
+    }
+
+    fn put(id: &str) -> WriteOp {
+        WriteOp::Index {
+            doc: Document::new(id).with("title", Value::Str(id.into())),
+            if_version: None,
+        }
+    }
+
+    #[test]
+    fn an_event_from_a_superseded_leader_is_dropped() {
+        let h = harness();
+        // Node a was the leader and wrote one document.
+        h.writer.apply(&ev_at(0, 10, "a", put("first"))).unwrap();
+        // Node b was promoted later, against a larger offset.
+        h.writer.apply(&ev_at(1, 20, "b", put("second"))).unwrap();
+        // Node a has not noticed, and writes again.
+        let out = h.writer.apply(&ev_at(2, 10, "a", put("stale"))).unwrap();
+
+        assert_eq!(out, ApplyOutcome::Fenced(2));
+        assert_eq!(
+            h.index.indexed(),
+            vec!["first", "second"],
+            "a deposed leader's write was applied"
+        );
+        assert_eq!(h.writer.stats().fenced, 1);
+    }
+
+    #[test]
+    fn a_fenced_event_still_advances_the_offset_fence() {
+        // The event is accounted for and never applied. Skipping the fence
+        // instead would turn a stale write into a gap, and the writer would
+        // refuse every good event after it.
+        let h = harness();
+        h.writer.apply(&ev_at(0, 20, "b", put("a"))).unwrap();
+        h.writer.apply(&ev_at(1, 10, "a", put("stale"))).unwrap();
+
+        let out = h.writer.apply(&ev_at(2, 20, "b", put("c"))).unwrap();
+        assert!(
+            matches!(out, ApplyOutcome::Applied(2)),
+            "the event after a fenced one was refused: {out:?}"
+        );
+        assert_eq!(h.index.indexed(), vec!["a", "c"]);
+    }
+
+    #[test]
+    fn a_tie_on_offset_is_broken_by_node_and_broken_the_same_way_everywhere() {
+        // Two nodes promoted against the same offset. It does not matter
+        // which wins; it matters that every node picks the same one. Two
+        // writers fed the same events in the same order must agree.
+        let order_one = vec![
+            ev_at(0, 10, "a", put("from-a")),
+            ev_at(1, 10, "b", put("from-b")),
+        ];
+        let h1 = harness();
+        for e in &order_one {
+            h1.writer.apply(e).unwrap();
+        }
+        let h2 = harness();
+        for e in &order_one {
+            h2.writer.apply(e).unwrap();
+        }
+
+        assert_eq!(h1.index.indexed(), h2.index.indexed());
+        // b sorts after a, so b wins and a's earlier write stands.
+        assert_eq!(h1.index.indexed(), vec!["from-a", "from-b"]);
+
+        // Now the loser writes again, and is fenced on both.
+        let late = ev_at(2, 10, "a", put("late-from-a"));
+        assert_eq!(h1.writer.apply(&late).unwrap(), ApplyOutcome::Fenced(2));
+        assert_eq!(h2.writer.apply(&late).unwrap(), ApplyOutcome::Fenced(2));
+    }
+
+    #[test]
+    fn an_unclaimed_log_fences_nothing() {
+        // A single-writer deployment never claims an epoch, so every event
+        // carries the default and nothing is ever dropped. This is the case
+        // that must not regress: it is every existing deployment.
+        let h = harness();
+        for i in 0..5u64 {
+            let out = h.writer.apply(&ev(i, put(&i.to_string()))).unwrap();
+            assert!(matches!(out, ApplyOutcome::Applied(_)), "{out:?}");
+        }
+        assert_eq!(h.writer.stats().fenced, 0);
+    }
+
+    #[test]
+    fn a_newer_leadership_fences_an_unclaimed_one() {
+        // The upgrade path: a log that starts unclaimed and then has a leader
+        // promoted into it. Events written before the promotion stand;
+        // anything still unclaimed afterwards does not.
+        let h = harness();
+        h.writer.apply(&ev(0, put("before"))).unwrap();
+        h.writer.apply(&ev_at(1, 5, "a", put("after"))).unwrap();
+        let out = h.writer.apply(&ev(2, put("straggler"))).unwrap();
+
+        assert_eq!(out, ApplyOutcome::Fenced(2));
+        assert_eq!(h.index.indexed(), vec!["before", "after"]);
+    }
+
+    #[test]
+    fn the_same_leader_writing_twice_is_not_fenced() {
+        // The obvious way to get this wrong is a strict comparison that
+        // fences a leader's own second write.
+        let h = harness();
+        for i in 0..10u64 {
+            let out = h
+                .writer
+                .apply(&ev_at(i, 7, "a", put(&i.to_string())))
+                .unwrap();
+            assert!(
+                matches!(out, ApplyOutcome::Applied(_)),
+                "event {i}: {out:?}"
+            );
+        }
+        assert_eq!(h.writer.stats().fenced, 0);
     }
 }
