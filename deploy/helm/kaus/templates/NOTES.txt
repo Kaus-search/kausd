@@ -83,6 +83,15 @@ Connection draining is OFF on this cluster
   cut off requests already in flight. Upgrade to 1.30+ to get it back.
 {{- end }}
 
+Turning up the logs without a restart:
+
+  kubectl exec -n {{ .Release.Namespace }} {{ include "kaus.fullname" . }}-0 -- \
+    curl -sX PUT localhost:{{ .Values.config.port }}/v1/_logging \
+      -H 'content-type: application/json' -d '{"level":"kaus_api=debug"}'
+
+  GET the same path to see the level in force. It lasts until the pod
+  restarts; `config.logLevel` is the durable setting.
+
 What to watch
 -------------
   - /readyz per replica. False for long after a restart means replay is slow;

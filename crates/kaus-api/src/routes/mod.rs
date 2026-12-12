@@ -99,6 +99,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(queries::delete),
         )
         // Operations.
+        .route("/v1/_logging", get(logging_get).put(logging_put))
         .route("/v1/_snapshot", post(snapshot).get(repositories::list))
         .route(
             "/v1/_snapshot/{repo}",
@@ -361,6 +362,52 @@ async fn openapi() -> Response {
 #[derive(Debug, Serialize)]
 struct SnapshotResponse {
     snapshot: String,
+}
+
+/// The log filter in force.
+#[derive(Debug, Serialize)]
+struct LoggingResponse {
+    level: String,
+}
+
+/// A new log filter. A level, or a full `RUST_LOG`-style directive.
+#[derive(Debug, Deserialize)]
+struct LoggingRequest {
+    level: String,
+}
+
+async fn logging_get() -> ApiResult<Json<LoggingResponse>> {
+    let level = crate::log_control::current()
+        .ok_or_else(|| KausError::Internal("logging is not under runtime control".into()))?;
+    Ok(Json(LoggingResponse { level }))
+}
+
+/// Change the log filter without restarting.
+///
+/// Restarting to raise the level costs a reopen, a log replay and a cold set
+/// of readers, and tends to destroy whatever you were trying to observe. This
+/// takes effect on the next event.
+///
+/// The change is deliberately not persisted: it lives until the process ends.
+/// A level someone raised at 3am to chase one request should not quietly
+/// survive into the next deploy, and the chart or the CRD remains the only
+/// place a durable level is set.
+async fn logging_put(Json(req): Json<LoggingRequest>) -> ApiResult<Json<LoggingResponse>> {
+    use crate::log_control::LogControlError;
+
+    crate::log_control::set(&req.level).map_err(|e| match e {
+        LogControlError::Unavailable => {
+            KausError::Internal("logging is not under runtime control".into())
+        }
+        LogControlError::Invalid(why) => KausError::BadRequest(why),
+    })?;
+
+    // Log the change at the one level that is always on, so the record of who
+    // changed what survives the change itself -- including a change that
+    // silences the very target that would have reported it.
+    tracing::warn!(level = %req.level, "log filter changed at runtime");
+
+    Ok(Json(LoggingResponse { level: req.level }))
 }
 
 async fn snapshot(State(state): State<AppState>) -> ApiResult<Json<SnapshotResponse>> {
