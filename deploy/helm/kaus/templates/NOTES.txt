@@ -103,3 +103,26 @@ What to watch
     a snapshot being written, not just the raw documents.
 
   Full details, including backup and restore: docs/deployment.md
+
+{{ if .Values.replication.enabled -}}
+Replication is ON. {{ .Values.replicaCount }} node(s) over one Kafka partition
+per index, topics named "{{ .Values.replication.topicPrefix }}.<index>".
+
+  {{ include "kaus.fullname" . }}-0   leader   accepts writes
+{{- if gt (int .Values.replicaCount) 1 }}
+  the rest             followers      refuse writes, serve reads
+{{- end }}
+
+Send writes to pod 0. A follower refuses them with a message saying so; it
+does not forward them, and it is not a degraded leader.
+
+A rolling update restarts the followers first and pod 0 last, so writes stop
+only at the very end of a rollout, and only until pod 0 is back. Nothing
+promotes a follower in the meantime.
+{{- else -}}
+Replication is OFF: this is a single node, and it accepts writes.
+
+Raising replicaCount without replication.enabled is refused at template time.
+Each replica would open its own private write log and they would diverge on
+the first write, with nothing to say they had.
+{{- end }}
