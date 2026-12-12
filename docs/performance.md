@@ -158,6 +158,56 @@ the profile once the larger cost was gone -- which is the ordinary shape of
 optimisation work, and the reason to re-profile after each change rather than
 working down a list written at the start.
 
+### 6. Resolve a page of text in one pass, not one lookup at a time
+
+Deep pagination was the worst case left against OpenSearch: 118ms against 10ms,
+twelve times slower, while `from=20` on the same sort cost 5ms. A 23x jump between
+page 3 and page 100 is not what paging deeper is supposed to cost.
+
+The profile said ZSTD. Not the sort -- the quicksorts in `BoundedTop::prune` and
+`finish` were 31 and 22 samples against 2874 in `ZSTD_decompressSequences` and 1438
+in `StrColumn::ord_to_str`.
+
+`ord_to_str` finds the sstable block holding its ordinal and decompresses it, every
+time, with no memory of the last one. Resolving a page in *ranking* order therefore
+walks the dictionary in random order: a block decompressed per result, the same
+blocks over and over. `from=1000` sorted by `created_at` then `id` resolved about a
+thousand sort keys and a thousand ids per segment -- the id field twice, once as the
+sort key and once as the tie-break -- so roughly six thousand decompressions over a
+dictionary of a few hundred blocks.
+
+Tantivy already has the right primitive: `sorted_ords_to_term_cb` opens each block
+once and streams through it. The page is now resolved column by column instead of
+document by document -- sort ordinals, then ids, each sorted and resolved in one
+pass -- and the old per-document path stays as the fallback for anything the batch
+cannot resolve, so this changes the order of the work and not its meaning.
+
+Collapse got the same treatment, and needed it more: it resolved one dictionary
+lookup per *group*, and a collapse over a high-cardinality field makes thousands of
+groups.
+
+Measured interleaved, both engines settled at three segments:
+
+| Case | vs previous |
+|---|---|
+| `pagination_deep_1000` | **0.03x** (118ms to 4.1ms) |
+| `term_keyword` | **0.04x** |
+| `wildcard_keyword` | 0.05x |
+| `collapse_inner_hits` | **0.08x** |
+| `collapse_author` | **0.12x** |
+| `exists_dense_field` | 0.15x |
+| the text queries | 0.17x - 0.33x |
+
+Across the whole suite: 50 faster, 4 slower, median p95 ratio **0.195**. The four
+slower are aggregation-only shapes that do not use this path at all and sit in the
+same 1.04x-1.15x noise band described above.
+
+This one is worth dwelling on. The cost was never in the query -- it was in handing
+back the answer, and it scaled with the size of the page rather than with the work
+the query did. `term_keyword` asks for 200 results and spent 26ms, almost all of it
+decompressing the same dictionary blocks repeatedly. No amount of looking at the
+posting walk would have found it.
+
 ## What did not change, and why
 
 **No filter cache.** It was the plan until the profile said otherwise. Kaus may still
