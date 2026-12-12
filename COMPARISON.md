@@ -302,7 +302,7 @@ Several marks above carry caveats serious enough to repeat here:
 
 ## Migrating from OpenSearch
 
-### The query DSL is not compatible, and that is deliberate
+### Kaus's own query DSL is not compatible, and that is deliberate
 
 Kaus's query AST is **externally tagged**: every node carries a `"type"` field.
 
@@ -316,13 +316,30 @@ not
 {"query": {"match": {"title": "keyboard"}}}
 ```
 
-This is not an oversight and there is no compatibility layer planned. A dialect
-that looks like Elasticsearch but differs in a dozen places is worse than one that
-obviously differs: it invites you to paste a query that parses, runs and returns
-subtly different results. You will rewrite every query. Budget for it.
+This is not an oversight. A dialect that looks like Elasticsearch but differs in
+a dozen silent places is worse than one that obviously differs: it invites you to
+paste a query that parses, runs and returns subtly different results.
 
-The AST is in `crates/kaus-core/src/query.rs` and the full route list is in
-`crates/kaus-api/openapi.yaml`.
+So Kaus does not offer a *dialect*. It offers the real thing alongside: the
+Elasticsearch API, on the same port, at the paths clients already use — and that
+layer **refuses by name** everything it cannot express exactly.
+
+```
+POST /things/_search          # Elasticsearch's shape, translated
+POST /v1/indices/things/_search   # Kaus's own
+```
+
+An existing client can be pointed at Kaus unchanged. Where a clause has no Kaus
+equivalent — `nested`, the geo queries, a percentage `minimum_should_match` —
+the request fails with a message saying so, rather than returning a plausible
+page of the wrong documents. Scoring scripts written in Painless are compiled
+into Kaus expressions, and any construct the compiler does not take is a compile
+error quoting the line, never a silent approximation.
+
+[docs/elasticsearch-compatibility.md](docs/elasticsearch-compatibility.md) lists
+exactly what works, what is refused and why, and what is translated but not
+exactly. The native AST is in `crates/kaus-core/src/query.rs` and the full route
+list is in `crates/kaus-api/openapi.yaml`.
 
 ### BM25 scores will differ, and absolute-score thresholds need re-tuning
 

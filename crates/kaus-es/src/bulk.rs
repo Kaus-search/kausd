@@ -1,0 +1,168 @@
+//! The Elasticsearch `_bulk` format.
+//!
+//! Newline-delimited JSON in pairs: an action line saying what to do and to
+//! which document, then, for anything but a delete, the document itself. The
+//! format is unforgiving about newlines and deliberately so -- it is meant to be
+//! streamed without parsing the whole body first.
+
+use kaus_core::{KausError, Result};
+use serde_json::{Map, Value};
+
+/// One operation read out of a bulk body.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BulkOp {
+    pub action: Action,
+    /// The index the line named, if it named one. Otherwise the request's.
+    pub index: Option<String>,
+    pub id: Option<String>,
+    pub doc: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Index,
+    Create,
+    Update,
+    Delete,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::Index => "index",
+            Action::Create => "create",
+            Action::Update => "update",
+            Action::Delete => "delete",
+        }
+    }
+}
+
+fn bad(msg: impl Into<String>) -> KausError {
+    KausError::BadRequest(msg.into())
+}
+
+/// Parse a bulk body into its operations.
+pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
+    let mut out = Vec::new();
+    let mut lines = body
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty());
+
+    while let Some((lineno, header)) = lines.next() {
+        let header: Map<String, Value> =
+            serde_json::from_str(header).map_err(|e| bad(format!("line {}: {e}", lineno + 1)))?;
+        if header.len() != 1 {
+            return Err(bad(format!(
+                "line {}: a bulk action names exactly one of index, create, \
+                 update or delete",
+                lineno + 1
+            )));
+        }
+        let (name, meta) = header.iter().next().expect("checked above");
+        let action = match name.as_str() {
+            "index" => Action::Index,
+            "create" => Action::Create,
+            "update" => Action::Update,
+            "delete" => Action::Delete,
+            other => {
+                return Err(bad(format!(
+                    "line {}: `{other}` is not a bulk action",
+                    lineno + 1
+                )))
+            }
+        };
+        let index = meta
+            .get("_index")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let id = meta.get("_id").and_then(Value::as_str).map(str::to_string);
+
+        let doc = if action == Action::Delete {
+            None
+        } else {
+            let (dl, body) = lines.next().ok_or_else(|| {
+                bad(format!(
+                    "line {}: `{name}` needs a document on the next line",
+                    lineno + 1
+                ))
+            })?;
+            let mut v: Value =
+                serde_json::from_str(body).map_err(|e| bad(format!("line {}: {e}", dl + 1)))?;
+            // An update wraps the document in `doc`, and may ask for an upsert.
+            if action == Action::Update {
+                v = v
+                    .get("doc")
+                    .cloned()
+                    .or_else(|| v.get("doc_as_upsert").and(None))
+                    .ok_or_else(|| {
+                        bad(format!(
+                            "line {}: an `update` needs a `doc`. Kaus has no scripted \
+                             updates, so `script` is not accepted here",
+                            dl + 1
+                        ))
+                    })?;
+            }
+            Some(v)
+        };
+
+        out.push(BulkOp {
+            action,
+            index,
+            id,
+            doc,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_an_index_pair() {
+        let ops = parse("{\"index\":{\"_index\":\"i\",\"_id\":\"1\"}}\n{\"a\":1}\n").unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].action, Action::Index);
+        assert_eq!(ops[0].index.as_deref(), Some("i"));
+        assert_eq!(ops[0].id.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_delete_has_no_document_line() {
+        let ops = parse(
+            "{\"delete\":{\"_index\":\"i\",\"_id\":\"1\"}}\n\
+             {\"index\":{\"_index\":\"i\",\"_id\":\"2\"}}\n{\"a\":1}\n",
+        )
+        .unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].action, Action::Delete);
+        assert!(ops[0].doc.is_none());
+        assert_eq!(ops[1].action, Action::Index);
+    }
+
+    #[test]
+    fn an_update_is_unwrapped() {
+        let ops = parse("{\"update\":{\"_id\":\"1\"}}\n{\"doc\":{\"a\":1}}\n").unwrap();
+        assert_eq!(ops[0].doc, Some(serde_json::json!({"a": 1})));
+    }
+
+    #[test]
+    fn blank_lines_are_skipped() {
+        let ops = parse("{\"index\":{\"_id\":\"1\"}}\n{\"a\":1}\n\n").unwrap();
+        assert_eq!(ops.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_document_line_is_an_error() {
+        let err = parse("{\"index\":{\"_id\":\"1\"}}\n").unwrap_err();
+        assert!(err.to_string().contains("next line"), "{err}");
+    }
+
+    #[test]
+    fn a_scripted_update_is_refused_by_name() {
+        let err = parse("{\"update\":{\"_id\":\"1\"}}\n{\"script\":\"ctx\"}\n").unwrap_err();
+        assert!(err.to_string().contains("script"), "{err}");
+    }
+}

@@ -1,0 +1,529 @@
+//! Elasticsearch query DSL to Kaus [`Query`].
+//!
+//! The DSL is internally tagged by position: `{"match": {"title": "hello"}}`
+//! means the clause kind, the field and the value, in that nesting order, and
+//! each kind plays by slightly different rules about whether the leaf is a bare
+//! value or an object of options. That shape is why this file is mostly careful
+//! unwrapping rather than interesting logic.
+
+use kaus_core::query::{FieldBoost, Fuzziness, Query};
+use kaus_core::{KausError, Result};
+use serde_json::Value;
+
+/// Translate one Elasticsearch query clause.
+pub fn translate_query(v: &Value) -> Result<Query> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| bad("a query clause must be an object"))?;
+    if obj.len() != 1 {
+        return Err(bad(format!(
+            "a query clause must have exactly one key naming its type, found {}. \
+             Elasticsearch requires this too; several keys here usually means a \
+             `bool` was meant",
+            obj.len()
+        )));
+    }
+    let (kind, body) = obj.iter().next().expect("checked above");
+    match kind.as_str() {
+        "match_all" => Ok(Query::MatchAll),
+        "match_none" => Ok(Query::MatchNone),
+        "term" => term(body),
+        "terms" => terms(body),
+        "range" => range(body),
+        "exists" => exists(body),
+        "match" => match_query(body),
+        "match_phrase" => match_phrase(body),
+        "match_phrase_prefix" => match_phrase_prefix(body),
+        "match_bool_prefix" => match_bool_prefix(body),
+        "multi_match" => multi_match(body),
+        "prefix" => prefix(body),
+        "wildcard" => wildcard(body),
+        "regexp" => regexp(body),
+        "fuzzy" => fuzzy(body),
+        "bool" => boolean(body),
+        "dis_max" => dis_max(body),
+        "constant_score" => constant_score(body),
+        "boosting" => boosting(body),
+        "ids" => ids(body),
+        "function_score" | "script_score" => crate::search::script_score(kind, body),
+        "rank_feature" => rank_feature(body),
+        "nested" => Err(bad(
+            "`nested` has no Kaus equivalent: nested documents match independently \
+             of their parent, and flattening would change which documents match. \
+             Index the nested documents as their own index and join in the caller",
+        )),
+        "geo_distance" | "geo_bounding_box" | "geo_shape" | "geo_polygon" => Err(bad(format!(
+            "`{kind}` needs geospatial support, which Kaus does not have"
+        ))),
+        "more_like_this" => Err(bad("`more_like_this` is not implemented")),
+        "knn" => Err(bad("`knn` needs vector search, which Kaus does not have")),
+        "span_near" | "span_term" | "span_or" | "span_not" | "span_first" => Err(bad(format!(
+            "`{kind}` is not implemented; `match_phrase` with `slop` covers the \
+             common case of terms near each other"
+        ))),
+        other => Err(bad(format!("unknown query type `{other}`"))),
+    }
+}
+
+fn bad(msg: impl Into<String>) -> KausError {
+    KausError::Query(msg.into())
+}
+
+/// `{"field": <value>}` or `{"field": {"value": <value>, ...}}`.
+///
+/// Both spellings are legal Elasticsearch for several clause kinds, so every
+/// leaf goes through here rather than each caller re-deciding.
+fn single_field<'a>(body: &'a Value, kind: &str) -> Result<(&'a str, &'a Value)> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| bad(format!("`{kind}` must be an object keyed by field name")))?;
+    let mut it = obj.iter();
+    let (field, value) = it
+        .next()
+        .ok_or_else(|| bad(format!("`{kind}` names no field")))?;
+    if it.next().is_some() {
+        return Err(bad(format!(
+            "`{kind}` takes one field; Elasticsearch ignores the rest silently, \
+             which is worse than saying so"
+        )));
+    }
+    Ok((field.as_str(), value))
+}
+
+/// The leaf value, whether written bare or wrapped in `{"value": ...}`.
+fn leaf<'a>(v: &'a Value, key: &str) -> &'a Value {
+    match v {
+        Value::Object(o) => o.get(key).or_else(|| o.get("value")).unwrap_or(v),
+        other => other,
+    }
+}
+
+fn opt_f32(v: &Value, key: &str) -> Option<f32> {
+    v.get(key).and_then(Value::as_f64).map(|f| f as f32)
+}
+
+fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
+
+/// Elasticsearch's `fuzziness`: a number, or `"AUTO"`, or `"AUTO:a,b"`.
+fn fuzziness(v: &Value) -> Result<Option<Fuzziness>> {
+    let Some(f) = v.get("fuzziness") else {
+        return Ok(None);
+    };
+    match f {
+        Value::Number(n) => Ok(Some(Fuzziness::Exact(n.as_u64().unwrap_or(0) as u8))),
+        Value::String(s)
+            if s.eq_ignore_ascii_case("auto") || s.to_ascii_uppercase().starts_with("AUTO") =>
+        {
+            Ok(Some(Fuzziness::default()))
+        }
+        Value::String(s) => s
+            .parse::<u8>()
+            .map(|d| Some(Fuzziness::Exact(d)))
+            .map_err(|_| bad(format!("fuzziness {s:?} is neither a number nor AUTO"))),
+        other => Err(bad(format!(
+            "fuzziness must be a number or AUTO, got {other}"
+        ))),
+    }
+}
+
+/// `minimum_should_match`, which Elasticsearch also spells as a percentage.
+fn minimum_should_match(v: &Value) -> Result<Option<i32>> {
+    let Some(m) = v.get("minimum_should_match") else {
+        return Ok(None);
+    };
+    match m {
+        Value::Number(n) => Ok(n.as_i64().map(|i| i as i32)),
+        Value::String(s) => {
+            let t = s.trim();
+            if let Some(pct) = t.strip_suffix('%') {
+                // A percentage needs the clause count, which the caller resolves.
+                // Negative percentages mean "all but this share"; both are rounded
+                // down by Elasticsearch, and both are rejected here rather than
+                // approximated, because getting it subtly wrong changes recall.
+                let _ = pct;
+                return Err(bad(format!(
+                    "minimum_should_match {s:?} is a percentage, which Kaus does not \
+                     take; give a whole number of clauses"
+                )));
+            }
+            t.parse::<i32>()
+                .map(Some)
+                .map_err(|_| bad(format!("minimum_should_match {s:?} is not a number")))
+        }
+        other => Err(bad(format!(
+            "minimum_should_match must be a number, got {other}"
+        ))),
+    }
+}
+
+fn term(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "term")?;
+    let q = Query::Term {
+        field: field.to_string(),
+        value: leaf(v, "value").clone().into(),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn terms(body: &Value) -> Result<Query> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| bad("`terms` must be an object"))?;
+    // `boost` sits beside the field inside `terms`, unlike every other clause.
+    let (field, v) = obj
+        .iter()
+        .find(|(k, _)| k.as_str() != "boost")
+        .ok_or_else(|| bad("`terms` names no field"))?;
+    let values = v
+        .as_array()
+        .ok_or_else(|| bad("`terms` takes an array of values"))?
+        .iter()
+        .map(|x| x.clone().into())
+        .collect();
+    let q = Query::Terms {
+        field: field.to_string(),
+        values,
+    };
+    Ok(boost_wrap(
+        q,
+        body.get("boost").and_then(Value::as_f64).map(|f| f as f32),
+    ))
+}
+
+fn range(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "range")?;
+    let get = |k: &str| v.get(k).cloned().map(kaus_core::Value::from);
+    let q = Query::Range {
+        field: field.to_string(),
+        gte: get("gte").or_else(|| get("from")),
+        gt: get("gt"),
+        lte: get("lte").or_else(|| get("to")),
+        lt: get("lt"),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn exists(body: &Value) -> Result<Query> {
+    let field = opt_str(body, "field")
+        .ok_or_else(|| bad("`exists` needs a `field`"))?
+        .to_string();
+    Ok(Query::Exists { field })
+}
+
+fn match_query(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "match")?;
+    let text = leaf(v, "query")
+        .as_str()
+        .ok_or_else(|| bad("`match` needs a string `query`"))?
+        .to_string();
+    Ok(Query::Match {
+        field: field.to_string(),
+        text,
+        operator: opt_str(v, "operator").map(|s| s.to_ascii_lowercase()),
+        fuzziness: fuzziness(v)?,
+        boost: opt_f32(v, "boost"),
+    })
+}
+
+fn match_phrase(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "match_phrase")?;
+    let text = leaf(v, "query")
+        .as_str()
+        .ok_or_else(|| bad("`match_phrase` needs a string `query`"))?
+        .to_string();
+    Ok(Query::Phrase {
+        field: field.to_string(),
+        text,
+        slop: v.get("slop").and_then(Value::as_u64).unwrap_or(0) as u32,
+        boost: opt_f32(v, "boost"),
+    })
+}
+
+fn match_phrase_prefix(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "match_phrase_prefix")?;
+    let text = leaf(v, "query")
+        .as_str()
+        .ok_or_else(|| bad("`match_phrase_prefix` needs a string `query`"))?
+        .to_string();
+    Ok(Query::PhrasePrefix {
+        field: field.to_string(),
+        text,
+        boost: opt_f32(v, "boost"),
+    })
+}
+
+fn match_bool_prefix(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "match_bool_prefix")?;
+    let text = leaf(v, "query")
+        .as_str()
+        .ok_or_else(|| bad("`match_bool_prefix` needs a string `query`"))?
+        .to_string();
+    Ok(Query::MatchBoolPrefix {
+        field: field.to_string(),
+        text,
+        operator: opt_str(v, "operator").map(|s| s.to_ascii_lowercase()),
+        fuzziness: fuzziness(v)?,
+        minimum_should_match: minimum_should_match(v)?,
+        boost: opt_f32(v, "boost"),
+    })
+}
+
+fn multi_match(body: &Value) -> Result<Query> {
+    let text = leaf(body, "query")
+        .as_str()
+        .ok_or_else(|| bad("`multi_match` needs a string `query`"))?
+        .to_string();
+    let fields = body
+        .get("fields")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("`multi_match` needs `fields`"))?;
+    let fields: Result<Vec<FieldBoost>> = fields
+        .iter()
+        .map(|f| {
+            let s = f
+                .as_str()
+                .ok_or_else(|| bad("`multi_match` fields must be strings"))?;
+            // "title^3" is Elasticsearch's per-field boost.
+            Ok(match s.split_once('^') {
+                Some((name, b)) => FieldBoost {
+                    field: name.to_string(),
+                    boost: b.parse().unwrap_or(1.0),
+                },
+                None => FieldBoost {
+                    field: s.to_string(),
+                    boost: 1.0,
+                },
+            })
+        })
+        .collect();
+
+    // `best_fields` is Elasticsearch's default and means dis-max across fields,
+    // which is what `tie_breaker` expresses here. `most_fields` and `cross_fields`
+    // add instead, which is the absence of a tie breaker.
+    let ty = opt_str(body, "type").unwrap_or("best_fields");
+    let tie_breaker = match ty {
+        "best_fields" | "phrase" | "phrase_prefix" => {
+            Some(opt_f32(body, "tie_breaker").unwrap_or(0.0))
+        }
+        "most_fields" | "cross_fields" | "bool_prefix" => opt_f32(body, "tie_breaker"),
+        other => {
+            return Err(bad(format!(
+                "multi_match type `{other}` is not implemented"
+            )))
+        }
+    };
+
+    let q = Query::MultiMatch {
+        fields: fields?,
+        text,
+        operator: opt_str(body, "operator").map(|s| s.to_ascii_lowercase()),
+        fuzziness: fuzziness(body)?,
+        tie_breaker,
+    };
+    Ok(boost_wrap(q, opt_f32(body, "boost")))
+}
+
+fn prefix(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "prefix")?;
+    let value = leaf(v, "value")
+        .as_str()
+        .ok_or_else(|| bad("`prefix` needs a string value"))?
+        .to_string();
+    let q = Query::Prefix {
+        field: field.to_string(),
+        value,
+        case_insensitive: v
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn wildcard(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "wildcard")?;
+    let pattern = leaf(v, "wildcard")
+        .as_str()
+        .or_else(|| leaf(v, "value").as_str())
+        .ok_or_else(|| bad("`wildcard` needs a string pattern"))?
+        .to_string();
+    let q = Query::Wildcard {
+        field: field.to_string(),
+        pattern,
+        case_insensitive: v
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn regexp(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "regexp")?;
+    let pattern = leaf(v, "value")
+        .as_str()
+        .ok_or_else(|| bad("`regexp` needs a string pattern"))?
+        .to_string();
+    let q = Query::Regexp {
+        field: field.to_string(),
+        pattern,
+        case_insensitive: v
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn fuzzy(body: &Value) -> Result<Query> {
+    let (field, v) = single_field(body, "fuzzy")?;
+    let value = leaf(v, "value")
+        .as_str()
+        .ok_or_else(|| bad("`fuzzy` needs a string value"))?
+        .to_string();
+    let q = Query::Fuzzy {
+        field: field.to_string(),
+        value,
+        fuzziness: fuzziness(v)?,
+        transpositions: v.get("fuzzy_transpositions").and_then(Value::as_bool),
+    };
+    Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+/// One clause, or an array of them: Elasticsearch accepts either everywhere.
+fn clauses(v: Option<&Value>) -> Result<Vec<Query>> {
+    match v {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items.iter().map(translate_query).collect(),
+        Some(one) => Ok(vec![translate_query(one)?]),
+    }
+}
+
+fn boolean(body: &Value) -> Result<Query> {
+    let q = Query::Bool {
+        must: clauses(body.get("must"))?,
+        should: clauses(body.get("should"))?,
+        filter: clauses(body.get("filter"))?,
+        must_not: clauses(body.get("must_not"))?,
+        minimum_should_match: minimum_should_match(body)?,
+    };
+    Ok(boost_wrap(q, opt_f32(body, "boost")))
+}
+
+fn dis_max(body: &Value) -> Result<Query> {
+    Ok(Query::DisMax {
+        queries: clauses(body.get("queries"))?,
+        tie_breaker: opt_f32(body, "tie_breaker"),
+        boost: opt_f32(body, "boost"),
+    })
+}
+
+fn constant_score(body: &Value) -> Result<Query> {
+    let inner = body
+        .get("filter")
+        .ok_or_else(|| bad("`constant_score` needs a `filter`"))?;
+    Ok(Query::ConstScore {
+        query: Box::new(translate_query(inner)?),
+        boost: opt_f32(body, "boost"),
+    })
+}
+
+/// `boosting`: keep the positive clause, demote anything also matching `negative`.
+///
+/// Expressed as a `should` over the positive clause and a negatively-boosted
+/// copy of the negative one. Elasticsearch multiplies the score of a matching
+/// negative by `negative_boost`; Kaus has no multiplicative demotion, so this is
+/// the nearest honest arrangement and it is documented as such rather than
+/// presented as exact.
+fn boosting(body: &Value) -> Result<Query> {
+    let positive = body
+        .get("positive")
+        .ok_or_else(|| bad("`boosting` needs a `positive` clause"))?;
+    let negative = body
+        .get("negative")
+        .ok_or_else(|| bad("`boosting` needs a `negative` clause"))?;
+    let negative_boost = opt_f32(body, "negative_boost").unwrap_or(0.5);
+    Ok(Query::Bool {
+        must: vec![translate_query(positive)?],
+        should: vec![Query::Boost {
+            query: Box::new(translate_query(negative)?),
+            boost: negative_boost,
+        }],
+        filter: Vec::new(),
+        must_not: Vec::new(),
+        minimum_should_match: Some(0),
+    })
+}
+
+fn ids(body: &Value) -> Result<Query> {
+    let values = body
+        .get("values")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("`ids` needs `values`"))?
+        .iter()
+        .map(|x| x.clone().into())
+        .collect();
+    Ok(Query::Terms {
+        field: "_id".to_string(),
+        values,
+    })
+}
+
+/// `rank_feature`: rank by a stored number rather than by text.
+///
+/// Elasticsearch has a field type for this; Kaus expresses the same idea with a
+/// fast field or a counter read from an expression, which is more general -- the
+/// saturation and logarithm functions are the same ones. The translation is
+/// therefore to a `script_score` over the equivalent expression.
+fn rank_feature(body: &Value) -> Result<Query> {
+    let field = opt_str(body, "field").ok_or_else(|| bad("`rank_feature` needs a `field`"))?;
+    let boost = opt_f32(body, "boost").unwrap_or(1.0);
+    let expr = if let Some(sat) = body.get("saturation") {
+        let pivot = opt_f32(sat, "pivot")
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| format!("field(\"{field}\")"));
+        format!("{boost} * saturation(field(\"{field}\"), {pivot})")
+    } else if let Some(log) = body.get("log") {
+        let scaling = opt_f32(log, "scaling_factor")
+            .ok_or_else(|| bad("`rank_feature` `log` needs a `scaling_factor`"))?;
+        format!("{boost} * log_feature(field(\"{field}\"), {scaling})")
+    } else if let Some(sig) = body.get("sigmoid") {
+        let pivot =
+            opt_f32(sig, "pivot").ok_or_else(|| bad("`rank_feature` `sigmoid` needs a `pivot`"))?;
+        let exponent = opt_f32(sig, "exponent")
+            .ok_or_else(|| bad("`rank_feature` `sigmoid` needs an `exponent`"))?;
+        format!("{boost} * sigmoid(field(\"{field}\"), {pivot}, {exponent})")
+    } else if body.get("linear").is_some() {
+        format!("{boost} * linear(field(\"{field}\"))")
+    } else {
+        // Elasticsearch's default function is saturation with a pivot it derives
+        // from the data. There is no way to derive it here, so rather than invent
+        // one the caller is asked to say which they meant.
+        return Err(bad(format!(
+            "`rank_feature` on `{field}` names no function. Give `saturation`, \
+             `log`, `sigmoid` or `linear`: Elasticsearch's default pivot is derived \
+             from the indexed data, which cannot be reproduced here, and guessing \
+             it would quietly change your ranking"
+        )));
+    };
+    Ok(Query::ScriptScore {
+        query: Box::new(Query::Exists {
+            field: field.to_string(),
+        }),
+        expr,
+        mode: Default::default(),
+        min_score: None,
+    })
+}
+
+fn boost_wrap(q: Query, boost: Option<f32>) -> Query {
+    match boost {
+        Some(b) if (b - 1.0).abs() > f32::EPSILON => Query::Boost {
+            query: Box::new(q),
+            boost: b,
+        },
+        _ => q,
+    }
+}

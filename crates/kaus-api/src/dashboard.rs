@@ -26,7 +26,6 @@
 //! the UI — see `docs/dashboard.md` for the seam this leaves.
 
 use axum::body::Body;
-use axum::extract::Path as UrlPath;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -111,28 +110,63 @@ fn parse_bool(raw: &str) -> bool {
 }
 
 /// Add the dashboard to a built API router. A no-op when it is switched off,
-/// so `/` then falls through to the API's own JSON 404.
+/// so `/` then keeps the Elasticsearch-compatible banner the API router put
+/// there.
+///
+/// Two things want the root. A browser arriving at `http://host:8080/` wants
+/// the dashboard; an Elasticsearch client probing the same URL wants the version
+/// banner, which is how it decides what it is talking to and therefore which
+/// requests to send. Rather than making one of them lose, the handler reads the
+/// `Accept` header the client already sends and answers the question that was
+/// actually asked -- HTML to something that asked for HTML, JSON to everything
+/// else, which is what a client library sends.
 pub fn mount(router: Router, cfg: DashboardConfig) -> Router {
     if !cfg.enabled {
-        return router;
+        // Nothing to negotiate with: the banner is the only answer `/` has.
+        return router.route(
+            "/",
+            get(|| async {
+                axum::Json(kaus_es::response::root("kaus", env!("CARGO_PKG_VERSION")))
+            }),
+        );
     }
     let cfg = Arc::new(cfg);
     let root = cfg.clone();
     router
         .route(
             "/",
-            get(move || {
+            get(move |headers: axum::http::HeaderMap| {
                 let cfg = root.clone();
-                async move { serve(&cfg, "index.html") }
+                async move {
+                    let wants_html = headers
+                        .get(axum::http::header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|a| a.contains("text/html"));
+                    if wants_html {
+                        serve(&cfg, "index.html").into_response()
+                    } else {
+                        axum::Json(kaus_es::response::root("kaus", env!("CARGO_PKG_VERSION")))
+                            .into_response()
+                    }
+                }
             }),
         )
-        .route(
-            "/{*path}",
-            get(move |UrlPath(path): UrlPath<String>| {
-                let cfg = cfg.clone();
-                async move { serve(&cfg, &path) }
-            }),
-        )
+        // The static assets are a fallback rather than a route, so that every
+        // real endpoint wins the path first. As a `/{*path}` route this would
+        // collide with the Elasticsearch-compatible `/{index}/_doc/{id}`, and
+        // more importantly it would mean a typo in an API path returned a web
+        // page instead of an error.
+        .fallback(move |method: axum::http::Method, uri: axum::http::Uri| {
+            let cfg = cfg.clone();
+            async move {
+                if method != axum::http::Method::GET {
+                    return api_not_found();
+                }
+                // `{*path}` used to capture without the leading slash, and
+                // `is_api_path` still reads the first segment that way.
+                serve(&cfg, uri.path().trim_start_matches('/'))
+            }
+        })
 }
 
 /// Prefixes the API owns. A path under one of these that reached the dashboard
@@ -141,8 +175,19 @@ pub fn mount(router: Router, cfg: DashboardConfig) -> Router {
 const API_PREFIXES: [&str; 5] = ["v1", "healthz", "readyz", "metrics", "openapi.yaml"];
 
 fn is_api_path(path: &str) -> bool {
-    let head = path.split('/').next().unwrap_or("");
-    API_PREFIXES.contains(&head)
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let Some(head) = segments.next() else {
+        return false;
+    };
+    if API_PREFIXES.contains(&head) {
+        return true;
+    }
+    // Elasticsearch names every endpoint with a leading underscore -- `_search`,
+    // `_bulk`, `_alias` -- precisely so that index names and endpoints can share
+    // the same path space. A request with one of those in it was meant for the
+    // API, so a misspelt endpoint must come back as a JSON error. Serving the
+    // dashboard's HTML instead would leave a client parsing a web page.
+    path.split('/').any(|s| s.starts_with('_'))
 }
 
 fn serve(cfg: &DashboardConfig, path: &str) -> Response {

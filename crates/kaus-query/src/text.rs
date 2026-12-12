@@ -123,6 +123,52 @@ pub(crate) fn compile_match(
     Ok(apply_boost(query, boost))
 }
 
+/// `match_bool_prefix`: every token is a term except the last, which is a prefix.
+///
+/// The shape a search-as-you-type box wants. Unlike `phrase_prefix` the tokens
+/// need not be adjacent or in order -- somebody halfway through typing may well
+/// have typed the words in whatever order came to mind -- so this is a boolean
+/// over the completed words plus a prefix for the word still under the cursor.
+///
+/// `minimum_should_match` applies when the operator leaves the clauses optional,
+/// which is how a long query stays useful when one word is misspelt.
+pub(crate) fn compile_match_bool_prefix(
+    ctx: &QueryCtx,
+    field_name: &str,
+    text: &str,
+    operator: Option<&str>,
+    fuzziness: Option<&Fuzziness>,
+    minimum_should_match: Option<i32>,
+    boost: Option<f32>,
+) -> Result<Box<dyn TQuery>> {
+    let (field, def) = ctx.resolve(field_name)?;
+    let occur = occur_for(operator)?;
+    let tokens = analyze(ctx, def, text)?;
+    if tokens.is_empty() {
+        return Ok(Box::new(EmptyQuery));
+    }
+    let last = tokens.len() - 1;
+    let mut clauses: Vec<(Occur, Box<dyn TQuery>)> = Vec::with_capacity(tokens.len());
+    for (i, t) in tokens.iter().enumerate() {
+        let q: Box<dyn TQuery> = if i == last {
+            // The word being typed: anything starting with it will do. Fuzziness
+            // is deliberately not applied here -- a prefix of a half-typed word is
+            // already a loose match, and the two together match nearly anything.
+            crate::compile::regex_query(&crate::patterns::prefix_to_regex(&t.text)?, field)?
+        } else {
+            token_query(field, &t.text, fuzziness)
+        };
+        clauses.push((occur, q));
+    }
+    let boolean = match minimum_should_match {
+        Some(msm) if occur == Occur::Should => {
+            BooleanQuery::with_minimum_required_clauses(clauses, msm.max(0) as usize)
+        }
+        _ => BooleanQuery::new(clauses),
+    };
+    Ok(apply_boost(Box::new(boolean), boost))
+}
+
 /// `multi_match`: the same analysis per field, combined across fields.
 ///
 /// With `tie_breaker` set the fields compete through a dis-max (best field wins,

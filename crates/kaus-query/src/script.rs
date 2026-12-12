@@ -345,6 +345,16 @@ impl SegmentEval {
             let mut out = Vec::new();
             self.fast
                 .for_each_f64(info.slot, doc, |v| out.push(info.numeric.wrap(v)));
+            // A field *may* hold several values and still hold one. Handing back
+            // a one-element array would make `field("price") * 2` arithmetic on
+            // an array, which is an error, which the scoring helpers turn into a
+            // score of zero -- so every document would rank the same and nothing
+            // would say the field was the reason. Translated Elasticsearch
+            // mappings make this the common case, because a mapping never says a
+            // field is single-valued.
+            if out.len() == 1 {
+                return out.remove(0);
+            }
             return Value::Arr(out);
         }
         self.fast.value(info.slot, doc)

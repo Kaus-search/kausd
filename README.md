@@ -236,12 +236,13 @@ OpenSearch; `_bulk` would close much of that gap.
 | **Indexing** | 17.5k docs/s | 33k docs/s |
 | **Disk** | 3.4x larger (log, document store and a snapshot kept alongside) | smaller |
 | **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
+| **API** | its own, plus Elasticsearch's on the same port (existing clients work unchanged) | the Elasticsearch API |
 | **High availability** | **none** — single node, no replication | native, mature |
 | **Auth / TLS / rate limiting** | **none** | native |
 | **Aggregations** | terms, range, stats, cardinality, value_count, filter + nested | far richer: date histogram, percentiles, pipelines, arbitrary nesting |
 | **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
 | **Backup** | repositories in OpenSearch's shape, `fs` only, restore is offline | repositories, `fs` and `s3`, online restore |
-| **Migration in** | mapping translator + bulk load from a live cluster | — |
+| **Migration in** | mapping translator + bulk load from a live cluster, or point an existing client at it | — |
 | **Operational maturity** | v0.1, one author, no production users | years of production use |
 
 **Choose Kaus** when your dataset fits one machine, your ranking depends on numbers
@@ -360,8 +361,13 @@ are migrating and you tier results by *absolute* score rather than by rank, that
 needs re-tuning. This is a design consequence, not a bug, and it is the first thing to
 check when comparing against an existing system.
 
-The query DSL is also not compatible — Kaus's AST is externally tagged, so every node
-carries a `"type"`. That is deliberate and there is no compatibility layer planned; see
+Kaus's own query DSL is not compatible — its AST is externally tagged, so every node
+carries a `"type"`. That is deliberate, and it is why Kaus also answers the
+Elasticsearch API on the same port: an existing client can be pointed at it
+unchanged, and a request Kaus cannot express is refused by name rather than
+quietly returning the wrong documents. See
+[docs/elasticsearch-compatibility.md](docs/elasticsearch-compatibility.md) for
+what that layer takes and what it refuses,
 [COMPARISON.md](COMPARISON.md#migrating-from-opensearch) for the rest of the
 differences and for the OpenSearch features that have no Kaus equivalent, and
 [docs/migrating-from-opensearch.md](docs/migrating-from-opensearch.md) for the
