@@ -177,25 +177,106 @@ Two API notes that cost time: `ObjectStore::put`/`get`/`delete` live on
 `ObjectStoreExt`, which is **not dyn-safe**. Through `Arc<dyn ObjectStore>`
 use `put_opts`, `get_opts` and `delete_stream`.
 
-**Wiring: not done.** This is the rest of Stage 1:
-- `RepositoryKind::S3 { … }` plus its `check()`
-- four handlers in `routes/repositories.rs` that do raw `read_dir` on a
-  `PathBuf` must go through `SnapshotStore`
-- `engine.backup_to(&Path, &str)` must take a target, not a path. It already
-  maps onto the trait: snapshot, stage, publish
+**Wiring: done** (#15). `RepositoryKind::S3 { bucket, base_path }` with a
+`check()` that rejects a bucket containing `://` or `/` -- a `location` and a
+bucket name look alike enough that someone will paste one into the other.
+`repositories.rs` goes through `SnapshotStore` rather than `read_dir`, and
+`engine.backup_to` takes a repository rather than a path.
 
-### Stage 2 — read replicas
+The API accepts no credentials. `access_key`, `secret_key` and
+`session_token` are refused with an error that points at the environment and
+at IRSA, because a credential in a repository definition is a credential in
+whatever holds the repository definitions, and it outlives the person who put
+it there.
 
-Not started. Replicas get segments and open them; replication is delegated to
-the object store. Quickwit validates the shape (Tantivy on object storage,
-stateless searchers) but its S3 round trip is ~70 ms TTFB and at least two
-round trips, so it is not a model to copy wholesale for a 13 ms workload.
+Round-tripped against a real S3 server in CI, not a mock. Getting one was
+most of the work: Bitnami's MinIO image is retired, `quay.io/minio` is 401,
+`dl.min.io` is 410, and LocalStack now wants an auth token. `adobe/s3mock`
+works, with the bucket created explicitly -- it ignores `initialBuckets`.
 
-### Stage 3 — writer failover
+### Stage 2 — replicas that follow the write log
 
-Not started, and **still not recommended**. The index is derived data whose
-source of truth is a primary database, so failover buys much less than it
-costs. Stopping after Stage 2 remains the advice.
+**Done** (#17, #19). Not the shape this document originally proposed.
+
+The original plan had replicas pull segments from the object store. The
+simpler thing turned out to be already half-built: `SPEC.md` had described two
+deployment modes over one write path from the beginning, and `EventSource` was
+the seam, with `WalSource` its only implementation. So the second
+implementation is a Kafka partition, and the writer is untouched.
+
+`WriteLog` is either the local file or the partition; nothing above it knows
+which. A leader appends and applies in one critical section exactly as before.
+A follower never appends and reads the same partition from its own position.
+That is the whole protocol: no heartbeat, no handshake, nothing between the
+two nodes to get out of step. They agree because they applied the same events
+in the same order, not because they compared notes.
+
+No consumer groups, deliberately. A group divides records among its members so
+each is handled once, which would give two replicas half the corpus each.
+Every replica reads the whole partition.
+
+Three mistakes worth keeping, because all three were quiet:
+
+- **The replay cursor is the log's offset, never a count of what was
+  applied.** `apply_batch` skips what the snapshot already covers, so the two
+  differ on every replay that overlaps a checkpoint -- which is every replay.
+  Advancing by the applied count re-reads the same records forever.
+- **Replaying is not being searchable.** Twice: once in the boot replay, once
+  in the follower loop. An index that holds its whole tail and can find none
+  of it looks exactly like lost data, and the node reports itself healthy.
+  The boot replay was caught by an existing test; the follower loop only by
+  the broker tests, because catching up at boot commits and tailing did not.
+- **The follower's write guard has to come before the preconditions.** A
+  delete of a document it had not yet replicated came back `document not
+  found`: true, and it would have sent whoever read it hunting for missing
+  data rather than looking at the node they had addressed.
+
+### Stage 3 — surviving a handover
+
+**Fencing: done** (#21). A node had a role, but nothing enforced it beyond
+that node's own opinion of itself. A leader that is partitioned, paused by a
+long GC, or restarted into the wrong flag keeps producing -- and a handover is
+exactly when that happens, because the old leader does not find out at the
+instant the new one starts.
+
+The broker will not help: `rskafka` 0.6 hardcodes `is_transactional: false`
+and `producer_epoch: -1`. No idempotent producer, no transactions, no fencing
+to lean on.
+
+So the log does it, being the only thing the two nodes share. Every event
+carries the leadership it was written under; every applier ignores anything
+older than the newest it has seen. The stale events still arrive -- nothing
+can stop that -- and are never applied by anyone, including their own author
+once it catches up. **No node has to be stopped, reached, or even
+reachable**, which is the property worth having, because the case you need it
+in is the case where you cannot talk to the node you want to stop.
+
+An epoch is the log offset at promotion. Two nodes promoted against the same
+offset tie; node identity breaks it. Which one wins does not matter, and the
+test asserts the thing that does: two independent appliers fed the same events
+**agree**. Asserting a preferred winner would have passed while testing
+nothing.
+
+A fenced event advances the offset fence like any other. Skipping it would
+turn a stale write into a gap and the writer would refuse every good event
+after it -- a dead node silently wedging a healthy one.
+
+A single writer never claims an epoch, so nothing is ever fenced and old
+events decode as unclaimed. That is every deployment that exists today.
+
+**Promotion policy: not built, and it belongs in the operator.** Fencing makes
+a handover *safe*; it does not decide *when* one happens. Kubernetes already
+has the primitive -- a `Lease`, with real mutual exclusion from the API
+server's optimistic concurrency -- and the operator already exists and already
+talks to the API server. Putting election in the engine would mean
+reimplementing that, worse, in a process that cannot see the cluster.
+
+The earlier advice in this document was to stop before Stage 3 because the
+index is derived data whose source of truth is a primary database. That
+reasoning still holds for *automatic* failover. It does not hold for
+*rollouts*, which are the actual ask: a rollout is a planned handover, it
+happens on every deploy, and without fencing every one of them has a window
+where two nodes believe they are the writer.
 
 ### An architecture note worth keeping
 
@@ -270,10 +351,24 @@ found this.
 
 ## 6. What is left
 
-1. **Stage 1 wiring** — `RepositoryKind::S3`, the four route handlers,
-   `backup_to` through a target.
-2. **Chart log levels** — configurable, for debugging in production.
-3. **Stage 2** — read replicas.
-4. **Operator** — rollouts with no data loss and no throughput loss.
-5. **The 7.5 GB change** — designed and measured in §1, deliberately not
-   built yet.
+1. **Promotion policy in the operator** — a `Lease` for election, and a
+   rollout that promotes a follower, waits for it to catch up, then restarts
+   the old leader. Fencing (#21) makes this safe; nothing yet makes it happen.
+   This is the last piece of the original ask.
+2. **The 7.5 GB change** — designed and measured in §1, deliberately not
+   built yet, on the user's instruction to note the target and move on.
+
+Done since this document was first written: Stage 1 wiring (#15), chart log
+levels (#13) and the runtime `/v1/_logging` endpoint, Stage 2 (#17, #19), and
+fencing (#21).
+
+### A note on how the tests have been earning their keep
+
+Every bug in this document was found by a test, and in each case by a test
+that ran something real rather than a mock: an index restarting, a follower
+reading from an actual broker. None of them would have been caught by
+reading the code, and three of the four were silent — a healthy node,
+reporting itself caught up, serving wrong answers.
+
+That is the argument for the broker and S3 jobs in CI costing what they cost.
+They have each found something the unit tests did not.

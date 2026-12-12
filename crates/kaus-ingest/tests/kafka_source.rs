@@ -70,6 +70,7 @@ fn event(index: &str, id: &str) -> WriteEvent {
             doc: Document::new(id).with("body", kaus_core::Value::Str("x".into())),
             if_version: None,
         },
+        epoch: Default::default(),
     }
 }
 

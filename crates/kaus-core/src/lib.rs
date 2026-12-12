@@ -16,7 +16,7 @@ pub mod value;
 
 pub use doc::Document;
 pub use error::{KausError, Result};
-pub use event::{CounterOp, UpdateOp, WriteEvent, WriteOp};
+pub use event::{CounterOp, Epoch, UpdateOp, WriteEvent, WriteOp};
 pub use query::Query;
 pub use schema::{FieldDef, FieldType, IndexSchema};
 pub use search::{Aggregation, Collapse, Hit, SearchRequest, SearchResponse, SortKey};
