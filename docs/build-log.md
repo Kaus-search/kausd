@@ -177,12 +177,17 @@ Two API notes that cost time: `ObjectStore::put`/`get`/`delete` live on
 `ObjectStoreExt`, which is **not dyn-safe**. Through `Arc<dyn ObjectStore>`
 use `put_opts`, `get_opts` and `delete_stream`.
 
-**Wiring: not done.** This is the rest of Stage 1:
-- `RepositoryKind::S3 { … }` plus its `check()`
-- four handlers in `routes/repositories.rs` that do raw `read_dir` on a
-  `PathBuf` must go through `SnapshotStore`
-- `engine.backup_to(&Path, &str)` must take a target, not a path. It already
-  maps onto the trait: snapshot, stage, publish
+**Wiring: done.** `RepositoryKind::S3 { bucket, base_path }`, and
+`Repository::store_for(index, scratch)` hands back a `SnapshotStore` whichever
+kind it is. Nothing above that knows the difference, which is the whole point:
+the four route handlers no longer touch the filesystem, and `backup_to` takes
+a repository rather than a path and goes snapshot → `staging_dir` → copy →
+`publish`.
+
+Credentials, region and endpoint come from the process environment, never from
+the registry — the registry is a plain file in the data directory and
+`GET /v1/_snapshot` returns its contents, so `settings.secret_key` and friends
+are refused with an error that says where to put them instead.
 
 ### Stage 2 — read replicas
 
@@ -270,10 +275,11 @@ found this.
 
 ## 6. What is left
 
-1. **Stage 1 wiring** — `RepositoryKind::S3`, the four route handlers,
-   `backup_to` through a target.
-2. **Chart log levels** — configurable, for debugging in production.
-3. **Stage 2** — read replicas.
-4. **Operator** — rollouts with no data loss and no throughput loss.
-5. **The 7.5 GB change** — designed and measured in §1, deliberately not
+1. **A round trip against a real S3-compatible store.** The backend is tested
+   against `memory://` and `file://`, and the repository wiring against `fs`,
+   but nothing yet runs the whole path against MinIO. That is the gap worth
+   closing next, and it belongs in CI.
+2. **Stage 2** — read replicas.
+3. **Operator** — rollouts with no data loss and no throughput loss.
+4. **The 7.5 GB change** — designed and measured in §1, deliberately not
    built yet.

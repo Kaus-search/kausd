@@ -12,10 +12,18 @@
 //! misconfigured repository could cost you the ability to restart, which is a
 //! much worse failure than a missed backup.
 //!
-//! Only `fs` exists. `s3` is the obvious next one and is deliberately absent
-//! rather than half-present: a backup target that silently does not work is worse
-//! than one that is openly missing, because you find out when you need it.
+//! Two kinds: `fs`, a directory this process can write to, and `s3`, a bucket.
+//! Both are reached the same way, through [`Repository::store_for`], which
+//! hands back a [`SnapshotStore`]. Nothing above this module knows which kind
+//! it is holding -- that is what makes the two interchangeable, and it is why
+//! the routes no longer touch the filesystem themselves.
+//!
+//! An `s3` repository takes its credentials, region and endpoint from the
+//! process environment, never from the registry. The registry is a plain file
+//! in the data directory, and `GET /v1/_snapshot` returns what is in it.
 
+use crate::remote::RemoteSnapshotStore;
+use crate::store::{LocalDirStore, SnapshotStore};
 use kaus_core::{KausError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +39,18 @@ pub enum RepositoryKind {
     /// A directory on a filesystem this process can write to. Put it on storage
     /// separate from the data directory, or it protects against nothing.
     Fs { location: PathBuf },
+    /// A bucket, reached over the S3 API. Credentials, region and a custom
+    /// endpoint come from the environment the way every other AWS tool reads
+    /// them, so they are never written into the repository registry -- which
+    /// is a plain file in the data directory that `GET /v1/_snapshot` hands
+    /// back to anyone who asks.
+    S3 {
+        bucket: String,
+        /// Prefix inside the bucket. Without one the repository is the whole
+        /// bucket, which is allowed but rarely meant.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_path: Option<String>,
+    },
 }
 
 /// A registered repository.
@@ -46,10 +66,87 @@ pub struct Repository {
 }
 
 impl Repository {
-    /// Where this repository keeps the snapshots of one index.
-    pub fn index_root(&self, index: &str) -> PathBuf {
+    /// Where this repository keeps the snapshots of one index, when that is a
+    /// path at all. `None` for a repository that is not on a filesystem.
+    pub fn index_root(&self, index: &str) -> Option<PathBuf> {
         match &self.kind {
-            RepositoryKind::Fs { location } => location.join(index),
+            RepositoryKind::Fs { location } => Some(location.join(index)),
+            RepositoryKind::S3 { .. } => None,
+        }
+    }
+
+    /// The URL of this repository, or of one index inside it.
+    ///
+    /// Only meaningful for a remote kind; `Fs` is addressed by path.
+    fn url_for(&self, index: Option<&str>) -> Option<String> {
+        match &self.kind {
+            RepositoryKind::Fs { .. } => None,
+            RepositoryKind::S3 { bucket, base_path } => {
+                let mut url = format!("s3://{bucket}");
+                if let Some(base) = base_path {
+                    let base = base.trim_matches('/');
+                    if !base.is_empty() {
+                        url.push('/');
+                        url.push_str(base);
+                    }
+                }
+                if let Some(index) = index {
+                    url.push('/');
+                    url.push_str(index);
+                }
+                Some(url)
+            }
+        }
+    }
+
+    /// A store for one index's snapshots in this repository.
+    ///
+    /// `scratch` is where a remote backend stages a snapshot before uploading
+    /// it; a filesystem repository ignores it, because it stages in place.
+    pub fn store_for(&self, index: &str, scratch: &Path) -> Result<Box<dyn SnapshotStore>> {
+        match &self.kind {
+            RepositoryKind::Fs { location } => {
+                Ok(Box::new(LocalDirStore::new(location.join(index))?))
+            }
+            RepositoryKind::S3 { .. } => {
+                let url = self
+                    .url_for(Some(index))
+                    .expect("S3 repository always has a url");
+                let store = RemoteSnapshotStore::open(&url, scratch.join(index))?;
+                Ok(Box::new(store))
+            }
+        }
+    }
+
+    /// The indices that have snapshots in this repository.
+    ///
+    /// Read from the repository itself rather than from the live server, so a
+    /// backup of an index that has since been deleted can still be listed and
+    /// removed -- which is most of the reason it was backed up.
+    pub fn indices(&self, scratch: &Path) -> Result<Vec<String>> {
+        match &self.kind {
+            RepositoryKind::Fs { location } => {
+                if !location.is_dir() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::new();
+                for entry in std::fs::read_dir(location)?.flatten() {
+                    if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    out.push(name);
+                }
+                out.sort();
+                Ok(out)
+            }
+            RepositoryKind::S3 { .. } => {
+                let url = self.url_for(None).expect("S3 repository always has a url");
+                RemoteSnapshotStore::open(&url, scratch)?.child_prefixes()
+            }
         }
     }
 
@@ -69,6 +166,29 @@ impl Repository {
             )));
         }
         match &self.kind {
+            RepositoryKind::S3 { bucket, base_path } => {
+                if bucket.trim().is_empty() {
+                    return Err(KausError::BadRequest(
+                        "s3 repository needs a `bucket`".into(),
+                    ));
+                }
+                // A bucket name is not a URL and not a path. Catching this
+                // here turns a confusing failure at the first backup into a
+                // clear one at registration.
+                if bucket.contains("://") || bucket.contains('/') {
+                    return Err(KausError::BadRequest(format!(
+                        "bucket {bucket:?} should be the name alone; put any prefix in `base_path`"
+                    )));
+                }
+                if let Some(base) = base_path {
+                    if base.starts_with('/') {
+                        return Err(KausError::BadRequest(format!(
+                            "base_path {base:?} must not start with /: it is a prefix inside the bucket, not a path"
+                        )));
+                    }
+                }
+                Ok(())
+            }
             RepositoryKind::Fs { location } => {
                 if location.as_os_str().is_empty() {
                     return Err(KausError::BadRequest(

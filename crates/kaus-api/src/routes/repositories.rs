@@ -56,6 +56,18 @@ pub struct RepositoryBody {
     pub retain: Option<usize>,
 }
 
+/// Where a remote repository stages a backup before uploading it.
+///
+/// Inside the data directory on purpose: it is scratch, it is sized like one
+/// snapshot, and it must be on a filesystem this process can certainly write
+/// to. A filesystem repository never touches it, because it stages in place.
+///
+/// The leading dot keeps it out of anything that walks the data directory
+/// looking for indices.
+fn scratch_dir(state: &AppState) -> Result<std::path::PathBuf, KausError> {
+    Ok(data_dir(state)?.join(".backup-staging"))
+}
+
 fn data_dir(state: &AppState) -> Result<std::path::PathBuf, KausError> {
     state
         .engine
@@ -101,11 +113,41 @@ pub async fn put(
                 location: location.into(),
             }
         }
+        "s3" => {
+            let bucket = body
+                .settings
+                .get("bucket")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    KausError::BadRequest("s3 repository needs `settings.bucket`".into())
+                })?;
+            // Credentials, region and endpoint are read from the process
+            // environment, the way every other AWS tool reads them. They are
+            // deliberately not accepted here: this registry is a plain file in
+            // the data directory, and `GET /v1/_snapshot` hands its contents
+            // to anyone who can reach the API.
+            for secret in ["access_key", "secret_key", "session_token"] {
+                if body.settings.get(secret).is_some() {
+                    return Err(KausError::BadRequest(format!(
+                        "`settings.{secret}` is not accepted: the repository registry is \
+                         readable through this API, so credentials come from the \
+                         environment (AWS_ACCESS_KEY_ID and friends) instead"
+                    ))
+                    .into());
+                }
+            }
+            RepositoryKind::S3 {
+                bucket: bucket.to_string(),
+                base_path: body
+                    .settings
+                    .get("base_path")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            }
+        }
         other => {
             return Err(KausError::BadRequest(format!(
-                "unknown repository type {other:?}. Only `fs` exists; `s3` is absent \
-                 rather than half-working, because a backup target that silently does \
-                 not work is worse than one that is openly missing"
+                "unknown repository type {other:?}; expected `fs` or `s3`"
             ))
             .into())
         }
@@ -175,15 +217,13 @@ pub async fn backup(
 ) -> ApiResult<Json<BackupResponse>> {
     check_name("snapshot", &name)?;
     let dir = data_dir(&state)?;
+    let scratch = scratch_dir(&state)?;
     let engine = state.engine.clone();
     let (repo2, name2) = (repo.clone(), name.clone());
     let indices = blocking(move || {
         let regs = Repositories::load(&dir)?;
         let repository = regs.get(&repo2)?;
-        let root = match &repository.kind {
-            RepositoryKind::Fs { location } => location.clone(),
-        };
-        engine.backup_to(&root, &name2)
+        engine.backup_to(repository, &name2, &scratch)
     })
     .await?;
     Ok(Json(BackupResponse {
@@ -199,33 +239,25 @@ pub async fn list_backups(
     AxPath((repo, _which)): AxPath<(String, String)>,
 ) -> ApiResult<Json<SnapshotList>> {
     let dir = data_dir(&state)?;
+    let scratch = scratch_dir(&state)?;
     let out = blocking(move || {
         let regs = Repositories::load(&dir)?;
         let repository = regs.get(&repo)?;
-        let root = match &repository.kind {
-            RepositoryKind::Fs { location } => location.clone(),
-        };
         // A repository holds `<index>/<snapshot>`, so one snapshot name usually
         // appears under several indices. They are reported as one entry, which is
         // how they were taken.
+        //
+        // The store decides what counts as a backup, which is the point of
+        // going through it: on object storage an upload that stopped before
+        // its checkpoint is not one, and nothing here needs to know that.
         let mut by_name: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-        if root.is_dir() {
-            for index in std::fs::read_dir(&root)?.flatten() {
-                if !index.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let index_name = index.file_name().to_string_lossy().to_string();
-                for snap in std::fs::read_dir(index.path())?.flatten() {
-                    let snap_name = snap.file_name().to_string_lossy().to_string();
-                    // Staging directories are not backups.
-                    if snap_name.starts_with('.') {
-                        continue;
-                    }
-                    by_name
-                        .entry(snap_name)
-                        .or_default()
-                        .push(index_name.clone());
-                }
+        for index_name in repository.indices(&scratch)? {
+            let store = repository.store_for(&index_name, &scratch)?;
+            for snap_name in store.list()? {
+                by_name
+                    .entry(snap_name)
+                    .or_default()
+                    .push(index_name.clone());
             }
         }
         Ok(SnapshotList {
@@ -246,20 +278,16 @@ pub async fn delete_backup(
 ) -> ApiResult<Json<Acknowledged>> {
     check_name("snapshot", &name)?;
     let dir = data_dir(&state)?;
+    let scratch = scratch_dir(&state)?;
     let out = blocking(move || {
         let regs = Repositories::load(&dir)?;
         let repository = regs.get(&repo)?;
-        let root = match &repository.kind {
-            RepositoryKind::Fs { location } => location.clone(),
-        };
         let mut removed = 0usize;
-        if root.is_dir() {
-            for index in std::fs::read_dir(&root)?.flatten() {
-                let path = index.path().join(&name);
-                if path.is_dir() {
-                    std::fs::remove_dir_all(&path)?;
-                    removed += 1;
-                }
+        for index_name in repository.indices(&scratch)? {
+            let store = repository.store_for(&index_name, &scratch)?;
+            if store.list()?.iter().any(|existing| existing == &name) {
+                store.delete(&name)?;
+                removed += 1;
             }
         }
         if removed == 0 {

@@ -117,6 +117,33 @@ impl RemoteSnapshotStore {
         .map_err(|e| storage(&format!("cannot list {}", self.url), e))
     }
 
+    /// The immediate child "directories" of this prefix.
+    ///
+    /// A repository holds `<index>/<snapshot>/...`, so this is how the indices
+    /// in one are found. Object storage has no directories, only keys that
+    /// share a prefix, so this asks for a delimited listing and takes the
+    /// common prefixes -- the one listing operation that does not walk every
+    /// object under the bucket, which on a repository holding many snapshots
+    /// is the difference between one request and thousands.
+    pub fn child_prefixes(&self) -> Result<Vec<String>> {
+        let store = Arc::clone(&self.store);
+        let prefix = self.prefix.clone();
+        let res = self
+            .wait(async move { store.list_with_delimiter(Some(&prefix)).await })
+            .map_err(|e| storage(&format!("cannot list {}", self.url), e))?;
+
+        let mut out: Vec<String> = res
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.parts().next_back().map(|part| part.as_ref().to_string()))
+            // A staging directory is not an index.
+            .filter(|name| !name.starts_with(STAGING_PREFIX))
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
     /// Run a future on the owned runtime, from any thread.
     ///
     /// `Runtime::block_on` panics when the caller is already inside a runtime,
