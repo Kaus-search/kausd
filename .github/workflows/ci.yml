@@ -107,13 +107,12 @@ jobs:
       # `kubectl apply --dry-run=client` is not a client-side check: it still
       # fetches the OpenAPI schema from a cluster, so on a runner with no
       # cluster it fails on a connection refused rather than on the manifest.
-      # kubeconform carries the schemas, so this validates the shape for real.
-      - name: the emitted CRD is valid Kubernetes YAML
-        run: |
-          set -euo pipefail
-          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
-            | tar -xz -C /tmp kubeconform
-          /tmp/kubeconform -strict -summary crds/kausclusters.kaus.sh.yaml
+      # kubeconform replaces it for ordinary objects, but it has no schema for
+      # CustomResourceDefinition -- upstream excludes it from the standalone
+      # set -- so a CRD is checked structurally instead, against the rules the
+      # API server actually enforces.
+      - name: the emitted CRD is structurally valid
+        run: python3 ../scripts/check-crd.py crds/kausclusters.kaus.sh.yaml
 
   # -------------------------------------------------------------------------
   # Deployment manifests. Cheap, and the failure mode they catch (a chart that
@@ -170,7 +169,7 @@ jobs:
           kubectl kustomize operator/crds  > /tmp/operator-crds.yaml
           kubectl kustomize operator/deploy > /tmp/operator-deploy.yaml
           kubectl kustomize operator        > /tmp/operator-all.yaml
-          /tmp/kubeconform -strict -summary /tmp/operator-crds.yaml
+          python3 scripts/check-crd.py /tmp/operator-crds.yaml
           /tmp/kubeconform -strict -summary -ignore-missing-schemas /tmp/operator-deploy.yaml
 
       - name: the operator's own examples validate against the CRD schema
@@ -260,6 +259,33 @@ jobs:
             exit 1
           fi
           echo "Dockerfile lists all $(echo "$actual" | wc -l | tr -d ' ') crates."
+
+      # A validator that quietly stops validating is the failure this pipeline
+      # already had once. Break the CRD three ways and require a rejection for
+      # each, so check-crd.py cannot rot into a no-op.
+      - name: the CRD checker rejects a broken CRD
+        run: |
+          set -euo pipefail
+          for case in rename nostorage badschema; do
+            python3 - operator/crds/kausclusters.kaus.sh.yaml "$case" > /tmp/broken.yaml <<'EOF'
+          import sys, yaml
+          d = yaml.safe_load(open(sys.argv[1]))
+          case = sys.argv[2]
+          if case == "rename":
+              d["metadata"]["name"] = "wrong.example.com"
+          if case == "nostorage":
+              for v in d["spec"]["versions"]:
+                  v["storage"] = False
+          if case == "badschema":
+              d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["type"] = "string"
+          print(yaml.safe_dump(d))
+          EOF
+            if python3 scripts/check-crd.py /tmp/broken.yaml > /dev/null 2>&1; then
+              echo "::error::check-crd.py accepted a CRD broken by '$case'"
+              exit 1
+            fi
+            echo "ok: rejected $case"
+          done
 
       - name: shell scripts parse
         run: |
