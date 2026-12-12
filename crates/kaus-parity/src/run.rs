@@ -152,9 +152,27 @@ pub async fn run(
     // comparison is biased against whichever one finished loading first.
     settle(kaus, os).await;
 
+    let kaus_disk_loaded = kaus.disk_bytes();
+
+    // Measure disk the way a running deployment actually sits, not the way a
+    // freshly-loaded one does. A checkpoint is what lets Kaus retire the log it no
+    // longer needs, and a deployment that never snapshots is a misconfigured one --
+    // so reporting only the pre-snapshot figure overstates what Kaus costs at rest.
+    // Both numbers are reported; OpenSearch's own translog is likewise already
+    // trimmed by the flush its refresh performs.
+    if let Err(e) = kaus.snapshot().await {
+        eprintln!("   could not snapshot before measuring disk: {e}");
+    }
     let kaus_disk = kaus.disk_bytes();
     let kaus_disk_parts = kaus.disk_breakdown();
     let os_disk = os.disk_bytes().await.ok();
+    if let (Some(a), Some(b)) = (kaus_disk_loaded, kaus_disk) {
+        eprintln!(
+            "-> disk after load {:.1} MiB, after a checkpoint {:.1} MiB",
+            a as f64 / (1024.0 * 1024.0),
+            b as f64 / (1024.0 * 1024.0),
+        );
+    }
 
     let probes = Probes::from_corpus(docs);
     let schema: kaus_core::IndexSchema = serde_json::from_value(kaus_schema.clone())

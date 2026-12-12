@@ -66,6 +66,16 @@ impl BoundedTop {
         }
     }
 
+    /// Whether this buffer can admit anything at all.
+    ///
+    /// `size: 0` asks for no hits -- an aggregation-only or count-only request. The
+    /// sort key for such a request is built and immediately discarded, so a caller
+    /// that checks this first can skip building it.
+    #[inline]
+    pub fn wants_nothing(&self) -> bool {
+        self.k == 0
+    }
+
     pub fn len(&self) -> usize {
         self.buf.len()
     }

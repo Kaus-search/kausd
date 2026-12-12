@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Collectors: top-k, collapse with inner hits, aggregations, cursors."
 
 [dependencies]
+ahash.workspace = true
 kaus-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
