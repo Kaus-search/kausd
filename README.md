@@ -113,6 +113,11 @@ operator, [docs/dashboard.md](docs/dashboard.md) for the dashboard, and
 [docs/verification.md](docs/verification.md) for `scripts/verify.sh`, which
 exercises every feature in this README against a real server.
 
+[docs/benchmarks.md](docs/benchmarks.md) is the measured comparison against
+OpenSearch; [docs/performance.md](docs/performance.md) is how the engine's own
+hot paths were found and fixed, including two measurements that looked like
+results and were not.
+
 ## What it supports
 
 - **Text**: match, multi-match with per-field boosts, phrase, phrase-prefix

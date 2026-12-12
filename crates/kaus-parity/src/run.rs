@@ -141,6 +141,17 @@ pub async fn run(
     // Both engines merge segments in the background after a bulk load. Neither
     // is force-merged: a force-merge would flatter whichever engine has the
     // worse merge policy, and no production system force-merges a live index.
+    //
+    // They are, however, both given the chance to *finish* merging before anything
+    // is timed. A merge rewrites postings and term dictionaries, so it competes for
+    // CPU and memory bandwidth with the queries being measured, and it is invisible
+    // from outside except as latency. The sign of that error is vicious: the faster
+    // an engine ingests, the likelier its merge is still running when timing starts,
+    // so an ingest *improvement* shows up as a query *regression* — and the two
+    // engines here do not ingest at the same speed, so without this wait the
+    // comparison is biased against whichever one finished loading first.
+    settle(kaus, os).await;
+
     let kaus_disk = kaus.disk_bytes();
     let kaus_disk_parts = kaus.disk_breakdown();
     let os_disk = os.disk_bytes().await.ok();
@@ -345,6 +356,44 @@ async fn counter_benchmark(
         kaus_disk_after: kaus.disk_bytes(),
         os_disk_after: os.disk_bytes().await.ok(),
     })
+}
+
+/// Wait until neither engine's segment count has changed for a few seconds.
+///
+/// A proxy for "background merges are done". Not exact — a merge that happens to
+/// produce the same number of segments slips through — but combined with the quiet
+/// period it is enough to stop the latency pass from measuring a merge. Gives up
+/// after a bounded wait and says so rather than stalling a benchmark run.
+async fn settle(kaus: &Kaus, os: &OpenSearch) {
+    use std::time::Duration;
+    const QUIET: Duration = Duration::from_secs(4);
+    const LIMIT: Duration = Duration::from_secs(180);
+
+    let started = Instant::now();
+    let mut last = (kaus.segment_count(), os.segment_count().await);
+    let mut steady_since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = (kaus.segment_count(), os.segment_count().await);
+        if now != last {
+            last = now;
+            steady_since = Instant::now();
+        }
+        if steady_since.elapsed() >= QUIET {
+            break;
+        }
+        if started.elapsed() > LIMIT {
+            eprintln!("   still merging after {LIMIT:?}; measuring anyway");
+            break;
+        }
+    }
+    let shown = |n: Option<usize>| n.map(|v| v.to_string()).unwrap_or_else(|| "?".into());
+    eprintln!(
+        "-> merges settled after {:.1}s: kaus {} segment(s), opensearch {} segment(s)",
+        started.elapsed().as_secs_f64(),
+        shown(last.0),
+        shown(last.1),
+    );
 }
 
 #[cfg(test)]
