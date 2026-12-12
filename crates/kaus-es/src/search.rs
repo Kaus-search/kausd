@@ -259,6 +259,13 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
     }
 }
 
+/// Wrap one value back into the `{name: value}` shape a function has.
+fn json_object(name: &str, value: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert(name.to_string(), value.clone());
+    Value::Object(map)
+}
+
 /// `function_score` and `script_score`, which both end up as a Kaus expression.
 pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
     let inner = match body.get("query") {
@@ -279,39 +286,69 @@ pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
                 .and_then(|s| s.get("script"))
         });
 
-    let Some(script) = script else {
-        // A function_score with no script is a boost_mode-only rewrite, which is
-        // better expressed as a boost than silently ignored.
-        return Err(bad(format!(
-            "`{kind}` carries no script. Kaus scores with expressions; give a \
-             `script` with a `source`, or use `boost` if all you wanted was a \
-             multiplier"
-        )));
-    };
+    let expr = match script {
+        Some(script) => {
+            let source = script
+                .get("source")
+                .or_else(|| script.get("inline"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| bad(format!("`{kind}` script needs a `source`")))?;
 
-    let source = script
-        .get("source")
-        .or_else(|| script.get("inline"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(format!("`{kind}` script needs a `source`")))?;
-
-    let lang = script
-        .get("lang")
-        .and_then(Value::as_str)
-        .unwrap_or("painless");
-    let expr = match lang {
-        "painless" => kaus_painless::compile_to_expr(source)?,
-        "expression" | "kaus" => source.to_string(),
-        other => {
-            return Err(bad(format!(
-                "script language `{other}` is not supported; Kaus takes `painless` \
-                 or its own `kaus` expressions"
-            )))
+            let lang = script
+                .get("lang")
+                .and_then(Value::as_str)
+                .unwrap_or("painless");
+            match lang {
+                "painless" => kaus_painless::compile_to_expr(source)?,
+                "expression" | "kaus" => source.to_string(),
+                other => {
+                    return Err(bad(format!(
+                        "script language `{other}` is not supported; Kaus takes \
+                         `painless` or its own `kaus` expressions"
+                    )))
+                }
+            }
+        }
+        // No script, but `weight` and `field_value_factor` say just as much
+        // about a score, and both are ordinary arithmetic over values the
+        // document holds -- which is exactly what Kaus scores with.
+        None => {
+            let functions = body
+                .get("functions")
+                .and_then(Value::as_array)
+                .cloned()
+                // A single unwrapped function is also legal.
+                .or_else(|| {
+                    body.get("field_value_factor")
+                        .map(|f| vec![json_object("field_value_factor", f)])
+                })
+                .or_else(|| body.get("weight").map(|w| vec![json_object("weight", w)]))
+                .ok_or_else(|| {
+                    bad(format!(
+                        "`{kind}` says nothing about a score: it has no `script`, \
+                         no `functions`, no `field_value_factor` and no `weight`"
+                    ))
+                })?;
+            let score_mode = body
+                .get("score_mode")
+                .and_then(Value::as_str)
+                .unwrap_or("multiply");
+            crate::functions::functions_to_expr(&functions, score_mode)?
         }
     };
 
+    // Elasticsearch's default for `function_score` is to multiply the query's
+    // score by the functions' result; `script_score` replaces it. Taking the
+    // wrong default would quietly throw away the text relevance the query
+    // computed, or quietly keep it when it was meant to be replaced.
+    let default_mode = if kind == "function_score" {
+        kaus_core::query::ScoreMode::Multiply
+    } else {
+        kaus_core::query::ScoreMode::Replace
+    };
     let mode = match body.get("boost_mode").and_then(Value::as_str) {
-        Some("replace") | None => kaus_core::query::ScoreMode::Replace,
+        None => default_mode,
+        Some("replace") => kaus_core::query::ScoreMode::Replace,
         Some("multiply") => kaus_core::query::ScoreMode::Multiply,
         Some("sum") => kaus_core::query::ScoreMode::Sum,
         Some(other) => {

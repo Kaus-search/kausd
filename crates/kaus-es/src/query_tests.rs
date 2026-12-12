@@ -375,10 +375,68 @@ fn function_score_finds_a_script_in_its_functions() {
     }
 }
 
+/// A `function_score` that says nothing at all about a score is refused: there
+/// is no scoring rule to be found in it, and inventing one would rank
+/// documents by something nobody asked for.
 #[test]
-fn a_function_score_without_a_script_is_refused() {
+fn a_function_score_with_nothing_in_it_is_refused() {
     let msg = refused(json!({"function_score": {"query": {"match_all": {}}}}));
-    assert!(msg.contains("no script"), "{msg}");
+    assert!(msg.contains("no `script`"), "{msg}");
+    assert!(
+        msg.contains("`weight`"),
+        "it should list what it takes: {msg}"
+    );
+}
+
+/// `weight` with a filter is "rank these higher", and it is ordinary arithmetic
+/// over values the document holds, which is what Kaus scores with.
+#[test]
+fn a_function_score_with_a_filtered_weight_becomes_an_expression() {
+    let q = at(json!({"function_score": {
+        "query": {"match_all": {}},
+        "functions": [{"filter": {"term": {"active": true}}, "weight": 2}]
+    }}));
+    match q {
+        Query::ScriptScore { expr, mode, .. } => {
+            assert!(expr.contains("field(\"active\")"), "{expr}");
+            // Elasticsearch multiplies the query's score by the functions'
+            // result unless told otherwise; replacing it would throw the text
+            // relevance away.
+            assert_eq!(mode, kaus_core::query::ScoreMode::Multiply);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `script_score` replaces the score; `function_score` multiplies it. Taking
+/// one default for both would silently change every ranking of the other.
+#[test]
+fn the_two_score_queries_have_different_defaults() {
+    let script = at(json!({"script_score": {
+        "query": {"match_all": {}},
+        "script": {"source": "1", "lang": "kaus"}
+    }}));
+    match script {
+        Query::ScriptScore { mode, .. } => {
+            assert_eq!(mode, kaus_core::query::ScoreMode::Replace)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn field_value_factor_ranks_by_a_number_in_the_document() {
+    let q = at(json!({"function_score": {
+        "query": {"match_all": {}},
+        "field_value_factor": {"field": "votes", "modifier": "log1p", "missing": 0}
+    }}));
+    match q {
+        Query::ScriptScore { expr, .. } => {
+            assert!(expr.contains("log10"), "{expr}");
+            assert!(expr.contains("field(\"votes\")"), "{expr}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

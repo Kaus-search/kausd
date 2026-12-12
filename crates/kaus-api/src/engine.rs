@@ -126,6 +126,25 @@ pub trait Engine: Send + Sync + 'static {
 
     fn index_info(&self, index: &str) -> Result<IndexInfo>;
 
+    /// Add fields to an existing index's schema, keeping every document.
+    ///
+    /// A field cannot be bolted onto an index that is already built: the
+    /// documents already written know nothing about it, and an inverted index
+    /// cannot be told about a term after the fact. So this rebuilds the index
+    /// from the documents it is holding and swaps the result in.
+    ///
+    /// It exists because a mapping grows. An application that adds a field
+    /// should not have to tear its index down and load it again from the system
+    /// of record, and an Elasticsearch client that relies on dynamic mapping
+    /// cannot write its first document without it.
+    ///
+    /// Adding a field that is already declared **identically** does nothing and
+    /// succeeds, so that a caller may ask without checking first. Declaring an
+    /// existing name *differently* is refused: that is a change of meaning for
+    /// data already written, and re-reading it under the new type would be a
+    /// guess.
+    fn add_fields(&self, index: &str, fields: Vec<kaus_core::schema::FieldDef>) -> Result<()>;
+
     fn delete_index(&self, index: &str) -> Result<()>;
 
     /// Append one write to the log and apply it. Wiring: `kaus_ingest::Wal::append`

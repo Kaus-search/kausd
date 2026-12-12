@@ -46,7 +46,9 @@ type DocMap = BTreeMap<DocId, Document>;
 /// One index: schema, the writer's documents, the reader's documents, and the
 /// two stores that live outside the inverted index.
 pub struct IndexState {
-    pub schema: IndexSchema,
+    /// Behind a lock because a schema grows: `add_fields` extends it in place,
+    /// and every reader takes the lock for as long as it needs the definitions.
+    pub schema: RwLock<IndexSchema>,
     counter_defaults: BTreeMap<String, Value>,
     /// What the writer has applied.
     live: RwLock<DocMap>,
@@ -68,7 +70,7 @@ impl IndexState {
             .filter_map(|c| c.default.map(|d| (c.name.clone(), Value::F64(d))))
             .collect();
         IndexState {
-            schema,
+            schema: RwLock::new(schema),
             counter_defaults,
             live: RwLock::new(BTreeMap::new()),
             committed: RwLock::new(Arc::new(BTreeMap::new())),
@@ -329,7 +331,7 @@ impl MemEngine {
             let idir = dir.join("indices").join(name);
             std::fs::create_dir_all(&idir)?;
             let dump = IndexDump {
-                schema: st.schema.clone(),
+                schema: st.schema.read().expect("schema lock").clone(),
                 docs: st.live.read().expect("live lock").clone(),
                 applied: st.applied.load(Ordering::SeqCst),
             };
@@ -363,6 +365,7 @@ impl MemEngine {
                 let dump: IndexDump = serde_json::from_slice(&bytes)
                     .map_err(|e| KausError::Storage(e.to_string()))?;
                 let st = IndexState::new(dump.schema);
+                let name = st.schema.read().expect("schema lock").name.clone();
                 *st.live.write().expect("live lock") = dump.docs;
                 st.applied.store(dump.applied, Ordering::SeqCst);
                 st.counters.load(MemCounters::restore(&idir)?.all());
@@ -371,7 +374,7 @@ impl MemEngine {
                 self.indices
                     .write()
                     .expect("indices lock")
-                    .insert(st.schema.name.clone(), Arc::new(st));
+                    .insert(name, Arc::new(st));
             }
         }
         let cp_path = dir.join("checkpoint.json");
@@ -478,7 +481,7 @@ impl Engine for MemEngine {
         }
         let mut g = self.indices.write().expect("indices lock");
         if let Some(existing) = g.get(&schema.name) {
-            return if existing.schema == schema {
+            return if *existing.schema.read().expect("schema lock") == schema {
                 Ok(Created::AlreadyIdentical)
             } else {
                 Err(KausError::AlreadyExists(format!(
@@ -495,10 +498,44 @@ impl Engine for MemEngine {
         Ok(Created::Yes)
     }
 
+    /// Add fields to an index.
+    ///
+    /// The reference engine matches queries against the stored documents
+    /// themselves rather than an inverted index, so there is nothing to rebuild:
+    /// the documents already hold whatever the new field describes. The checks
+    /// are the same ones the real engine makes, so that a caller cannot find one
+    /// engine stricter than the other.
+    fn add_fields(&self, index: &str, fields: Vec<kaus_core::schema::FieldDef>) -> Result<()> {
+        let guard = self.indices.read().expect("indices lock");
+        let entry = guard
+            .get(index)
+            .ok_or_else(|| KausError::IndexNotFound(index.to_string()))?;
+        let mut schema = entry.schema.write().expect("schema lock");
+        let mut additions = Vec::new();
+        for f in fields {
+            match schema.fields.iter().find(|e| e.name == f.name) {
+                Some(existing) if *existing == f => continue,
+                Some(_) => {
+                    return Err(KausError::BadRequest(format!(
+                        "field `{}` already exists in index `{index}` with a \
+                         different definition. Changing what a field means for \
+                         documents already written would be a guess about what \
+                         they hold; create a new index and load it instead",
+                        f.name
+                    )))
+                }
+                None => additions.push(f),
+            }
+        }
+        schema.fields.extend(additions);
+        Ok(())
+    }
+
     fn index_info(&self, index: &str) -> Result<IndexInfo> {
         let st = self.state(index)?;
+        let schema = st.schema.read().expect("schema lock").clone();
         Ok(IndexInfo {
-            schema: st.schema.clone(),
+            schema,
             stats: st.stats(),
         })
     }
@@ -669,8 +706,8 @@ impl Engine for MemEngine {
         let st = self.state(index)?;
         let analyzer = match (&req.field, &req.analyzer) {
             (Some(f), _) => {
-                let def = st
-                    .schema
+                let schema = st.schema.read().expect("schema lock");
+                let def = schema
                     .field(f)
                     .ok_or_else(|| KausError::BadRequest(format!("no such field: {f}")))?;
                 match &def.ftype {

@@ -66,6 +66,52 @@ delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
 `min`/`max`/`avg`/`sum`, and `filter` with sub-aggregations.
 
+**Dynamic mapping** — a field Kaus has never heard of is added to the schema
+from the value the document carries, the first time one arrives, exactly as
+Elasticsearch does. A client that declares a dozen fields and sends fifty is
+doing something completely ordinary, and without this it could not write its
+first document.
+
+Adding a field rebuilds the index from the documents it holds, so a bulk batch
+declares everything it needs in one pass: a thousand documents introducing
+thirty fields cost one rebuild, not thirty. The type comes from the value —
+`true` is a boolean, `42` a whole number, `7.0` and `1.5` numbers, a string
+analysed text, an array the same type held many times. An object is refused
+rather than flattened, because Elasticsearch would spread it into `a.b` names
+and Kaus has no nested documents, so flattening would change what a query for
+`a` means. A `null` infers nothing and is dropped: there is no evidence in it,
+and Elasticsearch does not map a field whose every value has been null either.
+
+**Multi-fields** — `"title": {"type": "text", "fields": {"keyword": {...}}}`
+becomes two fields, `title` and `title.keyword`, which is how queries already
+name them. The document still arrives carrying `title` alone, and every view the
+mapping asked for is filled from it on the way in.
+
+**Mapping updates** — `PUT /{index}/_mapping` adds fields to an index that
+already exists, documents and all. Redefining an existing field differently is
+refused: what is already written means the old thing, and rereading it under a
+new type would be a guess.
+
+**Type coercion** — Elasticsearch coerces a value to the field's declared type,
+and that is part of the wire contract rather than an accident: a `keyword` field
+sent `true` is indexed as `"true"`, a `long` field sent `"42"` as `42`, and a
+`date` field sent an ISO 8601 string as the instant it names. Only lossless,
+unambiguous conversions are made — `"forty-two"` in a numeric field is an error
+naming the field, because guessing would store a number nobody sent.
+
+**`function_score` without a script** — `weight`, `field_value_factor` and a
+filter on either. A filtered weight is "multiply the score by 2 where this is
+true", which is arithmetic over values the document holds, and that is exactly
+what Kaus scores with: it becomes `(field("active") == true) ? 2.0 : 1.0`. Not
+an approximation — the same arithmetic on the same values. A filter that is a
+full-text query is refused by name, because it asks which documents *match*,
+which an expression cannot answer.
+
+Note that `function_score` multiplies the query's score by its functions'
+result, while `script_score` replaces it. Kaus keeps both defaults, because
+taking one for both would quietly discard the text relevance of every query of
+the other kind.
+
 **Date math** — `now`, `now-3d`, `now+1h`, `now-1M/d`, `2026-01-01||+1y/M`, with
 the units `y M w d h m s`. Kaus dates are epoch milliseconds and have no
 calendar, so these are resolved during translation: `now` is read once per
@@ -105,16 +151,17 @@ for exactly what it takes and what it refuses.
 | `span_*` | Not implemented. `match_phrase` with `slop` covers terms near each other. |
 | `more_like_this` | Not implemented. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
-| `PUT /{index}/_mapping` | A field's type decides how its documents were written; what is on disk cannot be reread under a new one. Build a new index and move the alias — which is what a reindex does in Elasticsearch too. |
 | `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
-| Loops, `+=`, `try` in Painless | A Kaus expression is evaluated once per document and has no mutable state. |
+| Loops, `try`, `throw` in Painless | A Kaus expression is evaluated once per document and has no mutable state. `+=`, `++` and `--` as whole statements *are* taken: each one rebinds a name, which is something an expression can say. |
+| A `function_score` filter that is a full-text query | Scoring is arithmetic over values the document holds; a `match` clause asks which documents match, which no expression can answer. Move it into the `query`. |
+| An object where a field is inferred | Elasticsearch would map `{"a": {"b": 1}}` as a field named `a.b`; Kaus has no nested documents, so flattening would change what a query for `a` means. Declare the field, or flatten it first. |
 
 ## What is translated, but not exactly
 
-**Dates** travel as epoch milliseconds in documents. Kaus takes nothing else
-there, so an ISO 8601 string in a document is rejected rather than misread, and
-every date field is reported when the mapping is translated. In a *query* an ISO
-date or date math is fine — that is resolved during translation, as above.
+**Dates** are epoch milliseconds inside Kaus. An ISO 8601 string is converted on
+the way in rather than rejected, for a document and for a query alike, so
+nothing has to be rewritten to cross. What cannot be read is an error naming the
+field, never a date quietly set to the epoch.
 
 A date with a time zone offset is refused rather than read as UTC, because
 reading `+05:30` as UTC moves the instant by five and a half hours and looks

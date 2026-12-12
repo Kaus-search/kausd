@@ -170,6 +170,41 @@ fn walk(
         return;
     }
 
+    // Multi-fields: one value indexed several ways, which is how an analysed
+    // view and a sortable view of the same text live side by side. Kaus's schema
+    // is flat, so each becomes a field named `parent.sub` -- which is also how
+    // OpenSearch addresses them in queries, so a query naming `title.analyzed`
+    // keeps working untouched.
+    //
+    // Each is walked as a field in its own right, so a subfield gets exactly the
+    // same type translation, and the same reporting, as a top-level field.
+    // OpenSearch fills them from the parent's value automatically; so does the
+    // Elasticsearch layer on the way in, which is what makes them more than
+    // empty columns.
+    if let Some(subs) = spec.get("fields").and_then(Value::as_object) {
+        for (sub, sub_spec) in subs {
+            let name = format!("{path}.{sub}");
+            let before = fields.len();
+            walk(&name, sub_spec, fields, unsupported, approximations);
+            // Only report one that actually became a field; a subfield of a type
+            // Kaus cannot represent has already been reported as unsupported.
+            if fields.len() > before {
+                approximations.push(Unsupported {
+                    field: name.clone(),
+                    source_type: format!("multi-field of `{path}`"),
+                    reason: format!(
+                        "Kaus has no multi-fields, so this is a separate field. \
+                         Documents written through the Elasticsearch API get it \
+                         filled from `{path}` automatically; a document written \
+                         through Kaus's own API must carry `{name}` itself, and \
+                         if it does not, sorting or aggregating on it returns \
+                         nothing rather than failing"
+                    ),
+                });
+            }
+        }
+    }
+
     let Some(ty) = spec.get("type").and_then(Value::as_str) else {
         unsupported.push(Unsupported {
             field: path.to_string(),
@@ -216,38 +251,6 @@ fn walk(
                          matching analyzer before loading documents if this matters"
                     ),
                 });
-            }
-            // A `.keyword` subfield is the usual way to sort or aggregate on text.
-            // OpenSearch derives it from the parent automatically; Kaus has no
-            // multi-fields, so it becomes an ordinary field that the migration must
-            // fill with a copy of the parent's value. Left unfilled it is not an
-            // error -- aggregations on it simply come back empty, which is the kind
-            // of silent wrongness this report exists to prevent.
-            if let Some(subs) = spec.get("fields").and_then(Value::as_object) {
-                for (sub, sub_spec) in subs {
-                    if sub_spec.get("type").and_then(Value::as_str) == Some("keyword") {
-                        let name = format!("{path}.{sub}");
-                        approximations.push(Unsupported {
-                            field: name.clone(),
-                            source_type: format!("multi-field of `{path}`"),
-                            reason: format!(
-                                "Kaus has no multi-fields, so this is a separate field. \
-                                 Copy `{path}` into `{name}` for each document as it is \
-                                 migrated; if you do not, it stays empty and \
-                                 aggregating or sorting on it returns nothing rather \
-                                 than failing"
-                            ),
-                        });
-                        fields.push(FieldDef {
-                            name,
-                            ftype: FieldType::Keyword { lowercase: false },
-                            stored: true,
-                            indexed: true,
-                            fast: true,
-                            multi: false,
-                        });
-                    }
-                }
             }
             Some(FieldType::Text {
                 analyzer: "standard".into(),

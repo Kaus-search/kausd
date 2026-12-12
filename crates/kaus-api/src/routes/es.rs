@@ -439,6 +439,57 @@ pub async fn bulk_for_index(
     bulk_inner(state, Some(index), params, body).await
 }
 
+/// Declare every field this batch needs that its index does not have yet.
+///
+/// Grouped by index and applied in one call each, because adding a field
+/// rebuilds the index: a batch introducing thirty new fields should cost one
+/// rebuild, not thirty. An index this batch cannot resolve is skipped rather
+/// than failed here -- the per-item loop reports that properly, against the
+/// item it belongs to.
+async fn declare_missing_fields(
+    state: &AppState,
+    default_index: &Option<String>,
+    ops: &[kaus_es::bulk::BulkOp],
+) -> ApiResult<()> {
+    use std::collections::BTreeMap;
+
+    let mut by_index: BTreeMap<String, Vec<&serde_json::Map<String, Value>>> = BTreeMap::new();
+    for op in ops {
+        let Some(named) = op.index.clone().or_else(|| default_index.clone()) else {
+            continue;
+        };
+        let Ok(target) = state.aliases.resolve_one(&named) else {
+            continue;
+        };
+        if let Some(obj) = op.doc.as_ref().and_then(|d| d.as_object()) {
+            by_index.entry(target).or_default().push(obj);
+        }
+    }
+
+    for (index, docs) in by_index {
+        let engine = state.engine.clone();
+        let target = index.clone();
+        let Ok(info) = blocking(move || engine.index_info(&target)).await else {
+            // The index does not exist; the per-item loop says so.
+            continue;
+        };
+        let mut schema = info.schema;
+        let mut additions = Vec::new();
+        for doc in docs {
+            let missing = kaus_es::dynamic::missing_fields(&schema, doc)?;
+            if !missing.is_empty() {
+                schema.fields.extend(missing.iter().cloned());
+                additions.extend(missing);
+            }
+        }
+        if !additions.is_empty() {
+            let engine = state.engine.clone();
+            blocking(move || engine.add_fields(&index, additions)).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn bulk_inner(
     state: AppState,
     default_index: Option<String>,
@@ -453,6 +504,11 @@ async fn bulk_inner(
     let mut items = Vec::with_capacity(ops.len());
     let mut errored = false;
     let mut touched: Vec<String> = Vec::new();
+
+    // Dynamic mapping, once for the batch rather than once per document.
+    // Adding a field rebuilds the index, so a thousand documents that between
+    // them introduce thirty fields should cost one rebuild, not thirty.
+    declare_missing_fields(&state, &default_index, &ops).await?;
 
     for op in ops {
         let named = op
@@ -476,12 +532,18 @@ async fn bulk_inner(
             }})),
             Err(e) => {
                 errored = true;
+                // The item carries its own error type, not a blanket one: a
+                // client has to be able to tell "this index does not exist yet",
+                // which it fixes by creating it, from "this document is wrong",
+                // which it cannot fix by retrying.
+                let status = e.status().as_u16();
+                let kind = es_error_type(crate::error::error_type(&e.0));
                 let reason = e.0.to_string();
                 items.push(json!({action: {
                     "_index": named,
                     "_id": op.id,
-                    "status": 400,
-                    "error": {"type": "illegal_argument_exception", "reason": reason}
+                    "status": status,
+                    "error": {"type": kind, "reason": reason}
                 }}));
             }
         }
@@ -518,12 +580,29 @@ fn result_word(action: kaus_es::bulk::Action) -> &'static str {
 async fn apply_one(state: &AppState, index: &str, op: &kaus_es::bulk::BulkOp) -> ApiResult<String> {
     use kaus_es::bulk::Action;
 
-    let id_field = {
+    let mut schema = {
         let engine = state.engine.clone();
         let target = index.to_string();
         let info = blocking(move || engine.index_info(&target)).await?;
-        info.schema.id_field.clone()
+        info.schema.clone()
     };
+    let id_field = schema.id_field.clone();
+
+    // Dynamic mapping: Elasticsearch adds a field the first time it sees one,
+    // and clients rely on it. Kaus will not take a field it was not told about,
+    // and there is no second chance -- an undeclared value is not kept anywhere
+    // for a later rebuild to find -- so the schema grows before the write, not
+    // after it.
+    if let Some(obj) = op.doc.as_ref().and_then(|d| d.as_object()) {
+        let missing = kaus_es::dynamic::missing_fields(&schema, obj)?;
+        if !missing.is_empty() {
+            let engine = state.engine.clone();
+            let target = index.to_string();
+            let add = missing.clone();
+            blocking(move || engine.add_fields(&target, add)).await?;
+            schema.fields.extend(missing);
+        }
+    }
 
     match op.action {
         Action::Delete => {
@@ -566,11 +645,40 @@ async fn apply_one(state: &AppState, index: &str, op: &kaus_es::bulk::BulkOp) ->
                 if k.starts_with('_') {
                     continue;
                 }
-                fields.insert(k.clone(), kaus_core::Value::from(v.clone()));
+                // A null in a field nothing has declared is dropped rather
+                // than carried. Elasticsearch does not index a null and does not
+                // add a field for one, so a column that is empty in every
+                // document it has seen simply does not exist yet -- and passing
+                // the key on would mean refusing the document over a value that
+                // says nothing.
+                if v.is_null() && !schema.fields.iter().any(|f| f.name == *k) {
+                    continue;
+                }
+                // Elasticsearch coerces a value to the field's declared type,
+                // and applications rely on it: a `keyword` field sent `true` is
+                // indexed as `"true"`. Doing it here keeps the engine strict
+                // while the document crosses unchanged.
+                fields.insert(k.clone(), kaus_es::coerce::value_for(&schema, k, v)?);
             }
+            // One value indexed several ways: a document carries `title`, and
+            // the mapping's `title.analyzed` and `title.keyword` are filled from
+            // it, exactly as OpenSearch would. A search library's queries name
+            // the subfields and never the parent, so without this they would
+            // match nothing.
+            kaus_es::coerce::derive_multi_fields(&schema, obj, &mut fields)?;
+
             // The id must also be present as the schema's id field, which is
-            // what Kaus searches and sorts on.
-            fields.insert(id_field.clone(), kaus_core::Value::Str(id.clone()));
+            // what Kaus searches and sorts on. It goes through the same
+            // conversion, because a numeric id belongs in a numeric field as a
+            // number rather than as the string it arrived on the wire as.
+            fields.insert(
+                id_field.clone(),
+                kaus_es::coerce::value_for(
+                    &schema,
+                    &id_field,
+                    &serde_json::Value::String(id.clone()),
+                )?,
+            );
 
             let document = kaus_core::doc::Document {
                 id: DocId::from(id.clone()),
@@ -726,14 +834,60 @@ pub async fn search_all(State(state): State<AppState>) -> ApiResult<Json<Value>>
 /// reinterpreted under a new type. Elasticsearch allows new fields to be added,
 /// and a client that relies on it would quietly index into fields that are not
 /// searchable, so this refuses and names the way round it.
-pub async fn put_mapping(Path(name): Path<String>) -> ApiResult<Json<Value>> {
-    Err(bad(format!(
-        "Kaus cannot add fields to `{name}` after it exists: a field's type \
-         decides how its documents were written, and what is already on disk \
-         cannot be reread under a new one. Create a new index with the full \
-         mapping, fill it, and move the alias across -- which is what a reindex \
-         does in Elasticsearch too"
-    )))
+pub async fn put_mapping(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let index = state.aliases.resolve_one(&name)?;
+
+    // The body is a mapping, so it is translated exactly as one -- the same
+    // code, and so the same decisions about what each Elasticsearch type means,
+    // that `PUT /{index}` goes through.
+    let engine = state.engine.clone();
+    let target = index.clone();
+    let info = blocking(move || engine.index_info(&target)).await?;
+
+    // The id field is the one the index already has: a mapping update adds
+    // fields, it does not choose a new key for documents already written.
+    let translated = kaus_schema::opensearch::translate(&index, &info.schema.id_field, &raw)
+        .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
+
+    // Only the genuinely new fields are sent on. The engine refuses a field
+    // redefined differently, which is the right answer: what is already written
+    // means the old thing, and rereading it under a new type would be a guess.
+    let additions: Vec<_> = translated
+        .schema
+        .fields
+        .into_iter()
+        .filter(|f| !info.schema.fields.iter().any(|e| e.name == f.name))
+        .collect();
+
+    if !additions.is_empty() {
+        let engine = state.engine.clone();
+        let target = index.clone();
+        blocking(move || engine.add_fields(&target, additions)).await?;
+    }
+
+    let notes: Vec<Value> = translated
+        .unsupported
+        .iter()
+        .map(|u| json!({"field": u.field, "type": u.source_type, "dropped": true, "reason": u.reason}))
+        .chain(translated.approximations.iter().map(|u| {
+            json!({"field": u.field, "type": u.source_type, "dropped": false, "reason": u.reason})
+        }))
+        .collect();
+
+    let mut out = json!({"acknowledged": true});
+    if !notes.is_empty() {
+        out["kaus_notes"] = json!(notes);
+    }
+    Ok(Json(out))
 }
 
 /// `PUT /{index}/_settings`

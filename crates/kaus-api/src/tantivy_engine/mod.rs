@@ -121,6 +121,24 @@ pub struct Recovered {
     pub replayed: usize,
 }
 
+/// Where an index being rebuilt is assembled before it is swapped in.
+///
+/// A dot keeps it out of the way of a real index name, which the schema
+/// registry does not allow a dot in, so a leftover from an interrupted rebuild
+/// can never be mistaken for data someone asked for.
+const REBUILD_SUFFIX: &str = ".rebuilding";
+
+/// Where the index being replaced waits while the swap completes.
+const RETIRED_SUFFIX: &str = ".retired";
+
+/// Remove a directory if it is there, and say nothing if it is not.
+fn remove_dir_if_present(dir: &std::path::Path) -> Result<()> {
+    if dir.is_dir() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
 /// One index and everything that writes to or reads from it.
 struct IndexCtx {
     name: String,
@@ -287,6 +305,63 @@ impl TantivyEngine {
     }
 
     /// Build one index's stack. See the module docs for why the order matters.
+    /// Stop a context's background work so its directory can be moved.
+    fn close_ctx(&self, ctx: &Arc<IndexCtx>) {
+        if let Some(s) = ctx.scheduler.lock().expect("scheduler lock").take() {
+            drop(s);
+        }
+    }
+
+    /// The body of `apply`, against a context the caller already holds.
+    ///
+    /// Split out so a rebuild can write into the index it is staging, which is
+    /// not in the name map yet and so cannot be looked up.
+    #[allow(clippy::needless_pass_by_value)]
+    fn apply_to(&self, ctx: &Arc<IndexCtx>, op: WriteOp) -> Result<WriteAck> {
+        let index = ctx.name.as_str();
+        // Preconditions worth refusing before the event reaches the log: a
+        // failed apply still advances the writer's fence, so an event that was
+        // never going to work is better not written down at all.
+        let id: Option<DocId> = op_id(&op).map(str::to_string);
+        let existed = id.as_ref().map(|id| ctx.docs.contains(id)).unwrap_or(false);
+        match &op {
+            WriteOp::Delete { id } | WriteOp::DocDelete { id } => {
+                if !ctx.docs.contains(id) && ctx.index.get_document(id)?.is_none() {
+                    return Err(KausError::DocNotFound(id.clone()));
+                }
+            }
+            WriteOp::Update {
+                id, upsert: None, ..
+            } if ctx.index.get_document(id)?.is_none() => {
+                return Err(KausError::DocNotFound(id.clone()));
+            }
+            _ => {}
+        }
+
+        let mut event = WriteEvent {
+            offset: 0,
+            index: index.to_string(),
+            ts: now_ms(),
+            op,
+        };
+
+        // Append and apply as one critical section: the writer refuses an offset
+        // that is not exactly the next one, so two threads interleaving an
+        // append with an apply would look like a gap in the log.
+        let guard = ctx.write_lock.lock().expect("write lock");
+        let offset = ctx.wal.append(&mut event)?;
+        let outcome = ctx.writer.apply(&event);
+        drop(guard);
+        outcome?;
+
+        let version = id.as_ref().map(|id| ctx.docs.version(id));
+        Ok(WriteAck {
+            offset,
+            version: version.filter(|v| *v > 0),
+            created: version.is_some() && !existed,
+        })
+    }
+
     fn open_index(&self, schema: IndexSchema, recovered: &mut Recovered) -> Result<Arc<IndexCtx>> {
         let name = schema.name.clone();
         let dir = self.opts.data_dir.join("indices").join(&name);
@@ -534,6 +609,149 @@ impl Engine for TantivyEngine {
         Ok(Created::Yes)
     }
 
+    /// Add fields to an index, rebuilding it from the documents it holds.
+    ///
+    /// The rebuild is written to a sibling directory and swapped in at the end,
+    /// so a crash at any point leaves either the old index or the new one, never
+    /// a half-converted one. The documents come from the doc store, which holds
+    /// every `_source` already; nothing is read back out of the inverted index,
+    /// which is exactly the part that cannot answer questions about a field it
+    /// was not built with.
+    fn add_fields(&self, index: &str, fields: Vec<kaus_core::schema::FieldDef>) -> Result<()> {
+        let ctx = self.ctx(index)?;
+        let current = IndexSchema::clone(&ctx.schema);
+
+        // Work out what is genuinely new. Re-declaring a field exactly as it
+        // stands is a no-op, so a caller may ask without checking; re-declaring
+        // it differently is refused, because the documents already written mean
+        // the old thing.
+        let mut additions = Vec::new();
+        for f in fields {
+            match current.fields.iter().find(|e| e.name == f.name) {
+                Some(existing) if *existing == f => continue,
+                Some(_) => {
+                    return Err(KausError::BadRequest(format!(
+                        "field `{}` already exists in index `{index}` with a                          different definition. Changing what a field means for                          documents already written would be a guess about what                          they hold; create a new index and load it instead",
+                        f.name
+                    )))
+                }
+                None => additions.push(f),
+            }
+        }
+        if additions.is_empty() {
+            return Ok(());
+        }
+
+        let mut next = current.clone();
+        next.fields.extend(additions);
+
+        // A name that is not used anywhere yet, so the rebuild cannot collide
+        // with a real index, and so boot can recognise and clear it.
+        let staging_name = format!("{index}{REBUILD_SUFFIX}");
+        let staging_dir = self.opts.data_dir.join("indices").join(&staging_name);
+        let live_dir = self.opts.data_dir.join("indices").join(index);
+        let retired_dir = self
+            .opts
+            .data_dir
+            .join("indices")
+            .join(format!("{index}{RETIRED_SUFFIX}"));
+        // Any leftovers from a rebuild that did not finish.
+        remove_dir_if_present(&staging_dir)?;
+        remove_dir_if_present(&retired_dir)?;
+
+        let mut staging_schema = next.clone();
+        staging_schema.name = staging_name.clone();
+        let mut recovered = Recovered::default();
+        let staging = self.open_index(staging_schema, &mut recovered)?;
+
+        // Replay every document into the new index. Failing here costs only the
+        // staging directory; the live index has not been touched.
+        let rebuild = (|| -> Result<usize> {
+            let mut count = 0usize;
+            let mut failure: Option<KausError> = None;
+            ctx.docs.for_each(|id, _version, value| {
+                if failure.is_some() {
+                    return;
+                }
+                let fields = match value {
+                    serde_json::Value::Object(map) => map
+                        .into_iter()
+                        .map(|(k, v)| (k, kaus_core::Value::from(v)))
+                        .collect(),
+                    other => {
+                        failure = Some(KausError::Internal(format!(
+                            "document {id} is not an object: {other}"
+                        )));
+                        return;
+                    }
+                };
+                let doc = kaus_core::doc::Document { id, fields };
+                let op = WriteOp::Index {
+                    doc,
+                    if_version: None,
+                };
+                if let Err(e) = self.apply_to(&staging, op) {
+                    failure = Some(e);
+                    return;
+                }
+                count += 1;
+            });
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            // Commit and snapshot, so the swapped-in directory is complete on
+            // disk and does not depend on a WAL tail written under the old name.
+            staging.index.commit()?;
+            staging.snapshotter.snapshot_now()?;
+            Ok(count)
+        })();
+
+        let count = match rebuild {
+            Ok(n) => n,
+            Err(e) => {
+                self.close_ctx(&staging);
+                let _ = remove_dir_if_present(&staging_dir);
+                return Err(e);
+            }
+        };
+
+        // Stop both indices writing, then swap the directories. From here to the
+        // end is filesystem renames only, which are the atomic part.
+        let mut guard = self.indices.write().expect("indices lock");
+        self.close_ctx(&staging);
+        if let Some(old) = guard.remove(index) {
+            self.close_ctx(&old);
+            drop(old);
+        }
+        std::fs::rename(&live_dir, &retired_dir)?;
+        if let Err(e) = std::fs::rename(&staging_dir, &live_dir) {
+            // Put the old one back rather than leaving nothing there.
+            let _ = std::fs::rename(&retired_dir, &live_dir);
+            drop(guard);
+            let reopened = self.open_index(current, &mut Recovered::default())?;
+            self.indices
+                .write()
+                .expect("indices lock")
+                .insert(index.to_string(), reopened);
+            return Err(e.into());
+        }
+        drop(guard);
+
+        // The schema on disk is what boot reads, so it changes only once the
+        // data that matches it is in place.
+        self.schemas.put(next.clone())?;
+        remove_dir_if_present(&retired_dir)?;
+
+        let reopened = self.open_index(next, &mut Recovered::default())?;
+        self.indices
+            .write()
+            .expect("indices lock")
+            .insert(index.to_string(), reopened);
+
+        tracing::info!(index, documents = count, "rebuilt index with added fields");
+        Ok(())
+    }
+
     fn index_info(&self, index: &str) -> Result<IndexInfo> {
         let ctx = self.ctx(index)?;
         Ok(IndexInfo {
@@ -565,47 +783,7 @@ impl Engine for TantivyEngine {
 
     fn apply(&self, index: &str, op: WriteOp) -> Result<WriteAck> {
         let ctx = self.ctx(index)?;
-        // Preconditions worth refusing before the event reaches the log: a
-        // failed apply still advances the writer's fence, so an event that was
-        // never going to work is better not written down at all.
-        let id: Option<DocId> = op_id(&op).map(str::to_string);
-        let existed = id.as_ref().map(|id| ctx.docs.contains(id)).unwrap_or(false);
-        match &op {
-            WriteOp::Delete { id } | WriteOp::DocDelete { id } => {
-                if !ctx.docs.contains(id) && ctx.index.get_document(id)?.is_none() {
-                    return Err(KausError::DocNotFound(id.clone()));
-                }
-            }
-            WriteOp::Update {
-                id, upsert: None, ..
-            } if ctx.index.get_document(id)?.is_none() => {
-                return Err(KausError::DocNotFound(id.clone()));
-            }
-            _ => {}
-        }
-
-        let mut event = WriteEvent {
-            offset: 0,
-            index: index.to_string(),
-            ts: now_ms(),
-            op,
-        };
-
-        // Append and apply as one critical section: the writer refuses an offset
-        // that is not exactly the next one, so two threads interleaving an
-        // append with an apply would look like a gap in the log.
-        let guard = ctx.write_lock.lock().expect("write lock");
-        let offset = ctx.wal.append(&mut event)?;
-        let outcome = ctx.writer.apply(&event);
-        drop(guard);
-        outcome?;
-
-        let version = id.as_ref().map(|id| ctx.docs.version(id));
-        Ok(WriteAck {
-            offset,
-            version: version.filter(|v| *v > 0),
-            created: version.is_some() && !existed,
-        })
+        self.apply_to(&ctx, op)
     }
 
     fn replay(&self, event: &WriteEvent) -> Result<()> {
