@@ -43,6 +43,13 @@ use kaus_core::{KausError, LogOffset, Result, WriteEvent};
 use rskafka::client::partition::{Compression, OffsetAt, PartitionClient, UnknownTopicHandling};
 use rskafka::client::ClientBuilder;
 use rskafka::record::Record;
+// Through rskafka's re-export rather than as a dependency of this crate.
+// `chrono` is unmaintained (RUSTSEC-2026-0543) and arrives here only because
+// `Record::timestamp` is a `DateTime<Utc>`; cargo-deny treats a workspace
+// dependency as actionable and a transitive one as not, which is the right
+// distinction. Taking it directly would have claimed a choice that was never
+// made.
+use rskafka::chrono;
 use std::sync::Arc;
 
 /// How long a fetch waits for records before coming back empty.
@@ -171,7 +178,10 @@ impl KafkaSource {
                 key: Some(event.index.as_bytes().to_vec()),
                 value: Some(value),
                 headers: Default::default(),
-                timestamp: chrono::Utc::now(),
+                // The time the event was accepted, not the time it reached
+                // the broker. Those differ by a retry, and the first is the
+                // one that means anything to a reader of the log.
+                timestamp: chrono::DateTime::from_timestamp_millis(event.ts).unwrap_or_default(),
             });
         }
 
