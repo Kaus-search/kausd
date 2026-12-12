@@ -145,7 +145,7 @@ async fn slop_is_honoured_for_distinct_terms() {
     );
 }
 
-/// KNOWN DIVERGENCE 1 -- a repeated term makes slop a no-op.
+/// Regression test for a fixed divergence: a repeated term made slop a no-op.
 ///
 /// `"aa aa"` at slop 1 should reach a gap of one and no further. Kaus returns
 /// every document that holds the term twice at any distance, so a sloppy
@@ -155,7 +155,6 @@ async fn slop_is_honoured_for_distinct_terms() {
 /// Distinct terms are unaffected, which is why this is a repeated-term bug in
 /// the phrase scorer rather than slop being dropped on the way in.
 #[tokio::test]
-#[ignore = "known divergence: slop is ignored when the phrase repeats a term"]
 async fn slop_is_honoured_for_a_repeated_term() {
     let (base, _dir, _run) = corpus(&[
         "aa aa",       // d0, exact
@@ -178,7 +177,7 @@ async fn slop_is_honoured_for_a_repeated_term() {
     );
 }
 
-/// KNOWN DIVERGENCE 2 -- a transposed phrase scores like an exact one.
+/// Regression test for a fixed divergence: a transposed phrase scored like an exact one.
 ///
 /// Lucene charges two units of slop for a transposition and damps the score by
 /// `1/(1+distance)`, so `"beta alpha"` ranks below a gap of one. Kaus gives it
@@ -186,7 +185,6 @@ async fn slop_is_honoured_for_a_repeated_term() {
 /// Totals agree; only the order differs, which is the kind of divergence that
 /// shows up as a reordered first page rather than as an error.
 #[tokio::test]
-#[ignore = "known divergence: a transposed phrase is not penalised"]
 async fn a_transposed_phrase_ranks_below_a_gap_of_one() {
     let (base, _dir, _run) = corpus(&[
         "alpha beta",   // d0, exact

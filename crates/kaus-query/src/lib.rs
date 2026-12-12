@@ -36,6 +36,7 @@ mod compile;
 mod ctx;
 mod patterns;
 mod script;
+mod sloppy_phrase;
 mod terms_bitmap;
 mod text;
 
