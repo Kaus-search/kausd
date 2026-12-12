@@ -117,6 +117,7 @@ fn candidates(n: usize, raw: usize) {
         .map(|i| serde_json::to_vec(&doc(i)).unwrap())
         .collect();
     layouts(n, raw);
+    keys(n, raw);
 
     for dict_kb in [16usize, 64, 256] {
         let dict = match zstd::dict::from_samples(&samples, dict_kb * 1024) {
@@ -211,6 +212,118 @@ fn layouts(n: usize, raw: usize) {
         }
         let used = live_bytes() - before;
         report("bodies in a slab", raw, (used / 1024) as u64, m.len());
+    }
+}
+
+/// What the map costs per document, with the body already out of the heap.
+///
+/// Bodies live in a file now, so a record is a version and a location. The
+/// only thing left that scales with the corpus is the key, and today that is
+/// an `Arc<str>`: sixteen bytes of pointer in the entry plus a heap allocation
+/// carrying a sixteen-byte refcount header and the id's own bytes.
+///
+/// The alternative is to not keep the id at all and key by a hash of it. The
+/// question is what that is actually worth, which is what this measures. A
+/// slab allocator looked worth it by the same kind of reasoning and came out
+/// worse, so the number decides.
+fn keys(n: usize, raw: usize) {
+    use std::collections::HashMap;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::Arc;
+
+    /// A version and where the body is: what a record holds once bodies are
+    /// in a file.
+    type Rec = (u64, u64, u32);
+
+    fn rec(i: usize) -> Rec {
+        (i as u64, (i as u64) * 73, 73)
+    }
+
+    let hasher = ahash::RandomState::new();
+    let hash_of = |id: &str| -> u64 {
+        let mut h = hasher.build_hasher();
+        h.write(id.as_bytes());
+        h.finish()
+    };
+
+    // (e) today: the id itself is the key.
+    {
+        let before = live_bytes();
+        let mut m: HashMap<Arc<str>, Rec> = HashMap::with_capacity(n);
+        for i in 0..n {
+            m.insert(Arc::from(format!("{i}").as_str()), rec(i));
+        }
+        let used = live_bytes() - before;
+        report("id as the key", raw, (used / 1024) as u64, m.len());
+    }
+
+    // (f) a 128-bit hash instead, so a collision is not worth reasoning about
+    //     and a read needs no verification.
+    {
+        let before = live_bytes();
+        let mut m: HashMap<u128, Rec> = HashMap::with_capacity(n);
+        for i in 0..n {
+            let id = format!("{i}");
+            // Two independent 64-bit hashes stood in for a 128-bit one.
+            let a = hash_of(&id) as u128;
+            let b = hash_of(&format!("{id}#")) as u128;
+            m.insert((a << 64) | b, rec(i));
+        }
+        let used = live_bytes() - before;
+        report(
+            "128-bit hash as the key",
+            raw,
+            (used / 1024) as u64,
+            m.len(),
+        );
+    }
+
+    // (g) a 64-bit hash, which is smaller but needs the id stored with the
+    //     body and a verification read on every lookup.
+    {
+        let before = live_bytes();
+        let mut m: HashMap<u64, Rec> = HashMap::with_capacity(n);
+        for i in 0..n {
+            m.insert(hash_of(&format!("{i}")), rec(i));
+        }
+        let used = live_bytes() - before;
+        report("64-bit hash as the key", raw, (used / 1024) as u64, m.len());
+    }
+
+    // (h) and with the record packed too: a 32-bit version, and the offset
+    //     and length in one word (40 bits of offset reaches a terabyte of
+    //     bodies, 24 bits of length a 16 MB document).
+    {
+        let before = live_bytes();
+        let mut m: HashMap<u64, (u32, u64)> = HashMap::with_capacity(n);
+        for i in 0..n {
+            let packed = ((i as u64 * 73) << 24) | 73;
+            m.insert(hash_of(&format!("{i}")), (i as u32, packed));
+        }
+        let used = live_bytes() - before;
+        report(
+            "64-bit hash, packed record",
+            raw,
+            (used / 1024) as u64,
+            m.len(),
+        );
+    }
+
+    // (i) the absolute floor: one word in, one word out. Not buildable --
+    //     there is nowhere to put the version -- but it bounds the rest.
+    {
+        let before = live_bytes();
+        let mut m: HashMap<u64, u64> = HashMap::with_capacity(n);
+        for i in 0..n {
+            m.insert(hash_of(&format!("{i}")), i as u64);
+        }
+        let used = live_bytes() - before;
+        report(
+            "one word to one word (bound)",
+            raw,
+            (used / 1024) as u64,
+            m.len(),
+        );
     }
 }
 
