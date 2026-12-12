@@ -78,6 +78,15 @@ pub struct Config {
     #[arg(long, env = "KAUS_ENGINE", value_enum, default_value_t = EngineKind::Tantivy)]
     pub engine: EngineKind,
 
+    /// Threads one search may spread its segments across.
+    ///
+    /// `1`, the default, gives each query one core and lets the box's throughput
+    /// come from answering many at once. A higher number cuts the latency of a
+    /// single query over many segments at the cost of cores other queries would
+    /// have used; `0` means one per available core.
+    #[arg(long, env = "KAUS_SEARCH_THREADS", default_value_t = 1)]
+    pub search_threads: usize,
+
     /// Snapshots kept per index. Older ones are pruned after each new one.
     #[arg(long, env = "KAUS_SNAPSHOT_RETAIN", default_value_t = 3)]
     pub snapshot_retain: usize,
@@ -141,6 +150,7 @@ impl Config {
             log_level: "warn".to_string(),
             engine: EngineKind::Tantivy,
             snapshot_retain: 3,
+            search_threads: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             seed: None,
             seed_index: None,

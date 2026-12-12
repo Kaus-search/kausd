@@ -89,6 +89,10 @@ pub struct EngineOptions {
     /// generates a process-local key, which is correct for a single node and
     /// wrong for a replica set.
     pub cursor_secret: Option<String>,
+    /// Threads one search may spread its segments across. `1` is Tantivy's
+    /// single-threaded searcher; see [`kaus_index::IndexOptions::search_threads`]
+    /// for why that is the default.
+    pub search_threads: usize,
 }
 
 impl Default for EngineOptions {
@@ -100,6 +104,7 @@ impl Default for EngineOptions {
             snapshot_interval: Some(Duration::from_secs(300)),
             snapshot_retain: 3,
             cursor_secret: None,
+            search_threads: 1,
         }
     }
 }
@@ -321,6 +326,7 @@ impl TantivyEngine {
                 // across a commit, so the committed offset describes exactly the
                 // set of events the commit included.
                 background_commit: false,
+                search_threads: self.opts.search_threads,
             },
         )?);
 
