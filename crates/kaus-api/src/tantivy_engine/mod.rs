@@ -36,6 +36,7 @@
 //! never be assembled from two different views of the index.
 
 mod collect;
+pub mod follower;
 mod sink;
 
 use crate::engine::{
@@ -53,7 +54,9 @@ use kaus_core::{
 use kaus_counters::MemCounterStore;
 use kaus_docstore::MemDocStore;
 use kaus_index::{IndexOptions, KausIndex};
-use kaus_ingest::{EventSource, SyncPolicy, Wal, WalConfig, WalSource, Writer, WriterConfig};
+use kaus_ingest::kafka::KafkaSource;
+use kaus_ingest::write_log::WriteLog;
+use kaus_ingest::{SyncPolicy, Wal, WalConfig, WalSource, Writer, WriterConfig};
 use kaus_query::{Counters, QueryCtx};
 use kaus_schema::SchemaRegistry;
 use kaus_snapshot::{LiveDirs, LocalSnapshotter, SnapshotScheduler, SnapshotStores};
@@ -69,6 +72,15 @@ pub use sink::EngineSink;
 
 /// Checkpoint key for an index's own write-ahead log.
 const WAL_SOURCE: &str = "wal";
+/// Checkpoint key for a log on a broker.
+///
+/// Different from `WAL_SOURCE` on purpose. A node that was switched between
+/// modes must not resume a Kafka offset against a WAL, or the reverse: the two
+/// offset spaces have nothing to do with each other, and applying one to the
+/// other would skip or repeat an arbitrary stretch of history. An unrecognised
+/// key reads as "no checkpoint", which replays from the beginning -- slow, and
+/// correct.
+const KAFKA_SOURCE: &str = "kafka";
 
 /// Knobs that are not part of an index schema.
 #[derive(Debug, Clone)]
@@ -96,6 +108,29 @@ pub struct EngineOptions {
     /// single-threaded searcher; see [`kaus_index::IndexOptions::search_threads`]
     /// for why that is the default.
     pub search_threads: usize,
+    /// Brokers to put the write log on. `None` keeps the log on this machine,
+    /// which is standalone mode and cannot be replicated: a second node would
+    /// have no way to see the first one's writes.
+    pub kafka_brokers: Option<Vec<String>>,
+    /// Prefix for the per-index topic. Each index keeps its own log, as it
+    /// keeps its own WAL, so offsets and checkpoints stay per index.
+    pub kafka_topic_prefix: String,
+    /// Whether this node may accept writes.
+    ///
+    /// A replica follows the log and serves reads. It is not a degraded
+    /// leader: the distinction is that it never appends, so there is exactly
+    /// one writer per index however many nodes are running.
+    pub role: Role,
+}
+
+/// Whether a node writes to the log or only follows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Role {
+    /// Accepts writes, appends them, applies them.
+    #[default]
+    Leader,
+    /// Serves reads, follows the log, refuses writes.
+    Follower,
 }
 
 impl Default for EngineOptions {
@@ -109,6 +144,9 @@ impl Default for EngineOptions {
             snapshot_retain: 3,
             cursor_secret: None,
             search_threads: 1,
+            kafka_brokers: None,
+            kafka_topic_prefix: "kaus".to_string(),
+            role: Role::Leader,
         }
     }
 }
@@ -147,11 +185,18 @@ struct IndexCtx {
     index: Arc<KausIndex>,
     counters: Arc<MemCounterStore>,
     docs: Arc<MemDocStore>,
-    wal: Arc<Wal>,
+    log: WriteLog,
     writer: Arc<Writer>,
     snapshotter: Arc<LocalSnapshotter>,
     /// Held only to release WAL segments once a snapshot has been published.
-    release: Mutex<WalSource>,
+    ///
+    /// `None` when the log is on a broker: retention is the broker's business
+    /// there, and dropping records because this node has applied them would be
+    /// wrong while another replica is still behind.
+    release: Option<Mutex<WalSource>>,
+    /// Present only on a follower. Dropping it stops the thread.
+    #[allow(dead_code)]
+    follower: Option<follower::Follower>,
     /// SPEC non-negotiable 4: one writer per index. `Writer::apply` refuses an
     /// out-of-order offset, so appending and applying are one critical section
     /// rather than two.
@@ -174,8 +219,10 @@ impl IndexCtx {
     /// snapshot has made disposable.
     fn tick(&self) -> Result<()> {
         if self.writer.maybe_commit()? {
-            let mut source = self.release.lock().expect("release lock");
-            self.writer.release_log(&mut *source)?;
+            if let Some(release) = &self.release {
+                let mut source = release.lock().expect("release lock");
+                self.writer.release_log(&mut *source)?;
+            }
         }
         Ok(())
     }
@@ -260,7 +307,7 @@ impl TantivyEngine {
     /// Flush every WAL to the OS and, under `SyncPolicy::Interval`, to the disk.
     pub fn sync_logs(&self) {
         for ctx in self.all() {
-            if let Err(e) = ctx.wal.sync() {
+            if let Err(e) = ctx.log.sync() {
                 tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
             }
         }
@@ -280,7 +327,7 @@ impl TantivyEngine {
             if let Err(e) = ctx.writer.commit_now() {
                 tracing::error!(index = %ctx.name, error = %e, "final commit failed");
             }
-            if let Err(e) = ctx.wal.sync() {
+            if let Err(e) = ctx.log.sync() {
                 tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
             }
         }
@@ -318,6 +365,29 @@ impl TantivyEngine {
     /// not in the name map yet and so cannot be looked up.
     #[allow(clippy::needless_pass_by_value)]
     fn apply_to(&self, ctx: &Arc<IndexCtx>, op: WriteOp) -> Result<WriteAck> {
+        // A follower never appends. That is the whole of what makes it one:
+        // however many nodes are running, exactly one writes to each index's
+        // log, so one-writer-per-index holds across the set and not merely
+        // inside one process.
+        //
+        // First, before any precondition is checked. Checked second, a delete
+        // of a document this node has not yet replicated came back "document
+        // not found" -- true, unhelpful, and it would have sent whoever read
+        // it looking for missing data instead of at the node they addressed.
+        //
+        // And here rather than at the router, because this is the one place
+        // every write passes through: the Elasticsearch-compatible routes, the
+        // bulk path and `kausctl` all arrive here, and a guard per entry point
+        // is a guard that eventually gets forgotten at one of them.
+        if self.opts.role == Role::Follower {
+            return Err(KausError::BadRequest(
+                "this node is a follower and does not accept writes. Send them to the \
+                 leader, which appends to the shared log; this node applies what it \
+                 finds there"
+                    .into(),
+            ));
+        }
+
         let index = ctx.name.as_str();
         // Preconditions worth refusing before the event reaches the log: a
         // failed apply still advances the writer's fence, so an event that was
@@ -349,7 +419,7 @@ impl TantivyEngine {
         // that is not exactly the next one, so two threads interleaving an
         // append with an apply would look like a gap in the log.
         let guard = ctx.write_lock.lock().expect("write lock");
-        let offset = ctx.wal.append(&mut event)?;
+        let offset = ctx.log.append(&mut event)?;
         let outcome = ctx.writer.apply(&event);
         drop(guard);
         outcome?;
@@ -382,7 +452,12 @@ impl TantivyEngine {
         if checkpoint.is_some() {
             recovered.snapshots_restored += 1;
         }
-        let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), WAL_SOURCE);
+        let source_key = if self.opts.kafka_brokers.is_some() {
+            KAFKA_SOURCE
+        } else {
+            WAL_SOURCE
+        };
+        let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), source_key);
 
         // (2) Then the three stores, from whatever is now on disk.
         let counters = Arc::new(if has_files(&live.counters) {
@@ -416,18 +491,47 @@ impl TantivyEngine {
         )?);
 
         // (3) The log and the one writer, resuming where the snapshot left off.
-        let wal = Arc::new(Wal::open(
-            dir.join("wal"),
-            WalConfig {
-                sync: self.opts.wal_sync,
-                segment_max_bytes: self.opts.wal_segment_bytes,
-            },
-        )?);
+        // The log is either on this disk or on a broker. Which one decides
+        // whether this index can be replicated at all, and nothing below here
+        // needs to know which it got.
+        //
+        // The source name goes into the checkpoint, so it differs between the
+        // two: a node that changed modes must not resume a Kafka offset
+        // against a WAL, or the other way round. A name it does not recognise
+        // means "no checkpoint", which replays from the start -- slow, and
+        // correct.
+        let (log, release, source_name) = match &self.opts.kafka_brokers {
+            None => {
+                let wal = Arc::new(Wal::open(
+                    dir.join("wal"),
+                    WalConfig {
+                        sync: self.opts.wal_sync,
+                        segment_max_bytes: self.opts.wal_segment_bytes,
+                    },
+                )?);
+                let release = WalSource::new(WAL_SOURCE, wal.clone());
+                (WriteLog::Local(wal), Some(Mutex::new(release)), WAL_SOURCE)
+            }
+            Some(brokers) => {
+                let topic = format!("{}.{}", self.opts.kafka_topic_prefix, name);
+                let kafka = KafkaSource::connect(KAFKA_SOURCE, brokers.clone(), &topic)?;
+                tracing::info!(index = %name, %topic, "write log is a Kafka partition");
+                // Nothing to release: retention is the broker's, and dropping
+                // records because *this* node has applied them would be wrong
+                // while another replica is still behind.
+                (
+                    WriteLog::Remote(Arc::new(Mutex::new(kafka))),
+                    None,
+                    KAFKA_SOURCE,
+                )
+            }
+        };
+
         let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
         let writer = Arc::new(Writer::new(
             WriterConfig {
                 index_name: name.clone(),
-                source_name: WAL_SOURCE.into(),
+                source_name: source_name.into(),
                 commit_interval: Duration::from_millis(schema.commit_interval_ms),
                 resume_from,
             },
@@ -436,13 +540,32 @@ impl TantivyEngine {
             docs.clone(),
         ));
 
-        // (4) Replay the tail.
-        let mut source = WalSource::new(WAL_SOURCE, wal.clone());
-        source.seek(resume_from)?;
-        let replayed = writer.drain(&mut source)?;
+        // (4) Replay the tail, from whichever log this is.
+        // The cursor advances by the log's own offsets, never by how many
+        // events were applied. `apply_batch` skips anything the snapshot
+        // already covers, so those two numbers differ exactly when a replay
+        // overlaps a checkpoint -- which is every replay -- and using the
+        // applied count would re-read the same records forever.
+        let mut replay_next = resume_from;
+        let mut replayed = 0usize;
+        loop {
+            let batch = log.read_from(source_name, replay_next, 1024)?;
+            let Some(last) = batch.last() else { break };
+            replay_next = last.offset + 1;
+            replayed += writer.apply_batch(&batch)?;
+        }
+        // Applying is not the same as being searchable: the writer holds its
+        // commit until the cadence says otherwise. Without this the replayed
+        // tail is in the index and findable by nothing, which looks exactly
+        // like losing it.
+        writer.commit_now()?;
+        if let Some(release) = &release {
+            let mut source = release.lock().expect("release lock");
+            writer.release_log(&mut *source)?;
+        }
         recovered.replayed += replayed;
         if replayed > 0 {
-            tracing::info!(index = %name, replayed, resume_from, "replayed WAL tail");
+            tracing::info!(index = %name, replayed, resume_from, "replayed log tail");
         }
 
         let snapshotter = Arc::new(snapshotter.with_stores(SnapshotStores {
@@ -457,6 +580,21 @@ impl TantivyEngine {
             .snapshot_interval
             .map(|every| SnapshotScheduler::start(snapshotter.clone(), every));
 
+        // A follower keeps reading after the boot replay above; a leader does
+        // not, because it already has every event it appended. Two paths to
+        // the same state would be one path too many.
+        let follower = if self.opts.role == Role::Follower {
+            Some(follower::Follower::start(
+                name.clone(),
+                source_name,
+                log.clone(),
+                writer.clone(),
+                replay_next,
+            ))
+        } else {
+            None
+        };
+
         Ok(Arc::new(IndexCtx {
             name,
             schema: Arc::new(schema),
@@ -464,10 +602,11 @@ impl TantivyEngine {
             index,
             counters,
             docs,
-            wal,
+            log,
             writer,
             snapshotter,
-            release: Mutex::new(source),
+            release,
+            follower,
             write_lock: Mutex::new(()),
             scheduler: Mutex::new(scheduler),
         }))
@@ -934,8 +1073,10 @@ impl Engine for TantivyEngine {
         for ctx in self.all() {
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
             // Publishing moved the durable point; retire the log it covers.
-            let mut source = ctx.release.lock().expect("release lock");
-            ctx.writer.release_log(&mut *source)?;
+            if let Some(release) = &ctx.release {
+                let mut source = release.lock().expect("release lock");
+                ctx.writer.release_log(&mut *source)?;
+            }
             ids.push(format!("{}:{}", ctx.name, id));
         }
         Ok(ids.join(","))
@@ -953,8 +1094,8 @@ impl Engine for TantivyEngine {
             // Snapshot first, so the backup carries the current state rather than
             // whatever the last scheduled snapshot happened to catch.
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
-            {
-                let mut source = ctx.release.lock().expect("release lock");
+            if let Some(release) = &ctx.release {
+                let mut source = release.lock().expect("release lock");
                 ctx.writer.release_log(&mut *source)?;
             }
             let from = ctx.snapshotter.snapshot_path(&id).ok_or_else(|| {
