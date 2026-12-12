@@ -1423,6 +1423,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "proptest",
+ "rskafka",
  "serde",
  "serde_json",
  "tantivy",
