@@ -49,7 +49,7 @@ use kaus_core::query::Query;
 use kaus_core::search::{Hit, SearchRequest, SearchResponse};
 use kaus_core::store::{CounterStore, CounterView, DocStore};
 use kaus_core::{
-    DocId, FieldType, IndexSchema, KausError, LogOffset, Result, Value, WriteEvent, WriteOp,
+    DocId, Epoch, FieldType, IndexSchema, KausError, LogOffset, Result, Value, WriteEvent, WriteOp,
 };
 use kaus_counters::MemCounterStore;
 use kaus_docstore::MemDocStore;
@@ -121,6 +121,13 @@ pub struct EngineOptions {
     /// leader: the distinction is that it never appends, so there is exactly
     /// one writer per index however many nodes are running.
     pub role: Role,
+    /// Which leadership this node writes under.
+    ///
+    /// Set when a node is promoted, left unclaimed otherwise. Every event it
+    /// appends carries it, and every node that reads the log compares it with
+    /// the newest it has seen -- which is how a deposed leader's writes are
+    /// discarded without the two nodes ever speaking to each other.
+    pub epoch: Epoch,
 }
 
 /// Whether a node writes to the log or only follows it.
@@ -147,6 +154,7 @@ impl Default for EngineOptions {
             kafka_brokers: None,
             kafka_topic_prefix: "kaus".to_string(),
             role: Role::Leader,
+            epoch: Epoch::none(),
         }
     }
 }
@@ -413,6 +421,10 @@ impl TantivyEngine {
             index: index.to_string(),
             ts: now_ms(),
             op,
+            // Which leadership this was written under. A single-writer
+            // deployment leaves it unclaimed and nothing is ever fenced,
+            // which is right: there is only one writer to fence.
+            epoch: self.opts.epoch.clone(),
         };
 
         // Append and apply as one critical section: the writer refuses an offset

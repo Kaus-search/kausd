@@ -83,6 +83,7 @@ mod tests {
                 doc: Document::new(id),
                 if_version: None,
             },
+            epoch: Default::default(),
         }
     }
 
