@@ -44,7 +44,7 @@ pub use mem::MemEngine;
 pub use named::{NamedQueries, NamedQuery};
 pub use routes::router as api_router;
 pub use routes::AppState;
-pub use tantivy_engine::{EngineOptions, Recovered, TantivyEngine};
+pub use tantivy_engine::{EngineOptions, Recovered, Role, TantivyEngine};
 
 /// Every API route, plus the dashboard mounted at `/`.
 ///

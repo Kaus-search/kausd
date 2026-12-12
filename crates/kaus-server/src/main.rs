@@ -24,6 +24,10 @@ use kaus_server::{config::Config, logging, run};
 #[tokio::main]
 async fn main() -> Result<()> {
     let cfg = Config::parse();
+    if let Err(why) = cfg.check() {
+        eprintln!("kausd: {why}");
+        std::process::exit(2);
+    }
     logging::init(&cfg);
 
     if let Err(e) = run(cfg).await {
