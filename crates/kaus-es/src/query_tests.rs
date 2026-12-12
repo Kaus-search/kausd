@@ -254,13 +254,42 @@ fn bool_keeps_every_section() {
     }
 }
 
-/// A percentage cannot be turned into a clause count without knowing how
-/// Elasticsearch rounds, so it is refused rather than approximated.
+/// A percentage is resolved against the clauses that are right there, using
+/// Elasticsearch's own rounding -- down, not nearest.
 #[test]
-fn a_percentage_minimum_should_match_is_refused() {
-    let msg = refused(json!({"bool": {"should": [], "minimum_should_match": "75%"}}));
-    assert!(msg.contains("75%"), "{msg}");
-    assert!(msg.contains("whole number"), "{msg}");
+fn a_percentage_minimum_should_match_is_resolved_exactly() {
+    let three = |msm: serde_json::Value| {
+        let q = t(json!({"bool": {
+            "should": [{"term": {"a": 1}}, {"term": {"b": 2}}, {"term": {"c": 3}}],
+            "minimum_should_match": msm
+        }}));
+        match q {
+            Query::Bool {
+                minimum_should_match,
+                ..
+            } => minimum_should_match,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(three(json!("100%")), Some(3));
+    // Two, not three: Elasticsearch rounds down.
+    assert_eq!(three(json!("75%")), Some(2));
+    assert_eq!(three(json!("50%")), Some(1));
+    assert_eq!(three(json!("33%")), Some(0));
+    // A negative percentage means "all but this share".
+    assert_eq!(three(json!("-33%")), Some(3));
+    assert_eq!(three(json!("-50%")), Some(2));
+    // A negative count means "all but this many".
+    assert_eq!(three(json!(-1)), Some(2));
+    // And a plain count is itself, clamped to what there is.
+    assert_eq!(three(json!(2)), Some(2));
+    assert_eq!(three(json!(9)), Some(3));
+}
+
+#[test]
+fn a_minimum_should_match_that_is_not_a_number_is_refused() {
+    let msg = refused(json!({"bool": {"should": [], "minimum_should_match": "most"}}));
+    assert!(msg.contains("most"), "{msg}");
 }
 
 #[test]
@@ -391,4 +420,87 @@ fn two_keys_in_one_clause_are_refused() {
 fn a_geo_clause_says_what_is_missing() {
     let msg = refused(json!({"geo_distance": {"distance": "1km"}}));
     assert!(msg.contains("geospatial"), "{msg}");
+}
+
+// ------------------------------------------------------- date math in ranges
+
+/// 2026-06-16T12:34:56.789Z.
+const NOW: i64 = 1_781_613_296_789;
+
+fn at(v: serde_json::Value) -> Query {
+    let ctx = super::query::Ctx { now_ms: NOW };
+    super::query::translate_query_at(&v, &ctx)
+        .unwrap_or_else(|e| panic!("{v} should translate: {e}"))
+}
+
+fn bounds(q: &Query) -> (Option<i64>, Option<i64>) {
+    match q {
+        Query::Range { gte, lte, .. } => {
+            (gte.as_ref().and_then(as_i64), lte.as_ref().and_then(as_i64))
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+fn as_i64(v: &kaus_core::Value) -> Option<i64> {
+    match v {
+        kaus_core::Value::I64(i) => Some(*i),
+        _ => None,
+    }
+}
+
+#[test]
+fn date_math_is_resolved_to_milliseconds() {
+    let q = at(json!({"range": {"at": {"gte": "now-3d"}}}));
+    let (gte, _) = bounds(&q);
+    assert_eq!(gte, Some(NOW - 3 * 86_400_000));
+}
+
+/// The two ends of a range round to opposite ends of the unit, which is what
+/// makes `gte: now/d` through `lte: now/d` mean the whole of today.
+#[test]
+fn the_two_ends_of_a_range_round_opposite_ways() {
+    let q = at(json!({"range": {"at": {"gte": "now/d", "lte": "now/d"}}}));
+    let (gte, lte) = bounds(&q);
+    let (gte, lte) = (gte.unwrap(), lte.unwrap());
+    assert_eq!(lte - gte, 86_400_000 - 1, "a whole day, to the millisecond");
+    assert!(gte <= NOW && NOW <= lte, "today should contain now");
+}
+
+/// A range that is not a date must not be touched.
+#[test]
+fn a_numeric_range_passes_through_untouched() {
+    let q = at(json!({"range": {"n": {"gte": 5, "lte": 10}}}));
+    match q {
+        Query::Range { gte, lte, .. } => {
+            assert!(gte.is_some() && lte.is_some());
+            // Still the numbers that were sent, not milliseconds.
+            assert_eq!(as_i64(gte.as_ref().unwrap()), Some(5));
+            assert_eq!(as_i64(lte.as_ref().unwrap()), Some(10));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A plain date string is left alone too: only `now` and `||` mean math.
+#[test]
+fn a_literal_value_is_not_mistaken_for_date_math() {
+    let q = at(json!({"range": {"s": {"gte": "banana"}}}));
+    match q {
+        Query::Range { gte, .. } => {
+            assert_eq!(gte, Some(kaus_core::Value::Str("banana".into())));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn bad_date_math_is_refused_by_name() {
+    let err = super::query::translate_query_at(
+        &json!({"range": {"at": {"gte": "now-3q"}}}),
+        &super::query::Ctx { now_ms: NOW },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains('q'), "{err}");
 }

@@ -169,6 +169,76 @@ pub(crate) fn compile_match_bool_prefix(
     Ok(apply_boost(Box::new(boolean), boost))
 }
 
+/// Expand any `*` in a field name against the schema.
+///
+/// `"fields": ["*.analyzed"]` is ordinary in a multi-field search: one name
+/// standing for however many fields an index happens to have. The schema is
+/// known here, so the pattern resolves to the real list -- and a pattern that
+/// matches nothing is an error, not an empty search, because a search over no
+/// fields returns nothing and looks exactly like a search that found nothing.
+///
+/// Only `*` is taken, and only as a literal wildcard. A name with no `*` is
+/// passed through untouched, so the usual case costs one scan for a character.
+fn expand_patterns(ctx: &QueryCtx, fields: &[FieldBoost]) -> Result<Vec<FieldBoost>> {
+    if !fields.iter().any(|f| f.field.contains('*')) {
+        return Ok(fields.to_vec());
+    }
+    let mut out: Vec<FieldBoost> = Vec::with_capacity(fields.len());
+    for fb in fields {
+        if !fb.field.contains('*') {
+            out.push(fb.clone());
+            continue;
+        }
+        let before = out.len();
+        for def in &ctx.schema.fields {
+            if glob_match(&fb.field, &def.name)
+                && matches!(def.ftype, kaus_core::FieldType::Text { .. })
+                && !out.iter().any(|existing| existing.field == def.name)
+            {
+                out.push(FieldBoost {
+                    field: def.name.clone(),
+                    boost: fb.boost,
+                });
+            }
+        }
+        if out.len() == before {
+            return Err(KausError::Query(format!(
+                "no analyzed field matches `{}`. A multi_match over no fields \
+                 matches nothing, which is indistinguishable from a search that \
+                 found nothing, so this is an error rather than an empty result",
+                fb.field
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// `*` matches any run of characters, including none. Nothing else is special.
+fn glob_match(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !name.starts_with(first) {
+        return false;
+    }
+    let mut rest = &name[first.len()..];
+    let parts: Vec<&str> = parts.collect();
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        if last {
+            // The final literal must sit at the very end, or the pattern ended
+            // in `*` and anything may follow.
+            return part.is_empty() || rest.ends_with(part);
+        }
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
 /// `multi_match`: the same analysis per field, combined across fields.
 ///
 /// With `tie_breaker` set the fields compete through a dis-max (best field wins,
@@ -187,8 +257,9 @@ pub(crate) fn compile_multi_match(
             "multi_match needs at least one field".into(),
         ));
     }
+    let fields = expand_patterns(ctx, fields)?;
     let mut per_field: Vec<Box<dyn TQuery>> = Vec::with_capacity(fields.len());
-    for fb in fields {
+    for fb in &fields {
         let boost = if (fb.boost - 1.0).abs() < f32::EPSILON {
             None
         } else {

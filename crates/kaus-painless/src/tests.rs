@@ -171,10 +171,17 @@ fn while_and_try_are_refused_too() {
 }
 
 #[test]
-fn compound_assignment_is_refused_rather_than_misread() {
-    // `x += 1` read as `x = 1` would be a silently wrong score.
-    let msg = refused("double x = 1; x += 2; return x;");
-    assert!(msg.contains("+="), "{msg}");
+fn compound_assignment_is_written_out_rather_than_misread() {
+    // `x += 1` read as `x = 1` would be a silently wrong score, so the
+    // expansion is explicit. Refusing it outright helped nobody: it is ordinary
+    // in real scoring scripts, and each statement here rebinds a name anyway.
+    assert_eq!(ok("double x = 1; x += 2; return x;"), "((1) + (2))");
+    assert_eq!(ok("double x = 2; x *= 3; return x;"), "((2) * (3))");
+    // The right-hand side keeps its grouping: `x *= a + b` is `x * (a + b)`.
+    assert_eq!(ok("double x = 2; x *= 3 + 4; return x;"), "((2) * (3 + 4))");
+    // But only a plain variable can be assigned to.
+    let msg = refused("doc['a'].value += 1; return 1;");
+    assert!(msg.contains("plain variable"), "{msg}");
 }
 
 #[test]

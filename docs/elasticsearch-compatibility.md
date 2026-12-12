@@ -66,6 +66,29 @@ delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
 `min`/`max`/`avg`/`sum`, and `filter` with sub-aggregations.
 
+**Date math** — `now`, `now-3d`, `now+1h`, `now-1M/d`, `2026-01-01||+1y/M`, with
+the units `y M w d h m s`. Kaus dates are epoch milliseconds and have no
+calendar, so these are resolved during translation: `now` is read once per
+request, the arithmetic is UTC, and months and years go through the calendar so
+that 31 March minus one month is 28 February rather than 3 March.
+
+The rounding is not symmetric, and that matters. `/h` means "rounded to the
+hour", and which end depends on which bound it is: `"gte": "now/h"` is the first
+millisecond of this hour, `"lte": "now/h"` is its last. Written together they
+mean the whole hour, which is what they mean in Elasticsearch.
+
+**Wildcard field names** — `"fields": ["*.analyzed"]` is expanded against the
+schema when the query is compiled, because that is where the field list is
+known. A pattern matching no analysed field is an error rather than an empty
+search: a search over no fields returns nothing and looks exactly like a search
+that found nothing.
+
+**`minimum_should_match`** in all four spellings — a count, a negative count
+("all but this many"), a percentage and a negative percentage. Kaus takes a
+plain count, and each of these resolves to one exactly once the clause count is
+known, which it is during translation. The rounding is Elasticsearch's: down,
+so `"75%"` of three clauses is two.
+
 **Painless** — scoring scripts are compiled into Kaus expressions. Statements and
 declarations (`def`, `double`, `long`, `int`, `String`, `boolean`), `return`,
 `if`/`else` folded into a ternary, `doc['f'].value` / `.size()` / `.empty`,
@@ -81,7 +104,6 @@ for exactly what it takes and what it refuses.
 | `geo_*`, `knn` | Kaus has no geospatial or vector support. |
 | `span_*` | Not implemented. `match_phrase` with `slop` covers terms near each other. |
 | `more_like_this` | Not implemented. |
-| `minimum_should_match: "75%"` | A percentage needs Elasticsearch's rounding rules to mean the same number of clauses. Give a whole number. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
 | `PUT /{index}/_mapping` | A field's type decides how its documents were written; what is on disk cannot be reread under a new one. Build a new index and move the alias — which is what a reindex does in Elasticsearch too. |
 | `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
@@ -89,9 +111,14 @@ for exactly what it takes and what it refuses.
 
 ## What is translated, but not exactly
 
-**Dates** travel as epoch milliseconds. Kaus takes nothing else, so an ISO 8601
-string is rejected rather than misread. Every date field is reported when the
-mapping is translated.
+**Dates** travel as epoch milliseconds in documents. Kaus takes nothing else
+there, so an ISO 8601 string in a document is rejected rather than misread, and
+every date field is reported when the mapping is translated. In a *query* an ISO
+date or date math is fine — that is resolved during translation, as above.
+
+A date with a time zone offset is refused rather than read as UTC, because
+reading `+05:30` as UTC moves the instant by five and a half hours and looks
+like it worked.
 
 **`rank_feature`** is stored as a fast number. Elasticsearch hides the number
 behind a field type so it can store it compactly and apply a saturation curve at
@@ -128,6 +155,14 @@ to. Rather than making one of them lose, the handler reads the `Accept` header
 the client already sends: HTML to something that asked for HTML, JSON to
 everything else.
 
-The banner says `"number": "8.11.0"` because that is the API generation Kaus
-answers for and what clients branch on. It also says `"distribution": "kaus"`,
-so anything that looks is told plainly what is really there.
+The banner says `"distribution": "kaus"`, plainly, so anything that looks is
+told what is really there. The version it reports is `7.10.2`, which is the API
+generation implemented here -- down to `hits.total` being an object rather than
+a bare number.
+
+That number is not chosen to slip past anything. A strict client checks it:
+`opensearch-ruby` accepts any distribution on a 7.x version and refuses anything
+newer that is not OpenSearch itself, because a later number would promise
+features that are not here -- runtime fields, the point-in-time API, kNN.
+Claiming 8.x would be both a lie and a worse experience, because the client would
+start sending requests Kaus has to refuse.
