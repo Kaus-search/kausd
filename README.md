@@ -304,9 +304,10 @@ whole index.
 search with `?routing=` goes to the single shard that can hold its answers and
 costs what an unsharded search costs; a search without one asks every shard and
 merges, with collection statistics summed across them so scores mean the same
-thing everywhere. It buys query throughput, not capacity, and it costs write
-throughput — [docs/comparison.md](docs/comparison.md) has both numbers and
-[docs/sharding.md](docs/sharding.md) the reasoning.
+thing everywhere. It buys query throughput, not capacity: 2.5x OpenSearch's
+queries at a fifth of its memory, indexing within 6% of it, and 32% below
+unsharded Kaus at writing — [docs/comparison.md](docs/comparison.md) has the
+numbers and [docs/sharding.md](docs/sharding.md) the reasoning.
 **Write streams** — one index can have several logs and writers, chosen by
 hashing the document id, so writes to different documents stop queueing behind
 each other. Still one index on one machine: see

@@ -55,7 +55,7 @@ what it finds; a routed query never has those documents to discard.
 |---|---:|---:|---:|---:|
 | Kaus 0.1 | 62,286 | 3,887 | 22.1 | 335 |
 | Kaus 0.2, unsharded | 62,409 | 3,807 | 23.6 | 381 |
-| Kaus 0.2, 16 shards routed | 11,774 | 9,626 | 7.3 | 483 |
+| Kaus 0.2, 16 shards routed | 42,419 | 11,209 | 5.9 | 477 |
 | OpenSearch 2.17.1 | 45,058 | 4,421 | 17.5 | 2,559 |
 
 Twenty-two times in process becomes **2.5x** through the server, because a
@@ -64,18 +64,20 @@ in-process figure is the search getting faster; the HTTP figure is what a
 caller sees, and it is the one to plan with.
 
 Three things to take from the second table. 0.2 did not cost 0.1 anything:
-unsharded, the two are the same engine. Routed sharding is worth **2.2x
+unsharded, the two are the same engine. Routed sharding is worth **2.5x
 OpenSearch's query throughput at a fifth of the memory**, and its p95 is
 better by more than its average is.
 
-And it costs most of the write throughput: **11,774 documents a second
-against 62,409** unsharded, which is also 3.8x slower than OpenSearch. Every
-shard is a complete index with its own write-ahead log, so a bulk request
-split sixteen ways ends in sixteen fsyncs, and on one device they serialise
-inside the device. `--wal-sync interval` recovers part of it. This is the
-reason to think before turning sharding on rather than a detail: 0.2 is
-faster at reading and slower at writing, and which of those matters is a
-property of the workload, not of the engine.
+And it indexes **within 6% of OpenSearch** -- 42,419 documents a second
+against 45,058 -- while still giving up 32% against unsharded Kaus. That
+last figure was 11,774 when sharding first landed, a fifth of unsharded, and
+getting it here took two fixes: dividing the `--writer-threads` budget
+between the shards instead of giving each the whole of it, and giving an
+index one write log for all its shards instead of one each. What remains is
+sixteen index commits a second against one; with commits out of the way
+sixteen shards match one. So sharding is now a question of whether routing
+suits the workload, rather than a write-throughput cliff to think twice
+about.
 
 ### Not supported on a scattered search
 

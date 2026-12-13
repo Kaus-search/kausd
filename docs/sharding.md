@@ -183,6 +183,62 @@ Three things routing does not fix, which matter when choosing the key:
 - **The key is part of the data model, not configuration.** Choosing it wrongly
   is corrected by reindexing, because it decides where every document lives.
 
+## What a shard costs to write to, and why it stopped costing that
+
+This document first said that a sharded index gives up most of its write
+throughput and that nothing could be done: every shard is a complete index
+with its own write-ahead log, so a bulk request split sixteen ways ends in
+sixteen fsyncs, and sixteen fsyncs to one device serialise inside the device.
+
+That was wrong, and the way it was wrong is worth keeping. The microbenchmark
+behind it timed fsyncs that APFS was serving from cache, so it measured 0.04
+ms and concluded the syscall could not be the cost. Running the same sharded
+and unsharded comparison on a RAM disk settled it the other way: with no real
+disk in the picture, **sixteen shards are 1.25x faster than one** at identical
+durability. Sharding is inherently faster at writing -- sixteen writers, each
+with a sixteenth of the work. Everything below that was overhead paid per
+shard.
+
+Two things were paying it, measured over 200,000 documents with a sync on
+every write and a one-second commit:
+
+| 16 shards | docs/s | 1 shard, same run | ratio |
+|---|---:|---:|---:|
+| as first shipped | 11,697 | 56,870 | 0.21x |
+| writer budget divided | 29,415 | 56,870 | 0.52x |
+| and the log shared | 39,761 | 58,348 | 0.68x |
+| and commits every 60s instead of 1s | 54,000 | 58,645 | 0.92x |
+| and no log sync either | 59,337 | 58,645 | 1.01x |
+
+Each row is paired with a one-shard run from the same sitting, because the
+machine drifts a few percent between them and the ratio is the point. The
+last two rows weaken the freshness and durability settings to show where the
+remaining cost sits; they are not configurations to compare against anything
+else.
+
+**The writer budget.** `--writer-threads` is what the operator is willing to
+spend on an index, not what each of its shards may spend. Each shard was
+taking the whole figure, so sixteen shards asked for thirty-two threads on a
+ten-core machine and spent their time in the scheduler.
+
+**The log.** Shards now share one write-ahead log per index per write stream.
+A request is one append run and one flush however many shards it touched.
+The writers stay separate -- one per shard, each fencing on the shared log's
+offsets -- and a record names the shard it belongs to, so every writer sees
+every record and advances past the ones that are not its own. Concurrency
+does not substitute for this: sixteen clients writing at once still measured
+0.20x before the change, so it was a workload cost rather than an artefact of
+driving the load from one sequential client.
+
+**Commits are what is left**, and they are the whole of it: relaxing the
+commit interval alone recovers the gap to 0.92x, and relaxing the log sync as
+well reaches 1.01x. Sixteen Tantivy commits a second against one,
+each with a fixed cost that does not shrink because the shard holds a
+sixteenth of the documents. There is no trick here that keeps the freshness
+contract: sixteen independent indexes each fresh within a second is sixteen
+commits a second. It is the honest price of local sharding, it is about 32%,
+and it is paid in disk rather than CPU.
+
 ## What has not been measured
 
 Everything involving an actual second machine. The round-trip figures here are

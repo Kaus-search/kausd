@@ -38,12 +38,20 @@ the same workload. Resident set is what the machine has to find.
 |---|---:|---:|---:|---:|---:|
 | Kaus 0.1 | 62,286 | 3,887 | 8.1 | 22.1 | 335 |
 | Kaus 0.2, unsharded | 62,409 | 3,807 | 8.3 | 23.6 | 381 |
-| **Kaus 0.2, 16 shards routed** | **11,774** | **9,626** | **3.5** | **7.3** | **483** |
-| ↳ same, `--wal-sync interval` | 16,696 | 10,753 | 3.0 | 6.8 | 476 |
+| **Kaus 0.2, 16 shards routed** | **42,419** | **11,209** | **3.1** | **5.9** | **477** |
+| ↳ same, `--wal-sync interval` | 44,503 | 10,804 | 3.1 | 6.5 | 490 |
 | OpenSearch 2.17.1 | 45,058 | 4,421 | 7.7 | 17.5 | 2,559 |
 
 Four runs of this agreed to within a few percent on everything except the
 OpenSearch memory figure, which is why that one was changed to resident set.
+
+The two sharded rows were re-measured after the shards were given a shared
+write log and a divided writer budget; the rest are as first run. The
+unsharded row was re-run at the same time as a control and came back at
+62,669 against the 62,409 above, so the rows can be read together. Before
+those two changes the sharded row indexed 11,774 a second -- the history is
+in [sharding.md](sharding.md), because the first published version of this
+table said the collapse was not fixable and that was wrong.
 
 ### Sharding cost the unsharded path nothing
 
@@ -62,39 +70,49 @@ The tail is the more interesting half. A routed query searches a sixteenth of
 the corpus and merges nothing, so there is far less for a slow query to be
 slow about.
 
-### It costs most of the write throughput
+### It no longer costs most of the write throughput
 
-11,774 documents a second against 62,409 unsharded — **5.3x slower**, and
-3.8x slower than OpenSearch, which is the one column where 0.2 sharded loses
-to everything including itself.
+42,419 documents a second against 62,669 unsharded -- **0.68x**, and within
+6% of OpenSearch. The first version of this table had it at 11,774, a fifth
+of unsharded, and said that most of the loss was not understood and the rest
+was not fixable. Both halves of that were wrong, and what the gap actually
+was is worth writing down:
 
-Part of this is understood. Every shard is a complete index with its own
-write-ahead log, so a bulk request split sixteen ways ends in sixteen fsyncs.
-They used to run in sequence and now overlap, which is worth 23% where the
-disk is not the wall. It does almost nothing with `--wal-sync always`, because
-sixteen fsyncs to one device serialise inside the device. The CPU numbers say
-the same thing: the slowest configuration burns 33% of one core while the
-unsharded index that is twice as fast burns 47%. Nothing is CPU-bound; it is a
-process waiting on a disk.
+**Thread oversubscription.** Each shard was handed the whole
+`--writer-threads` budget rather than a share of it, so sixteen shards asked
+for thirty-two threads on a ten-core machine. Dividing the budget took it
+from 11,697 a second to 29,415.
 
-**Part of it is not understood.** Relaxing the sync recovers much more at
-small scale than large: 50,000 documents over sixteen shards go from 16,612 to
-47,066 a second with interval syncing, but 200,000 only reach 16,696. So
-something beyond fsync degrades sharded writes as the corpus grows — most
-likely each shard running its own segment merges — and that has not been
-chased down. It is written here rather than left out, because the 200,000
-figure is the one in the table.
+**One log per shard.** A bulk request split sixteen ways ended in sixteen
+fsyncs where an unsharded index paid one. Sharing the log took it to 39,761.
+Sixteen concurrent writers did not hide this -- they still got 0.20x -- so it
+was a workload cost, not an artefact of measuring with one sequential client.
+
+What is left is **commit amplification**: sixteen Tantivy commits a second
+against one, each with a fixed cost that does not shrink because the shard
+holds a sixteenth of the documents. With commits taken out of it, sixteen
+shards reach 1.01x of one shard, so nothing in the engine is now the
+constraint -- the remaining 0.32 is the price of keeping sixteen independent
+indexes each fresh within a second, and it is paid in disk, not CPU.
+
+The earlier claim that "sixteen fsyncs to one device serialise inside the
+device, so there is nothing here to fix" came from a microbenchmark whose
+fsyncs were being served out of the APFS cache. Running the same comparison
+on a RAM disk settled it: with no real disk, sixteen shards are *1.25x
+faster* than one at identical durability. The cost was the disk, and the way
+to stop paying it sixteen times was to stop asking for it sixteen times.
 
 ## What to take from this
 
-Routed sharding is a read-side win bought with write throughput. For a
-workload that queries far more than it writes and partitions cleanly — the
-tenant-per-shard shape this measures — that is a good trade: 2.2x the queries
-of OpenSearch on a fifth of the memory. For a write-heavy workload it is the
-wrong tool, and unsharded Kaus is both simpler and 5.3x faster at ingest.
+Routed sharding is a read-side win that no longer costs much on the write
+side. Against OpenSearch: **2.5x the query throughput, a p95 three times
+better, a fifth of the memory, and indexing within 6%**. Against unsharded
+Kaus it still gives up 32% of ingest, so a write-heavy workload that never
+queries by tenant should stay unsharded -- but that is now a trade worth
+weighing rather than a wall.
 
-The honest headline for 0.2 is not "faster". It is **faster at the thing it
-was built for, slower at the other thing, and the table says which is which.**
+The honest headline for 0.2 is that **routing is what makes sharding worth
+having, and sharing the log is what stops it being expensive.**
 
 ## Reproducing
 
