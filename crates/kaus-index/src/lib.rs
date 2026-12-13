@@ -55,6 +55,11 @@ const MIN_WRITER_HEAP_PER_THREAD: usize = 16 * 1024 * 1024;
 /// rarely meet; small enough that clearing them all on commit is nothing.
 const PENDING_SHARDS: usize = 64;
 
+/// One shard of the uncommitted-writes map. `None` against an id marks a
+/// delete, which is not the same as the id being absent: absent means "ask the
+/// committed index", `None` means "it is gone and the index has not caught up".
+type PendingShard = Mutex<HashMap<DocId, Option<Document>>>;
+
 /// Tantivy indexing threads.
 ///
 /// Tantivy defaults to one per core, and **each one seals its own segment at
@@ -147,7 +152,7 @@ struct Inner {
     /// so it serialised writing however many threads were feeding the index.
     /// It was the last thing holding one index below what sixteen separate
     /// indices could do, since each of those had a map of its own.
-    pending_docs: Box<[Mutex<HashMap<DocId, Option<Document>>>]>,
+    pending_docs: Box<[PendingShard]>,
 }
 
 struct Committer {
@@ -435,7 +440,7 @@ impl Inner {
     /// FNV-1a, so the choice is the same in every process and every release.
     /// It never leaves memory, so it would survive a weaker hash, but a map
     /// whose shard can move is a map that loses a read-your-own-write.
-    fn pending_shard(&self, id: &DocId) -> &Mutex<HashMap<DocId, Option<Document>>> {
+    fn pending_shard(&self, id: &DocId) -> &PendingShard {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for b in id.as_str().as_bytes() {
             h ^= u64::from(*b);
