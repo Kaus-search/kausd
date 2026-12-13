@@ -1,0 +1,3477 @@
+# Query cookbook: Kaus and OpenSearch side by side
+
+Every pair on this page is a case the parity suite runs against both engines on every change, so what is written here is what is actually executed. It is generated — edit `crates/kaus-parity/src/suite.rs`, not this file.
+
+The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes to `POST /{index}/_search`. Kaus also speaks the OpenSearch body on its compatibility routes; see [elasticsearch-compatibility.md](elasticsearch-compatibility.md).
+
+60 cases across 23 shapes.
+
+## Contents
+
+- [agg_cardinality](#agg_cardinality)
+- [agg_filter](#agg_filter)
+- [agg_range](#agg_range)
+- [agg_stats](#agg_stats)
+- [agg_terms](#agg_terms)
+- [agg_value_count](#agg_value_count)
+- [bool](#bool)
+- [collapse](#collapse)
+- [const_score](#const_score)
+- [exists](#exists)
+- [fuzzy](#fuzzy)
+- [match](#match)
+- [multi_match](#multi_match)
+- [pagination](#pagination)
+- [phrase](#phrase)
+- [phrase_prefix](#phrase_prefix)
+- [prefix](#prefix)
+- [range](#range)
+- [regexp](#regexp)
+- [sort](#sort)
+- [term](#term)
+- [terms](#terms)
+- [wildcard](#wildcard)
+
+## agg_cardinality
+
+How many distinct values, approximately.
+
+### `agg_cardinality`
+
+> Kaus's cardinality is exact by construction. OpenSearch's is a HyperLogLog++ estimate that happens to be exact below its precision threshold (40 000 by default). Agreement here is not evidence that it agrees at high cardinality.
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "distinct_authors": {
+      "field": "author_id",
+      "type": "cardinality"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "distinct_authors": {
+      "cardinality": {
+        "field": "author_id"
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+## agg_filter
+
+Aggregations restricted to a subset, in one pass.
+
+### `agg_filter_nested`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "english": {
+      "aggs": {
+        "by_tag": {
+          "field": "tags",
+          "size": 5,
+          "type": "terms"
+        }
+      },
+      "query": {
+        "field": "language",
+        "type": "term",
+        "value": "en"
+      },
+      "type": "filter"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "english": {
+      "aggs": {
+        "by_tag": {
+          "terms": {
+            "field": "tags",
+            "size": 5
+          }
+        }
+      },
+      "filter": {
+        "term": {
+          "language": "en"
+        }
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+## agg_range
+
+Counts per bucket you define.
+
+### `agg_range`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "buckets": {
+      "field": "word_count",
+      "ranges": [
+        {
+          "to": 20.0
+        },
+        {
+          "from": 20.0,
+          "to": 35.0
+        },
+        {
+          "from": 35.0
+        }
+      ],
+      "type": "range"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "buckets": {
+      "range": {
+        "field": "word_count",
+        "ranges": [
+          {
+            "to": 20.0
+          },
+          {
+            "from": 20.0,
+            "to": 35.0
+          },
+          {
+            "from": 35.0
+          }
+        ]
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+## agg_stats
+
+min, max, sum, count, average over a numeric field.
+
+### `agg_stats`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "rating_stats": {
+      "field": "rating",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "rating_stats": {
+      "stats": {
+        "field": "rating"
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+### `agg_stats_date`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "created_stats": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "created_stats": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+## agg_terms
+
+Counts per distinct value. The faceting shape.
+
+### `agg_terms_keyword`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "by_language": {
+      "field": "language",
+      "size": 10,
+      "type": "terms"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "by_language": {
+      "terms": {
+        "field": "language",
+        "size": 10
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+### `agg_terms_multivalued`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "by_tag": {
+      "field": "tags",
+      "size": 20,
+      "type": "terms"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "by_tag": {
+      "terms": {
+        "field": "tags",
+        "size": 20
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+### `agg_with_query`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "by_category": {
+      "field": "category",
+      "size": 10,
+      "type": "terms"
+    }
+  },
+  "query": {
+    "field": "language",
+    "type": "term",
+    "value": "en"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "by_category": {
+      "terms": {
+        "field": "category",
+        "size": 10
+      }
+    }
+  },
+  "query": {
+    "term": {
+      "language": "en"
+    }
+  },
+  "size": 0
+}
+```
+
+## agg_value_count
+
+How many values, exactly.
+
+### `agg_value_count_sparse`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "region_values": {
+      "field": "region",
+      "type": "value_count"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "region_values": {
+      "value_count": {
+        "field": "region"
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+### `agg_value_count_multivalued`
+
+The aggregation result must match exactly.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "tag_values": {
+      "field": "tags",
+      "type": "value_count"
+    }
+  },
+  "query": {
+    "type": "match_all"
+  },
+  "size": 0
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "aggs": {
+    "tag_values": {
+      "value_count": {
+        "field": "tags"
+      }
+    }
+  },
+  "query": {
+    "match_all": {}
+  },
+  "size": 0
+}
+```
+
+## bool
+
+Several conditions combined. The workhorse.
+
+### `bool_filter_must_not`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "filter": [
+          {
+            "field": "created_at",
+            "gte": 1719546688712,
+            "type": "range"
+          }
+        ],
+        "must": [
+          {
+            "field": "published",
+            "type": "term",
+            "value": true
+          }
+        ],
+        "must_not": [
+          {
+            "field": "language",
+            "type": "term",
+            "value": "en"
+          }
+        ],
+        "type": "bool"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "bool": {
+            "filter": [
+              {
+                "range": {
+                  "created_at": {
+                    "gte": 1719546688712
+                  }
+                }
+              }
+            ],
+            "must": [
+              {
+                "term": {
+                  "published": true
+                }
+              }
+            ],
+            "must_not": [
+              {
+                "term": {
+                  "language": "en"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `bool_should_msm_1`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "minimum_should_match": 1,
+    "should": [
+      {
+        "field": "body",
+        "text": "search",
+        "type": "match"
+      },
+      {
+        "field": "body",
+        "text": "order",
+        "type": "match"
+      },
+      {
+        "field": "body",
+        "text": "ప్రశ్న",
+        "type": "match"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "bool": {
+      "minimum_should_match": 1,
+      "should": [
+        {
+          "match": {
+            "body": "search"
+          }
+        },
+        {
+          "match": {
+            "body": "order"
+          }
+        },
+        {
+          "match": {
+            "body": "ప్రశ్న"
+          }
+        }
+      ]
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `bool_should_msm_2`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "minimum_should_match": 2,
+    "should": [
+      {
+        "field": "body",
+        "text": "search",
+        "type": "match"
+      },
+      {
+        "field": "body",
+        "text": "order",
+        "type": "match"
+      },
+      {
+        "field": "body",
+        "text": "ప్రశ్న",
+        "type": "match"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "bool": {
+      "minimum_should_match": 2,
+      "should": [
+        {
+          "match": {
+            "body": "search"
+          }
+        },
+        {
+          "match": {
+            "body": "order"
+          }
+        },
+        {
+          "match": {
+            "body": "ప్రశ్న"
+          }
+        }
+      ]
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `bool_must_with_filter`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "filter": [
+      {
+        "field": "created_at",
+        "gte": 1719546688712,
+        "type": "range"
+      }
+    ],
+    "must": [
+      {
+        "field": "body",
+        "text": "search",
+        "type": "match"
+      }
+    ],
+    "must_not": [
+      {
+        "field": "language",
+        "type": "term",
+        "value": "hi"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "created_at": {
+              "gte": 1719546688712
+            }
+          }
+        }
+      ],
+      "must": [
+        {
+          "match": {
+            "body": "search"
+          }
+        }
+      ],
+      "must_not": [
+        {
+          "term": {
+            "language": "hi"
+          }
+        }
+      ]
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## collapse
+
+One row per group, with the best of each.
+
+### `collapse_author`
+
+> `total` means different things: OpenSearch reports matching documents, before collapsing. The comparison is on the sequence of group keys, because which document represents a group is settled by the sort's tie-break and the two engines break ties differently.
+
+Compared on the sequence of group keys, not on which document each engine picked to represent a group.
+
+**Kaus**
+
+```json
+{
+  "collapse": {
+    "field": "author_id"
+  },
+  "query": {
+    "field": "body",
+    "text": "search",
+    "type": "match"
+  },
+  "size": 20,
+  "source": [
+    "id",
+    "author_id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id",
+    "author_id"
+  ],
+  "collapse": {
+    "field": "author_id"
+  },
+  "query": {
+    "match": {
+      "body": "search"
+    }
+  },
+  "size": 20,
+  "track_total_hits": true
+}
+```
+
+### `collapse_inner_hits`
+
+> Inner hits themselves are not compared: Kaus returns them inline on the hit, OpenSearch returns them under a named `inner_hits` block with its own total. Only the group sequence is compared.
+
+Compared on the sequence of group keys, not on which document each engine picked to represent a group.
+
+**Kaus**
+
+```json
+{
+  "collapse": {
+    "field": "author_id",
+    "inner_hits": 3
+  },
+  "query": {
+    "field": "body",
+    "text": "search",
+    "type": "match"
+  },
+  "size": 20,
+  "source": [
+    "id",
+    "author_id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id",
+    "author_id"
+  ],
+  "collapse": {
+    "field": "author_id",
+    "inner_hits": {
+      "name": "group",
+      "size": 3
+    }
+  },
+  "query": {
+    "match": {
+      "body": "search"
+    }
+  },
+  "size": 20,
+  "track_total_hits": true
+}
+```
+
+## const_score
+
+### `const_score`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "boost": 1.0,
+    "query": {
+      "field": "body",
+      "text": "search",
+      "type": "match"
+    },
+    "type": "const_score"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "constant_score": {
+      "boost": 1.0,
+      "filter": {
+        "match": {
+          "body": "search"
+        }
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## exists
+
+The field has a value at all.
+
+### `exists_sparse_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "region",
+        "type": "exists"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "exists": {
+            "field": "region"
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `exists_sparse_date`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "updated_at",
+        "type": "exists"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "exists": {
+            "field": "updated_at"
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `exists_dense_field`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "title",
+        "type": "exists"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "exists": {
+            "field": "title"
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## fuzzy
+
+Tolerates a typo. Expensive; reach for it last.
+
+### `fuzzy_term_en`
+
+> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Kaus: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": 1,
+    "transpositions": true,
+    "type": "fuzzy",
+    "value": "seach"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "fuzzy": {
+      "body": {
+        "fuzziness": 1,
+        "transpositions": true,
+        "value": "seach"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `fuzzy_auto_tiers_en`
+
+> DELIBERATE MISMATCH, kept so the divergence is measured rather than assumed: each engine's own AUTO tiering, which is not the same tiering. A migration that relies on AUTO fuzziness will change behaviour.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": {
+      "high": 10,
+      "low": 5
+    },
+    "type": "fuzzy",
+    "value": "seach"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "fuzzy": {
+      "body": {
+        "fuzziness": "AUTO",
+        "value": "seach"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `fuzzy_term_te`
+
+> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Kaus: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": 1,
+    "transpositions": true,
+    "type": "fuzzy",
+    "value": "యంతరం"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "fuzzy": {
+      "body": {
+        "fuzziness": 1,
+        "transpositions": true,
+        "value": "యంతరం"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `fuzzy_auto_tiers_te`
+
+> DELIBERATE MISMATCH, kept so the divergence is measured rather than assumed: each engine's own AUTO tiering, which is not the same tiering. A migration that relies on AUTO fuzziness will change behaviour.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": {
+      "high": 10,
+      "low": 5
+    },
+    "type": "fuzzy",
+    "value": "యంతరం"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "fuzzy": {
+      "body": {
+        "fuzziness": "AUTO",
+        "value": "యంతరం"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## match
+
+Analysed text search over one field.
+
+### `match_en`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "search",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "search"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_hi`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "खोज",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "खोज"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_kn`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "ಹುಡುಕಾಟ",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "ಹುಡುಕಾಟ"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_ml`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "തിരയൽ",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "തിരയൽ"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_ta`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "தேடல்",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "தேடல்"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_te`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "శోధన",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "query": "శోధన"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_operator_or`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "operator": "or",
+    "text": "search order",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "operator": "or",
+        "query": "search order"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_operator_and`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "operator": "and",
+    "text": "search order",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "operator": "and",
+        "query": "search order"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_fuzzy_en`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": 1,
+    "text": "seach",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "fuzziness": 1,
+        "query": "seach"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `match_fuzzy_te`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "fuzziness": 1,
+    "text": "యంతరం",
+    "type": "match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match": {
+      "body": {
+        "fuzziness": 1,
+        "query": "యంతరం"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## multi_match
+
+The same text across several fields, with per-field weights.
+
+### `multi_match_boosted`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "fields": [
+      {
+        "boost": 2.0,
+        "field": "title"
+      },
+      {
+        "boost": 1.0,
+        "field": "body"
+      }
+    ],
+    "text": "search order",
+    "type": "multi_match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "multi_match": {
+      "fields": [
+        "title^2",
+        "body"
+      ],
+      "query": "search order"
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `multi_match_tie_breaker`
+
+> Kaus always uses dis-max when `tie_breaker` is set; OpenSearch's default multi_match type is `best_fields`, which is dis-max, so these line up — but OpenSearch's other multi_match types have no Kaus counterpart.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "fields": [
+      {
+        "boost": 2.0,
+        "field": "title"
+      },
+      {
+        "boost": 1.0,
+        "field": "body"
+      }
+    ],
+    "text": "search order",
+    "tie_breaker": 0.3,
+    "type": "multi_match"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "multi_match": {
+      "fields": [
+        "title^2",
+        "body"
+      ],
+      "query": "search order",
+      "tie_breaker": 0.3,
+      "type": "best_fields"
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## pagination
+
+Pages. Deep pages cost more on both engines; a cursor does not.
+
+### `pagination_page_3`
+
+Both engines must return the same documents in the same order.
+
+**Kaus**
+
+```json
+{
+  "from": 20,
+  "query": {
+    "type": "match_all"
+  },
+  "size": 10,
+  "sort": [
+    {
+      "desc": true,
+      "field": "created_at"
+    },
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "from": 20,
+  "query": {
+    "match_all": {}
+  },
+  "size": 10,
+  "sort": [
+    {
+      "created_at": "desc"
+    },
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `pagination_deep_1000`
+
+Both engines must return the same documents in the same order.
+
+**Kaus**
+
+```json
+{
+  "from": 1000,
+  "query": {
+    "type": "match_all"
+  },
+  "size": 10,
+  "sort": [
+    {
+      "desc": true,
+      "field": "created_at"
+    },
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "from": 1000,
+  "query": {
+    "match_all": {}
+  },
+  "size": 10,
+  "sort": [
+    {
+      "created_at": "desc"
+    },
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## phrase
+
+Words adjacent and in order.
+
+### `phrase_en`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "search index",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "search index"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `phrase_slop_en`
+
+> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Kaus prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Kaus) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Kaus's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Kaus scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "slop": 2,
+    "text": "search index",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "search index",
+        "slop": 2
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `phrase_te`
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "text": "సూచిక శోధన",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "సూచిక శోధన"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `phrase_slop_te`
+
+> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Kaus prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Kaus) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Kaus's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Kaus scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "slop": 2,
+    "text": "సూచిక శోధన",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "సూచిక శోధన",
+        "slop": 2
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `phrase_slop_repeated_term_en`
+
+> KNOWN DIVERGENCE, and a Kaus bug rather than a design choice. For a phrase whose terms are the same token repeated, Kaus matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Kaus matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "slop": 2,
+    "text": "search search",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "search search",
+        "slop": 2
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+### `phrase_slop_repeated_term_te`
+
+> KNOWN DIVERGENCE, and a Kaus bug rather than a design choice. For a phrase whose terms are the same token repeated, Kaus matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Kaus matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "body",
+    "slop": 2,
+    "text": "శోధన శోధన",
+    "type": "phrase"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase": {
+      "body": {
+        "query": "శోధన శోధన",
+        "slop": 2
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## phrase_prefix
+
+### `phrase_prefix_title`
+
+> Kaus's `search_as_you_type` field indexes shingles and an edge-ngram subfield and the query uses them; OpenSearch runs `match_phrase_prefix` over the plain analysed field. Both are search-as-you-type; the term expansion differs, and OpenSearch caps it at `max_expansions` (50 by default) while Kaus does not.
+
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "field": "title",
+    "text": "searc",
+    "type": "phrase_prefix"
+  },
+  "size": 50,
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_phrase_prefix": {
+      "title": {
+        "query": "searc"
+      }
+    }
+  },
+  "size": 50,
+  "track_total_hits": true
+}
+```
+
+## prefix
+
+Type-ahead, and anything else that completes a partial token.
+
+### `prefix_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "author_id",
+        "type": "prefix",
+        "value": "a0"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "prefix": {
+            "author_id": {
+              "value": "a0"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `prefix_keyword_case_insensitive`
+
+> Kaus indexes a folded subfield for a `lowercase` keyword and matches the pattern against it; OpenSearch folds the pattern at query time against the verbatim keyword. Same intent, different mechanism.
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "case_insensitive": true,
+        "field": "tags",
+        "type": "prefix",
+        "value": "RANK"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "prefix": {
+            "tags": {
+              "case_insensitive": true,
+              "value": "RANK"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## range
+
+Numeric or date windows.
+
+### `range_date`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "created_at",
+        "gte": 1719546688712,
+        "lt": 1750913150485,
+        "type": "range"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "created_at": {
+              "gte": 1719546688712,
+              "lt": 1750913150485
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `range_numeric`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "word_count",
+        "gte": 20,
+        "lte": 30,
+        "type": "range"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "word_count": {
+              "gte": 20,
+              "lte": 30
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `range_float_open`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "rating",
+        "gt": 4.0,
+        "type": "range"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "range": {
+            "rating": {
+              "gt": 4.0
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## regexp
+
+### `regexp_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "author_id",
+        "pattern": "a0[0-4][0-9]",
+        "type": "regexp"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "regexp": {
+            "author_id": {
+              "value": "a0[0-4][0-9]"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## sort
+
+Explicit ordering, including on a missing field.
+
+### `sort_date_desc`
+
+Both engines must return the same documents in the same order.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "filter": [
+      {
+        "field": "published",
+        "type": "term",
+        "value": true
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 50,
+  "sort": [
+    {
+      "desc": true,
+      "field": "created_at"
+    },
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "published": true
+          }
+        }
+      ]
+    }
+  },
+  "size": 50,
+  "sort": [
+    {
+      "created_at": "desc"
+    },
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `sort_missing_last`
+
+> Both are told explicitly where missing values go. The DEFAULTS differ: Kaus sorts a missing value as the smallest possible (first ascending, last descending), OpenSearch defaults to `_last` whichever way the sort runs. A migration that never set `missing` will see a different page 1.
+
+Both engines must return the same documents in the same order.
+
+**Kaus**
+
+```json
+{
+  "query": {
+    "type": "match_all"
+  },
+  "size": 50,
+  "sort": [
+    {
+      "desc": false,
+      "field": "updated_at",
+      "missing_last": true
+    },
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "query": {
+    "match_all": {}
+  },
+  "size": 50,
+  "sort": [
+    {
+      "updated_at": {
+        "missing": "_last",
+        "order": "asc"
+      }
+    },
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## term
+
+Exact value on a keyword field. Filters, not questions: no analysis, no scoring to speak of.
+
+### `term_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "language",
+        "type": "term",
+        "value": "te"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "language": "te"
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `term_bool`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "published",
+        "type": "term",
+        "value": true
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "published": true
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `term_multivalued_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "tags",
+        "type": "term",
+        "value": "rust"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "term": {
+            "tags": "rust"
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## terms
+
+Any of several exact values. One request instead of a loop.
+
+### `terms_list`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "tags",
+        "type": "terms",
+        "values": [
+          "rust",
+          "howto",
+          "release"
+        ]
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "terms": {
+            "tags": [
+              "rust",
+              "howto",
+              "release"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `terms_empty`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "tags",
+        "type": "terms",
+        "values": []
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "terms": {
+            "tags": []
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+## wildcard
+
+### `wildcard_keyword`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "author_id",
+        "pattern": "a*7",
+        "type": "wildcard"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "wildcard": {
+            "author_id": {
+              "value": "a*7"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+
+### `wildcard_single_char`
+
+Both engines must return the same documents and the same total; order is not compared.
+
+**Kaus**
+
+```json
+{
+  "aggs": {
+    "_fingerprint": {
+      "field": "created_at",
+      "type": "stats"
+    }
+  },
+  "query": {
+    "filter": [
+      {
+        "field": "author_id",
+        "pattern": "a0?3",
+        "type": "wildcard"
+      }
+    ],
+    "type": "bool"
+  },
+  "size": 200,
+  "sort": [
+    {
+      "desc": false,
+      "field": "id"
+    }
+  ],
+  "source": [
+    "id"
+  ],
+  "track_total_hits": true
+}
+```
+
+**OpenSearch**
+
+```json
+{
+  "_source": [
+    "id"
+  ],
+  "aggs": {
+    "_fingerprint": {
+      "stats": {
+        "field": "created_at"
+      }
+    }
+  },
+  "query": {
+    "bool": {
+      "filter": [
+        {
+          "wildcard": {
+            "author_id": {
+              "value": "a0?3"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "size": 200,
+  "sort": [
+    {
+      "id": "asc"
+    }
+  ],
+  "track_total_hits": true
+}
+```
+

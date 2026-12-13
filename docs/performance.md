@@ -247,3 +247,42 @@ cargo build --release --bin kausd --bin kaus-bench
 
 `--print-cases` dumps every query shape as JSON, so a case can be replayed by hand
 outside the harness.
+
+## 7. The tail is contention-sensitive, and that is a scheduling problem
+
+Measured 2026-12-13, the same harness on the same machine as `docs/benchmarks.md`,
+but with other containers running. Both engines slowed; only one spread out.
+
+| | idle machine | machine under load |
+|---|---|---|
+| `match_en` Kaus p50 | 0.50 ms | 0.88 ms |
+| `match_en` Kaus p95 | 0.54 ms | **2.08 ms** |
+| `match_en` OpenSearch p95 | 1.28 ms | 1.68 ms |
+
+Across all 60 cases under load, Kaus was faster at p50 on 31 and at p95 on only 20.
+Median p50 was parity — 1.63 ms against 1.57 — and median p95 was not: 2.63 against
+1.99. The distributions tell the story better than the medians: Kaus's p95 reaches
+**3.2x its own p50** (`bool_should_msm_2`), while OpenSearch's worst spread is 1.8x.
+
+The harness runs one request at a time. With no concurrent query to queue behind, a
+p95 that is three times the p50 is not the query path being slow — it is one request
+in twenty landing on top of something else. That something else is the commit tick
+and Tantivy's background segment merges, which run on the same cores as the request
+and are not bounded or throttled. On an idle eight-core machine there is enough
+headroom that they never collide visibly; the idle p99 of 0.56 ms is the proof.
+Remove the headroom and the collisions surface.
+
+OpenSearch does not have this shape because it does not share: searches run in a
+fixed-size pool with a bounded queue, and merges run in a throttled scheduler of
+their own. The isolation costs throughput at the median and buys a predictable tail.
+
+So the fix is not in the collectors. It is to stop background work from being able to
+take every core: cap Tantivy's merge threads, and keep the commit tick off the
+request path's cores. That has not been done yet, and until it is, the honest claim
+is parity at the median and a wider tail under load — not parity outright.
+
+**Caveat on both rows:** the idle numbers come from a different day's run. The two
+columns are not an interleaved A/B, which is the standard this document otherwise
+holds itself to, and the load was not controlled. What is solid is the within-run
+comparison — Kaus against OpenSearch on the same machine at the same time, twice —
+and both runs agree that Kaus's spread is the wider one.
