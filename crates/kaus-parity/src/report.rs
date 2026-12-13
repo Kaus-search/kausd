@@ -148,6 +148,18 @@ pub fn markdown(r: &RunResult, reproduce: &str) -> String {
     let _ = writeln!(m, "|---|---|");
     let _ = writeln!(m, "| Mode | `--{}` |", r.plan_mode.as_str());
     let _ = writeln!(m, "| Documents | {} |", r.docs);
+    let _ = writeln!(
+        m,
+        "| OpenSearch request cache | {} |",
+        if r.opensearch_request_cache {
+            "**on** — repeated identical queries are a cache lookup, not an \
+             aggregation, so those latencies do not grow with the corpus and are \
+             not comparable with Kaus, which has no such cache and computes every \
+             time"
+        } else {
+            "off — both engines compute every request"
+        }
+    );
     let _ = writeln!(m, "| Query cases run | {} |", r.outcomes.len());
     let _ = writeln!(
         m,

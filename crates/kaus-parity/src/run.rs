@@ -51,6 +51,11 @@ const OPENSEARCH_CONTAINER: &str = "kaus-parity-opensearch";
 
 pub struct RunResult {
     pub plan_mode: Mode,
+    /// Whether OpenSearch was allowed to answer repeated queries from its
+    /// request cache. Recorded because a reader cannot interpret an
+    /// aggregation latency without it: with the cache on, OpenSearch computes
+    /// the first of two hundred identical requests and looks up the rest.
+    pub opensearch_request_cache: bool,
     pub docs: usize,
     pub seed: u64,
     pub reps: usize,
@@ -292,6 +297,7 @@ pub async fn run(
     env.finish();
     Ok(RunResult {
         plan_mode: plan.mode,
+        opensearch_request_cache: os.request_cache_enabled(),
         docs: corpus.len(),
         seed: plan.seed,
         reps: plan.reps,

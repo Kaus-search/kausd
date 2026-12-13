@@ -118,6 +118,18 @@ struct Cli {
     #[arg(long, default_value = "interval")]
     kaus_wal_sync: String,
 
+    /// Let OpenSearch answer repeated identical queries from its request cache.
+    ///
+    /// Off by default. OpenSearch caches the response to a `size: 0`
+    /// aggregation and replays it until the index changes, so with this on, a
+    /// run of two hundred reps computes one and looks up the rest -- which
+    /// measures cache retrieval, not aggregating, and does not grow with the
+    /// corpus. Kaus has no such cache and computes every time. Turn it on to
+    /// measure the other real thing: a repeated dashboard query over an index
+    /// that has not changed.
+    #[arg(long)]
+    opensearch_request_cache: bool,
+
     /// OpenSearch base URL.
     #[arg(long, default_value = "http://127.0.0.1:9200")]
     opensearch_url: String,
@@ -214,7 +226,14 @@ async fn main() -> Result<()> {
     } else {
         eprintln!("-> docker compose up: {}", compose_file.display());
         OpenSearch::compose_up(&compose_file, &cli.opensearch_url, &cli.index)?
-    };
+    }
+    .with_request_cache(cli.opensearch_request_cache);
+    if cli.opensearch_request_cache {
+        eprintln!(
+            "-> OpenSearch may answer from its request cache: repeated queries \
+             are a lookup, not an aggregation"
+        );
+    }
     eprintln!("-> waiting for the OpenSearch cluster to report green or yellow");
     let health = os
         .wait_healthy(Duration::from_secs(cli.opensearch_timeout_s))
@@ -325,6 +344,9 @@ async fn main() -> Result<()> {
             "reps": outcome.reps,
             "warmup": outcome.warmup,
             "concurrency": outcome.concurrency,
+            // Without this, an aggregation latency cannot be read: with the
+            // cache on, OpenSearch computes one request in two hundred.
+            "opensearch_request_cache": outcome.opensearch_request_cache,
             "environment": outcome.env,
             "kaus_disk_bytes": outcome.kaus_disk,
             "opensearch_disk_bytes": outcome.os_disk,
