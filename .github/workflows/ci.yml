@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt, clippy }
+        with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: workspace }
       - run: cargo fmt --all -- --check
@@ -81,7 +81,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with: { components: rustfmt, clippy }
+        with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: operator
@@ -539,15 +539,19 @@ jobs:
               --kafka-addr PLAINTEXT://0.0.0.0:9092 \
               --advertise-kafka-addr PLAINTEXT://127.0.0.1:9092
 
-          for i in $(seq 1 60); do
-            if docker exec redpanda rpk cluster health 2>/dev/null \
-                 | grep -q "Healthy:.*true"; then
+          # `cmd | grep -q` under `pipefail` is a race: grep exits as soon
+          # as it matches, so the left-hand side can be killed by SIGPIPE
+          # and the pipeline reports failure on a line that did match.
+          # Feeding grep from a here-string keeps the check off the pipe.
+          for _ in $(seq 1 60); do
+            if grep -q "Healthy:.*true" \
+                 <<<"$(docker exec redpanda rpk cluster health 2>/dev/null)"; then
               break
             fi
             sleep 2
           done
-          if ! docker exec redpanda rpk cluster health 2>/dev/null \
-               | grep -q "Healthy:.*true"; then
+          if ! grep -q "Healthy:.*true" \
+               <<<"$(docker exec redpanda rpk cluster health 2>/dev/null)"; then
             echo "::error::Redpanda never became healthy"
             docker logs redpanda 2>&1 | tail -40
             exit 1
