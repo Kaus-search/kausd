@@ -14,6 +14,8 @@ wrong, and every one that came from an instrument was right.
 - [Write streams](#write-streams)
 - [The commit that multiplied](#the-commit-that-multiplied)
 - [The delete that came back](#the-delete-that-came-back)
+- [The tombstone nobody needed](#the-tombstone-nobody-needed)
+- [Where the ceiling actually is](#where-the-ceiling-actually-is)
 - [Running it yourself](#running-it-yourself)
 
 ---
@@ -53,12 +55,32 @@ inside the noise. The fsync was not what anything was waiting for.
 
 **Not the shutdown path.** A SIGTERM was handled in one second.
 
-**Not the shared body file either** -- this one tested later, once streams
-existed. Document bodies from every stream go into one file behind one mutex,
-which looks exactly like a serialization point. Building with the body file
-disabled entirely, so bodies stayed in the heap, gave 66,772 docs/s against
-65,044 with it. No difference. The reading was wrong and the sharded body file
-it would have justified was never written.
+The rest were tested later, once write streams existed and the first lock was
+gone. All of them looked right from reading the code. None of them were.
+
+**Not the shared body file.** Document bodies from every stream go into one
+file behind one mutex. Building with the body file disabled entirely, so
+bodies stayed in the heap: 66,772 docs/s against 65,044 with it. The sharded
+body file that reading would have justified was never written.
+
+**Not more indexing threads, even given the memory to use them.** The first
+test of this was confounded -- the indexing buffer is divided across the
+threads, so raising the count quietly shrank each thread's share to the
+15 MB minimum and made it worse. Held at 128 MB a thread: two threads gave
+67,566 docs/s, four gave 67,988.
+
+**Not the fsync.** Three durability settings at sixteen streams: `always`
+67,646, `interval` 59,580, `never` 59,016. The strictest was the fastest,
+which is another way of saying the difference is noise.
+
+**Not the uncommitted-writes map** -- the one real find that changed nothing.
+`pending_docs` was a single mutex taken for every indexed document, holding a
+clone of it. Sharding it sixty-four ways: 68,214 against 67,277. It was a
+genuine global lock and removing it moved nothing, because something behind it
+was already the limit.
+
+Five hypotheses, five instruments, five wrong answers. The sixth was right, and
+it only came from asking a different question.
 
 A `perf` profile said where the time actually went: 4.8% in
 `_raw_spin_unlock_irqrestore` on the tokio workers, which is what lock
@@ -186,6 +208,55 @@ The test for it fails without the fix with 175 of 200 deleted documents back
 from the dead; the 25 that stayed gone are the ones that hashed to the single
 stream that held the record. That ratio is the signature of the bug, and it is
 why the test asserts on the set of surviving ids rather than on a count.
+
+## The tombstone nobody needed
+
+Every indexed document went through Tantivy's delete queue first, to replace
+the version it might be overwriting. The queue belongs to the index and every
+writer feeding it contends there. On a bulk load of new documents, where there
+is never anything to replace, that is a per-document trip through a shared lock
+for nothing: **78,874 docs/s against 67,646**, a sixth of the remaining cost.
+
+The document store already answers the question -- its `put` returns the new
+version, and version 1 means it had no record of the id -- so the check is free.
+
+With one exception, caught by the test suite rather than by review. A Tantivy
+index's segments are on disk whether or not a snapshot was taken, but the
+document store's records are only in the snapshot. Reopen after a hard stop and
+the index is *ahead* of the store, so a replayed write looks new to the store
+for a document the index already holds, and the index keeps two copies that no
+later write repairs. The store is trusted only once the log's tail has replayed
+and the two are moving together.
+
+## Where the ceiling actually is
+
+After all of it, one index with sixteen write streams runs at about 68,000
+docs/s on 3.5 of 64 cores. Sixteen *separate* indices, same machine, same
+corpus, same code, sustain **268,380 docs/s on 18.5 cores over 20,000,000
+documents and 74.5 seconds**.
+
+That is the answer, and it is an architectural one rather than a bug: **a
+Tantivy index is the unit of write parallelism.** Everything above it can be
+split -- the lock was, the log was, the commit was, the uncommitted-writes map
+was -- and the index underneath still takes writes at its own pace. Sharding the
+engine's locks harder cannot pass it, which is exactly what the five dead
+hypotheses were each discovering in turn.
+
+Two things follow.
+
+The first is for anyone reading this to decide whether the engine is fast
+enough. 268,380 docs/s is a billion documents in **62 minutes**, measured over
+a run long enough to include merging rather than a few seconds of buffered
+writes. The hardware and the language are not the limit; the number of indices
+is.
+
+The second is the shape of the work left. To get one logical index to that
+figure it has to become several physical ones, with term statistics summed
+across them at query time so that scores do not change. Write routing is
+already there and already has the right shape: a document's stream is chosen by
+hashing its id, which is exactly the routing a shard needs. What is not there
+is the read side -- fan-out and merge, global IDF, cursors and scrolls spanning
+shards, and a snapshot per shard.
 
 ## Running it yourself
 
