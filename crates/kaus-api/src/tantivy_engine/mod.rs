@@ -37,6 +37,7 @@
 
 mod collect;
 pub mod follower;
+mod scroll;
 mod sink;
 
 use crate::engine::{
@@ -266,6 +267,8 @@ pub struct TantivyEngine {
     cursor_key: CursorKey,
     ready: AtomicBool,
     recovered: Mutex<Recovered>,
+    /// Scrolls open on this node. See [`scroll`].
+    scrolls: scroll::Scrolls,
 }
 
 impl TantivyEngine {
@@ -298,6 +301,7 @@ impl TantivyEngine {
             cursor_key,
             ready: AtomicBool::new(false),
             recovered: Mutex::new(Recovered::default()),
+            scrolls: scroll::Scrolls::new(),
         };
 
         let mut recovered = Recovered::default();
@@ -860,6 +864,45 @@ impl TantivyEngine {
 
     /// Query-compilation context for one request: one reader, one counter
     /// snapshot, the request's params and a `now_ms` fixed for the whole request.
+    /// Run one search against a reader the caller chose.
+    ///
+    /// [`Engine::search`] takes a reader for the request and drops it after.
+    /// A scroll instead keeps one reader for its whole walk, so every page sees
+    /// the documents that existed when the scroll began; that is the only
+    /// reason this is separate from `search`.
+    fn search_on(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        reader: &kaus_index::IndexReader,
+        req: &SearchRequest,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        let counters = ctx.counters.snapshot();
+        let now = now_ms();
+        let qctx = self.query_ctx(reader, counters.clone(), &req.params, now);
+        let compiled = kaus_query::compile(&req.query, &qctx)?;
+
+        // The route layer resolved `timeout_ms` (or the server default) to an
+        // instant; `kaus-collect` wants a budget, so turn it back into one.
+        let mut req = req.clone();
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            req.timeout_ms = Some(req.timeout_ms.unwrap_or(u64::MAX).min(remaining.max(1)));
+        }
+
+        let mut sctx = SearchCtx::new(reader, &self.cursor_key)
+            .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
+        sctx.now_ms = now;
+
+        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
+        // `kaus-collect` does not fetch `_source`: the document store is
+        // immediately consistent and the index is not, so it is filled here.
+        self.fill_source(ctx, &mut response.hits, &req.source)?;
+        Ok(response)
+    }
+
     fn query_ctx(
         &self,
         reader: &kaus_index::IndexReader,
@@ -1226,30 +1269,90 @@ impl Engine for TantivyEngine {
         let ctx = self.ctx(&req.index)?;
         // One reader and one counter snapshot for the whole request.
         let reader = ctx.index.reader();
-        let counters = ctx.counters.snapshot();
-        let now = now_ms();
-        let qctx = self.query_ctx(&reader, counters.clone(), &req.params, now);
-        let compiled = kaus_query::compile(&req.query, &qctx)?;
+        self.search_on(&ctx, &reader, req, deadline)
+    }
 
-        // The route layer resolved `timeout_ms` (or the server default) to an
-        // instant; `kaus-collect` wants a budget, so turn it back into one.
-        let mut req = req.clone();
-        if let Some(deadline) = deadline {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            req.timeout_ms = Some(req.timeout_ms.unwrap_or(u64::MAX).min(remaining.max(1)));
+    fn scroll_start(
+        &self,
+        req: &SearchRequest,
+        ttl_ms: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        let ctx = self.ctx(&req.index)?;
+        // This reader is the scroll's point in time. It is held until the
+        // scroll is cleared or expires, so every page walks the same index.
+        let reader = ctx.index.reader();
+        let mut first = req.clone();
+        // An empty cursor means "start at the beginning and tell me where the
+        // page ended"; without it no position comes back to carry forward.
+        first.cursor = Some(String::new());
+        let resp = self.search_on(&ctx, &reader, &first, deadline)?;
+        let id = self.scrolls.open(
+            reader,
+            first,
+            resp.cursor.clone(),
+            resp.total,
+            std::time::Duration::from_millis(ttl_ms),
+        )?;
+        Ok((resp, id))
+    }
+
+    /// Also returns the index the scroll is walking, because a caller holding
+    /// only a scroll id has no other way to label the hits it gets back.
+    fn scroll_next(
+        &self,
+        id: &str,
+        ttl_ms: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        let mut held = self.scrolls.check_out(id)?;
+        held.expires = Instant::now() + std::time::Duration::from_millis(ttl_ms);
+
+        // A walk that reached the end keeps answering, with no hits. The caller
+        // stops when a page is empty, which is how OpenSearch's scroll ends.
+        let Some(cursor) = held.cursor.clone() else {
+            let spent = SearchResponse {
+                took_ms: 0,
+                total: held.total,
+                timed_out: false,
+                hits: Vec::new(),
+                aggs: Default::default(),
+                cursor: None,
+            };
+            let index = held.req.index.clone();
+            self.scrolls.check_in(id, held);
+            return Ok((spent, index));
+        };
+
+        let ctx = self.ctx(&held.req.index)?;
+        let mut req = held.req.clone();
+        req.cursor = Some(cursor);
+        match self.search_on(&ctx, &held.reader, &req, deadline) {
+            Ok(mut page) => {
+                held.cursor = page.cursor.take();
+                // One total for the whole walk, taken at the first page: the
+                // reader has not moved, so a later page cannot honestly report
+                // a different one.
+                page.total = held.total;
+                let index = held.req.index.clone();
+                self.scrolls.check_in(id, held);
+                Ok((page, index))
+            }
+            // A failed page does not end the scroll: put it back so the caller
+            // can retry rather than lose the walk and start again.
+            Err(e) => {
+                self.scrolls.check_in(id, held);
+                Err(e)
+            }
         }
+    }
 
-        let mut sctx = SearchCtx::new(&reader, &self.cursor_key)
-            .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
-        sctx.now_ms = now;
+    fn scroll_clear(&self, id: &str) -> Result<bool> {
+        Ok(self.scrolls.clear(id))
+    }
 
-        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
-        // `kaus-collect` does not fetch `_source`: the document store is
-        // immediately consistent and the index is not, so it is filled here.
-        self.fill_source(&ctx, &mut response.hits, &req.source)?;
-        Ok(response)
+    fn scroll_clear_all(&self) -> Result<usize> {
+        Ok(self.scrolls.clear_all())
     }
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {

@@ -240,3 +240,39 @@ fn a_mapping_without_properties_is_an_error_not_an_empty_schema() {
     assert!(translate("t", "id", &json!({ "mappings": {} })).is_err());
     assert!(translate("t", "id", &json!({ "nonsense": 1 })).is_err());
 }
+
+/// A `search_as_you_type` field used to be dropped, because the translator did
+/// not recognise the type even though the engine has the feature. Dropping it
+/// is the worst of the options: the index is created, the writes succeed, and
+/// the field is simply not there to search.
+#[test]
+fn a_search_as_you_type_field_survives_translation() {
+    let t = translate_props(json!({
+        "name": { "type": "search_as_you_type" },
+    }));
+    assert!(t.unsupported.is_empty(), "{:?}", t.unsupported);
+    assert_eq!(
+        field(&t, "name").ftype,
+        FieldType::Text {
+            analyzer: "standard".into(),
+            search_as_you_type: true,
+            positions: true,
+        }
+    );
+}
+
+/// The flag belongs only to the type that asked for it; a plain text field is
+/// not quietly given the extra shingle and edge-ngram indexing, which costs
+/// space on every document.
+#[test]
+fn a_plain_text_field_does_not_get_search_as_you_type() {
+    let t = translate_props(json!({ "body": { "type": "text" } }));
+    assert_eq!(
+        field(&t, "body").ftype,
+        FieldType::Text {
+            analyzer: "standard".into(),
+            search_as_you_type: false,
+            positions: true,
+        }
+    );
+}

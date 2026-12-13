@@ -16,7 +16,7 @@ use crate::obs;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{middleware, Json, Router};
 use kaus_core::{KausError, Result};
 use metrics_exporter_prometheus::PrometheusHandle;
@@ -123,6 +123,13 @@ pub fn router(state: AppState) -> Router {
         .route("/_aliases", post(es::post_aliases))
         .route("/_bulk", post(es::bulk))
         .route("/_search", post(es::search_all).get(es::search_all))
+        // Scrolls. Registered before `/{index}/_search` so `_search` is not
+        // read as an index name.
+        .route(
+            "/_search/scroll",
+            post(es::scroll).get(es::scroll).delete(es::clear_scroll),
+        )
+        .route("/_search/scroll/{scroll_id}", delete(es::clear_scroll))
         .route(
             "/{index}",
             put(es::put_index)

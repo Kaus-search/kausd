@@ -213,6 +213,55 @@ pub trait Engine: Send + Sync + 'static {
 
     fn count(&self, index: &str, query: &Query) -> Result<usize>;
 
+    /// Open a scroll: a walk over a whole result set that keeps seeing the
+    /// index as it was when the walk began. Returns the first page and the id
+    /// the caller passes back to [`Engine::scroll_next`].
+    ///
+    /// This is not the same promise as a cursor. A cursor is stateless and
+    /// refuses to resume once the index has committed, because it cannot say
+    /// whether a document would be skipped or repeated. A scroll holds its
+    /// point in time, so it can keep going -- and pays for it by holding the
+    /// index files it started with.
+    ///
+    /// An engine that cannot hold a point in time refuses, rather than quietly
+    /// walking an index that is moving underneath the walk.
+    fn scroll_start(
+        &self,
+        _req: &SearchRequest,
+        _ttl_ms: u64,
+        _deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine cannot hold a point in time, so it has no scrolls. Page with \
+             `search_after` and a cursor instead"
+                .into(),
+        ))
+    }
+
+    /// The next page of an open scroll. An exhausted scroll returns no hits;
+    /// it stays open until it is cleared or expires, as OpenSearch's does.
+    fn scroll_next(
+        &self,
+        _id: &str,
+        _ttl_ms: u64,
+        _deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine has no scrolls".into(),
+        ))
+    }
+
+    /// Release a scroll and the index files it was holding. True if there was
+    /// one to release.
+    fn scroll_clear(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Release every open scroll, returning how many there were.
+    fn scroll_clear_all(&self) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Wiring: `kaus_analysis`'s analyzer registry.
     fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse>;
 

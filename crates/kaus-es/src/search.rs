@@ -96,7 +96,9 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
     })
 }
 
-fn parse_duration_ms(s: &str) -> Result<u64> {
+/// Elasticsearch time values: `500ms`, `30s`, `5m`, `2h`, `1d`. A bare number
+/// is milliseconds, which is what Elasticsearch does for a timeout.
+pub fn parse_duration_ms(s: &str) -> Result<u64> {
     let t = s.trim();
     let (num, mult) = if let Some(v) = t.strip_suffix("ms") {
         (v, 1)
@@ -104,13 +106,18 @@ fn parse_duration_ms(s: &str) -> Result<u64> {
         (v, 1000)
     } else if let Some(v) = t.strip_suffix('m') {
         (v, 60_000)
+    } else if let Some(v) = t.strip_suffix('h') {
+        (v, 3_600_000)
+    } else if let Some(v) = t.strip_suffix('d') {
+        (v, 86_400_000)
     } else {
         (t, 1)
     };
     num.trim()
         .parse::<u64>()
-        .map(|n| n * mult)
-        .map_err(|_| bad(format!("cannot read {s:?} as a duration")))
+        .ok()
+        .and_then(|n| n.checked_mul(mult))
+        .ok_or_else(|| bad(format!("cannot read {s:?} as a duration")))
 }
 
 /// Elasticsearch's `sort`: a string, an object, or a list of either.
