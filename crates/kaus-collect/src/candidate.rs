@@ -114,10 +114,29 @@ impl BoundedTop {
         doc: u32,
         id_ord: Option<u64>,
     ) {
+        self.offer_ref_with(sort, score, segment, doc, || id_ord);
+    }
+
+    /// As [`CandidateSet::offer_ref`], but the tie-break ordinal is only read
+    /// if the document is going to be kept.
+    ///
+    /// The ordinal costs a fast-field lookup, and on a deep page almost every
+    /// document loses: a heap of a thousand fed fifty thousand documents threw
+    /// away forty-nine thousand of these before this existed. The closure is
+    /// not laziness for its own sake -- it is the difference between paying
+    /// per match and paying per survivor.
+    pub fn offer_ref_with(
+        &mut self,
+        sort: &[SortValue],
+        score: f32,
+        segment: u32,
+        doc: u32,
+        id_ord: impl FnOnce() -> Option<u64>,
+    ) {
         if !self.admits(sort) {
             return;
         }
-        self.push(sort.to_vec(), score, segment, doc, id_ord);
+        self.push(sort.to_vec(), score, segment, doc, id_ord());
     }
 
     /// Whether this key could still make the top `k`.

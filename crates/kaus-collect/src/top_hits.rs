@@ -182,13 +182,13 @@ impl SegmentCollector for TopHitsSegmentCollector {
                     if id.as_str() <= after.id.as_str() {
                         return;
                     }
-                    top.offer_ref(key, score, segment, doc, eval.doc_id_ord(doc));
+                    top.offer_ref_with(key, score, segment, doc, || eval.doc_id_ord(doc));
                     return;
                 }
                 Ordering::Greater => {}
             }
         }
-        top.offer_ref(key, score, segment, doc, eval.doc_id_ord(doc));
+        top.offer_ref_with(key, score, segment, doc, || eval.doc_id_ord(doc));
     }
 
     fn harvest(self) -> Self::Fruit {

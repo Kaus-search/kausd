@@ -7,7 +7,7 @@
 //!
 //! `rust-embed` is deliberately not used: it is not in `Cargo.lock`, and adding
 //! a dependency to put eight text files in a binary is not worth it. The cost
-//! is that the directory has to travel with the binary; see `docs/dashboard.md`.
+//! is that the directory has to travel with the binary; see `CONTRIBUTING.md`.
 //!
 //! Mounting happens in [`crate::router`], which wraps [`crate::routes::router`].
 //! The API keeps `/v1`, `/healthz`, `/readyz`, `/metrics` and `/openapi.yaml`;
@@ -23,7 +23,7 @@
 //! `kaus-server`'s `Config` so that `kausd --help` documents them and clap
 //! validates them. They are read here rather than threaded through `AppState`
 //! because `AppState` and `routes::router` belong to the API surface, not to
-//! the UI — see `docs/dashboard.md` for the seam this leaves.
+//! the UI — see `CONTRIBUTING.md` for the seam this leaves.
 
 use axum::body::Body;
 use axum::http::{header, StatusCode};

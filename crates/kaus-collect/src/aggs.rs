@@ -45,7 +45,7 @@
 use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
-use crate::fields::{self, AggKey, SegKey, SegmentFastFields};
+use crate::fields::{self, AggKey, FastColumn, SegKey, SegmentFastFields};
 use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
 use kaus_core::search::{Aggregation, RangeBucket};
 use kaus_core::Result;
@@ -57,7 +57,7 @@ use tantivy::query::Weight;
 use tantivy::{SegmentOrdinal, SegmentReader};
 
 /// Running min/max/sum/count over the values of one field.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct StatsAcc {
     pub count: u64,
     pub min: f64,
@@ -65,19 +65,28 @@ pub struct StatsAcc {
     pub sum: f64,
 }
 
-impl StatsAcc {
-    fn push(&mut self, v: f64) {
-        if self.count == 0 {
-            self.min = v;
-            self.max = v;
-        } else {
-            if v < self.min {
-                self.min = v;
-            }
-            if v > self.max {
-                self.max = v;
-            }
+impl Default for StatsAcc {
+    /// Empty, with the identities for min and max rather than zero.
+    ///
+    /// Zero is a real value a field can hold, so starting there would need a
+    /// "have I seen anything yet" test on every value to tell an initial zero
+    /// from a measured one. Starting at the infinities removes the test, and
+    /// `count` already says whether anything was seen.
+    fn default() -> Self {
+        StatsAcc {
+            count: 0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            sum: 0.0,
         }
+    }
+}
+
+impl StatsAcc {
+    #[inline]
+    fn push(&mut self, v: f64) {
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
         self.count += 1;
         self.sum += v;
     }
@@ -216,7 +225,7 @@ impl AggsPlan {
         let mut nodes = Vec::with_capacity(self.specs.len());
         for (_, spec) in &self.specs {
             nodes.push(match spec {
-                AggSpec::Terms { .. } => SegAgg::Terms(SegMap::default()),
+                AggSpec::Terms { slot, .. } => SegAgg::Terms(terms_counter(ff, *slot)),
                 AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
                 AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
@@ -235,9 +244,7 @@ impl AggsPlan {
         for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
             match (node, spec) {
                 (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
-                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
-                        *counts.entry(k).or_insert(0) += 1
-                    });
+                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| counts.bump(k));
                 }
                 (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
                     fields::for_each_num(ff, *slot, doc, |v| {
@@ -459,8 +466,99 @@ impl SegAgg {
     }
 }
 
+/// Per-segment term counts.
+///
+/// A keyword column numbers its terms 0..n within the segment, densely, so
+/// counting them is an array index rather than a hash. That is the whole
+/// difference between this and a map, and on a terms aggregation it is most
+/// of the cost: the count is bumped once per value per document, and hashing
+/// each one was the largest remaining item after the sort key.
+///
+/// The map is kept for the cases the array cannot serve: numeric and boolean
+/// keys, which are values rather than ordinals and are not dense, and a
+/// dictionary so large that an array of counters would cost more memory than
+/// the hashing saves. A field with one distinct value per document -- an id,
+/// a URL -- is exactly that case, and is also the case where a terms
+/// aggregation is a mistake, so it is not worth paying for in advance.
+enum TermCounts {
+    /// Indexed by term ordinal. Mostly zeroes on a selective query, which
+    /// costs a scan at the end rather than a hash per document.
+    Ords(Vec<u64>),
+    Keys(SegMap<SegKey, u64>),
+}
+
+impl TermCounts {
+    /// Above this many distinct terms in one segment, count with the map.
+    ///
+    /// 8 MiB of counters at eight bytes each. Chosen so that a field someone
+    /// aggregates on by mistake cannot allocate unboundedly, not from a
+    /// measurement: the array is faster everywhere below it.
+    const MAX_ORDS: u64 = 1 << 20;
+
+    #[inline]
+    fn bump(&mut self, key: SegKey) {
+        match self {
+            TermCounts::Ords(counts) => match key {
+                SegKey::Ord(ord) => {
+                    // The ordinal came from this segment's own dictionary, so
+                    // it is in range. Bounds-checked anyway: a panic here
+                    // would be a very expensive way to find out otherwise.
+                    if let Some(n) = counts.get_mut(ord as usize) {
+                        *n += 1;
+                    }
+                }
+                // A slot holding a string column yields nothing else.
+                other => debug_assert!(false, "ordinal counter got {other:?}"),
+            },
+            TermCounts::Keys(counts) => *counts.entry(key).or_insert(0) += 1,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            TermCounts::Ords(counts) => counts.len(),
+            TermCounts::Keys(counts) => counts.len(),
+        }
+    }
+
+    /// Every term that was actually counted, as (key, count).
+    fn drain(&self) -> Box<dyn Iterator<Item = (SegKey, u64)> + '_> {
+        match self {
+            // Skipping the zeroes here rather than when resolving: resolving
+            // an ordinal reads the dictionary, and on a selective query most
+            // of this array is zero.
+            TermCounts::Ords(counts) => Box::new(
+                counts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| **n > 0)
+                    .map(|(ord, n)| (SegKey::Ord(ord as u64), *n)),
+            ),
+            TermCounts::Keys(counts) => Box::new(counts.iter().map(|(k, n)| (k.clone(), *n))),
+        }
+    }
+}
+
+/// Pick a counter for one terms aggregation in one segment.
+///
+/// Dense ordinals when the column is a dictionary and small enough to index
+/// directly; the map otherwise. Decided once per segment rather than per
+/// document, so the hot loop only has a branch on which variant it holds.
+fn terms_counter(ff: &SegmentFastFields, slot: usize) -> TermCounts {
+    match ff.column(slot) {
+        Some(FastColumn::Str(c)) => {
+            let n = c.dictionary().num_terms() as u64;
+            if n <= TermCounts::MAX_ORDS {
+                return TermCounts::Ords(vec![0; n as usize]);
+            }
+            TermCounts::Keys(SegMap::default())
+        }
+        _ => TermCounts::Keys(SegMap::default()),
+    }
+}
+
 enum SegAgg {
-    Terms(SegMap<SegKey, u64>),
+    Terms(TermCounts),
     Range(Vec<u64>),
     Cardinality(SegSet<SegKey>),
     ValueCount(u64),
@@ -495,7 +593,7 @@ impl AggsPlan {
                 .map(|(node, (_, spec))| match (node, spec) {
                     (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
                         let mut out: HashMap<AggKey, u64> = HashMap::with_capacity(counts.len());
-                        for (k, n) in counts {
+                        for (k, n) in counts.drain() {
                             if let Some(k) = k.resolve(ff, *slot) {
                                 *out.entry(k).or_insert(0) += n;
                             }

@@ -10,7 +10,9 @@
 //! allocation-free too; [`SegmentFastFields::value`] is the convenient, allocating
 //! form for code off the hot path.
 
-use kaus_core::{KausError, Result, Value};
+use kaus_core::{Result, Value};
+use std::sync::OnceLock;
+
 use tantivy::columnar::{Column, StrColumn};
 use tantivy::{DateTime, DocId, SegmentReader};
 
@@ -28,39 +30,72 @@ pub enum FastColumn {
     Date(Column<DateTime>),
 }
 
-/// Every fast field of one segment, indexed by slot.
+/// Every fast field of one segment, indexed by slot, opened on first use.
 ///
 /// Build one per segment (a collector's `for_segment`), keep it for the whole
 /// segment, and read it per document.
+///
+/// Opening a column is not free: it resolves a name against the segment's
+/// columnar index, which streams an sstable of column names. Opening all of
+/// them eagerly meant a query that aggregates one field paid to open every
+/// fast field in the schema, once per segment, in each of the four collectors
+/// that build one of these -- and on the aggregation shapes that cost more
+/// than the aggregation. Profiling put `read_all_columns_in_stream` and
+/// `Streamer::advance` above the collect loop itself.
+///
+/// So each slot opens on first read and is remembered. A query touching one
+/// field opens one column. Laziness rather than a caller-supplied list of
+/// slots, because a caller that forgot a slot would not get an error -- it
+/// would get `Missing`, and a wrong answer that looks like an empty field.
 pub struct SegmentFastFields {
-    columns: Vec<FastColumn>,
+    reader: SegmentReader,
+    kinds: Vec<(String, ValueKind)>,
+    columns: Vec<OnceLock<FastColumn>>,
 }
 
 impl SegmentFastFields {
     /// Open every fast field declared in `fm` against `reader`.
     pub fn open(fm: &FieldMap, reader: &SegmentReader) -> Result<SegmentFastFields> {
-        let ff = reader.fast_fields();
-        let mut columns = Vec::with_capacity(fm.num_fast_slots());
-        for mapped in fm.fast_fields() {
-            let name = mapped.name.as_str();
-            let column = match mapped.kind {
-                ValueKind::Str => match ff.str(name).map_err(tv)? {
-                    Some(c) => FastColumn::Str(c),
-                    None => FastColumn::Missing,
-                },
-                // `column_opt`, not `i64()`/`u64()`/...: a segment in which no
-                // document carries the field has no column at all, and that is
-                // normal, not an error.
-                ValueKind::I64 => opt(ff.column_opt(name).map_err(tv)?, FastColumn::I64),
-                ValueKind::U64 => opt(ff.column_opt(name).map_err(tv)?, FastColumn::U64),
-                ValueKind::F64 => opt(ff.column_opt(name).map_err(tv)?, FastColumn::F64),
-                ValueKind::Bool => opt(ff.column_opt(name).map_err(tv)?, FastColumn::Bool),
-                ValueKind::Date => opt(ff.column_opt(name).map_err(tv)?, FastColumn::Date),
-                ValueKind::Json => FastColumn::Missing,
-            };
-            columns.push(column);
+        let kinds: Vec<(String, ValueKind)> = fm
+            .fast_fields()
+            .map(|m| (m.name.to_string(), m.kind))
+            .collect();
+        let columns = kinds.iter().map(|_| OnceLock::new()).collect();
+        Ok(SegmentFastFields {
+            reader: reader.clone(),
+            kinds,
+            columns,
+        })
+    }
+
+    /// Open one slot's column against the segment. Called at most once per
+    /// slot, by `column`.
+    ///
+    /// A failure to open is reported as `Missing` rather than propagated: this
+    /// runs inside a per-document read that has no way to return an error, and
+    /// an absent column is already the normal case for a segment where no
+    /// document carries the field.
+    fn open_slot(&self, slot: usize) -> FastColumn {
+        let Some((name, kind)) = self.kinds.get(slot) else {
+            return FastColumn::Missing;
+        };
+        let ff = self.reader.fast_fields();
+        let name = name.as_str();
+        match kind {
+            ValueKind::Str => match ff.str(name) {
+                Ok(Some(c)) => FastColumn::Str(c),
+                _ => FastColumn::Missing,
+            },
+            // `column_opt`, not `i64()`/`u64()`/...: a segment in which no
+            // document carries the field has no column at all, and that is
+            // normal, not an error.
+            ValueKind::I64 => opt(ff.column_opt(name).ok().flatten(), FastColumn::I64),
+            ValueKind::U64 => opt(ff.column_opt(name).ok().flatten(), FastColumn::U64),
+            ValueKind::F64 => opt(ff.column_opt(name).ok().flatten(), FastColumn::F64),
+            ValueKind::Bool => opt(ff.column_opt(name).ok().flatten(), FastColumn::Bool),
+            ValueKind::Date => opt(ff.column_opt(name).ok().flatten(), FastColumn::Date),
+            ValueKind::Json => FastColumn::Missing,
         }
-        Ok(SegmentFastFields { columns })
     }
 
     pub fn num_slots(&self) -> usize {
@@ -68,7 +103,8 @@ impl SegmentFastFields {
     }
 
     pub fn column(&self, slot: usize) -> Option<&FastColumn> {
-        self.columns.get(slot)
+        let cell = self.columns.get(slot)?;
+        Some(cell.get_or_init(|| self.open_slot(slot)))
     }
 
     /// First value of a fast field as `f64`. The scoring path; no allocation.
@@ -76,7 +112,7 @@ impl SegmentFastFields {
     /// segment, the document has no value, or the field is textual.
     #[inline]
     pub fn f64(&self, slot: usize, doc: DocId) -> Option<f64> {
-        match self.columns.get(slot)? {
+        match self.column(slot)? {
             FastColumn::I64(c) => c.first(doc).map(|v| v as f64),
             FastColumn::U64(c) => c.first(doc).map(|v| v as f64),
             FastColumn::F64(c) => c.first(doc),
@@ -90,7 +126,7 @@ impl SegmentFastFields {
     /// epoch milliseconds.
     #[inline]
     pub fn i64(&self, slot: usize, doc: DocId) -> Option<i64> {
-        match self.columns.get(slot)? {
+        match self.column(slot)? {
             FastColumn::I64(c) => c.first(doc),
             FastColumn::U64(c) => c.first(doc).map(|v| v as i64),
             FastColumn::F64(c) => c.first(doc).map(|v| v as i64),
@@ -102,7 +138,7 @@ impl SegmentFastFields {
 
     #[inline]
     pub fn bool(&self, slot: usize, doc: DocId) -> Option<bool> {
-        match self.columns.get(slot)? {
+        match self.column(slot)? {
             FastColumn::Bool(c) => c.first(doc),
             _ => self.f64(slot, doc).map(|v| v != 0.0),
         }
@@ -117,7 +153,7 @@ impl SegmentFastFields {
     /// aggregation in the suite.
     #[inline]
     pub fn value_count(&self, slot: usize, doc: DocId) -> u64 {
-        let Some(column) = self.columns.get(slot) else {
+        let Some(column) = self.column(slot) else {
             return 0;
         };
         match column {
@@ -134,7 +170,7 @@ impl SegmentFastFields {
     /// Every value of a multi-valued numeric fast field, without allocating.
     #[inline]
     pub fn for_each_f64(&self, slot: usize, doc: DocId, mut f: impl FnMut(f64)) {
-        let Some(column) = self.columns.get(slot) else {
+        let Some(column) = self.column(slot) else {
             return;
         };
         match column {
@@ -156,7 +192,7 @@ impl SegmentFastFields {
     /// value.
     pub fn str_into(&self, slot: usize, doc: DocId, out: &mut String) -> bool {
         out.clear();
-        let Some(FastColumn::Str(column)) = self.columns.get(slot) else {
+        let Some(FastColumn::Str(column)) = self.column(slot) else {
             return false;
         };
         let Some(ord) = column.term_ords(doc).next() else {
@@ -170,7 +206,7 @@ impl SegmentFastFields {
     /// what collapse wants.
     #[inline]
     pub fn term_ord(&self, slot: usize, doc: DocId) -> Option<u64> {
-        match self.columns.get(slot)? {
+        match self.column(slot)? {
             FastColumn::Str(c) => c.term_ords(doc).next(),
             _ => None,
         }
@@ -198,7 +234,7 @@ impl SegmentFastFields {
         batch: &mut [(u64, usize)],
         out: &mut [String],
     ) -> bool {
-        let Some(FastColumn::Str(column)) = self.columns.get(slot) else {
+        let Some(FastColumn::Str(column)) = self.column(slot) else {
             return false;
         };
         batch.sort_unstable_by_key(|(ord, _)| *ord);
@@ -221,7 +257,7 @@ impl SegmentFastFields {
 
     /// Allocating convenience: the first value as a `Value`. Off the hot path.
     pub fn value(&self, slot: usize, doc: DocId) -> Value {
-        match self.columns.get(slot) {
+        match self.column(slot) {
             Some(FastColumn::Str(_)) => {
                 let mut buf = String::new();
                 if self.str_into(slot, doc, &mut buf) {
@@ -248,8 +284,4 @@ fn opt<T>(column: Option<Column<T>>, wrap: impl FnOnce(Column<T>) -> FastColumn)
         Some(c) => wrap(c),
         None => FastColumn::Missing,
     }
-}
-
-fn tv(e: tantivy::TantivyError) -> KausError {
-    KausError::Storage(e.to_string())
 }

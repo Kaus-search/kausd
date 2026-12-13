@@ -15,7 +15,7 @@
 # itself on success, on failure and on interrupt.
 #
 # Requirements: bash, curl, python3. (Both curl and python3 ship with the CI
-# image and with macOS.) See docs/verification.md.
+# image and with macOS.) See CONTRIBUTING.md.
 
 set -euo pipefail
 
@@ -631,7 +631,7 @@ ck "if_version=0 creates when the id is absent" 'status in (200, 201) and d["ver
 CAS_REPORTED="$(python3 -c 'import json;print(json.load(open("'"$BODY"'"))["version"])')"
 
 api GET "/v1/indices/posts/_doc/d2"
-# KNOWN BUG, see docs/verification.md. `POST _doc?if_version=` appends TWO
+# KNOWN BUG, see CONTRIBUTING.md. `POST _doc?if_version=` appends TWO
 # events (a conditional DocPut, then an unconditional Index) and the Index
 # event rewrites the doc-store record, so the stored version ends up one ahead
 # of the version the write reported. A client that feeds its own write's
@@ -640,7 +640,7 @@ api GET "/v1/indices/posts/_doc/d2"
 ck "the version a CAS write reports is the version that is stored" \
    "status == 200 and d['version'] == $CAS_REPORTED"
 printf '        note: if the line above is FAIL, it is the known `if_version` double-write\n'
-printf '              defect, not a flake. Repro and fix location: docs/verification.md.\n'
+printf '              defect, not a flake. Repro and fix location: CONTRIBUTING.md.\n'
 CAS_STORED="$(python3 -c 'import json;print(json.load(open("'"$BODY"'"))["version"])')"
 
 api POST "/v1/indices/posts/_doc?if_version=0" '{"id":"d2","title":"second attempt"}'
