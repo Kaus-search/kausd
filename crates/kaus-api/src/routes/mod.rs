@@ -1,5 +1,6 @@
 //! The router: every route in SPEC.md, plus the operational endpoints.
 
+mod cat;
 mod es;
 
 pub use es::envelope as es_envelope;
@@ -167,6 +168,12 @@ pub fn router(state: AppState) -> Router {
         )
         // The Elasticsearch-compatible surface. Fixed paths first: `/{index}`
         // would otherwise swallow `/_cluster/health` and its kin.
+        // The `_cat` endpoints, which are the ones an operator types
+        // first. Fixed paths, so they go beside the other fixed ones.
+        .route("/_cat/health", get(cat::health))
+        .route("/_cat/indices", get(cat::indices))
+        .route("/_cat/shards", get(cat::shards))
+        .route("/_cat/nodes", get(cat::nodes))
         .route("/_cluster/health", get(es::cluster_health))
         .route("/_cluster/health/{index}", get(es::cluster_health))
         .route("/_alias", get(es::get_aliases))

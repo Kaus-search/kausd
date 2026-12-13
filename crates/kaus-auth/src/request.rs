@@ -97,6 +97,14 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         | ["v1", "_snapshot", _, _]
         | ["v1", "_snapshot", _, _, "_restore"] => act(Action::Administer),
 
+        // The `_cat` endpoints read the cluster, not any one index, so
+        // they need the privilege that covers the cluster. A reader with
+        // rights to one index must not be able to list every index there
+        // is: what exists is itself worth keeping quiet.
+        ["_cat", "health"] | ["_cat", "indices"] | ["_cat", "shards"] | ["_cat", "nodes"] => {
+            act(Action::Administer)
+        }
+
         // --------------------------------- the Elasticsearch-compatible API
         ["_cluster", "health"] => act(Action::Monitor),
         // Per-index health says whether an index exists and how it is doing,
@@ -257,6 +265,14 @@ mod tests {
             action("PUT", "/v1/_snapshot/repo/backup"),
             Action::Administer
         );
+        for path in [
+            "/_cat/health",
+            "/_cat/indices",
+            "/_cat/shards",
+            "/_cat/nodes",
+        ] {
+            assert_eq!(action("GET", path), Action::Administer, "{path}");
+        }
         // Restoring makes an index out of a backup, which is as much power
         // as anything on this server has.
         assert_eq!(
@@ -284,9 +300,16 @@ mod tests {
         // Were these to fall through to the `[i]` arm, a caller granted an
         // index literally named `_nodes` would reach a cluster route.
         assert_eq!(required("GET", "/_nodes"), None);
-        assert_eq!(required("GET", "/_cat/indices"), None);
         assert_eq!(required("POST", "/_reindex"), None);
         assert_eq!(required("GET", "/_cluster/settings"), None);
+        // A `_cat` endpoint Kaus does not serve is still not an index.
+        assert_eq!(required("GET", "/_cat/allocation"), None);
+        // And one it does serve is a cluster route, not a read of an index
+        // called `_cat`, which is the thing this test is about.
+        assert_eq!(
+            required("GET", "/_cat/indices"),
+            Some(Required::Action(Action::Administer))
+        );
     }
 
     #[test]

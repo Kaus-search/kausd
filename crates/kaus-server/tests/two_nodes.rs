@@ -1049,3 +1049,54 @@ async fn health_turns_red_when_a_shard_has_no_copy_left() {
 
     let _ = a.shutdown().await;
 }
+
+#[tokio::test]
+async fn cat_shards_shows_every_copy_and_who_leads_it() {
+    let (a_url, _b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+
+    let r = reqwest::get(format!("{a_url}/_cat/shards?v"))
+        .await
+        .expect("request");
+    assert_eq!(r.status(), 200);
+    let text = r.text().await.unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        vec!["index", "shard", "prirep", "where", "node"],
+        "the header should be OpenSearch's column names: {text}"
+    );
+    // Four shards, two copies each, from either node's point of view.
+    assert_eq!(lines.len(), 9, "a header and eight copies: {text}");
+    assert_eq!(
+        text.matches(" p ").count(),
+        4,
+        "one leader per shard: {text}"
+    );
+    assert_eq!(
+        text.matches(" r ").count(),
+        4,
+        "one follower per shard: {text}"
+    );
+
+    // And the same thing as JSON, for anything that is not a person.
+    let r = reqwest::get(format!("{a_url}/_cat/indices?format=json"))
+        .await
+        .expect("request");
+    let rows: Value = r.json().await.unwrap();
+    assert_eq!(rows[0]["index"], "posts", "{rows}");
+    assert_eq!(rows[0]["pri"], "4", "{rows}");
+    assert_eq!(rows[0]["rep"], "1", "one copy beyond the leader: {rows}");
+
+    // `_cat/nodes` has to ask, so it sees a node go.
+    let _ = b.shutdown().await;
+    let r = reqwest::get(format!("{a_url}/_cat/nodes"))
+        .await
+        .expect("request");
+    let text = r.text().await.unwrap();
+    assert!(
+        text.contains("unreachable"),
+        "b is down and this should say so: {text}"
+    );
+
+    let _ = a.shutdown().await;
+}
