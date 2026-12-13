@@ -51,9 +51,10 @@ not describe either.
 
   Unchanged: aggregations, collapse, an explicit sort and cursors still need a
   routing key, for the reasons below. `_count`, index statistics and a get by
-  id under a routing field still need every shard on the node asked. The
-  Elasticsearch-compatible `/{index}/_search` goes straight to the engine and
-  does not scatter.
+  id under a routing field still need every shard on the node asked.
+  (The last sentence of this entry said the Elasticsearch-compatible
+  `/{index}/_search` does not scatter. It did not when this was written; it
+  does now, through the same code as the native route.)
 
 - **A second copy of every shard, and reads that fail over to it.**
   `shard_nodes` can list several nodes per shard: the first leads it, the rest

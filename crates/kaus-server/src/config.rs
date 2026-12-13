@@ -146,6 +146,34 @@ pub struct Config {
     #[arg(long, env = "KAUS_SNAPSHOT_RETAIN", default_value_t = 3)]
     pub snapshot_retain: usize,
 
+    /// Replicate through a bucket instead of node to node, naming a
+    /// repository registered with `PUT /v1/_snapshot/{repo}`.
+    ///
+    /// The default, unset, is the other mode: the node leading a shard
+    /// pushes every write to every copy and waits for all of them before
+    /// answering the client, so a copy is never behind and a write costs a
+    /// round trip per copy.
+    ///
+    /// Set, the leader instead writes its segments to the repository and
+    /// the other nodes read them from there. A write then costs what a
+    /// single-node write costs, durability becomes the bucket's problem
+    /// rather than a question of how many machines hold a copy, and a
+    /// follower is behind by up to `--publish-interval` plus
+    /// `--poll-interval`. Right for logs and archives; wrong for anything
+    /// that has to read its own write from a different node.
+    #[arg(long, env = "KAUS_REPLICATION_REPO")]
+    pub replication_repo: Option<String>,
+
+    /// How often a leader publishes a shard that has moved on, in seconds.
+    #[arg(long, env = "KAUS_PUBLISH_INTERVAL_S", default_value_t = 30)]
+    pub publish_interval_s: u64,
+
+    /// How often a follower looks in the bucket for a newer generation, in
+    /// seconds. Each tick is one listing per followed shard, which is what
+    /// this mode costs to run when nothing is happening.
+    #[arg(long, env = "KAUS_POLL_INTERVAL_S", default_value_t = 15)]
+    pub poll_interval_s: u64,
+
     /// Secret that search cursors are signed with. Replicas serving the same
     /// index must share one, or a cursor issued by one is rejected by another.
     /// Unset generates a process-local key.
@@ -438,6 +466,9 @@ impl Config {
             log_level: "warn".to_string(),
             engine: EngineKind::Tantivy,
             snapshot_retain: 3,
+            replication_repo: None,
+            publish_interval_s: 30,
+            poll_interval_s: 15,
             search_threads: 1,
             writer_threads: 2,
             writer_heap_mb: 0,

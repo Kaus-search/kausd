@@ -1091,9 +1091,66 @@ applies to them too.
 There is also an Elasticsearch-compatible surface at the root —
 `/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`,
 `/{index}/_mapping`, `/{index}/_delete_by_query`, `/_aliases`,
-`/_cluster/health`, `/_search/scroll` and their kin. It is a translation layer
-over the same engine, not a second implementation, and
-[docs/opensearch.md](docs/opensearch.md) says where it differs.
+`/_index_template/{name}`, `/{index}/_rollover`, `/_cluster/health`,
+`/_search/scroll` and their kin. It is a translation layer over the same engine,
+not a second implementation, and [docs/opensearch.md](docs/opensearch.md) says
+where it differs.
+
+### Index templates and rollover
+
+Only on the Elasticsearch-compatible surface; there is no `/v1` equivalent.
+
+`PUT|GET|DELETE /_index_template/{name}` and `GET /_index_template` register
+what an index matching a pattern should be — shard count, mappings, aliases —
+before one exists. The highest `priority` matching an index wins; a tie is
+broken by name, the one that sorts first winning. Patterns take `*` and nothing
+else. Templates are persisted to `<data-dir>/index_templates.json`.
+
+A template is consulted by `PUT /{index}` when the body declares no `mappings`,
+and by a write to an index that does not exist, which then creates it. The two
+are not merged: a body with mappings is used as sent. A write to an index *no*
+template governs is still `index_not_found_exception` — Kaus does not invent a
+schema from whichever document arrived first. The template beats dynamic
+mapping for the fields it names, and dynamic mapping still covers the rest.
+
+`POST /{alias}/_rollover[/{new_index}]` resolves an alias to its write index,
+evaluates `max_docs`, `max_age` and `max_size`, and if any is met creates the
+next index and moves the alias's writes onto it in one atomic alias change. The
+response carries `old_index`, `new_index`, `rolled_over`, `dry_run` and each
+condition's result. `?dry_run=true` reports without changing anything.
+
+The subset, stated plainly:
+
+- `max_size` is the bytes under `<data-dir>/indices/{index}`, summed at the
+  moment of the call — the whole index, not one shard.
+  `max_primary_shard_size` and `max_primary_shard_docs` are refused by name
+  rather than approximated by it.
+- `max_age` is measured from the creation timestamp the filesystem recorded for
+  the index directory.
+- A measurement that cannot be taken makes its condition **false**, never true.
+  An in-memory engine has no directory, and not every filesystem records a
+  creation time.
+- Rollover needs the write index's shards to be on the node taking the call.
+  Measuring one reads its statistics, which no single node reports for an index
+  spread across machines. The refusal names the shards it cannot see.
+- Component templates (`composed_of`) are not implemented. A template here is
+  whole.
+
+`PUT /{index}`, an index born from a template, and the index a rollover starts
+all go through the same path as `PUT /v1/indices/{index}`: the schema is sent to
+every node its placement names, carrying the caller's credentials, before the
+index is created locally, and the whole call fails if a named node cannot be
+reached or refuses it. Placement and routing reach the Elasticsearch surface
+under a `kaus` object — `shard_nodes`, `routing_field` and `id_field`, at the
+top level of a create body or under `template` in an index template — because an
+Elasticsearch mapping has nowhere to say which machine holds a shard.
+
+An alias over several indices now has one write index, marked with
+`"is_write_index": true` on its `add` in `POST /_aliases` or by a rollover.
+Reads still fan out over every index the alias names. The on-disk format is the
+same `aliases.json` with one more key, absent from files written before this
+existed and defaulting to no mark, so an alias over a single index means what it
+always did.
 
 Errors are always `{"error": {"type": "...", "message": "..."}}`, with the status
 from `KausError::status_code()`: 404 for not-found, 409 for version conflict and
@@ -1270,6 +1327,8 @@ What is not there:
 No vector or kNN search. No highlighting. No suggesters or "did you mean". No
 stemming, stop words or synonyms. No nested documents or parent/child joins. No
 percolation. No cross-index search — `/_search` with no index names the indices
-there are and refuses. No index templates. No reindex API. No date-histogram,
+there are and refuses. No component templates — an
+[index template](#index-templates-and-rollover) is whole and cannot be composed
+from pieces. No reindex API. No date-histogram,
 percentile, or sub-aggregations other than under `filter`. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).

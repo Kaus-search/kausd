@@ -297,6 +297,13 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                 snapshot_interval: (cfg.snapshot_interval_s > 0)
                     .then(|| Duration::from_secs(cfg.snapshot_interval_s)),
                 snapshot_retain: cfg.snapshot_retain,
+                object_replication: cfg.replication_repo.clone().map(|repo| {
+                    kaus_api::tantivy_engine::ObjectReplication {
+                        repo,
+                        publish_every: Duration::from_secs(cfg.publish_interval_s.max(1)),
+                        poll_every: Duration::from_secs(cfg.poll_interval_s.max(1)),
+                    }
+                }),
                 cursor_secret: cfg.cursor_secret.clone(),
                 search_threads: match cfg.search_threads {
                     0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
@@ -330,7 +337,12 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
             })
             .context("opening the index directory")?;
             let recovered = engine.recovered().into();
-            Ok((Engines::Tantivy(Arc::new(engine)), recovered))
+            let engine = Arc::new(engine);
+            // Started after the engine is in an `Arc`, because the loops
+            // hold a `Weak` to it so that dropping the engine stops them.
+            // A no-op unless `--replication-repo` names one.
+            engine.start_object_replication();
+            Ok((Engines::Tantivy(engine), recovered))
         }
         EngineKind::Mem => {
             let wal = Arc::new(

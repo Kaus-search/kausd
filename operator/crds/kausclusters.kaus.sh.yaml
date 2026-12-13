@@ -117,6 +117,44 @@ spec:
                     - never
                     type: string
                 type: object
+              failover:
+                default:
+                  enabled: false
+                  gracePeriodSeconds: 120
+                description: |-
+                  Automatic promotion when the node leading a shard is gone. Disabled
+                  unless you say otherwise.
+                properties:
+                  enabled:
+                    default: false
+                    description: |-
+                      Whether the operator may promote a copy to lead a shard whose leader
+                      has gone away.
+                    type: boolean
+                  gracePeriodSeconds:
+                    default: 120
+                    description: |-
+                      How long a pod must have been un-Ready, or marked for deletion, before
+                      the operator will move leadership off it.
+
+                      The default is two minutes. It has to clear, with room to spare, every
+                      way a healthy pod stops answering for a moment: the readiness probe's
+                      own `failureThreshold` (6 x 5s), a container restart, a kubelet
+                      hiccup, and the operator's own 15-second lease handover. It also has
+                      to be short enough that a writer is not down for an hour. Two minutes
+                      is the first round number above all of the former.
+
+                      It is *not* above a cold start on a large index: restoring a snapshot
+                      and replaying the log can take longer than this, and the pod is
+                      un-Ready for all of it (the generated `startupProbe` allows ten
+                      minutes). So on a cluster whose replay takes minutes, a rolling update
+                      will move leadership off replica 0 while it restarts. That is safe —
+                      the epoch fences the old leader — but it is surprising, and the way to
+                      not be surprised is to set this above your replay time.
+                    format: uint64
+                    minimum: 0.0
+                    type: integer
+                type: object
               image:
                 default: ghcr.io/kaus-search/kausd
                 description: Container image repository, without a tag.
@@ -438,7 +476,7 @@ spec:
                     type: string
                 type: object
               version:
-                default: "0.1.0"
+                default: "0.2.0"
                 description: Image tag, i.e. the kausd version to run.
                 type: string
             type: object
@@ -517,6 +555,52 @@ spec:
                 format: int32
                 nullable: true
                 type: integer
+              shardLeaders:
+                description: |-
+                  Every shard whose leader the operator has moved, and where it moved
+                  it to. One entry per shard, replaced in place rather than appended to:
+                  this is a table of who leads what, not a history, so it is bounded by
+                  the number of shards and not by how long the cluster has been up.
+
+                  It is also the operator's memory. Nothing else tells a later pass that
+                  the node named first in the declared placement is no longer the one
+                  taking writes.
+                items:
+                  description: One shard's leadership, as the operator last changed it.
+                  properties:
+                    at:
+                      description: When the operator promoted it, RFC3339.
+                      type: string
+                    epoch:
+                      description: |-
+                        The leadership epoch kausd reported for the promotion. Absent when
+                        kausd answered without one.
+                      format: uint64
+                      minimum: 0.0
+                      nullable: true
+                      type: integer
+                    from:
+                      description: The node that led it before, and that was gone when we moved it.
+                      type: string
+                    index:
+                      description: The index the shard belongs to.
+                      type: string
+                    shard:
+                      description: Its position in `shard_nodes`, counting from zero.
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    to:
+                      description: The node leading it now.
+                      type: string
+                  required:
+                  - at
+                  - from
+                  - index
+                  - shard
+                  - to
+                  type: object
+                type: array
             type: object
         required:
         - spec

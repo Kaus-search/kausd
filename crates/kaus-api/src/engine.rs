@@ -109,10 +109,6 @@ pub struct StoredDoc {
     pub source: serde_json::Value,
 }
 
-/// Everything the HTTP layer needs from the engine.
-///
-/// Implementations are the single writer plus the read path; handlers never see
-/// an index, a reader or a collector.
 /// One index's shards and where their copies are meant to be.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IndexCensus {
@@ -123,6 +119,41 @@ pub struct IndexCensus {
     pub shards: Vec<Vec<String>>,
 }
 
+/// What came of asking a node to take over the shards of one that is gone.
+///
+/// Both halves are reported, because the useful answer to "did the failover
+/// work" is usually in the half that did not move.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Promotion {
+    pub promoted: Vec<Promoted>,
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Promoted {
+    pub index: String,
+    pub shard: usize,
+    /// The node that was leading this shard and is now a follower of it. It
+    /// keeps its copy: a demoted leader is not a lost one.
+    pub from: String,
+    /// The leadership the promoted node will stamp its writes with: the log
+    /// offset it claimed at, and the node that claimed it. A write carrying
+    /// a lower epoch is fenced, which is what stops a leader that comes back
+    /// from the dead from carrying on where it left off.
+    pub epoch: kaus_core::Epoch,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Skipped {
+    pub index: String,
+    pub shard: usize,
+    pub reason: String,
+}
+
+/// Everything the HTTP layer needs from the engine.
+///
+/// Implementations are the single writer plus the read path; handlers never see
+/// an index, a reader or a collector.
 pub trait Engine: Send + Sync + 'static {
     /// False until the snapshot is restored and the WAL tail replayed.
     /// `/readyz` is exactly this.
@@ -135,6 +166,29 @@ pub trait Engine: Send + Sync + 'static {
     fn create_index(&self, schema: IndexSchema) -> Result<Created>;
 
     fn index_info(&self, index: &str) -> Result<IndexInfo>;
+
+    /// An index's schema on its own, with no statistics.
+    ///
+    /// Distinct from [`Self::index_info`] because that reports what the
+    /// index holds, which means reading every shard, which a node holding
+    /// some of them cannot do. The schema is a file; every node that places
+    /// a shard here has the whole of it.
+    fn schema_of(&self, index: &str) -> Result<IndexSchema> {
+        Ok(self.index_info(index)?.schema)
+    }
+
+    /// Accept another node's placement for an index already here.
+    ///
+    /// Only the placement: every other part of the incoming schema must
+    /// match what this node already holds, and a request that changes a
+    /// field is refused rather than applied. A node that accepted arbitrary
+    /// schema edits from a peer would be a node any peer could rewrite.
+    fn adopt_placement(&self, index: &str, _incoming: IndexSchema) -> Result<()> {
+        Err(kaus_core::KausError::BadRequest(format!(
+            "index `{index}` does not place its shards across nodes, so there is \
+             no placement to adopt."
+        )))
+    }
 
     /// Add fields to an existing index's schema, keeping every document.
     ///
@@ -296,6 +350,26 @@ pub trait Engine: Send + Sync + 'static {
     /// What an operator needs to answer "is anything one failure from being
     /// unreadable", which no other call can answer: a search reports what it
     /// could not reach, but only after something has already asked for it.
+    /// Take over the shards of a node that is gone.
+    ///
+    /// Leadership is a fact recorded in the schema -- the first node listed
+    /// for a shard leads it -- so taking over is a schema change, the same
+    /// one an operator would make by hand, made by the node itself and
+    /// propagated like any other. That is deliberate: it survives a restart,
+    /// every node reads the same answer, and there is no second mechanism
+    /// that could disagree with the first.
+    ///
+    /// What this does NOT do is decide whether the old leader is really
+    /// gone. It cannot: a node that cannot reach another knows only that it
+    /// cannot reach it. The caller establishes that, and the HTTP layer
+    /// refuses to promote next to a leader it can still reach.
+    fn take_over_shards(&self, index: &str, _shard: Option<usize>) -> Result<Promotion> {
+        Err(kaus_core::KausError::BadRequest(format!(
+            "index `{index}` does not place its shards across nodes, so there is \
+             no leadership to take over."
+        )))
+    }
+
     fn census(&self) -> Result<Vec<IndexCensus>> {
         Ok(Vec::new())
     }

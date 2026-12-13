@@ -689,6 +689,18 @@ async fn write_tenants(base: &str, tenants: &[String], title: &str) {
     assert_eq!(body["errors"], false, "{body}");
 }
 
+/// One document, by itself, so a test can see the status of a single write
+/// rather than a bulk's per-item errors.
+async fn write_one(base: &str, tenant: &str, title: &str) -> (u16, Value) {
+    bulk(
+        base,
+        "posts",
+        &[json!({"op": "index",
+                 "doc": {"id": format!("{tenant}-{title}"), "tenant": tenant, "title": title}})],
+    )
+    .await
+}
+
 fn all_tenants() -> Vec<String> {
     (0..8).map(|i| format!("t{i}")).collect()
 }
@@ -1201,5 +1213,137 @@ async fn creating_an_index_reaches_every_node_it_places_shards_on() {
     assert_eq!(body["total"], 8, "{body}");
 
     let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_node_can_take_over_the_shards_of_one_that_is_gone() {
+    // Without this, losing a node loses writes to its shards for as long as
+    // it takes a person to notice, edit the schema by hand and restart --
+    // reads kept working from the copy, which made it quieter and worse.
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "before the failover").await;
+
+    // a leads shards 0 and 1 in `mirrored()`; find a tenant it leads.
+    let stranded: Vec<String> = all_tenants()
+        .into_iter()
+        .filter(|t| primary_of_tenant(t) == "a")
+        .collect();
+    assert!(
+        !stranded.is_empty(),
+        "the placement should give a some shards"
+    );
+
+    let _ = a.shutdown().await;
+
+    // Writing to a's shards now fails: b holds the data but does not lead.
+    // The bulk answers 200 with the failure inside it, as a bulk does; what
+    // matters is that the document was not taken. A node holding only a copy
+    // must refuse rather than accept and diverge from the leader it cannot
+    // see.
+    let (_, body) = write_one(&b_url, &stranded[0], "while a is down").await;
+    assert_eq!(
+        body["errors"], true,
+        "a write to a shard whose leader is gone must fail, not be taken by a \
+         node that only holds a copy: {body}"
+    );
+    assert_eq!(body["items"][0]["status"], 503, "{body}");
+
+    let (status, body) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{body}");
+    let promoted = body["promoted"].as_array().expect("promoted list");
+    assert_eq!(
+        promoted.len(),
+        2,
+        "b should have taken over both of a's shards: {body}"
+    );
+    for p in promoted {
+        assert_eq!(p["from"], "a", "{body}");
+        assert!(
+            p["epoch"]["by"].as_str().is_some(),
+            "a promotion must claim an epoch, or nothing fences the old leader: {body}"
+        );
+    }
+
+    // And now the writes that were refused go through.
+    let (status, body) = write_one(&b_url, &stranded[0], "after the failover").await;
+    assert_eq!(status, 200, "{body}");
+
+    // Nothing was lost in the move.
+    let (status, body) = post(
+        &b_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 50}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 9, "8 written before, 1 after: {body}");
+
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn promotion_is_refused_while_the_leader_is_alive() {
+    // The split-brain case, and the only reason this route checks anything
+    // the engine does not: two leaders both taking writes diverge, and no
+    // merge afterwards can tell which of two conflicting documents was
+    // meant to win.
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "a post").await;
+
+    let (status, body) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(
+        status, 409,
+        "promoting beside a leader that answers must be refused: {body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("force"),
+        "the refusal should say how to override it when the caller knows better: {body}"
+    );
+
+    // a still leads, so b still refuses writes to a's shards.
+    let stranded: Vec<String> = all_tenants()
+        .into_iter()
+        .filter(|t| primary_of_tenant(t) == "a")
+        .collect();
+    let (status, _) = write_one(&b_url, &stranded[0], "forwarded, not stolen").await;
+    assert_eq!(
+        status, 200,
+        "a write to a live leader is forwarded as before"
+    );
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn promoting_twice_changes_nothing_the_second_time() {
+    // An operator or a controller will retry. A retry that promoted again
+    // would rotate the copy order a second time and hand leadership to a
+    // third node nobody chose.
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "a post").await;
+    let _ = a.shutdown().await;
+
+    let (status, first) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{first}");
+    assert_eq!(first["promoted"].as_array().map(Vec::len), Some(2));
+
+    let (status, second) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{second}");
+    assert_eq!(
+        second["promoted"].as_array().map(Vec::len),
+        Some(0),
+        "the second promotion should move nothing: {second}"
+    );
+    assert_eq!(
+        second["skipped"].as_array().map(Vec::len),
+        Some(4),
+        "and should say why about every shard: {second}"
+    );
+
     let _ = b.shutdown().await;
 }

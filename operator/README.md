@@ -12,24 +12,38 @@ operator and the engine are built, versioned and released independently.
 ## What it does, and the one idea behind all of it
 
 Every Kaus replica holds a **full copy** of all the data, built by replaying an
-ordered write log with periodic snapshots. There is no sharding, no leader
-election and no consensus. Replicas are interchangeable.
+ordered write log with periodic snapshots. There is no election and no
+consensus inside the engine: a node leads a shard because an index's schema
+names it first, and that is the whole of it.
 
-That single fact removes most of what an operator for a distributed database
-would normally have to do:
+That removes most of what an operator for a distributed database would
+normally have to do:
 
 | The usual operator job | Here |
 |---|---|
-| Decide shard placement | There are no shards |
-| Elect or promote a primary | Every replica is equivalent |
+| Decide shard placement | An index's own schema carries it; the operator does not move data |
+| Elect or promote a primary | Only when a shard's leader is **gone**, only if you opt in — see "Failover" |
 | Rebalance data on scale-out | A new replica restores a snapshot and replays; nothing moves off the others |
 | Drain a replica before removing it | A replica holds nothing the others do not; it can just go |
 | Maintain quorum during an upgrade | There is no quorum |
 
 So reconciliation is: render the objects, server-side apply them, read the
 StatefulSet status, write `status` back. Scaling is `spec.replicas` →
-`StatefulSet.spec.replicas` and nothing else. There is no shard logic in this
-codebase because there is nothing for it to do.
+`StatefulSet.spec.replicas` and nothing else; nothing is rebalanced and no
+data is moved, ever.
+
+### Two things called "leader"
+
+They are unrelated and conflating them is the easiest mistake to make here.
+
+- The **write-log leader** is replica 0, because of its ordinal. This is what
+  `replication.enabled` is about: replica 0 appends to the shared Kafka log
+  and the others follow it. Nothing in this operator changes it, and the
+  rollout write window described below is its consequence.
+- The **leader of a shard** is whichever node an index's `shard_nodes` names
+  first for that shard. Writes for that shard go there; the other copies
+  follow. This one the operator *can* change, when the node holding it is
+  gone and you have opted in. See "Failover".
 
 ## What is not built
 
@@ -56,8 +70,10 @@ Be clear about this before deploying anything:
   The operator does not prune snapshots.
 - **No webhook, no CEL validation, no defaulting admission.** Validation is
   whatever the CRD's structural schema gives you plus serde.
-- **No Kubernetes Events.** Conditions say what is wrong now; nothing says
-  when it started except the operator's own logs.
+- **Kubernetes Events are emitted for failover and nothing else.** A
+  promotion, a refusal to promote, and a shard with no live copy each get
+  one. The rest of the operator still says what is wrong only in conditions
+  and in its own logs.
 
 ## Install
 
@@ -103,6 +119,9 @@ kubectl -n search patch kauscluster demo --type merge -p '{"spec":{"replicas":2}
 That changes the StatefulSet's replica count. The new pod gets its own
 PersistentVolume, restores the newest snapshot and replays the log from that
 offset. Nothing is moved off the existing replica.
+
+Above one replica it also changes `KAUS_PEERS`, so the existing pods roll to
+learn the new pod's address. See "Peers".
 
 With `replication.enabled` the new pod is a follower and converges on the
 leader's data. Without it, the operator refuses the spec: two replicas with
@@ -205,6 +224,206 @@ This needs network reachability from the operator's pod to port 8080 on the
 kausd pods. If you run NetworkPolicies, allow it; the symptom if you do not is
 a permanent `ReplicasUnreachable`.
 
+## Failover
+
+**Off by default.** Turning it on lets the operator change which node leads a
+shard when the node leading it has gone away:
+
+```yaml
+spec:
+  failover:
+    enabled: true
+    gracePeriodSeconds: 120
+```
+
+### The problem it solves
+
+An index can name several nodes per shard, the first of which leads it:
+
+```json
+{"name": "posts", "shards": 4, "routing_field": "tenant",
+ "shard_nodes": [["demo-0","demo-1"], ["demo-0","demo-1"],
+                 ["demo-1","demo-0"], ["demo-1","demo-0"]]}
+```
+
+Every write goes to the shard's leader, which ships it to the other copies
+before answering the client. If `demo-0` dies, searches keep working — a copy
+answers them — but **writes to shards 0 and 1 fail with 503 until a human
+edits the placement**. `docs/replication.md` promises exactly that and no
+more, and it is a deliberate non-promise: a replica that started taking
+writes because it could not reach the leader would be a second leader, and
+two leaders diverge. Choosing between them safely needs agreement among a
+majority of nodes, and the engine has no component that provides one.
+
+### Why the operator may do it when the engine may not
+
+In Kubernetes that agreement already exists. The API server, over etcd, *is*
+the majority. Three things follow from that and together they are the whole
+safety argument:
+
+1. **Only one operator decides.** This operator is leader-elected through a
+   `Lease` (see "Leader election"), and the API server — not a convention —
+   is what stops two of them holding it at once.
+2. **The input comes from the same place as the mutual exclusion.** "This pod
+   is gone" is the API server's judgement, recorded in the Pod's `Ready`
+   condition, phase and deletion timestamp. It is not a probe the operator
+   ran and not a timeout it observed.
+3. **The engine still gets a veto.** The operator asks the chosen successor
+   to promote itself; kausd answers 409 if it can still reach the current
+   leader, and the operator never sends `force`. Promoting next to a live
+   leader is the split-brain case, and the node being asked is closer to that
+   question than the operator is.
+
+**Outside Kubernetes, Kaus still has no automatic promotion, and nothing here
+changes that.** This is not a consensus protocol that the engine gained; it
+is the operator borrowing one that happened to be lying around.
+
+### What it actually does
+
+Once per reconcile, when enabled and when at least one declared index names
+nodes:
+
+1. **Reads the Pods** of this cluster and reduces each to three facts: the
+   `Ready` condition and when it last changed, the phase, and whether there
+   is a deletion timestamp.
+2. **Decides who is gone.** A pod counts as gone when it has been un-Ready,
+   or marked for deletion, for longer than `gracePeriodSeconds` — measured
+   from the *earlier* of the two timestamps, so an eviction that follows a
+   failure does not restart the clock at the moment things got worse. A pod
+   being deleted is **not** treated as instantly dead: that is what every
+   rolling update looks like, and a leadership change per `kubectl apply` is
+   not failover, it is churn.
+3. **Picks the successor deterministically**: the next copy in `shard_nodes`
+   order that is itself Ready. Every node reads the same placement, so this
+   is the copy the rest of the cluster would have picked too. If no copy is
+   Ready the shard is reported as stranded and nothing is promoted — a shard
+   with no live copy is a red cluster and the operator will not pretend
+   otherwise.
+4. **Promotes** with `POST /v1/_cluster/promote` to the successor, which
+   bumps the shard's leadership epoch. The old leader, when it comes back,
+   finds a higher epoch and steps down.
+5. **Records it** in `status.shardLeaders` and emits a Kubernetes Event.
+
+### What it refuses to do
+
+Any of these stops the **entire** pass, with a `Failover=False` condition
+saying which:
+
+| Reason | What happened |
+|---|---|
+| `FailoverBlocked` | The pods could not be listed; the declared and running placements disagree about membership; a placement names a node that is not a pod of this cluster; a declared schema does not parse; no serving replica would say where an index's shards are; a pod is un-Ready with no timestamp saying since when |
+| `ShardWithoutLiveCopy` | A shard's leader is gone and no copy of it is Ready |
+| `PromotionRefused` | kausd said 409 — it can still reach the leader we thought was gone |
+
+An empty Pod list and a Pod list we could not fetch are different inputs and
+are kept different all the way into the decision: an unanswered list looks
+exactly like a cluster where every node has died, which is the one input that
+would promote everything at once.
+
+Note what is *not* in that table: the operator never sends `force`, never
+deletes or evicts a pod, never edits `spec.indices`, and never promotes
+*toward* anything. It only ever moves leadership **off** a node that is gone.
+
+### Flapping, and the pod that comes back
+
+When the dead pod returns, the StatefulSet gives it the same name, the same
+volume, its old data and a stale epoch. The operator does **not** promote it
+back. It cannot: the only action it has is "move leadership off a leader that
+is gone", and a pod that is Ready is not gone. So the returning pod is just a
+Ready pod that leads nothing, and the engine's epoch fences anything it tries
+to push.
+
+`status.shardLeaders` is what makes that work on the *next* pass. It is one
+row per shard — a table of who leads what, not a history — and it is how a
+later reconcile knows that the node named first in the placement is no longer
+the one taking writes. Without it the operator would read the placement, see
+the name of the pod that just came back, and promote away from it a second
+time. With it, the operator also notices the case that matters later: if the
+node it promoted *to* then dies, that shard moves again, possibly back.
+
+### Choosing `gracePeriodSeconds`
+
+The default is 120. It clears, with room to spare, every way a healthy pod
+stops answering for a moment — the readiness probe's own `failureThreshold`
+(6 × 5s), a container restart, a kubelet hiccup, the operator's own 15-second
+lease handover — and it is short enough that a writer is not down for an
+hour.
+
+It is **not** above a cold start on a large index. Restoring a snapshot and
+replaying the log can take minutes, and the pod is un-Ready for all of it
+(the generated `startupProbe` allows ten). On such a cluster a rolling update
+will move leadership off a restarting pod. That is safe — the epoch handles
+it — but it is surprising, and the way to not be surprised is to set this
+above your replay time.
+
+### Before you turn it on
+
+- The node ids in `shard_nodes` must be **pod names** (`demo-0`, `demo-1`).
+  They already are if you do not set `--node-id`: kausd defaults it to the
+  hostname, which in a StatefulSet is the pod name. A placement naming
+  anything else blocks failover rather than guessing.
+- Each node needs the others' addresses. The operator renders them — see
+  "Peers" below — so there is nothing to do, unless you have overridden
+  `config.extraEnv.KAUS_PEERS`, in which case the list is yours to keep
+  correct.
+- The operator needs `get/list/watch` on pods and `create/patch` on
+  `events.k8s.io` events. Both are in `deploy/rbac.yaml`; an operator
+  upgraded in place with an older ClusterRole will report `FailoverBlocked`
+  and promote nothing.
+- Failover is about shard leadership. It does **not** close the rollout write
+  window described under "Rolling updates", which is about the write-log
+  leader and is a different mechanism.
+
+## Peers
+
+An index whose `shard_nodes` names another node is refused **when the index
+opens** if this node has no address for it — not later, at the first request
+that needs it, which is the right call and which also means a cluster with no
+peer list cannot create a placed index at all.
+
+So the operator renders one. For a three-replica `demo` in namespace
+`search`:
+
+```
+KAUS_PEERS=demo-0=http://demo-0.demo-headless.search.svc:8080,
+           demo-1=http://demo-1.demo-headless.search.svc:8080,
+           demo-2=http://demo-2.demo-headless.search.svc:8080
+```
+
+- **The ids are pod names**, which is what an index's `shard_nodes` names and
+  what kausd's `--node-id` defaults to (the hostname). One convention; there
+  is nothing to keep in step.
+- **Every pod is in its own list.** A StatefulSet has one pod template, so no
+  pod can be given a list with itself left out. The engine only requires that
+  every *other* named node has an address, and it never looks itself up: a
+  shard it holds is read locally, and a shard's own primary is skipped when
+  shipping writes to the copies.
+- **Not rendered at all for `replicas: 1`.** A list of one pod naming itself
+  teaches the engine nothing, and leaving it out means upgrading the operator
+  does not touch the pod template of an existing single-node deployment.
+- **`config.extraEnv.KAUS_PEERS` replaces it**, rather than being appended
+  after it. Two entries with one name in a container's `env` is something
+  Kubernetes permits and nothing defines; if you wrote an override you should
+  get your value and not a coin toss. Override it if your pods are reachable
+  by some other address — and then the list is yours to keep correct.
+- **`https` when the pods serve TLS**, i.e. when `config.extraEnv` sets
+  `KAUS_TLS_CERT` or `KAUS_TLS_KEY`. Be warned that TLS does not actually
+  work yet for other reasons — see the list at the bottom.
+
+### This changes when your pods restart
+
+Two consequences, both deliberate:
+
+- **Upgrading to this version rolls any cluster with `replicas` above 1**,
+  once, because its pod template gains an environment variable. Single-replica
+  clusters are untouched.
+- **Scaling a multi-replica cluster now rolls the pods.** Adding a pod changes
+  the peer list, which changes the ConfigMap hash stamped on the pod template.
+  This is not incidental: an existing node with no address for the new one
+  refuses to open any index that places a shard there, and skips it when
+  shipping writes. The restart is what teaches them. The operator takes a
+  snapshot first, as it does before any rollout, so the replay is short.
+
 ## Snapshots
 
 `status.lastSnapshot` is populated, with a narrow meaning that is worth
@@ -290,6 +509,9 @@ The metrics, all `kaus_operator_`-prefixed:
 | `reconcile_duration_ms_total` | divide by `reconcile_total` for the mean. There is no histogram; see the list at the bottom |
 | `index_applied_total`, `index_created_total`, `index_refused_total` | the index pass. A rising `index_refused_total` is a schema conflict nobody has resolved |
 | `snapshot_triggered_total`, `snapshot_failed_total` | pre-rollout snapshots |
+| `failover_promoted_total` | shards whose leadership moved to a live copy |
+| `failover_refused_total` | promotions kausd refused, or that could not be attempted |
+| `failover_blocked_total` | passes where failover was on and the operator deliberately did nothing. Rising means nobody is reading the `Failover` condition |
 | `leader` | 1 on the replica holding the Lease |
 | `up` | 1 once the controller has started |
 
@@ -316,7 +538,8 @@ spec:
     logFormat: json              # text | json
     searchTimeoutMs: 5000        # --search-timeout-ms
     shutdownGraceMs: 5000        # --shutdown-grace-ms
-    extraEnv: {}                 # raw env, applied last, wins
+    extraEnv: {}                 # raw env, applied last, wins.
+                                 # KAUS_PEERS here replaces the generated one
   indices:                       # created on every replica, see above
     - name: products
       schema: '{"name":"products","fields":[]}'
@@ -324,6 +547,9 @@ spec:
     enabled: true                # false renders snapshotIntervalS as 0
     intervalSeconds: 900         # overrides config.snapshotIntervalS
     retain: 3                    # recorded, not enforced
+  failover:                      # see "Failover" above
+    enabled: false               # OFF by default; opt in deliberately
+    gracePeriodSeconds: 120      # un-Ready for this long before we act
   scheduling:
     nodeSelector: {}
     tolerations: []
@@ -337,8 +563,16 @@ status:
   phase: Ready                   # Pending | Progressing | Degraded | Ready
   observedGeneration: 3
   lastSnapshot: "2026-12-11T11:58:02Z"   # the last one the OPERATOR asked for
+  shardLeaders:                  # who leads what, after any promotion.
+    - index: posts               # One row per shard, not a history.
+      shard: 0
+      from: demo-0
+      to: demo-1
+      at: "2026-12-11T12:00:00Z"
+      epoch: 3
   conditions:                    # Available, Progressing,
-                                 # ReplicationConfigured, IndicesReconciled
+                                 # ReplicationConfigured, IndicesReconciled,
+                                 # Failover
     - type: Available
       status: "True"
       reason: ReplicasReady
@@ -427,8 +661,15 @@ Kubernetes client on a rebuild is not a trade worth making.
 
 ## Before this is production-ready
 
-- Kubernetes Events on the `KausCluster`, so `kubectl describe` shows when
-  something started being stuck, not only that it is.
+- Kubernetes Events for the rest of the operator. Failover emits them;
+  nothing else does, so `kubectl describe` still cannot tell you when an
+  index conflict or an unreachable replica started.
+- TLS. `config.extraEnv.KAUS_TLS_CERT` makes the pods serve HTTPS, and the
+  rendered peer addresses follow — but the operator's own client speaks
+  plain HTTP and the generated probes do not set `scheme: HTTPS`, so index
+  reconciliation, snapshots, failover and the probes all break. TLS is not
+  usable today; the peer scheme is correct so it is not one more thing to
+  fix when it is.
 - A validating webhook or CEL rules, so `replicas > 1` can be rejected outright
   while the shared log does not exist.
 - A way to read the newest snapshot out of kausd, so `status.lastSnapshot`
@@ -436,7 +677,12 @@ Kubernetes client on a rebuild is not a trade worth making.
   for". See "Snapshots" above.
 - Snapshot pruning, or an acknowledgement that `spec.snapshot.retain` is
   kausd's job and the field belongs in `config`.
-- Promotion during a rollout, so writes do not fail while replica 0 restarts.
-  The fencing exists in the engine; the controller that drives it does not.
+- Promotion of the *write-log* leader during a rollout, so writes do not fail
+  while replica 0 restarts. `spec.failover` is not this: it moves shard
+  leadership. The fencing exists in the engine; the controller that drives
+  this half does not.
+- Telling a cold start apart from a wedged pod. Both are un-Ready, so both
+  are judged by `gracePeriodSeconds` alone; `containerStatuses[].started`
+  would separate them.
 - A reconcile-duration histogram. There is a `_sum`/`_count` pair, which gives
   you the mean and nothing about the tail.

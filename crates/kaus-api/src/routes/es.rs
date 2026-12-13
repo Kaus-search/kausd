@@ -30,6 +30,8 @@ use kaus_core::{DocId, KausError, WriteOp};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::es_rollover::{self, Conditions, Measured};
+use super::es_templates;
 use super::{blocking, AppState};
 use crate::error::{ApiError, ApiResult};
 use crate::es_aliases::{self, AliasAction};
@@ -141,8 +143,15 @@ async fn exists(state: &AppState, name: &str) -> ApiResult<bool> {
 /// cannot represent rather than dropping it. Anything it could only approximate
 /// is reported in the response under `kaus_notes`, so a caller that looks learns
 /// what changed and one that does not is still not misled about what matched.
+///
+/// A body that declares no `mappings` is where an index template comes in: the
+/// caller has said which index it wants and nothing about what is in it, and a
+/// template is somebody having already answered that question. A body that does
+/// declare mappings is used as sent, because the request in front of us is more
+/// specific than a pattern written weeks ago.
 pub async fn put_index(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
@@ -155,6 +164,17 @@ pub async fn put_index(
         serde_json::from_slice(&body)?
     };
 
+    let from_template = raw.get("mappings").is_none();
+    let applied = if from_template {
+        state
+            .templates
+            .matching(&name)
+            .map(|(_, body)| es_templates::apply(&name, &body))
+            .transpose()?
+    } else {
+        None
+    };
+
     // Searchkick and friends send `{"settings": ..., "mappings": {...}}`.
     let id_field = raw
         .get("kaus")
@@ -163,10 +183,17 @@ pub async fn put_index(
         .unwrap_or(DEFAULT_ID_FIELD)
         .to_string();
 
-    let translation = kaus_schema::opensearch::translate(&name, &id_field, &raw)
-        .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
+    let template_aliases = applied
+        .as_ref()
+        .map(|a| a.aliases.clone())
+        .unwrap_or_default();
 
-    let notes: Vec<Value> = translation
+    let (schema, notes) = match applied {
+        Some(applied) => (applied.schema, applied.notes),
+        None => {
+            let translation = kaus_schema::opensearch::translate(&name, &id_field, &raw)
+                .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
+            let notes: Vec<Value> = translation
         .unsupported
         .iter()
         .map(|u| json!({"field": u.field, "type": u.source_type, "dropped": true, "reason": u.reason}))
@@ -174,27 +201,77 @@ pub async fn put_index(
             json!({"field": u.field, "type": u.source_type, "dropped": false, "reason": u.reason})
         }))
         .collect();
+            (translation.schema, notes)
+        }
+    };
+
+    // Placement and routing are Kaus's own, not Elasticsearch's: a mapping
+    // says how many shards an index has and never which machine holds them,
+    // because there that is the cluster's business rather than the mapping's.
+    // They live under `kaus` beside `id_field`, named so they cannot be
+    // mistaken for something Elasticsearch defines -- and without them an
+    // index created by an Elasticsearch client could not be spread across
+    // nodes at all.
+    let mut schema = schema;
+    if let Some(ext) = raw.get("kaus") {
+        if let Some(field) = ext.get("routing_field").and_then(Value::as_str) {
+            if !schema.fields.iter().any(|f| f.name == field) {
+                return Err(bad(format!(
+                    "`{field}` is not a field of this index, so it cannot decide \
+                     which shard a document lands on. Declare it in the mappings"
+                )));
+            }
+            schema.routing_field = Some(field.to_string());
+        }
+        if let Some(nodes) = ext.get("shard_nodes") {
+            schema.shard_nodes = Some(serde_json::from_value(nodes.clone()).map_err(|e| {
+                bad(format!(
+                    "`shard_nodes` is not a placement: {e}. Give one node per \
+                     shard, or a list of copies per shard with the preferred \
+                     primary first"
+                ))
+            })?);
+        }
+    }
 
     // Aliases given at creation time, which is how an index is born live.
-    let alias_names: Vec<String> = raw
+    let mut alias_actions: Vec<AliasAction> = raw
         .get("aliases")
         .and_then(Value::as_object)
-        .map(|o| o.keys().cloned().collect())
+        .map(|o| {
+            o.iter()
+                .map(|(alias, spec)| AliasAction::Add {
+                    index: name.clone(),
+                    alias: alias.clone(),
+                    is_write_index: spec.get("is_write_index").and_then(Value::as_bool),
+                })
+                .collect()
+        })
         .unwrap_or_default();
-
-    let engine = state.engine.clone();
-    let schema = translation.schema;
-    let created = blocking(move || engine.create_index(schema)).await?;
-
-    if !alias_names.is_empty() {
-        let actions: Vec<AliasAction> = alias_names
-            .into_iter()
-            .map(|alias| AliasAction::Add {
+    // A template's aliases too, when the template is what described this
+    // index. Without them a templated index is born outside the alias its
+    // writers and its rollover both address it by. The body wins where both
+    // name the same alias, for the same reason its mappings do.
+    for (alias, write) in template_aliases {
+        if !alias_actions
+            .iter()
+            .any(|a| matches!(a, AliasAction::Add { alias: existing, .. } if *existing == alias))
+        {
+            alias_actions.push(AliasAction::Add {
                 index: name.clone(),
                 alias,
-            })
-            .collect();
-        state.aliases.apply(&actions)?;
+                is_write_index: write.then_some(true),
+            });
+        }
+    }
+
+    // Through the shared path, so that an index created by an Elasticsearch
+    // client reaches every node its placement names, exactly as one created
+    // through `/v1/indices` does.
+    let created = super::create_index_everywhere(&state, &headers, schema).await?;
+
+    if !alias_actions.is_empty() {
+        state.aliases.apply(&alias_actions)?;
     }
 
     let mut out = json!({
@@ -237,11 +314,15 @@ pub async fn get_index(
         let engine = state.engine.clone();
         let target = index.clone();
         let info = blocking(move || engine.index_info(&target)).await?;
+        let writes = state.aliases.write_indices();
         let aliases: serde_json::Map<String, Value> = state
             .aliases
             .for_index(&index)
             .into_iter()
-            .map(|a| (a, json!({})))
+            .map(|a| {
+                let is_write = writes.get(&a) == Some(&index);
+                (a, alias_body(is_write))
+            })
             .collect();
         out.insert(
             index.clone(),
@@ -336,15 +417,30 @@ fn not_found(name: &str) -> ApiError {
 pub async fn get_aliases(State(state): State<AppState>) -> Json<Value> {
     // Keyed by index, each with its aliases: the shape clients expect.
     let mut by_index: serde_json::Map<String, Value> = serde_json::Map::new();
+    let writes = state.aliases.write_indices();
     for (alias, targets) in state.aliases.all() {
         for index in targets {
+            let is_write = writes.get(&alias) == Some(&index);
             let entry = by_index
                 .entry(index)
                 .or_insert_with(|| json!({"aliases": {}}));
-            entry["aliases"][&alias] = json!({});
+            entry["aliases"][&alias] = alias_body(is_write);
         }
     }
     Json(Value::Object(by_index))
+}
+
+/// What an alias looks like against one index.
+///
+/// `is_write_index` is reported only where it is true, which is what
+/// Elasticsearch does: an alias over a single index has no write index and
+/// saying `false` would suggest its writes go nowhere.
+fn alias_body(is_write_index: bool) -> Value {
+    if is_write_index {
+        json!({"is_write_index": true})
+    } else {
+        json!({})
+    }
 }
 
 /// `GET /_alias/{name}` -- only the indices that alias points at.
@@ -353,8 +449,10 @@ pub async fn get_alias(
     Path(alias): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let mut out = serde_json::Map::new();
+    let write = state.aliases.write_index(&alias);
     for index in state.aliases.all().get(&alias).cloned().unwrap_or_default() {
-        out.insert(index, json!({"aliases": {alias.clone(): {}}}));
+        let body = alias_body(write.as_deref() == Some(index.as_str()));
+        out.insert(index, json!({"aliases": {alias.clone(): body}}));
     }
     if out.is_empty() {
         return Err(ApiError::from(KausError::IndexNotFound(format!(
@@ -395,6 +493,264 @@ pub async fn post_aliases(State(state): State<AppState>, body: Bytes) -> ApiResu
         let _ = blocking(move || engine.delete_index(&index)).await;
     }
     Ok(Json(json!({"acknowledged": true})))
+}
+
+// --------------------------------------------------------- index templates ---
+
+/// The Elasticsearch shape for one template: the name beside the body as sent.
+fn template_entry(name: &str, body: &Value) -> Value {
+    json!({"name": name, "index_template": body})
+}
+
+/// `PUT /_index_template/{name}`
+pub async fn put_index_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    state.templates.put(&name, raw)?;
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// `GET /_index_template/{name}`
+pub async fn get_index_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let body = state.templates.get(&name).ok_or_else(|| {
+        ApiError::from(KausError::IndexNotFound(format!(
+            "no index template [{name}]"
+        )))
+    })?;
+    Ok(Json(
+        json!({"index_templates": [template_entry(&name, &body)]}),
+    ))
+}
+
+/// `GET /_index_template`
+pub async fn get_index_templates(State(state): State<AppState>) -> Json<Value> {
+    let all: Vec<Value> = state
+        .templates
+        .all()
+        .iter()
+        .map(|(name, body)| template_entry(name, body))
+        .collect();
+    Json(json!({ "index_templates": all }))
+}
+
+/// `DELETE /_index_template/{name}`
+pub async fn delete_index_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !state.templates.delete(&name)? {
+        return Err(ApiError::from(KausError::IndexNotFound(format!(
+            "no index template [{name}]"
+        ))));
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// Create `index` from the template that governs it, if it is not there yet.
+///
+/// Kaus does not create an index because something wrote to it: a schema
+/// guessed from whichever document happened to arrive first is a hazard that
+/// shows up months later, and a typo in an index name ought to be a loud
+/// error. A template is what makes this case different. Somebody has written
+/// down what an index of this name should be, so creating one is carrying out
+/// an instruction rather than guessing, and the time-series indices this is
+/// for are born at midnight when nobody is there to create them by hand.
+///
+/// An index no template matches is still not created, and the caller gets the
+/// `index_not_found_exception` it would have got before.
+pub(crate) async fn ensure_index(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    index: &str,
+) -> ApiResult<bool> {
+    // The template lookup comes first because it is a read of a map held in
+    // memory, and asking the engine what exists is not. On a server with no
+    // templates at all -- which is most of them -- this costs nothing.
+    let Some((_, template)) = state.templates.matching(index) else {
+        return Ok(false);
+    };
+    if exists(state, index).await? {
+        return Ok(false);
+    }
+    let applied = es_templates::apply(index, &template)?;
+
+    // Two writers racing here both create the same index from the same
+    // template, and the second is told it already exists with an identical
+    // schema, which is not an error and not a difference anyone can see.
+    // Through the shared path, because a template may name a placement and
+    // an index born on one node alone is the bug this avoids.
+    super::create_index_everywhere(state, headers, applied.schema).await?;
+
+    if !applied.aliases.is_empty() {
+        let actions: Vec<AliasAction> = applied
+            .aliases
+            .into_iter()
+            .map(|(alias, write)| AliasAction::Add {
+                index: index.to_string(),
+                alias,
+                is_write_index: write.then_some(true),
+            })
+            .collect();
+        state.aliases.apply(&actions)?;
+    }
+    Ok(true)
+}
+
+// ---------------------------------------------------------------- rollover ---
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RolloverParams {
+    #[serde(default)]
+    pub dry_run: Option<String>,
+}
+
+/// `POST /{alias}/_rollover`
+pub async fn rollover(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    UrlQuery(params): UrlQuery<RolloverParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    rollover_inner(state, &headers, name, None, &params, body).await
+}
+
+/// `POST /{alias}/_rollover/{new_index}`
+pub async fn rollover_to(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((name, new_index)): Path<(String, String)>,
+    UrlQuery(params): UrlQuery<RolloverParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    rollover_inner(state, &headers, name, Some(new_index), &params, body).await
+}
+
+/// Move an alias's writes onto the next index, if the current one has had
+/// enough.
+///
+/// The response says what was decided and why: both index names, whether it
+/// rolled, and each condition's own answer. Tooling reads those results to
+/// decide what to do next -- a retention job that only saw `rolled_over:
+/// false` could not tell "not big enough yet" from "I could not measure it".
+async fn rollover_inner(
+    state: AppState,
+    headers: &axum::http::HeaderMap,
+    name: String,
+    new_index: Option<String>,
+    params: &RolloverParams,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let conditions = Conditions::parse(&raw)?;
+    let dry_run = matches!(params.dry_run.as_deref(), Some("") | Some("true"));
+
+    if !state.aliases.is_alias(&name) {
+        return Err(bad(format!(
+            "`{name}` is not an alias, and a rollover moves an alias from the \
+             index it writes to onto the next one. Point an alias at the index \
+             first: POST /_aliases"
+        )));
+    }
+    let old_index = state.aliases.resolve_one(&name)?;
+    let new_index = match new_index {
+        Some(n) if n.starts_with('_') => return Err(bad(format!("`{n}` is not an index name"))),
+        Some(n) => n,
+        None => es_rollover::next_index_name(&old_index)?,
+    };
+    if new_index == old_index {
+        return Err(bad(format!(
+            "`{new_index}` is the index `{name}` already writes to, so rolling \
+             onto it would do nothing"
+        )));
+    }
+
+    let engine = state.engine.clone();
+    let target = old_index.clone();
+    let info = blocking(move || engine.index_info(&target)).await?;
+    let docs = info.stats.num_docs;
+
+    let data_dir = state.engine.data_dir().map(|p| p.to_path_buf());
+    let measured = {
+        let index = old_index.clone();
+        blocking(move || {
+            Ok(Measured {
+                docs,
+                age_ms: es_rollover::index_age_ms(data_dir.as_deref(), &index),
+                size_bytes: es_rollover::index_bytes(data_dir.as_deref(), &index),
+            })
+        })
+        .await?
+    };
+
+    let results = conditions.evaluate(&measured);
+    let rolled_over = conditions.met(&measured) && !dry_run;
+
+    if rolled_over {
+        // A template governing the new name describes it better than the
+        // index being left behind does: it is the current answer to "what
+        // should an index called this be", and rolling over is exactly when
+        // a changed template is meant to take effect. Without one, the next
+        // index is the current one's schema under a new name, because a
+        // series whose fields change halfway is not a series.
+        let (schema, aliases) = match state.templates.matching(&new_index) {
+            Some((_, template)) => {
+                let applied = es_templates::apply(&new_index, &template)?;
+                (applied.schema, applied.aliases)
+            }
+            None => {
+                let mut schema = info.schema.clone();
+                schema.name = new_index.clone();
+                (schema, Vec::new())
+            }
+        };
+        // The next index of a series lands on the same machines as the one
+        // before it, so this goes through the shared path like every other
+        // create.
+        super::create_index_everywhere(&state, headers, schema).await?;
+
+        // One action list, so no search and no write can land between the new
+        // index joining the alias and the writes moving onto it.
+        let mut actions = vec![AliasAction::add_write(new_index.clone(), name.clone())];
+        for (alias, write) in aliases {
+            if alias != name {
+                actions.push(AliasAction::Add {
+                    index: new_index.clone(),
+                    alias,
+                    is_write_index: write.then_some(true),
+                });
+            }
+        }
+        state.aliases.apply(&actions)?;
+    }
+
+    let conditions: serde_json::Map<String, Value> = results
+        .into_iter()
+        .map(|(label, met)| (label, Value::Bool(met)))
+        .collect();
+    Ok(Json(json!({
+        "acknowledged": rolled_over,
+        "shards_acknowledged": rolled_over,
+        "old_index": old_index,
+        "new_index": new_index,
+        "rolled_over": rolled_over,
+        "dry_run": dry_run,
+        "conditions": conditions,
+    })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -609,20 +965,22 @@ pub async fn count(
 /// `POST /_bulk` -- every action must name its own index.
 pub async fn bulk(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    bulk_inner(state, None, params, body).await
+    bulk_inner(state, &headers, None, params, body).await
 }
 
 /// `POST /{index}/_bulk` -- actions may leave the index to the path.
 pub async fn bulk_for_index(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(index): Path<String>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    bulk_inner(state, Some(index), params, body).await
+    bulk_inner(state, &headers, Some(index), params, body).await
 }
 
 /// Declare every field this batch needs that its index does not have yet.
@@ -634,6 +992,7 @@ pub async fn bulk_for_index(
 /// item it belongs to.
 async fn declare_missing_fields(
     state: &AppState,
+    headers: &axum::http::HeaderMap,
     default_index: &Option<String>,
     ops: &[kaus_es::bulk::BulkOp],
 ) -> ApiResult<()> {
@@ -655,11 +1014,26 @@ async fn declare_missing_fields(
     for (index, docs) in by_index {
         let engine = state.engine.clone();
         let target = index.clone();
-        let Ok(info) = blocking(move || engine.index_info(&target)).await else {
+        // The schema alone, not `index_info`: that reports what the index
+        // holds, which means reading every shard, which a node holding
+        // some of them cannot do. Writing does not need the statistics,
+        // and asking for them was why a write through this surface was
+        // refused on an index spread across machines.
+        let mut found = blocking(move || engine.schema_of(&target)).await.ok();
+        // A templated index is created here rather than once per document,
+        // for the same reason the fields are declared here: the batch that
+        // creates an index is usually the batch that fills it, and creating
+        // it inside the per-item loop would rebuild it for every document.
+        if found.is_none() && ensure_index(state, headers, &index).await? {
+            let engine = state.engine.clone();
+            let target = index.clone();
+            found = blocking(move || engine.schema_of(&target)).await.ok();
+        }
+        let Some(info) = found else {
             // The index does not exist; the per-item loop says so.
             continue;
         };
-        let mut schema = info.schema;
+        let mut schema = info;
         let mut additions = Vec::new();
         for doc in docs {
             let missing = kaus_es::dynamic::missing_fields(&schema, doc)?;
@@ -678,6 +1052,7 @@ async fn declare_missing_fields(
 
 async fn bulk_inner(
     state: AppState,
+    headers: &axum::http::HeaderMap,
     default_index: Option<String>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
@@ -694,7 +1069,7 @@ async fn bulk_inner(
     // Dynamic mapping, once for the batch rather than once per document.
     // Adding a field rebuilds the index, so a thousand documents that between
     // them introduce thirty fields should cost one rebuild, not thirty.
-    declare_missing_fields(&state, &default_index, &ops).await?;
+    declare_missing_fields(&state, headers, &default_index, &ops).await?;
 
     for op in ops {
         let named = op
@@ -707,7 +1082,7 @@ async fn bulk_inner(
             touched.push(target.clone());
         }
 
-        let result = apply_one(&state, &target, &op).await;
+        let result = apply_one(&state, headers, &target, &op).await;
         let action = op.action.as_str();
         match result {
             Ok(id) => items.push(json!({action: {
@@ -763,14 +1138,32 @@ fn result_word(action: kaus_es::bulk::Action) -> &'static str {
 }
 
 /// Turn one bulk operation into a Kaus write.
-async fn apply_one(state: &AppState, index: &str, op: &kaus_es::bulk::BulkOp) -> ApiResult<String> {
+async fn apply_one(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    index: &str,
+    op: &kaus_es::bulk::BulkOp,
+) -> ApiResult<String> {
     use kaus_es::bulk::Action;
 
     let mut schema = {
         let engine = state.engine.clone();
         let target = index.to_string();
-        let info = blocking(move || engine.index_info(&target)).await?;
-        info.schema.clone()
+        match blocking(move || engine.schema_of(&target)).await {
+            Ok(schema) => schema,
+            // An index that is not there may be one a template describes.
+            // Asked only once the engine has said it does not exist, so a
+            // write to an index that does exist -- which is nearly every
+            // write -- pays nothing for the possibility.
+            Err(missing) => {
+                if !ensure_index(state, headers, index).await? {
+                    return Err(missing);
+                }
+                let engine = state.engine.clone();
+                let target = index.to_string();
+                blocking(move || engine.schema_of(&target)).await?
+            }
+        }
     };
     let id_field = schema.id_field.clone();
 
@@ -925,6 +1318,7 @@ pub async fn get_doc(
 /// `PUT /{index}/_doc/{id}` and `POST /{index}/_doc/{id}`
 pub async fn put_doc(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
@@ -937,7 +1331,7 @@ pub async fn put_doc(
         id: Some(id.clone()),
         doc: Some(doc),
     };
-    apply_one(&state, &index, &op).await?;
+    apply_one(&state, &headers, &index, &op).await?;
     if params.refresh.is_some() {
         let engine = state.engine.clone();
         blocking(move || engine.refresh(&index)).await?;
@@ -1120,6 +1514,7 @@ pub async fn put_settings(Path(name): Path<String>, body: Bytes) -> ApiResult<Js
 /// `POST /{index}/_doc` -- index a document and let the server pick the id.
 pub async fn post_doc(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
@@ -1135,7 +1530,7 @@ pub async fn post_doc(
     // No id on the line and none in the document is an error here rather than a
     // generated one: a document Kaus cannot be asked for again is not useful,
     // and a client that meant to send an id should hear about it.
-    let id = apply_one(&state, &index, &op).await?;
+    let id = apply_one(&state, &headers, &index, &op).await?;
     if params.refresh.is_some() {
         let engine = state.engine.clone();
         blocking(move || engine.refresh(&index)).await?;

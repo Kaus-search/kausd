@@ -6,6 +6,7 @@
 
 mod controller;
 mod crd;
+mod failover;
 mod kausd;
 mod leader;
 mod observe;

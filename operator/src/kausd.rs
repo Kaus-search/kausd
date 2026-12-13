@@ -28,6 +28,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tracing::debug;
 
@@ -90,8 +91,18 @@ impl Node {
     /// lookups against the pod's search list before the right one, which is
     /// a fair price for not hard-coding somebody else's DNS suffix.
     pub fn pod(sts_name: &str, ordinal: i32, headless: &str, namespace: &str, port: i32) -> Node {
+        Node::named(&format!("{sts_name}-{ordinal}"), headless, namespace, port)
+    }
+
+    /// The same address, for a pod we know by name rather than by ordinal.
+    ///
+    /// Failover works from the node ids written in an index's placement, and
+    /// a kausd node's id defaults to its hostname — which in a StatefulSet is
+    /// the pod name. So a name out of the placement is a pod name, and this
+    /// turns it back into an address.
+    pub fn named(pod: &str, headless: &str, namespace: &str, port: i32) -> Node {
         Node {
-            host: format!("{sts_name}-{ordinal}.{headless}.{namespace}.svc"),
+            host: format!("{pod}.{headless}.{namespace}.svc"),
             port,
         }
     }
@@ -135,6 +146,80 @@ impl Node {
                 })
             }
         })
+    }
+
+    /// `GET /v1/indices/{name}`, for the placement kausd is actually running.
+    ///
+    /// The operator will not move leadership on the strength of the CRD
+    /// alone. The CRD says what someone asked for; this says what the engine
+    /// read off disk at boot, which is the thing a promotion would act on.
+    pub async fn placement(&self, index: &str) -> Result<LivePlacement, Error> {
+        let path = format!("/v1/indices/{index}");
+        let (status, body) = self.send("GET", &path, None, REQUEST_TIMEOUT).await?;
+        if status.as_u16() == 404 {
+            return Ok(LivePlacement::Absent);
+        }
+        if !status.is_success() {
+            return Err(Error::Server {
+                addr: self.addr(),
+                path,
+                status: status.as_u16(),
+                body: error_message(&body),
+            });
+        }
+        #[derive(serde::Deserialize)]
+        struct IndexInfo {
+            schema: SchemaPart,
+        }
+        // Only the two fields placement depends on. Deserialising the whole
+        // schema would tie the operator to every field the engine adds.
+        #[derive(serde::Deserialize)]
+        struct SchemaPart {
+            #[serde(default)]
+            shard_nodes: Option<Placement>,
+        }
+        let parsed: IndexInfo = serde_json::from_slice(&body).map_err(|source| Error::Body {
+            addr: self.addr(),
+            path,
+            source,
+        })?;
+        Ok(LivePlacement::Known(parsed.schema.shard_nodes))
+    }
+
+    /// `POST /v1/_cluster/promote`: make *this* node the leader of a shard.
+    ///
+    /// `force` is never set by the operator and there is no parameter for it
+    /// here. A 409 means kausd can still reach the current leader, which
+    /// means the thing the operator believed — that the leader is gone — is
+    /// not true from the engine's point of view. Overriding the engine on
+    /// that question is how an index ends up with two leaders.
+    pub async fn promote(&self, index: &str, shard: u32) -> Result<Promoted, Error> {
+        let path = "/v1/_cluster/promote";
+        let body = serde_json::json!({ "index": index, "shard": shard, "force": false });
+        let body = Bytes::from(serde_json::to_vec(&body).expect("a json object serialises"));
+        let (status, body) = self.send("POST", path, Some(body), REQUEST_TIMEOUT).await?;
+
+        if (400..500).contains(&status.as_u16()) {
+            return Ok(Promoted::Refused {
+                status: status.as_u16(),
+                message: error_message(&body),
+            });
+        }
+        if !status.is_success() {
+            return Err(Error::Server {
+                addr: self.addr(),
+                path: path.to_string(),
+                status: status.as_u16(),
+                body: error_message(&body),
+            });
+        }
+        let parsed: PromoteResponse =
+            serde_json::from_slice(&body).map_err(|source| Error::Body {
+                addr: self.addr(),
+                path: path.to_string(),
+                source,
+            })?;
+        Ok(Promoted::Done(parsed))
     }
 
     /// `POST /v1/_snapshot`. Returns the snapshot id kausd assigned.
@@ -237,6 +322,102 @@ impl Node {
             .to_bytes();
         Ok((status, bytes))
     }
+}
+
+/// Where each shard of an index lives, exactly as a kausd schema spells it.
+///
+/// Two shapes because the engine has two: `["a","b"]` is one node per shard
+/// and no second copy, `[["a","b"],["b","a"]]` is two copies of each shard
+/// with the leader first. The operator reads both and only ever acts on the
+/// second — a shard with one copy has nowhere to fail over to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Placement {
+    /// One node per shard, in shard order.
+    Single(Vec<String>),
+    /// Every copy of each shard, the leader first.
+    Replicated(Vec<Vec<String>>),
+}
+
+impl Placement {
+    /// How many shards this placement describes.
+    pub fn shards(&self) -> usize {
+        match self {
+            Placement::Single(v) => v.len(),
+            Placement::Replicated(v) => v.len(),
+        }
+    }
+
+    /// Every node holding a copy of this shard, the leader first. Empty if
+    /// the shard is out of range.
+    pub fn copies(&self, shard: usize) -> &[String] {
+        match self {
+            Placement::Single(v) => v.get(shard).map(std::slice::from_ref).unwrap_or(&[]),
+            Placement::Replicated(v) => v.get(shard).map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
+
+    /// Every node named anywhere in the placement, deduplicated, in the order
+    /// they first appear.
+    pub fn nodes(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for shard in 0..self.shards() {
+            for node in self.copies(shard) {
+                if !out.contains(&node.as_str()) {
+                    out.push(node);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What kausd says about an index's placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LivePlacement {
+    /// The index exists. `None` means its schema names no nodes, which is the
+    /// single-machine case: every shard belongs to whoever opened it.
+    Known(Option<Placement>),
+    /// kausd does not have this index. Usually it has not been created yet.
+    Absent,
+}
+
+/// One shard kausd promoted, and the leadership epoch it now carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedShard {
+    pub index: String,
+    pub shard: u32,
+    #[serde(default)]
+    pub epoch: Option<u64>,
+}
+
+/// One shard kausd declined to promote, in its own words. A shard this node
+/// already leads arrives here, which is what makes the call idempotent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedShard {
+    pub index: String,
+    pub shard: u32,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromoteResponse {
+    #[serde(default)]
+    pub promoted: Vec<PromotedShard>,
+    #[serde(default)]
+    pub skipped: Vec<SkippedShard>,
+}
+
+/// What a `POST /v1/_cluster/promote` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Promoted {
+    /// kausd answered. The shard may still be in `skipped` — most often
+    /// because this node already led it.
+    Done(PromoteResponse),
+    /// A 4xx. 409 is the one that matters: kausd can reach the current
+    /// leader, so promoting here would make a second one.
+    Refused { status: u16, message: String },
 }
 
 /// What a `PUT /v1/indices/{name}` did.
@@ -379,7 +560,7 @@ pub async fn reconcile_indices(indices: &[IndexSpec], nodes: &[Node]) -> Report 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::convert::Infallible;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -393,12 +574,12 @@ mod tests {
     /// A stand-in kausd: answers from a canned table keyed by path, and counts
     /// what it was asked. Enough to drive every branch of the client without a
     /// cluster or a real engine.
-    struct Stub {
-        node: Node,
-        calls: Arc<AtomicUsize>,
+    pub(crate) struct Stub {
+        pub node: Node,
+        pub calls: Arc<AtomicUsize>,
     }
 
-    async fn stub(routes: Vec<(&'static str, StatusCode, &'static str)>) -> Stub {
+    pub(crate) async fn stub(routes: Vec<(&'static str, StatusCode, &'static str)>) -> Stub {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port() as i32;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -608,6 +789,170 @@ mod tests {
         .await;
         let err = s.node.snapshot().await.unwrap_err().to_string();
         assert!(err.contains("no stores attached"), "{err}");
+    }
+
+    // ---------------------------------------------------------- promotion ---
+
+    #[tokio::test]
+    async fn a_promotion_reports_the_shard_and_the_epoch_kausd_assigned() {
+        let s = stub(vec![(
+            "/v1/_cluster/promote",
+            StatusCode::OK,
+            r#"{"promoted":[{"index":"posts","shard":2,"epoch":3}],"skipped":[]}"#,
+        )])
+        .await;
+
+        let Promoted::Done(response) = s.node.promote("posts", 2).await.unwrap() else {
+            panic!("expected kausd to answer");
+        };
+        assert_eq!(response.promoted.len(), 1);
+        assert_eq!(response.promoted[0].index, "posts");
+        assert_eq!(response.promoted[0].shard, 2);
+        assert_eq!(response.promoted[0].epoch, Some(3));
+    }
+
+    /// The call has to be repeatable, because the operator will repeat it:
+    /// a shard stays promoted for as long as its original leader is gone,
+    /// and every pass in between sees the same situation.
+    #[tokio::test]
+    async fn promoting_a_shard_this_node_already_leads_is_a_skip_not_an_error() {
+        let s = stub(vec![(
+            "/v1/_cluster/promote",
+            StatusCode::OK,
+            r#"{"promoted":[],"skipped":[{"index":"posts","shard":2,"reason":"this node already leads shard 2"}]}"#,
+        )])
+        .await;
+
+        let Promoted::Done(response) = s.node.promote("posts", 2).await.unwrap() else {
+            panic!("expected kausd to answer");
+        };
+        assert!(response.promoted.is_empty());
+        assert_eq!(response.skipped.len(), 1);
+        assert!(response.skipped[0].reason.contains("already leads"));
+    }
+
+    /// The whole reason promotion is dangerous. A 409 must come back as
+    /// something the operator reports, never as an error it retries and
+    /// never as something it escalates by setting force.
+    #[tokio::test]
+    async fn a_409_is_a_refusal_to_report_not_an_error_to_retry() {
+        let s = stub(vec![(
+            "/v1/_cluster/promote",
+            StatusCode::CONFLICT,
+            r#"{"error":{"type":"conflict","message":"the current leader demo-0 is reachable"}}"#,
+        )])
+        .await;
+
+        match s.node.promote("posts", 2).await.unwrap() {
+            Promoted::Refused { status, message } => {
+                assert_eq!(status, 409);
+                assert!(message.contains("reachable"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_promote_request_never_asks_for_force() {
+        use std::sync::Mutex;
+
+        let seen: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let recorded = seen.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port() as i32;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let service = service_fn(move |req: Request<hyper::body::Incoming>| {
+                let recorded = recorded.clone();
+                async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    *recorded.lock().unwrap() = serde_json::from_slice(&body).ok();
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from(r#"{"promoted":[],"skipped":[]}"#)))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+
+        let node = Node {
+            host: "127.0.0.1".into(),
+            port,
+        };
+        node.promote("posts", 1).await.unwrap();
+
+        let body = seen.lock().unwrap().clone().expect("a request body");
+        assert_eq!(body["index"], "posts");
+        assert_eq!(body["shard"], 1);
+        assert_eq!(
+            body["force"], false,
+            "the operator must never override kausd's own view of whether the leader is gone"
+        );
+    }
+
+    // ---------------------------------------------------------- placement ---
+
+    #[tokio::test]
+    async fn the_live_placement_is_read_off_the_running_schema() {
+        let s = stub(vec![(
+            "/v1/indices/posts",
+            StatusCode::OK,
+            r#"{"schema":{"name":"posts","shards":2,"shard_nodes":[["demo-0","demo-1"],["demo-1","demo-0"]]},"stats":{}}"#,
+        )])
+        .await;
+
+        let live = s.node.placement("posts").await.unwrap();
+        assert_eq!(
+            live,
+            LivePlacement::Known(Some(Placement::Replicated(vec![
+                vec!["demo-0".into(), "demo-1".into()],
+                vec!["demo-1".into(), "demo-0".into()],
+            ])))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_index_kausd_does_not_have_is_absent_not_an_error() {
+        let s = stub(vec![(
+            "/v1/indices/posts",
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"type":"not_found","message":"no index posts"}}"#,
+        )])
+        .await;
+        assert_eq!(
+            s.node.placement("posts").await.unwrap(),
+            LivePlacement::Absent
+        );
+    }
+
+    #[tokio::test]
+    async fn a_schema_naming_no_nodes_is_known_and_unplaced() {
+        let s = stub(vec![(
+            "/v1/indices/posts",
+            StatusCode::OK,
+            r#"{"schema":{"name":"posts","shards":1},"stats":{}}"#,
+        )])
+        .await;
+        assert_eq!(
+            s.node.placement("posts").await.unwrap(),
+            LivePlacement::Known(None)
+        );
+    }
+
+    #[test]
+    fn a_pod_name_becomes_the_address_the_placement_implies() {
+        let n = Node::named("demo-2", "demo-headless", "search", 8080);
+        assert_eq!(n.host, "demo-2.demo-headless.search.svc");
+        assert_eq!(
+            n.host,
+            Node::pod("demo", 2, "demo-headless", "search", 8080).host
+        );
     }
 
     #[test]

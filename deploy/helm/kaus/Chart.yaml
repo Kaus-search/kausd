@@ -1,16 +1,19 @@
 apiVersion: v2
 name: kaus
 description: >-
-  Kaus — a search engine for the case where the whole dataset fits on one
-  machine. Each replica holds a full copy built by replaying an ordered write
-  log, so there is no sharding, no leader election and no cluster consensus.
+  Kaus — a search engine that runs on one machine or several. An index can
+  be split into shards placed across nodes, each shard can have copies that
+  a search falls back to, and a search without a routing key is scattered
+  and merged. There is no consensus protocol: who leads a shard is recorded
+  in the schema, and changing it is an explicit call that something with a
+  wider view makes.
 type: application
 
 # Chart version. Bump on every change to the chart itself.
-version: 0.1.0
+version: 0.2.0
 
 # The kausd version this chart ships by default. Also the default image tag.
-appVersion: "0.1.0"
+appVersion: "0.2.0"
 
 keywords:
   - search

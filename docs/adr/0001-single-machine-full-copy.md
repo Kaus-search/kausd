@@ -1,6 +1,22 @@
 # 1. Every replica holds a full copy; no sharding
 
-**Status:** accepted · **Date:** 2026-12-11
+**Status:** superseded by the sharding work in 0.2 · **Date:** 2026-12-11
+
+> **Superseded.** Kaus shards. An index can be declared with `shards` and a
+> `routing_field`, its shards can be placed across nodes with `shard_nodes`,
+> each shard can have copies, a search without a routing key is scattered
+> and merged with collection statistics summed across shards, and leadership
+> of a shard can be moved. What this ADR predicted sharding would cost was
+> broadly right -- the routing layer, the merging, the placement-dependent
+> statistics all had to be built -- and the one cost it names that Kaus
+> still does not pay is consensus: who leads a shard is recorded in the
+> schema and changed by an explicit call, not agreed among nodes. See
+> [sharding.md](../sharding.md), [replication.md](../replication.md) and
+> [design-decisions.md](../design-decisions.md).
+>
+> Kept because an ADR is a record of what was decided and why, at the time.
+> Deleting it would hide that the decision was made and then reversed, which
+> is the most useful thing it now records.
 
 ## Context
 

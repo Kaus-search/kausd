@@ -1,9 +1,14 @@
 //! The router: every route in SPEC.md, plus the operational endpoints.
 
 mod cat;
+mod cluster;
 mod es;
 
 pub use es::envelope as es_envelope;
+/// Rollover conditions, kept apart from the route that evaluates them.
+pub mod es_rollover;
+/// Index templates, which say what an index should be before one exists.
+pub mod es_templates;
 mod indices;
 mod internal;
 mod queries;
@@ -41,6 +46,9 @@ pub struct AppState {
     pub queries: Arc<NamedQueries>,
     /// Index aliases, which only the Elasticsearch-compatible routes use.
     pub aliases: Arc<crate::es_aliases::Aliases>,
+    /// Index templates: what an index matching a pattern should be, for the
+    /// time-series indices that are born on a schedule rather than by hand.
+    pub templates: Arc<es_templates::Templates>,
     pub metrics: Option<PrometheusHandle>,
     /// What one request is allowed to cost. See `kaus_core::limits`.
     pub limits: Arc<kaus_core::limits::Limits>,
@@ -53,6 +61,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(engine: Arc<dyn Engine>) -> Self {
         let aliases = Arc::new(crate::es_aliases::Aliases::load(engine.data_dir()));
+        let templates = Arc::new(es_templates::Templates::load(engine.data_dir()));
         let node_id = engine.node_id();
         AppState {
             engine,
@@ -65,6 +74,7 @@ impl AppState {
             limits: Arc::new(kaus_core::limits::Limits::default()),
             queries: Arc::new(NamedQueries::new()),
             aliases,
+            templates,
             metrics: obs::install(),
             default_timeout_ms: 5_000,
             wait_for_timeout_ms: 10_000,
@@ -149,6 +159,8 @@ pub fn router(state: AppState) -> Router {
         // Operations.
         .route("/v1/_logging", get(logging_get).put(logging_put))
         .route("/v1/_cluster/role", get(role_get).put(role_put))
+        .route("/v1/_cluster/promote", post(cluster::promote))
+        .route("/v1/indices/{index}/_schema", put(cluster::put_schema))
         .route("/v1/_snapshot", post(snapshot).get(repositories::list))
         .route(
             "/v1/_snapshot/{repo}",
@@ -179,6 +191,18 @@ pub fn router(state: AppState) -> Router {
         .route("/_alias", get(es::get_aliases))
         .route("/_alias/{name}", get(es::get_alias).head(es::head_alias))
         .route("/_aliases", post(es::post_aliases))
+        // Index templates and rollover: what an index should be before one
+        // exists, and when to start the next one. Both fixed paths, so they
+        // go with the other fixed ones, before `/{index}` can swallow them.
+        .route("/_index_template", get(es::get_index_templates))
+        .route(
+            "/_index_template/{name}",
+            put(es::put_index_template)
+                .get(es::get_index_template)
+                .delete(es::delete_index_template),
+        )
+        .route("/{index}/_rollover", post(es::rollover))
+        .route("/{index}/_rollover/{new_index}", post(es::rollover_to))
         .route("/_bulk", post(es::bulk))
         .route("/_search", post(es::search_all).get(es::search_all))
         // Scrolls. Registered before `/{index}/_search` so `_search` is not
@@ -264,6 +288,85 @@ where
         Ok(r) => r.map_err(ApiError::from),
         Err(e) => Err(ApiError(KausError::Internal(format!("task failed: {e}")))),
     }
+}
+
+/// Create an index on every node its placement names, and then here.
+///
+/// Creating an index is not an event on the write log -- the schema is a file
+/// each node reads at boot -- so there is nothing that carries it across on
+/// its own. A schema that existed on one node alone left the others rejecting
+/// the writes replicated to them and unable to answer a scattered search, and
+/// nothing said so until a write failed.
+///
+/// The peers are told before the local create rather than after: a node that
+/// refuses the schema should leave the cluster as it was, and the node the
+/// operator is talking to is the one it can most easily undo by hand.
+///
+/// Every route that creates an index comes through here -- the native one, the
+/// Elasticsearch-compatible `PUT /{index}`, an index born from a template, and
+/// the one a rollover starts. They each had their own call to the engine once,
+/// and only one of them propagated, which is precisely the kind of difference
+/// nobody notices until a write to a shard on another node is refused.
+pub(crate) async fn create_index_everywhere(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    schema: kaus_core::IndexSchema,
+) -> ApiResult<crate::engine::Created> {
+    let index = schema.name.clone();
+
+    // Every node the placement names, not just this one.
+    let peers: Vec<(String, String)> =
+        if crate::forward::Peers::already_forwarded(headers).is_some() {
+            // A peer's copy of this request. It creates its own and stops, or
+            // the three nodes of a cluster would send six requests.
+            Vec::new()
+        } else {
+            let named = schema.nodes();
+            state
+                .engine
+                .peer_nodes()
+                .into_iter()
+                .filter(|(node, _)| named.iter().any(|n| *n == node))
+                .collect()
+        };
+
+    if !peers.is_empty() {
+        let authorization = crate::forward::Peers::authorization(headers);
+        // Sent on the native path whatever path it arrived on: one wire
+        // format between nodes, which is the schema itself.
+        let path = format!("/v1/indices/{index}");
+        let body = serde_json::to_vec(&schema).map_err(KausError::from)?;
+        for (node, url) in peers {
+            let (status, bytes) = state
+                .peers
+                .put(
+                    &url,
+                    &path,
+                    body.clone().into(),
+                    "application/json",
+                    authorization.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    KausError::Internal(format!(
+                        "node `{node}` holds shards of this index and could not be \
+                         reached ({e}), so it would not know the schema. Nothing was \
+                         created."
+                    ))
+                })?;
+            if !status.is_success() {
+                return Err(KausError::Internal(format!(
+                    "node `{node}` refused this schema ({status}: {}). Nothing was \
+                     created here.",
+                    String::from_utf8_lossy(&bytes)
+                ))
+                .into());
+            }
+        }
+    }
+
+    let engine = state.engine.clone();
+    blocking(move || engine.create_index(schema)).await
 }
 
 /// Parse a body ourselves so malformed JSON comes back in the standard error

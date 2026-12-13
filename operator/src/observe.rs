@@ -46,6 +46,9 @@ pub struct Metrics {
     pub index_refused_total: AtomicU64,
     pub snapshot_triggered_total: AtomicU64,
     pub snapshot_failed_total: AtomicU64,
+    pub failover_promoted_total: AtomicU64,
+    pub failover_refused_total: AtomicU64,
+    pub failover_blocked_total: AtomicU64,
     /// 1 while this replica holds the lease. The standby publishes 0, which
     /// is how you tell "the operator is up" from "the operator is working".
     pub leader: AtomicBool,
@@ -115,6 +118,27 @@ impl Metrics {
             "kaus_operator_snapshot_failed_total",
             "Snapshot requests that failed. A rollout goes ahead regardless.",
             g(&self.snapshot_failed_total),
+        );
+        counter(
+            &mut out,
+            "kaus_operator_failover_promoted_total",
+            "Shards whose leadership the operator moved to a live copy.",
+            g(&self.failover_promoted_total),
+        );
+        counter(
+            &mut out,
+            "kaus_operator_failover_refused_total",
+            "Promotions kausd refused or that could not be attempted. A 409 means kausd \
+             can still reach the leader the operator believed was gone.",
+            g(&self.failover_refused_total),
+        );
+        counter(
+            &mut out,
+            "kaus_operator_failover_blocked_total",
+            "Passes where failover was enabled and the operator deliberately did nothing \
+             because it could not establish the facts. A rising count means nobody is \
+             reading the Failover condition.",
+            g(&self.failover_blocked_total),
         );
         gauge(
             &mut out,

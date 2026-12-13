@@ -2,11 +2,21 @@
 //!
 //! # What a KausCluster is
 //!
-//! A Kaus cluster is *n* full copies of the same data. There is no sharding,
-//! no consensus protocol and no rebalancing: every replica replays the same
-//! ordered write log and holds everything. So this CRD has no notion of
-//! shards, shard counts or primaries, and `spec.replicas` is simply how many
-//! copies you want.
+//! A Kaus cluster is *n* full copies of the same data. There is no consensus
+//! protocol and no rebalancing: every replica replays the same ordered write
+//! log and holds everything, and `spec.replicas` is simply how many copies
+//! you want. The CRD has no shard count and no node list, because an index's
+//! own schema carries both — see `shard_nodes` in `docs/replication.md`.
+//!
+//! Two different things here are called a leader, and it is worth separating
+//! them before reading any further:
+//!
+//! * the **write-log leader**, which is replica 0 because of its ordinal.
+//!   This is what `replication.enabled` is about, and nothing in this CRD
+//!   changes it;
+//! * the **leader of a shard**, which is whichever node an index's
+//!   `shard_nodes` names first for that shard. This one *can* be changed,
+//!   by `spec.failover`, when the node holding it is gone.
 //!
 //! The replicas are not quite interchangeable, and this document used to say
 //! they were. Exactly one of them appends to the log; the rest read it. That
@@ -37,7 +47,9 @@
 //!
 //! Closing that window means promoting a follower before replica 0 goes down,
 //! which needs a `Lease` and a controller that watches the rollout. It is not
-//! built. `operator/README.md` has the detail.
+//! built, and `spec.failover` is **not** it: failover moves the leadership of
+//! a *shard*, which is a different thing from which replica appends to the
+//! shared write log. `operator/README.md` has the detail.
 
 use std::collections::BTreeMap;
 
@@ -122,6 +134,65 @@ impl ReplicationSpec {
             ));
         }
         None
+    }
+}
+
+/// Automatic promotion of a follower when the node leading a shard is gone.
+///
+/// Off by default, and that default is not timidity. Changing who leads a
+/// shard is the one thing in this operator that can lose a write if it is
+/// done wrongly, and an upgrade of the operator must never start doing it to
+/// a cluster whose owner did not ask. See `operator/README.md`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FailoverSpec {
+    /// Whether the operator may promote a copy to lead a shard whose leader
+    /// has gone away.
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// How long a pod must have been un-Ready, or marked for deletion, before
+    /// the operator will move leadership off it.
+    ///
+    /// The default is two minutes. It has to clear, with room to spare, every
+    /// way a healthy pod stops answering for a moment: the readiness probe's
+    /// own `failureThreshold` (6 x 5s), a container restart, a kubelet
+    /// hiccup, and the operator's own 15-second lease handover. It also has
+    /// to be short enough that a writer is not down for an hour. Two minutes
+    /// is the first round number above all of the former.
+    ///
+    /// It is *not* above a cold start on a large index: restoring a snapshot
+    /// and replaying the log can take longer than this, and the pod is
+    /// un-Ready for all of it (the generated `startupProbe` allows ten
+    /// minutes). So on a cluster whose replay takes minutes, a rolling update
+    /// will move leadership off replica 0 while it restarts. That is safe —
+    /// the epoch fences the old leader — but it is surprising, and the way to
+    /// not be surprised is to set this above your replay time.
+    #[serde(default = "default_grace_period_seconds")]
+    pub grace_period_seconds: u64,
+}
+
+fn default_grace_period_seconds() -> u64 {
+    120
+}
+
+// Written out rather than derived, for the same reason `ReplicationSpec`'s is:
+// a derived `Default` would make 0 the structural default in the CRD, and the
+// API server would then stamp `gracePeriodSeconds: 0` onto every cluster that
+// never mentioned failover — turning the safety margin off on clusters whose
+// owners never typed the field.
+impl Default for FailoverSpec {
+    fn default() -> Self {
+        FailoverSpec {
+            enabled: false,
+            grace_period_seconds: default_grace_period_seconds(),
+        }
+    }
+}
+
+impl FailoverSpec {
+    pub fn grace_period(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.grace_period_seconds)
     }
 }
 
@@ -232,6 +303,11 @@ pub struct KausClusterSpec {
     #[serde(default)]
     pub snapshot: SnapshotSpec,
 
+    /// Automatic promotion when the node leading a shard is gone. Disabled
+    /// unless you say otherwise.
+    #[serde(default)]
+    pub failover: FailoverSpec,
+
     /// Scheduling knobs applied to the generated pod template.
     #[serde(default)]
     pub scheduling: SchedulingSpec,
@@ -248,7 +324,7 @@ fn default_image() -> String {
     "ghcr.io/kaus-search/kausd".to_string()
 }
 fn default_version() -> String {
-    "0.1.0".to_string()
+    "0.2.0".to_string()
 }
 
 /// Per-replica persistent volume for the data directory.
@@ -524,6 +600,37 @@ pub struct KausClusterStatus {
     /// freshness alarm and alerting on its age will page you about nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_snapshot: Option<String>,
+
+    /// Every shard whose leader the operator has moved, and where it moved
+    /// it to. One entry per shard, replaced in place rather than appended to:
+    /// this is a table of who leads what, not a history, so it is bounded by
+    /// the number of shards and not by how long the cluster has been up.
+    ///
+    /// It is also the operator's memory. Nothing else tells a later pass that
+    /// the node named first in the declared placement is no longer the one
+    /// taking writes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_leaders: Vec<ShardLeadership>,
+}
+
+/// One shard's leadership, as the operator last changed it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardLeadership {
+    /// The index the shard belongs to.
+    pub index: String,
+    /// Its position in `shard_nodes`, counting from zero.
+    pub shard: u32,
+    /// The node that led it before, and that was gone when we moved it.
+    pub from: String,
+    /// The node leading it now.
+    pub to: String,
+    /// When the operator promoted it, RFC3339.
+    pub at: String,
+    /// The leadership epoch kausd reported for the promotion. Absent when
+    /// kausd answered without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
 }
 
 /// A status condition, shaped like `metav1.Condition`.
@@ -580,6 +687,38 @@ mod tests {
         assert_eq!(spec.config.wal_sync, WalSync::Interval);
         assert_eq!(spec.storage.size, "20Gi");
         assert!(spec.snapshot.enabled);
+    }
+
+    /// Automatic leadership change is the one thing in this operator that
+    /// must never start happening because somebody upgraded it.
+    #[test]
+    fn failover_is_off_unless_asked_for() {
+        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!spec.failover.enabled);
+        assert_eq!(spec.failover.grace_period_seconds, 120);
+
+        // And a cluster that turns it on without saying more still gets the
+        // full grace period rather than zero.
+        let asked: KausClusterSpec =
+            serde_json::from_value(serde_json::json!({"failover": {"enabled": true}})).unwrap();
+        assert!(asked.failover.enabled);
+        assert_eq!(asked.failover.grace_period_seconds, 120);
+    }
+
+    /// The structural schema has to carry the same default, because that is
+    /// the one the API server applies to a spec that never mentions the
+    /// field. A `false` here and a `true` in Rust would mean the operator
+    /// and `kubectl get -o yaml` disagree about whether failover is on.
+    #[test]
+    fn the_generated_schema_defaults_failover_to_off() {
+        let yaml = crd_yaml().unwrap();
+        let start = yaml.find("failover:").expect("a failover property");
+        let window = &yaml[start..start + 600.min(yaml.len() - start)];
+        assert!(window.contains("gracePeriodSeconds"), "{window}");
+        assert!(
+            window.contains("default: false") || window.contains("default: 'false'"),
+            "the CRD must default enabled to false: {window}"
+        );
     }
 
     #[test]

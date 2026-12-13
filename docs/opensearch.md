@@ -60,6 +60,122 @@ depends on them. The swap is atomic, which is the whole point:
              {"add":    {"index": "things_v2", "alias": "things"}}]}
 ```
 
+An alias over several indices is read across all of them, and writes go to the
+one marked `"is_write_index": true` on its `add`. Exactly one index may hold
+the mark; marking a second moves it, and an `add` that says nothing about it
+leaves it where it was. An alias with no mark and more than one index is still
+refused for a write, because there is no answer to give. The mark comes back on
+`GET /_alias/{name}` and `GET /{index}`, and only where it is true.
+
+**Index templates** — `PUT|GET|DELETE /_index_template/{name}` and
+`GET /_index_template`. A template says what an index matching a pattern should
+be, before anyone has created one:
+
+```json
+{"index_patterns": ["logs-*"], "priority": 100,
+ "template": {"settings": {"index": {"number_of_shards": 4}},
+              "mappings": {"properties": {"msg": {"type": "text"}}}}}
+```
+
+The highest `priority` matching an index wins, and a template with no
+`priority` is priority zero. Two templates matching the same name at the same
+priority are broken by name, the one that sorts first winning — Elasticsearch
+refuses to register the second such template instead, which would leave an
+index uncreatable until somebody noticed. Patterns take `*` and nothing else;
+`?` is a literal question mark, as it is in Elasticsearch. Templates are
+persisted to `<data-dir>/index_templates.json` and survive a restart.
+
+Two things consult a template:
+
+- **`PUT /{index}` with no `mappings`.** The template supplies the shard count,
+  the mappings and the aliases. A body that *does* declare `mappings` is used as
+  sent and the template is not consulted — the request in front of the server is
+  more specific than a pattern written weeks ago. There is no merging of the
+  two.
+- **A write to an index that does not exist.** It is created from the template
+  first. Without a matching template the write is still
+  `index_not_found_exception`, exactly as before: Kaus will not invent an index
+  from one document, and a mistyped index name should be heard about.
+
+A template beats inference, and inference still fills in what the template does
+not name. Declaring `level` as a `keyword` in the template means `level` is a
+keyword even though the string `"info"` would have been inferred as analysed
+text; a `latency_ms` the template never mentions is inferred from its value as
+usual.
+
+Three Kaus-only keys live under `template.kaus`, named so they cannot be
+mistaken for anything Elasticsearch defines: `id_field`, the field holding the
+document id; `routing_field`, the field whose value decides a document's shard;
+and `shard_nodes`, which machine holds which shard. A `routing_field` the
+template's own mappings do not declare is refused, because a field that may
+never arrive cannot decide where documents go. The same three keys are taken by
+`PUT /{index}` under a top-level `kaus` object:
+
+```json
+{"settings": {"index": {"number_of_shards": 4}},
+ "mappings": {"properties": {"tenant": {"type": "keyword"}}},
+ "kaus": {"routing_field": "tenant", "shard_nodes": ["a", "a", "b", "b"]}}
+```
+
+An Elasticsearch mapping says how many shards an index has and never which
+machine holds them — there, allocation is the cluster's business. Kaus reads the
+placement from the schema, so without these an index created by an
+Elasticsearch client could not be spread across nodes at all.
+
+Creating an index through `PUT /{index}` sends the schema to every node its
+placement names before creating it here, carrying the caller's credentials, and
+fails the whole call if a named node cannot be reached or refuses it — the same
+path `PUT /v1/indices/{index}` takes, and the same one an index born from a
+template or started by a rollover goes through.
+
+**Rollover** — `POST /{alias}/_rollover` and
+`POST /{alias}/_rollover/{new_index}`:
+
+```json
+{"conditions": {"max_docs": 1000000, "max_age": "7d", "max_size": "5gb"}}
+```
+
+It resolves the alias to its write index, measures it, and rolls if **any**
+condition is met — which is what makes `{"max_age": "7d", "max_size": "50gb"}`
+mean "weekly, or sooner if it gets big". No conditions at all rolls now. The
+response carries `old_index`, `new_index`, `rolled_over`, `dry_run`, and
+`conditions` with each condition's own result under Elasticsearch's
+`"[max_docs: 1000]"` key, so a retention job can tell "not big enough yet" from
+"it rolled".
+
+The new index's name is the current one's trailing counter incremented, keeping
+its width: `logs-000001` becomes `logs-000002`, and `logs-999999` becomes
+`logs-1000000` rather than wrapping. A write index whose name has no `-NNN`
+counter has no successor to derive, and that is an error naming the way out —
+pass the name in the path. The new index is built from the template matching its
+name if there is one, and otherwise from the current index's schema under the
+new name. Creating it and moving the alias's write index onto it is one atomic
+alias change, so nothing can land in between. `?dry_run=true` evaluates and
+reports with `rolled_over: false` and changes nothing.
+
+What the conditions mean here, exactly:
+
+- `max_docs` is the write index's document count.
+- `max_size` is the number of bytes the index's files occupy under
+  `<data-dir>/indices/{index}`, summed at the moment of the call. It is the
+  whole index, not a per-shard figure, so Elasticsearch's
+  `max_primary_shard_size` is not the same thing and is refused by name rather
+  than approximated.
+- `max_age` is measured from the creation timestamp the filesystem recorded for
+  that directory.
+
+A measurement that cannot be taken — an in-memory engine, a filesystem that
+keeps no creation time — makes its condition **false**, never true, and the
+response says so like any other unmet condition. Rolling over on the strength of
+a number nobody has is how an empty index gets replaced every minute.
+
+**Rollover needs the write index's shards to be on the node taking the call.**
+Measuring one reads the index's statistics, and no single node reports those for
+an index whose shards are on several machines — a partial answer given as a
+whole one is the thing this engine refuses everywhere. The refusal names the
+shards it cannot see. Templates and the write index are unaffected; it is the
+measuring that is local.
+
 **Writes** — `POST /_bulk` and `POST /{index}/_bulk` (index, create, update,
 delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
 `POST /{index}/_refresh`, `POST /{index}/_delete_by_query`.
@@ -164,6 +280,9 @@ for exactly what it takes and what it refuses.
 | `more_like_this` | Not implemented. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
 | `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
+| `_component_template`, `composed_of` | Not implemented. An index template here is whole; it cannot be assembled from pieces registered separately. |
+| `max_primary_shard_size`, `max_primary_shard_docs` on a rollover | Kaus measures the whole index, not one shard of it. Use `max_size` and `max_docs`, which mean the index. |
+| A write to an index no template governs | Kaus will not invent a schema from whichever document arrived first. Create the index, or register a template that covers the name. |
 | Loops, `try`, `throw` in Painless | A Kaus expression is evaluated once per document and has no mutable state. `+=`, `++` and `--` as whole statements *are* taken: each one rebinds a name, which is something an expression can say. |
 | A `function_score` filter that is a full-text query | Scoring is arithmetic over values the document holds; a `match` clause asks which documents match, which no expression can answer. Move it into the `query`. |
 | An object where a field is inferred | Elasticsearch would map `{"a": {"b": 1}}` as a field named `a.b`; Kaus has no nested documents, so flattening would change what a query for `a` means. Declare the field, or flatten it first. |

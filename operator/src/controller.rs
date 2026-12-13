@@ -25,16 +25,18 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::{ConfigMap, Service, ServiceAccount};
-use kube::api::{Patch, PatchParams};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service, ServiceAccount};
+use kube::api::{ListParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
+use kube::runtime::events::{Event, EventType, Recorder, Reporter};
 use kube::runtime::watcher;
 use kube::runtime::Controller;
 use kube::{Api, Client, Resource, ResourceExt};
 use tracing::{error, info, warn};
 
-use crate::crd::{KausCluster, KausClusterStatus, KausCondition};
-use crate::kausd::{self, Node, Report};
+use crate::crd::{KausCluster, KausClusterStatus, KausCondition, ShardLeadership};
+use crate::failover::{self, IndexPlacement};
+use crate::kausd::{self, LivePlacement, Node, Report};
 use crate::observe::Metrics;
 use crate::resources::{self, FIELD_MANAGER};
 
@@ -51,6 +53,32 @@ pub enum Error {
 pub struct Context {
     pub client: Client,
     pub metrics: Arc<Metrics>,
+    /// Publishes Events on the `KausCluster`. `None` only in tests, which
+    /// have no API server to publish to.
+    pub recorder: Option<Recorder>,
+}
+
+impl Context {
+    /// Put an Event on the cluster, or say in the log why we could not.
+    ///
+    /// Best effort on purpose. An Event that cannot be written must not fail
+    /// a reconcile — least of all the reconcile that just changed which node
+    /// leads a shard, where the change is the important part and the Event
+    /// is the record of it.
+    async fn announce(&self, cluster: &KausCluster, event: Event) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let reason = event.reason.clone();
+        if let Err(e) = recorder.publish(&event, &cluster.object_ref(&())).await {
+            warn!(
+                cluster = %cluster.name_any(),
+                reason = %reason,
+                error = %e,
+                "could not publish a Kubernetes Event; the operator's own log is the only record"
+            );
+        }
+    }
 }
 
 /// Steady-state requeue. Watches catch real changes; this is the belt to the
@@ -99,6 +127,17 @@ pub async fn run(
         .store(true, std::sync::atomic::Ordering::Relaxed);
 
     let context = Arc::new(Context {
+        recorder: Some(Recorder::new(
+            client.clone(),
+            Reporter {
+                controller: "kaus-operator".into(),
+                // Which replica acted. Two operators never act at once —
+                // the Lease sees to that — but they do take over from each
+                // other, and an Event that does not say which one wrote it
+                // makes a handover look like a single confused process.
+                instance: std::env::var("POD_NAME").ok(),
+            },
+        )),
         client,
         metrics: metrics.clone(),
     });
@@ -212,8 +251,17 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
     // 6. The declared indices, on every replica that is serving.
     let report = apply_indices(&cluster, live.as_ref(), &ctx).await;
 
-    // 7. Status.
-    let status = build_status(&cluster, live.as_ref(), &report, last_snapshot);
+    // 7. Leadership, if the cluster has opted into the operator changing it.
+    let failover = run_failover(&cluster, &ns, &ctx).await;
+
+    // 8. Status.
+    let status = build_status(
+        &cluster,
+        live.as_ref(),
+        &report,
+        last_snapshot,
+        failover.as_ref(),
+    );
 
     let cluster_api: Api<KausCluster> = Api::namespaced(ctx.client.clone(), &ns);
     let status_patch = serde_json::json!({
@@ -230,13 +278,193 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
     // would mean the same four log lines a minute until someone edits the
     // spec. An unreachable or still-starting replica is neither an error nor
     // the steady state, so it gets its own middle cadence.
-    Ok(
-        if !report.unreachable.is_empty() || report.nodes_not_ready > 0 {
-            Action::requeue(INCOMPLETE_REQUEUE)
-        } else {
-            Action::requeue(REQUEUE)
-        },
+    let incomplete = !report.unreachable.is_empty()
+        || report.nodes_not_ready > 0
+        // A blocked or stranded failover is not an error either — it is a
+        // situation a human resolves — but it is worth looking at again
+        // sooner than five minutes from now.
+        || failover.as_ref().is_some_and(|f| f.unhealthy());
+
+    Ok(if incomplete {
+        Action::requeue(INCOMPLETE_REQUEUE)
+    } else {
+        Action::requeue(REQUEUE)
+    })
+}
+
+/// Move leadership off nodes that are gone, if `spec.failover.enabled`.
+///
+/// Returns `None` when failover is off, which is the default and which is
+/// also how the status knows to say nothing about it at all.
+///
+/// Everything this does is gated on being able to establish the facts. The
+/// order below is the order of increasing commitment: parse what the CRD
+/// says, ask Kubernetes who is alive, ask kausd what it is actually running,
+/// and only then decide. Any step that cannot answer stops the pass with a
+/// reason rather than letting the next step guess.
+async fn run_failover(cluster: &KausCluster, ns: &str, ctx: &Context) -> Option<failover::Report> {
+    if !cluster.spec.failover.enabled {
+        return None;
+    }
+
+    // What the CRD says about placement. An index with no `shard_nodes` is
+    // not placed and cannot fail over; a cluster where none of them are
+    // placed costs us no requests at all.
+    let mut declared = Vec::new();
+    for index in &cluster.spec.indices {
+        match failover::declared_placement(&index.name, &index.schema) {
+            Ok(Some(placement)) => declared.push((index.name.clone(), placement)),
+            Ok(None) => {}
+            Err(why) => return Some(finish(cluster, failover::Plan::blocked(why), ctx).await),
+        }
+    }
+    if declared.is_empty() {
+        return Some(failover::Report::default());
+    }
+
+    // Who is alive. This is the Kubernetes half of the decision and the
+    // reason it is safe to make at all: the answer comes from the API
+    // server, and the operator holding the Lease is the only one acting on
+    // it.
+    let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), ns);
+    let selector = resources::selector_labels(cluster)
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let facts = match pods.list(&ListParams::default().labels(&selector)).await {
+        Ok(list) => list.items.iter().map(failover::facts).collect::<Vec<_>>(),
+        Err(e) => {
+            // Straight into the planner as `Unknown`, rather than short-
+            // circuiting here: the refusal to act on a list we did not get
+            // is part of the decision and belongs where the decision is
+            // tested. Failover needs get/list/watch on pods; a 403 here is
+            // the operator's RBAC being older than this feature.
+            let plan = failover::plan(
+                &[],
+                failover::Pods::Unknown(e.to_string()),
+                &[],
+                cluster.spec.failover.grace_period(),
+                k8s_openapi::jiff::Timestamp::now(),
+            );
+            return Some(finish(cluster, plan, ctx).await);
+        }
+    };
+
+    // What kausd is actually running, which is the thing a promotion would
+    // act on. Asked of any serving replica; they all read the same schema
+    // files, and a replica that answers is a replica whose view is current.
+    let headless = resources::headless_service_name(cluster);
+    let address = |node: &str| Node::named(node, &headless, ns, resources::HTTP_PORT);
+    let serving: Vec<Node> = facts
+        .iter()
+        .filter(|p| p.ready && !p.deleting)
+        .map(|p| address(&p.name))
+        .collect();
+
+    let mut indices = Vec::with_capacity(declared.len());
+    for (name, placement) in declared {
+        let mut live = None;
+        let mut last_error = None;
+        for node in &serving {
+            match node.placement(&name).await {
+                Ok(answer) => {
+                    live = Some(answer);
+                    break;
+                }
+                Err(e) => last_error = Some(e.to_string()),
+            }
+        }
+        let Some(live) = live else {
+            return Some(
+                finish(
+                    cluster,
+                    failover::Plan::blocked(format!(
+                        "no serving replica would tell the operator where index {name}'s \
+                         shards are{}, so it cannot check the declared placement against \
+                         the running one. Nothing was promoted.",
+                        last_error
+                            .map(|e| format!(" (last error: {e})"))
+                            .unwrap_or_else(|| " (none are serving)".to_string())
+                    )),
+                    ctx,
+                )
+                .await,
+            );
+        };
+        if live == LivePlacement::Absent {
+            continue;
+        }
+        indices.push(IndexPlacement {
+            index: name,
+            declared: Some(placement),
+            live,
+        });
+    }
+
+    let known = cluster
+        .status
+        .as_ref()
+        .map(|s| s.shard_leaders.clone())
+        .unwrap_or_default();
+    let plan = failover::plan(
+        &indices,
+        failover::Pods::Listed(&facts),
+        &known,
+        cluster.spec.failover.grace_period(),
+        k8s_openapi::jiff::Timestamp::now(),
+    );
+
+    Some(finish(cluster, plan, ctx).await)
+}
+
+/// Carry out a plan, count it, log it and emit its Events.
+async fn finish(cluster: &KausCluster, plan: failover::Plan, ctx: &Context) -> failover::Report {
+    let ns = cluster.namespace().unwrap_or_default();
+    let headless = resources::headless_service_name(cluster);
+    let report = failover::execute(
+        &plan,
+        |node| Node::named(node, &headless, &ns, resources::HTTP_PORT),
+        &now(),
     )
+    .await;
+
+    Metrics::incr(
+        &ctx.metrics.failover_promoted_total,
+        report.promoted.len() as u64,
+    );
+    Metrics::incr(
+        &ctx.metrics.failover_refused_total,
+        (report.refused.len() + report.failed.len()) as u64,
+    );
+    if report.blocked.is_some() {
+        Metrics::incr(&ctx.metrics.failover_blocked_total, 1);
+    }
+
+    for announcement in &report.events {
+        if announcement.warning {
+            warn!(cluster = %cluster.name_any(), reason = announcement.reason, note = %announcement.note, "failover");
+        } else {
+            info!(cluster = %cluster.name_any(), reason = announcement.reason, note = %announcement.note, "failover");
+        }
+        ctx.announce(
+            cluster,
+            Event {
+                type_: if announcement.warning {
+                    EventType::Warning
+                } else {
+                    EventType::Normal
+                },
+                reason: announcement.reason.to_string(),
+                note: Some(announcement.note.clone()),
+                action: announcement.action.to_string(),
+                secondary: None,
+            },
+        )
+        .await;
+    }
+
+    report
 }
 
 /// Which pods exist right now, as addresses.
@@ -429,6 +657,7 @@ fn build_status(
     sts: Option<&StatefulSet>,
     report: &Report,
     last_snapshot: Option<String>,
+    failover: Option<&failover::Report>,
 ) -> KausClusterStatus {
     let now = k8s_openapi::jiff::Timestamp::now().to_string();
     let desired = cluster.spec.replicas;
@@ -521,6 +750,25 @@ fn build_status(
         conditions.push(c);
     }
 
+    if let Some(f) = failover {
+        conditions.push(failover_condition(f, &now, cluster.metadata.generation));
+    }
+
+    // Carried forward whether or not this pass changed anything, and whether
+    // or not failover is still enabled. Server-side apply owns the field, so
+    // sending an empty list would delete the record of who leads what — and
+    // that record is the only thing that tells a later pass the placement's
+    // first entry is not the leader any more.
+    let existing: Vec<ShardLeadership> = cluster
+        .status
+        .as_ref()
+        .map(|s| s.shard_leaders.clone())
+        .unwrap_or_default();
+    let shard_leaders = match failover {
+        Some(f) => failover::merge_leaders(&existing, f.promoted.clone()),
+        None => existing,
+    };
+
     KausClusterStatus {
         replicas,
         ready_replicas: ready,
@@ -532,7 +780,87 @@ fn build_status(
         // field, so sending `None` would not leave the old value alone — it
         // would delete it.
         last_snapshot,
+        shard_leaders,
     }
+}
+
+/// What the failover pass found, as a condition.
+///
+/// The order of these is the order in which they want a human's attention.
+/// A shard with no live copy outranks everything: it is serving neither
+/// reads nor writes, and no promotion fixes it. Being blocked comes next,
+/// because it means the operator has stopped deciding and said why. A
+/// refusal is third: kausd declined, which usually means the leader is not
+/// as gone as the operator thought.
+fn failover_condition(
+    report: &failover::Report,
+    now: &str,
+    generation: Option<i64>,
+) -> KausCondition {
+    let (status, reason, message) = if !report.stranded.is_empty() {
+        (
+            "False",
+            "ShardWithoutLiveCopy",
+            format!(
+                "{} shard(s) have no copy that is Ready: {}. Reads and writes to them both \
+                 fail, and promotion cannot help — one of those pods has to come back.",
+                report.stranded.len(),
+                report.stranded.join("; ")
+            ),
+        )
+    } else if let Some(why) = &report.blocked {
+        (
+            "False",
+            "FailoverBlocked",
+            format!("No leadership was changed, deliberately: {why}"),
+        )
+    } else if !report.refused.is_empty() {
+        (
+            "False",
+            "PromotionRefused",
+            format!(
+                "kausd refused {} promotion(s): {}. A 409 means it can still reach the \
+                 leader the operator believed was gone; the operator does not send force, \
+                 because two nodes that both think they lead a shard is the one failure \
+                 this design exists to prevent.",
+                report.refused.len(),
+                report.refused.join("; ")
+            ),
+        )
+    } else if !report.failed.is_empty() {
+        (
+            "False",
+            "PromotionFailed",
+            format!(
+                "{} promotion(s) could not be attempted: {}",
+                report.failed.len(),
+                report.failed.join("; ")
+            ),
+        )
+    } else if !report.promoted.is_empty() {
+        (
+            "True",
+            "LeadershipMoved",
+            format!(
+                "moved {} shard(s) to a live copy: {}",
+                report.promoted.len(),
+                report
+                    .promoted
+                    .iter()
+                    .map(|p| format!("{} shard {} {} -> {}", p.index, p.shard, p.from, p.to))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        )
+    } else {
+        (
+            "True",
+            "AllShardsLed",
+            "every placed shard has a leader that is Ready".to_string(),
+        )
+    };
+
+    condition("Failover", status, reason, &message, now, generation)
 }
 
 /// What the index pass found, as a condition.
@@ -680,27 +1008,45 @@ mod tests {
 
     #[test]
     fn pending_before_the_statefulset_exists() {
-        let s = build_status(&cluster(1), None, &Report::default(), None);
+        let s = build_status(&cluster(1), None, &Report::default(), None, None);
         assert_eq!(s.phase.as_deref(), Some("Pending"));
         assert_eq!(s.observed_generation, Some(7));
     }
 
     #[test]
     fn progressing_while_replaying() {
-        let s = build_status(&cluster(3), Some(&sts_with(3, 0)), &Report::default(), None);
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 0)),
+            &Report::default(),
+            None,
+            None,
+        );
         assert_eq!(s.phase.as_deref(), Some("Progressing"));
     }
 
     #[test]
     fn degraded_when_short_of_desired() {
-        let s = build_status(&cluster(3), Some(&sts_with(3, 2)), &Report::default(), None);
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 2)),
+            &Report::default(),
+            None,
+            None,
+        );
         assert_eq!(s.phase.as_deref(), Some("Degraded"));
         assert_eq!(s.ready_replicas, Some(2));
     }
 
     #[test]
     fn ready_at_full_scale() {
-        let s = build_status(&cluster(3), Some(&sts_with(3, 3)), &Report::default(), None);
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 3)),
+            &Report::default(),
+            None,
+            None,
+        );
         assert_eq!(s.phase.as_deref(), Some("Ready"));
     }
 
@@ -710,7 +1056,13 @@ mod tests {
         // opens its own private log, they diverge on the first write, and
         // nothing in their data says so. You find out weeks later from a user
         // reporting that search "sometimes" misses a document.
-        let s = build_status(&cluster(3), Some(&sts_with(3, 3)), &Report::default(), None);
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 3)),
+            &Report::default(),
+            None,
+            None,
+        );
         let c = s
             .conditions
             .iter()
@@ -719,7 +1071,13 @@ mod tests {
         assert_eq!(c.status, "False");
         assert!(c.message.contains("diverge"), "{}", c.message);
 
-        let single = build_status(&cluster(1), Some(&sts_with(1, 1)), &Report::default(), None);
+        let single = build_status(
+            &cluster(1),
+            Some(&sts_with(1, 1)),
+            &Report::default(),
+            None,
+            None,
+        );
         assert!(!single
             .conditions
             .iter()
@@ -733,7 +1091,7 @@ mod tests {
         c.spec.replication.brokers = vec!["redpanda:9092".into()];
         c.spec.replication.topic_prefix = "kaus".into();
 
-        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None);
+        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
         let cond = s
             .conditions
             .iter()
@@ -750,7 +1108,7 @@ mod tests {
     fn replication_without_brokers_is_refused() {
         let mut c = cluster(3);
         c.spec.replication.enabled = true;
-        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None);
+        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
         let cond = s
             .conditions
             .iter()
@@ -780,7 +1138,13 @@ mod tests {
 
     #[test]
     fn a_cluster_declaring_no_indices_gets_no_index_condition() {
-        let s = build_status(&cluster(1), Some(&sts_with(1, 1)), &Report::default(), None);
+        let s = build_status(
+            &cluster(1),
+            Some(&sts_with(1, 1)),
+            &Report::default(),
+            None,
+            None,
+        );
         assert!(indices_cond(&s).is_none());
     }
 
@@ -794,6 +1158,7 @@ mod tests {
             &with_indices(3, &["products", "orders"]),
             Some(&sts_with(3, 3)),
             &report,
+            None,
             None,
         );
         let c = indices_cond(&s).expect("a condition");
@@ -817,6 +1182,7 @@ mod tests {
             &with_indices(1, &["products"]),
             Some(&sts_with(1, 1)),
             &report,
+            None,
             None,
         );
         let c = indices_cond(&s).expect("a condition");
@@ -846,6 +1212,7 @@ mod tests {
             Some(&sts_with(2, 1)),
             &report,
             None,
+            None,
         );
         assert_eq!(indices_cond(&s).unwrap().reason, "IndexSchemaConflict");
     }
@@ -862,6 +1229,7 @@ mod tests {
             Some(&sts_with(3, 1)),
             &report,
             None,
+            None,
         );
         let c = indices_cond(&s).unwrap();
         assert_eq!(c.reason, "ReplicasNotReady");
@@ -874,6 +1242,7 @@ mod tests {
             &with_indices(1, &["products"]),
             None,
             &Report::default(),
+            None,
             None,
         );
         assert_eq!(indices_cond(&s).unwrap().reason, "NoReplicas");
@@ -892,6 +1261,160 @@ mod tests {
         // Scaling down: the spec is the ceiling, not the live count.
         assert_eq!(nodes(&c, Some(&sts_with(9, 9))).len(), 3);
         assert!(nodes(&c, None).is_empty());
+    }
+
+    // ----------------------------------------------------------- failover ---
+
+    fn leadership(shard: u32, from: &str, to: &str) -> ShardLeadership {
+        ShardLeadership {
+            index: "posts".into(),
+            shard,
+            from: from.into(),
+            to: to.into(),
+            at: "2026-12-14T09:00:00Z".into(),
+            epoch: Some(3),
+        }
+    }
+
+    fn failover_cond(s: &KausClusterStatus) -> Option<&KausCondition> {
+        s.conditions.iter().find(|c| c.type_ == "Failover")
+    }
+
+    /// Disabled is the default, and a cluster that never asked for failover
+    /// must not even be told about it: a condition that says "off" on every
+    /// `kubectl describe` forever is noise, and noise is what stops people
+    /// reading conditions.
+    #[test]
+    fn a_cluster_that_did_not_ask_for_failover_hears_nothing_about_it() {
+        let c = cluster(3);
+        assert!(!c.spec.failover.enabled, "the default must be off");
+        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
+        assert!(failover_cond(&s).is_none());
+        assert!(s.shard_leaders.is_empty());
+    }
+
+    #[test]
+    fn a_pass_that_promoted_nothing_says_so_plainly() {
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 3)),
+            &Report::default(),
+            None,
+            Some(&failover::Report::default()),
+        );
+        let c = failover_cond(&s).expect("a condition");
+        assert_eq!(c.status, "True");
+        assert_eq!(c.reason, "AllShardsLed");
+    }
+
+    #[test]
+    fn a_promotion_reaches_the_status_as_a_condition_and_a_row() {
+        let report = failover::Report {
+            promoted: vec![leadership(0, "demo-0", "demo-1")],
+            ..Default::default()
+        };
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 2)),
+            &Report::default(),
+            None,
+            Some(&report),
+        );
+        let c = failover_cond(&s).expect("a condition");
+        assert_eq!(c.status, "True");
+        assert_eq!(c.reason, "LeadershipMoved");
+        assert!(c.message.contains("demo-0 -> demo-1"), "{}", c.message);
+        assert_eq!(s.shard_leaders, vec![leadership(0, "demo-0", "demo-1")]);
+    }
+
+    /// Server-side apply owns `shardLeaders`, so a pass that promotes
+    /// nothing has to resend the table or the API server deletes it — and
+    /// deleting it would make the next pass think the placement's first
+    /// entry still leads, and promote away from a node that is already
+    /// nobody's leader.
+    #[test]
+    fn the_leadership_table_survives_a_pass_that_promoted_nothing() {
+        let mut c = cluster(3);
+        c.status = Some(KausClusterStatus {
+            shard_leaders: vec![leadership(0, "demo-0", "demo-1")],
+            ..Default::default()
+        });
+
+        for failover in [None, Some(&failover::Report::default())] {
+            let s = build_status(
+                &c,
+                Some(&sts_with(3, 3)),
+                &Report::default(),
+                None,
+                failover,
+            );
+            assert_eq!(
+                s.shard_leaders,
+                vec![leadership(0, "demo-0", "demo-1")],
+                "the record must outlive the pass that made it"
+            );
+        }
+    }
+
+    #[test]
+    fn being_blocked_is_reported_as_a_deliberate_refusal() {
+        let report = failover::Report {
+            blocked: Some("the pods could not be listed".into()),
+            ..Default::default()
+        };
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 2)),
+            &Report::default(),
+            None,
+            Some(&report),
+        );
+        let c = failover_cond(&s).expect("a condition");
+        assert_eq!(c.status, "False");
+        assert_eq!(c.reason, "FailoverBlocked");
+        assert!(c.message.contains("deliberately"), "{}", c.message);
+        assert!(c.message.contains("could not be listed"), "{}", c.message);
+    }
+
+    /// A shard with no live copy outranks everything else: it is serving
+    /// neither reads nor writes, and the condition has room for one reason.
+    #[test]
+    fn a_shard_with_no_live_copy_outranks_the_other_reasons() {
+        let report = failover::Report {
+            blocked: Some("something else".into()),
+            refused: vec!["a refusal".into()],
+            stranded: vec!["posts shard 1 has no copy that is Ready".into()],
+            ..Default::default()
+        };
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 0)),
+            &Report::default(),
+            None,
+            Some(&report),
+        );
+        let c = failover_cond(&s).expect("a condition");
+        assert_eq!(c.reason, "ShardWithoutLiveCopy");
+        assert!(c.message.contains("promotion cannot help"), "{}", c.message);
+    }
+
+    #[test]
+    fn a_refusal_says_that_force_is_not_coming() {
+        let report = failover::Report {
+            refused: vec!["posts shard 0: demo-1 refused (409): leader is reachable".into()],
+            ..Default::default()
+        };
+        let s = build_status(
+            &cluster(3),
+            Some(&sts_with(3, 3)),
+            &Report::default(),
+            None,
+            Some(&report),
+        );
+        let c = failover_cond(&s).expect("a condition");
+        assert_eq!(c.status, "False");
+        assert_eq!(c.reason, "PromotionRefused");
+        assert!(c.message.contains("does not send force"), "{}", c.message);
     }
 
     // ----------------------------------------------------------- snapshot ---
@@ -917,8 +1440,13 @@ mod tests {
         let live = sts_rendered(&c, "deadbeef");
         assert!(rollout_pending(Some(&live), &sts_rendered(&c, "f00df00d")));
 
+        // Derived from the version under test rather than written out, so
+        // that bumping the default version does not silently turn this
+        // into a comparison of something with itself -- which is what
+        // happened the first time the default moved.
         let mut upgraded = cluster(1);
-        upgraded.spec.version = "0.2.0".into();
+        assert_ne!(upgraded.spec.version, "9.9.9", "pick another test version");
+        upgraded.spec.version = "9.9.9".into();
         assert!(rollout_pending(
             Some(&live),
             &sts_rendered(&upgraded, "deadbeef")
@@ -931,11 +1459,19 @@ mod tests {
         assert!(!rollout_pending(None, &sts_rendered(&c, "deadbeef")));
     }
 
-    /// Scaling is not a rollout either: a StatefulSet adds or removes a pod
-    /// without touching the ones already running, so there is nothing to
-    /// snapshot ahead of.
+    /// `.spec.replicas` by itself is not what `rollout_pending` looks at: a
+    /// StatefulSet adds or removes a pod without touching the ones already
+    /// running.
+    ///
+    /// Note what this does *not* say any more. Scaling a multi-replica
+    /// cluster changes `KAUS_PEERS`, which changes the ConfigMap hash, which
+    /// is stamped on the pod template — so in the real loop, where the hash
+    /// is computed rather than passed in, scaling 3 -> 4 *is* a rollout and
+    /// does snapshot first. That is required: a node with no address for
+    /// the new pod refuses to open any index placing a shard there. See
+    /// `resources::tests::adding_a_pod_changes_the_peer_list_and_therefore_rolls_the_others`.
     #[test]
-    fn scaling_is_not_a_rollout() {
+    fn the_replica_count_alone_is_not_a_rollout() {
         let live = sts_rendered(&cluster(1), "deadbeef");
         assert!(!rollout_pending(
             Some(&live),
@@ -964,6 +1500,7 @@ mod tests {
             Some(&sts_with(1, 1)),
             &Report::default(),
             Some("2026-12-14T09:00:00Z".to_string()),
+            None,
         );
         assert_eq!(s.last_snapshot.as_deref(), Some("2026-12-14T09:00:00Z"));
     }

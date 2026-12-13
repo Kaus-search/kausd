@@ -95,7 +95,14 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["v1", "_snapshot"]
         | ["v1", "_snapshot", _]
         | ["v1", "_snapshot", _, _]
-        | ["v1", "_snapshot", _, _, "_restore"] => act(Action::Administer),
+        | ["v1", "_snapshot", _, _, "_restore"]
+        // Changing who leads a shard, and being told who leads one. Both
+        // administer the cluster rather than touching an index's documents:
+        // the second looks like an index route because of where it sits,
+        // but what it changes is placement, and a role that may write to an
+        // index must not thereby be able to move it.
+        | ["v1", "_cluster", "promote"]
+        | ["v1", "indices", _, "_schema"] => act(Action::Administer),
 
         // The `_cat` endpoints read the cluster, not any one index, so
         // they need the privilege that covers the cluster. A reader with
@@ -112,6 +119,11 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["_cluster", "health", i] => act(Action::Read(i.to_string())),
         ["_alias"] | ["_alias", _] => act(Action::Monitor),
         ["_aliases"] => act(Action::ManageAny),
+        // An index template decides the shape of every index yet to be born
+        // under its pattern, including ones nobody has named. Reading one is
+        // administrative for the same reason: it describes indices the
+        // caller may hold no grant over.
+        ["_index_template"] | ["_index_template", _] => act(Action::Administer),
         ["_bulk"] => act(Action::WriteAny),
         ["_search"] | ["_search", "scroll"] | ["_search", "scroll", _] => act(Action::ReadAny),
 
@@ -148,6 +160,11 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
             act(Action::Write(i.to_string()))
         }
         [i, "_search"] | [i, "_count"] => act(Action::Read(i.to_string())),
+        // A rollover creates an index and moves an alias onto it, which is
+        // more than writing to the index named in the path: the caller who
+        // may ship documents through an alias must not thereby be able to
+        // create indices and redirect everyone else's writes.
+        [_i, "_rollover"] | [_i, "_rollover", _] => act(Action::Administer),
         [i, "_doc", _id] => match m.as_str() {
             "GET" | "HEAD" => act(Action::Read(i.to_string())),
             "PUT" | "POST" | "DELETE" => act(Action::Write(i.to_string())),
@@ -304,6 +321,15 @@ mod tests {
         assert_eq!(required("GET", "/_cluster/settings"), None);
         // A `_cat` endpoint Kaus does not serve is still not an index.
         assert_eq!(required("GET", "/_cat/allocation"), None);
+        // A template path Kaus does not serve is not an index either, and
+        // the one it does serve is not a read of an index called
+        // `_index_template`.
+        assert_eq!(required("GET", "/_index_templates"), None);
+        assert_eq!(required("GET", "/_component_template/logs"), None);
+        assert_eq!(
+            required("PUT", "/_index_template/logs"),
+            Some(Required::Action(Action::Administer))
+        );
         // And one it does serve is a cluster route, not a read of an index
         // called `_cat`, which is the thing this test is about.
         assert_eq!(
@@ -370,6 +396,28 @@ mod tests {
         assert_eq!(
             action("POST", "/posts/_flush"),
             Action::Write("posts".into())
+        );
+    }
+
+    #[test]
+    fn templates_and_rollover_are_administrative() {
+        // A template governs indices that do not exist yet, and a rollover
+        // creates one and moves an alias onto it. Neither is covered by a
+        // grant to write to the index in the path, which is the mistake this
+        // test exists to catch.
+        for path in ["/_index_template", "/_index_template/logs"] {
+            for m in ["GET", "PUT", "DELETE"] {
+                assert_eq!(action(m, path), Action::Administer, "{m} {path}");
+            }
+        }
+        assert_eq!(action("POST", "/logs/_rollover"), Action::Administer);
+        assert_eq!(
+            action("POST", "/logs/_rollover/logs-000002"),
+            Action::Administer
+        );
+        assert_ne!(
+            action("POST", "/logs/_rollover"),
+            Action::Write("logs".into())
         );
     }
 

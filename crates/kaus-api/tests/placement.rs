@@ -6,9 +6,12 @@
 //! searched past, and above all not reported as absent when it is merely
 //! elsewhere.
 //!
-//! Forwarding between nodes is not built yet. Until it is, every one of these
-//! paths refuses, and refusing is the point: a partial answer returned as a
-//! whole one is the failure worth testing against.
+//! These tests cover the single-node view: what one node does when asked
+//! for something it cannot answer alone. Refusing is the point here -- a
+//! partial answer returned as a whole one is the failure worth testing
+//! against. Forwarding and scattering between nodes are built, and are
+//! tested where they can be: `crates/kaus-server/tests/two_nodes.rs`,
+//! which can start two of them.
 
 use kaus_api::engine::Engine;
 use kaus_api::{EngineOptions, TantivyEngine};

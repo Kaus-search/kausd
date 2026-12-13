@@ -22,6 +22,14 @@ use serde::{Deserialize, Serialize};
 struct Stored {
     /// alias -> the indices it points at.
     aliases: BTreeMap<String, Vec<String>>,
+    /// alias -> the one of those indices that takes the writes.
+    ///
+    /// Absent from a file written before rollover existed, which is why it
+    /// defaults rather than being required: an alias over a single index
+    /// needs no write index to be writable, so every file already on disk
+    /// keeps meaning exactly what it meant.
+    #[serde(default)]
+    write_indices: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -62,15 +70,46 @@ impl Aliases {
     }
 
     /// The single index a name resolves to, for a write.
+    ///
+    /// An alias over several indices has one of them marked as its write
+    /// index, and that is where a write goes. Reads still fan out over all of
+    /// them; it is only writing that needs one answer, which is why the mark
+    /// exists at all.
     pub fn resolve_one(&self, name: &str) -> Result<String> {
+        if let Some(index) = self.write_index(name) {
+            return Ok(index);
+        }
         let mut targets = self.resolve(name);
         match targets.len() {
             1 => Ok(targets.remove(0)),
             n => Err(KausError::BadRequest(format!(
                 "`{name}` is an alias for {n} indices, so there is no one index to \
-                 write to. Point it at a single index, or name the index directly"
+                 write to. Point it at a single index, name the index directly, or \
+                 mark one of them with `\"is_write_index\": true`"
             ))),
         }
+    }
+
+    /// The index an alias sends its writes to, if one is marked.
+    ///
+    /// A mark naming an index the alias no longer points at is ignored rather
+    /// than returned: `apply` clears it, but a file hand-edited between
+    /// restarts could still carry one, and answering with an index that is not
+    /// in the alias would send writes somewhere nothing reads.
+    pub fn write_index(&self, alias: &str) -> Option<String> {
+        let state = self.state.read().expect("aliases lock");
+        let marked = state.write_indices.get(alias)?;
+        let targets = state.aliases.get(alias)?;
+        targets.iter().find(|t| *t == marked).cloned()
+    }
+
+    /// Every alias's write index.
+    pub fn write_indices(&self) -> BTreeMap<String, String> {
+        self.state
+            .read()
+            .expect("aliases lock")
+            .write_indices
+            .clone()
     }
 
     pub fn is_alias(&self, name: &str) -> bool {
@@ -108,7 +147,11 @@ impl Aliases {
         let mut next = state.clone();
         for action in actions {
             match action {
-                AliasAction::Add { index, alias } => {
+                AliasAction::Add {
+                    index,
+                    alias,
+                    is_write_index,
+                } => {
                     if alias == index {
                         return Err(KausError::BadRequest(format!(
                             "an alias cannot have the same name as its index (`{alias}`)"
@@ -117,6 +160,19 @@ impl Aliases {
                     let targets = next.aliases.entry(alias.clone()).or_default();
                     if !targets.contains(index) {
                         targets.push(index.clone());
+                    }
+                    match is_write_index {
+                        // An alias has at most one write index, so marking one
+                        // unmarks whichever held it. That is what makes a
+                        // rollover a single action rather than two that a
+                        // reader could land between.
+                        Some(true) => {
+                            next.write_indices.insert(alias.clone(), index.clone());
+                        }
+                        Some(false) if next.write_indices.get(alias) == Some(index) => {
+                            next.write_indices.remove(alias);
+                        }
+                        Some(false) | None => {}
                     }
                 }
                 AliasAction::Remove { index, alias } => {
@@ -138,6 +194,15 @@ impl Aliases {
                 }
             }
         }
+        // A mark that no longer names one of the alias's indices is dropped
+        // here rather than at each arm above, so that however the targets
+        // changed, nothing is left pointing writes at an index the alias does
+        // not cover.
+        next.write_indices.retain(|alias, index| {
+            next.aliases
+                .get(alias)
+                .is_some_and(|targets| targets.iter().any(|t| t == index))
+        });
         *state = next;
         self.persist(&state)
     }
@@ -168,9 +233,42 @@ impl Aliases {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AliasAction {
-    Add { index: String, alias: String },
-    Remove { index: String, alias: String },
-    RemoveIndex { index: String },
+    Add {
+        index: String,
+        alias: String,
+        /// `Some(true)` makes this the index the alias writes to, `Some(false)`
+        /// gives up that mark, and `None` -- what an ordinary `add` sends --
+        /// leaves whatever was there alone, so adding a second index to an
+        /// alias does not silently move its writes.
+        is_write_index: Option<bool>,
+    },
+    Remove {
+        index: String,
+        alias: String,
+    },
+    RemoveIndex {
+        index: String,
+    },
+}
+
+impl AliasAction {
+    /// An `add` that says nothing about which index takes the writes.
+    pub fn add(index: impl Into<String>, alias: impl Into<String>) -> AliasAction {
+        AliasAction::Add {
+            index: index.into(),
+            alias: alias.into(),
+            is_write_index: None,
+        }
+    }
+
+    /// An `add` that moves the alias's writes onto this index.
+    pub fn add_write(index: impl Into<String>, alias: impl Into<String>) -> AliasAction {
+        AliasAction::Add {
+            index: index.into(),
+            alias: alias.into(),
+            is_write_index: Some(true),
+        }
+    }
 }
 
 /// Read the `actions` of a `POST /_aliases` body.
@@ -210,6 +308,18 @@ pub fn parse_actions(body: &serde_json::Value) -> Result<Vec<AliasAction>> {
             None => alias.map(|a| vec![a.to_string()]).unwrap_or_default(),
         };
 
+        // Which index of an alias takes the writes. Only meaningful on `add`,
+        // and only when it is said: an `add` that is silent about it must not
+        // move the writes of an alias that already has a write index.
+        let is_write_index = spec.get("is_write_index").and_then(|v| v.as_bool());
+        if is_write_index == Some(true) && indices.len() > 1 {
+            return Err(KausError::BadRequest(
+                "`is_write_index` marks the one index an alias writes to, so it \
+                 cannot be given for several indices at once"
+                    .into(),
+            ));
+        }
+
         match kind.as_str() {
             "add" | "remove" => {
                 if indices.is_empty() || aliases.is_empty() {
@@ -223,6 +333,7 @@ pub fn parse_actions(body: &serde_json::Value) -> Result<Vec<AliasAction>> {
                             AliasAction::Add {
                                 index: i.clone(),
                                 alias: a.clone(),
+                                is_write_index,
                             }
                         } else {
                             AliasAction::Remove {

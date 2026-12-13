@@ -1,6 +1,17 @@
 # 2. What sharding would take, and the one guarantee it breaks
 
-**Status:** investigated, not built · **Date:** 2026-12-13
+**Status:** built, in 0.2 · **Date:** 2026-12-13
+
+> **Built since.** This was written as an investigation and is now a
+> description of what exists. The guarantee it identified as the one
+> sharding breaks -- that scores do not depend on where a document landed
+> -- is the reason the default search makes a statistics round trip
+> (`dfs_query_then_fetch`) so every node scores against the same totals.
+> The operations it listed as unable to be merged from parts still refuse
+> without a routing key, and the error says so. See
+> [sharding.md](../sharding.md) for what was built and
+> [design-decisions.md](../design-decisions.md) for why each piece was
+> built that way.
 
 ## Context
 

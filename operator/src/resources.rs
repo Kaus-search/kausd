@@ -150,10 +150,84 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
         vars.push(ev("KAUS_KAFKA_BROKERS", &repl.brokers.join(",")));
         vars.push(ev("KAUS_KAFKA_TOPIC_PREFIX", &repl.topic_prefix));
     }
+
+    // Where the other nodes are. An index whose `shard_nodes` names a node
+    // this one has no address for is refused *when the index opens* -- so
+    // without this, a placed index cannot be created at all, and shard
+    // failover has nothing to fail over.
+    //
+    // Only set when there is more than one pod. A single-replica cluster's
+    // peer list is a list of itself, which teaches the engine nothing, and
+    // omitting it means upgrading the operator does not change the pod
+    // template of every existing single-node deployment.
+    //
+    // A `KAUS_PEERS` in `config.extraEnv` replaces this rather than being
+    // appended after it. Two entries with one name in a container's `env`
+    // is a thing Kubernetes permits and nothing defines; whoever wrote the
+    // override should get their value, not a coin toss.
+    if cluster.spec.replicas > 1 && !cfg.extra_env.contains_key("KAUS_PEERS") {
+        vars.push(ev("KAUS_PEERS", &peers(cluster)));
+    }
+
     for (k, v) in &cfg.extra_env {
         vars.push(ev(k, v));
     }
     vars
+}
+
+/// Every pod of this cluster as `id=url`, in ordinal order.
+///
+/// # Why this node is in its own peer list
+///
+/// A StatefulSet has one pod template, so every pod gets the same value and
+/// no pod can be given a list with itself left out. That is fine: the engine
+/// requires only that every *other* node an index names has an address
+/// (`open_shards` checks `node != node_id && !peers.contains_key(node)`), and
+/// it never looks itself up -- a shard it holds is read locally, and a
+/// shard's own primary is skipped when shipping writes to the copies.
+///
+/// # The id
+///
+/// kausd's `--node-id` defaults to the hostname, which in a StatefulSet is
+/// the pod name, and the operator does not override it. So the id here is
+/// the pod name, and the names in an index's `shard_nodes` are pod names
+/// too. One convention, nothing to keep in step.
+///
+/// # The scheme
+///
+/// `https` when the pods are serving TLS, `http` otherwise. A peer address
+/// with the wrong scheme fails every replication push with a protocol error
+/// rather than a connection one, which is the kind of thing that gets
+/// diagnosed as a network policy for a day.
+pub fn peers(cluster: &KausCluster) -> String {
+    let sts = name(cluster);
+    let headless = headless_service_name(cluster);
+    let namespace = cluster.namespace().unwrap_or_default();
+    let scheme = if serves_tls(cluster) { "https" } else { "http" };
+    (0..cluster.spec.replicas.max(0))
+        .map(|ordinal| {
+            format!(
+                "{sts}-{ordinal}={scheme}://{sts}-{ordinal}.{headless}.{namespace}.svc:{HTTP_PORT}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Are the pods serving HTTPS?
+///
+/// kausd serves TLS when it is given `--tls-cert` and `--tls-key`, and the
+/// only way to give it those through this CRD is `config.extraEnv`. So this
+/// reads the one place the answer can be.
+///
+/// Note what this does *not* fix: the operator's own client speaks plain
+/// HTTP to the pods, and the generated probes do not set `scheme: HTTPS`.
+/// Turning TLS on today therefore breaks index reconciliation, snapshots,
+/// failover and the probes. This function exists so that the peer addresses
+/// are not also wrong when that is fixed.
+fn serves_tls(cluster: &KausCluster) -> bool {
+    let env = &cluster.spec.config.extra_env;
+    env.contains_key("KAUS_TLS_CERT") || env.contains_key("KAUS_TLS_KEY")
 }
 
 /// The command that works out a pod's role before starting kausd.
@@ -595,6 +669,7 @@ mod tests {
                 config: Default::default(),
                 indices: vec![],
                 snapshot: Default::default(),
+                failover: Default::default(),
                 scheduling: Default::default(),
                 labels: Default::default(),
             },
@@ -671,6 +746,91 @@ mod tests {
         assert_eq!(vars["KAUS_DATA_DIR"], DATA_DIR);
     }
 
+    /// Without this, an index whose `shard_nodes` names another pod is
+    /// refused when it opens, so a placed index cannot be created at all and
+    /// failover has nothing to fail over.
+    #[test]
+    fn every_pod_is_given_the_address_of_every_other() {
+        let c = cluster(); // three replicas, namespace `search`
+        assert_eq!(
+            env_map(&c)["KAUS_PEERS"],
+            "demo-0=http://demo-0.demo-headless.search.svc:8080,\
+             demo-1=http://demo-1.demo-headless.search.svc:8080,\
+             demo-2=http://demo-2.demo-headless.search.svc:8080"
+        );
+    }
+
+    /// The ids have to be the names an index's `shard_nodes` uses, which are
+    /// pod names, because that is what kausd's `--node-id` defaults to.
+    #[test]
+    fn the_peer_ids_are_the_pod_names_the_placement_uses() {
+        let c = cluster();
+        for (ordinal, entry) in peers(&c).split(',').enumerate() {
+            let (id, url) = entry.split_once('=').expect("id=url");
+            assert_eq!(id, format!("demo-{ordinal}"));
+            // The same host the operator's own client builds for that pod.
+            assert!(
+                url.ends_with(&format!(
+                    "{}:8080",
+                    crate::kausd::Node::pod(
+                        "demo",
+                        ordinal as i32,
+                        "demo-headless",
+                        "search",
+                        8080
+                    )
+                    .host
+                )),
+                "{entry}"
+            );
+        }
+    }
+
+    /// A list of one pod, naming itself, teaches the engine nothing — and
+    /// not emitting it is what keeps an operator upgrade from rolling every
+    /// existing single-node deployment.
+    #[test]
+    fn a_single_replica_cluster_gets_no_peer_list_at_all() {
+        let mut c = cluster();
+        c.spec.replicas = 1;
+        assert!(!env_map(&c).contains_key("KAUS_PEERS"));
+    }
+
+    #[test]
+    fn a_user_supplied_peer_list_replaces_the_generated_one() {
+        let mut c = cluster();
+        c.spec.config.extra_env.insert(
+            "KAUS_PEERS".into(),
+            "demo-0=http://elsewhere:9200".to_string(),
+        );
+        assert_eq!(env_map(&c)["KAUS_PEERS"], "demo-0=http://elsewhere:9200");
+        // And exactly once: two entries with one name in a container's env
+        // is undefined behaviour dressed as configuration.
+        assert_eq!(env(&c).iter().filter(|e| e.name == "KAUS_PEERS").count(), 1);
+    }
+
+    #[test]
+    fn peers_are_https_when_the_pods_serve_tls() {
+        let mut c = cluster();
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_KEY".into(), "/etc/tls/tls.key".into());
+        assert!(peers(&c).starts_with("demo-0=https://"), "{}", peers(&c));
+        assert!(!peers(&c).contains("http://"), "{}", peers(&c));
+    }
+
+    /// Every rendered object has to be a pure function of the spec, or
+    /// server-side apply would roll the pods on a timer.
+    #[test]
+    fn the_peer_list_is_deterministic() {
+        assert_eq!(peers(&cluster()), peers(&cluster()));
+    }
+
     #[test]
     fn owner_references_are_set() {
         let c = cluster();
@@ -691,6 +851,40 @@ mod tests {
             schema: r#"{"fields":[]}"#.into(),
         });
         assert_ne!(before, config_hash(&config_map(&c2)));
+    }
+
+    /// Scaling a multi-replica cluster now rolls the pods, and that is a
+    /// deliberate change rather than an accident of hashing.
+    ///
+    /// The peer list is part of the rendered environment, so adding a pod
+    /// changes it, which changes the ConfigMap hash on the pod template.
+    /// The pods have to restart: an existing node with no address for the
+    /// new one would refuse to open any index that places a shard there,
+    /// and would skip it when shipping writes. A rollout that teaches them
+    /// is the cheap half of that trade.
+    ///
+    /// A single-replica cluster is unaffected — it has no peer list — so
+    /// scaling 1 -> 2 rolls one pod that was going to be rewritten anyway.
+    #[test]
+    fn adding_a_pod_changes_the_peer_list_and_therefore_rolls_the_others() {
+        let mut three = cluster();
+        three.spec.replicas = 3;
+        let mut four = cluster();
+        four.spec.replicas = 4;
+        assert_ne!(
+            config_hash(&config_map(&three)),
+            config_hash(&config_map(&four))
+        );
+
+        let mut one = cluster();
+        one.spec.replicas = 1;
+        let mut one_again = cluster();
+        one_again.spec.replicas = 1;
+        assert_eq!(
+            config_hash(&config_map(&one)),
+            config_hash(&config_map(&one_again)),
+            "a steady-state pass must still not look like a change"
+        );
     }
 
     /// Environment of the single container, as a map.

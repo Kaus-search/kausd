@@ -1,8 +1,9 @@
 # Permissions for the Kaus operator.
 #
 # The scope is deliberately narrow: the operator reads KausClusters, writes
-# exactly four kinds of object, and holds one Lease. It never reads Secrets,
-# never touches Pods through the API and never needs node-level access. If you
+# exactly four kinds of object, holds one Lease, reads Pods and writes Events.
+# It never reads Secrets, never writes to a Pod and never needs node-level
+# access. If you
 # restrict it to a single namespace with `--namespace`, swap the
 # ClusterRoleBinding below for a RoleBinding in that namespace (the CRD itself
 # is still cluster-scoped and needs the first rule).
@@ -28,6 +29,24 @@ rules:
   - apiGroups: ["kaus.sh"]
     resources: ["kausclusters/status"]
     verbs: ["get", "patch", "update"]
+
+  # Pods, read only, for failover (`spec.failover.enabled`). This is the
+  # Kubernetes half of the promotion decision: the Ready condition, the
+  # phase and the deletion timestamp are how the operator knows a node is
+  # gone, and they come from the API server rather than from a probe the
+  # operator ran itself. Without this grant, failover refuses to act and
+  # says so in the `Failover` condition; everything else keeps working.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+
+  # Events on the KausCluster. A promotion changes which node accepts
+  # writes, and an operator that does that silently is one nobody can debug
+  # at 3am. `patch` as well as `create`: the recorder folds a repeated event
+  # into one object with a count rather than writing it again.
+  - apiGroups: ["events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "patch"]
 
   # The objects the operator owns and server-side applies.
   - apiGroups: ["apps"]
@@ -59,7 +78,9 @@ rules:
   #     recoverable from the other replicas in a single-node v0.1 deployment.
   #   - persistentvolumeclaims. The StatefulSet controller creates them from the
   #     volumeClaimTemplate; the operator has no business touching them.
-  #   - secrets, pods, nodes.
+  #   - secrets and nodes.
+  #   - any write verb on pods. Failover changes which kausd node leads a
+  #     shard; it never deletes, evicts or patches a pod to get there.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

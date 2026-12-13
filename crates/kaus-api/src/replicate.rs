@@ -24,13 +24,19 @@
 //! acknowledgement. Nothing is persisted about a peer, so nothing about a
 //! peer can be stale.
 //!
-//! What this does not do is promote a replica when the primary goes. Reads
-//! fail over on their own -- any copy can answer one -- but a replica that
-//! started accepting writes while the primary was merely unreachable would
-//! be a second primary, and the two would diverge. Choosing between them
-//! safely needs agreement among a majority, and Kaus has no component that
-//! provides it. Until it does, promotion is an operator changing the
-//! placement, which is slower and cannot split the index in two.
+//! What this does not do is decide *when* a replica should take over.
+//! Reads fail over on their own -- any copy can answer one -- but a
+//! replica that started accepting writes while the primary was merely
+//! unreachable would be a second primary, and the two would diverge.
+//! Choosing between them safely needs agreement among a majority, and
+//! nothing in this file has it.
+//!
+//! Taking over is therefore asked for from outside, through
+//! `POST /v1/_cluster/promote` (see [`crate::routes`]), which rotates the
+//! new leader to the front of the shard's copy list and refuses while the
+//! old one still answers. Under Kubernetes the operator makes that call
+//! automatically, which is safe because it is leader-elected through a
+//! Lease and so is borrowing etcd's agreement rather than inventing one.
 
 use crate::error::{ApiError, ApiResult};
 use crate::routes::AppState;

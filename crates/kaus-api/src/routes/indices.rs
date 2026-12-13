@@ -57,67 +57,11 @@ pub async fn create(
     let schema: IndexSchema = serde_json::from_value(raw)
         .map_err(|e| crate::error::ApiError::bad_request(format!("schema: {e}")))?;
 
-    // Every node the placement names, not just this one.
-    //
-    // Creating an index is not an event on the write log -- the schema is a
-    // file each node reads at boot -- so there is nothing that carries it
-    // across on its own. A schema that existed on one node alone left the
-    // others rejecting the writes replicated to them and unable to answer a
-    // scattered search, and nothing said so until a write failed. The nodes
-    // are right there in the schema being created, so this asks them.
-    //
-    // Sent before the local create rather than after: a node that refuses
-    // the schema should leave the cluster as it was, and the node the
-    // operator is talking to is the one it can most easily undo by hand.
-    let peers: Vec<(String, String)> =
-        if crate::forward::Peers::already_forwarded(&headers).is_some() {
-            // A peer's copy of this request. It creates its own and stops, or
-            // the three nodes of a cluster would send six requests.
-            Vec::new()
-        } else {
-            let named = schema.nodes();
-            state
-                .engine
-                .peer_nodes()
-                .into_iter()
-                .filter(|(node, _)| named.iter().any(|n| *n == node))
-                .collect()
-        };
-    if !peers.is_empty() {
-        let authorization = crate::forward::Peers::authorization(&headers);
-        let path = format!("/v1/indices/{index}");
-        let body = serde_json::to_vec(&schema).map_err(kaus_core::KausError::from)?;
-        for (node, url) in peers {
-            let (status, bytes) = state
-                .peers
-                .put(
-                    &url,
-                    &path,
-                    body.clone().into(),
-                    "application/json",
-                    authorization.as_deref(),
-                )
-                .await
-                .map_err(|e| {
-                    kaus_core::KausError::Internal(format!(
-                        "node `{node}` holds shards of this index and could not be \
-                         reached ({e}), so it would not know the schema. Nothing was \
-                         created."
-                    ))
-                })?;
-            if !status.is_success() {
-                return Err(kaus_core::KausError::Internal(format!(
-                    "node `{node}` refused this schema ({status}: {}). Nothing was \
-                     created here.",
-                    String::from_utf8_lossy(&bytes)
-                ))
-                .into());
-            }
-        }
-    }
-
-    let engine = state.engine.clone();
-    let created = blocking(move || engine.create_index(schema)).await?;
+    // The same path the Elasticsearch-compatible create takes. One
+    // implementation, because two of these drifting is exactly how the
+    // schema came to reach one node through one route and every node
+    // through the other.
+    let created = super::create_index_everywhere(&state, &headers, schema).await?;
     let status = match created {
         Created::Yes => StatusCode::CREATED,
         Created::AlreadyIdentical => StatusCode::OK,

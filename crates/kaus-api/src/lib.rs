@@ -30,6 +30,7 @@ pub mod guard;
 pub mod log_control;
 pub mod mem;
 pub mod named;
+pub mod object_replication;
 pub mod obs;
 pub mod ratelimit;
 pub mod replicate;

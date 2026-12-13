@@ -532,6 +532,53 @@ impl Writer {
     /// Apply one event. Idempotent with respect to the offset fence: an event
     /// at or below the fence is dropped.
     pub fn apply(&self, event: &WriteEvent) -> Result<ApplyOutcome> {
+        self.apply_inner(event, false)
+    }
+
+    /// Apply an event, treating any gap before it as records that belonged
+    /// to other writers sharing this log.
+    ///
+    /// The shards of one index share a log, so a shard's own events are
+    /// scattered through it. The obvious way to keep every shard's fence
+    /// moving is to hand every event to every shard's writer and let each
+    /// skip what is not its own -- which is what this did, and it cost a
+    /// lock per shard per document: at sixteen shards, 44% of the indexing
+    /// throughput went on fifteen writers each taking a mutex to say "not
+    /// mine".
+    ///
+    /// So the caller now hands an event only to the writer that owns it,
+    /// and tells the rest where the log got to once, at the end of the
+    /// batch, with [`Writer::skip_to`]. This is the method that makes that
+    /// safe: the owner's fence may legitimately be behind the event it is
+    /// being given, because the offsets in between were other shards'.
+    ///
+    /// The gap check is not weakened for anyone else. [`Writer::apply`]
+    /// still refuses a gap, because for a writer reading a log of its own
+    /// a gap means events are missing, and applying across one would
+    /// silently lose them.
+    pub fn apply_after_foreign(&self, event: &WriteEvent) -> Result<ApplyOutcome> {
+        self.apply_inner(event, true)
+    }
+
+    /// Move the fence to `next_offset` without applying anything, for a
+    /// writer none of the records up to there belonged to.
+    ///
+    /// Idempotent and monotonic: a fence never goes backwards, so calling
+    /// this with an offset already passed does nothing. That matters
+    /// because it is called once per writer at the end of every batch,
+    /// including for the writer that owns the last event in it.
+    pub fn skip_to(&self, next_offset: LogOffset) {
+        let mut guard = self.gate.lock();
+        if guard.next_offset() >= next_offset {
+            return;
+        }
+        guard.set_next_offset(next_offset);
+        self.vis.set_applied(next_offset);
+        drop(guard);
+        self.stats.lock().foreign += 1;
+    }
+
+    fn apply_inner(&self, event: &WriteEvent, foreign_gap_ok: bool) -> Result<ApplyOutcome> {
         let mut guard = self.gate.lock();
         let fence = guard.next_offset();
 
@@ -546,12 +593,16 @@ impl Writer {
             return Ok(ApplyOutcome::Skipped(event.offset));
         }
         if event.offset > fence {
-            drop(guard);
-            return Err(KausError::Internal(format!(
-                "gap in the write log: expected offset {fence}, got {}. Events are missing; \
-                 refusing to apply out of order",
-                event.offset
-            )));
+            if !foreign_gap_ok {
+                drop(guard);
+                return Err(KausError::Internal(format!(
+                    "gap in the write log: expected offset {fence}, got {}. Events are \
+                     missing; refusing to apply out of order",
+                    event.offset
+                )));
+            }
+            // The records in between were other shards' on a shared log.
+            guard.set_next_offset(event.offset);
         }
 
         if event.index != self.cfg.index_name {

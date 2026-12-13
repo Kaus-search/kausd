@@ -174,6 +174,7 @@ fn concrete(path: &str) -> String {
         .replace("{name}", "n")
         .replace("{repo}", "r")
         .replace("{scroll_id}", "s")
+        .replace("{new_index}", "posts-000002")
 }
 
 #[test]

@@ -43,6 +43,7 @@ use crate::engine::{
     AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
     ExplainResponse, IndexInfo, IndexStats, StoredDoc, WriteAck,
 };
+use crate::object_replication::Following;
 use kaus_collect::{CursorKey, SearchCtx};
 use kaus_core::event::Checkpoint;
 use kaus_core::query::Query;
@@ -83,10 +84,27 @@ const WAL_SOURCE: &str = "wal";
 /// correct.
 const KAFKA_SOURCE: &str = "kafka";
 
+/// Settings for replication through object storage.
+#[derive(Debug, Clone)]
+pub struct ObjectReplication {
+    /// A repository registered with `PUT /v1/_snapshot/{repo}`. The same
+    /// one every node in the cluster names: a follower reading a different
+    /// bucket from the one the leader writes is a follower that is simply
+    /// empty, and nothing would say so.
+    pub repo: String,
+    /// How often a leader publishes a shard whose offset has moved.
+    pub publish_every: std::time::Duration,
+    /// How often a follower looks for a generation it does not have.
+    pub poll_every: std::time::Duration,
+}
+
 /// Knobs that are not part of an index schema.
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
     pub data_dir: PathBuf,
+    /// Replicate through a bucket rather than node to node. See
+    /// [`crate::object_replication`] for what that trades away.
+    pub object_replication: Option<ObjectReplication>,
     /// When an append is handed to the OS and when it is fsynced.
     pub wal_sync: SyncPolicy,
     /// Size at which the log rolls to a new segment, and so the granularity at
@@ -172,6 +190,7 @@ impl Default for EngineOptions {
     fn default() -> Self {
         EngineOptions {
             data_dir: PathBuf::from("./data"),
+            object_replication: None,
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
@@ -259,6 +278,10 @@ struct Stream {
 
 struct IndexCtx {
     name: String,
+    /// This shard's directory. Kept because a generation fetched from a
+    /// bucket has to land beside the snapshots a restore reads, and the
+    /// snapshotter does not say where that is.
+    dir: PathBuf,
     schema: Arc<IndexSchema>,
     index: Arc<KausIndex>,
     counters: Arc<MemCounterStore>,
@@ -274,11 +297,26 @@ struct IndexCtx {
 }
 
 impl IndexCtx {
-    /// Whether this shard is a copy of one another node leads.
+    /// Whether this shard is a copy another node pushes its writes to.
     fn follows_peer(&self) -> bool {
         self.streams
             .iter()
             .any(|s| s.writer.source_name().starts_with(PEER_SOURCE_PREFIX))
+    }
+
+    /// Whether this shard is read out of a bucket rather than written here.
+    fn follows_object(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|s| s.writer.source_name().starts_with(OBJECT_SOURCE_PREFIX))
+    }
+
+    /// Whether this node leads this shard. Everything that asks "may I write
+    /// here" and "does this shard's fence advance from the local log" wants
+    /// this one, not either of the two above: a follower is a follower
+    /// whichever way its contents arrive.
+    fn follows_anyone(&self) -> bool {
+        self.follows_peer() || self.follows_object()
     }
 }
 
@@ -298,6 +336,14 @@ fn stream_wal_dir(dir: &Path, streams: usize, i: usize) -> PathBuf {
 /// The checkpoint key for one stream's log, for the same reason.
 /// Marks a checkpoint key as another node's log rather than this one's.
 const PEER_SOURCE_PREFIX: &str = "peer:";
+
+/// Marks a checkpoint key as a shard read out of a bucket.
+///
+/// Distinct from the peer prefix because the two are not interchangeable to
+/// anything that reads them: a peer follower is pushed to and an object
+/// follower is not, so code that asks "will writes arrive here on their
+/// own" gets a different answer for each.
+const OBJECT_SOURCE_PREFIX: &str = "object:";
 
 fn stream_source_name(base: &str, streams: usize, i: usize) -> String {
     if streams == 1 {
@@ -502,7 +548,7 @@ impl Shards {
         self.parts
             .iter()
             .flatten()
-            .filter(|ctx| !ctx.follows_peer())
+            .filter(|ctx| !ctx.follows_anyone())
             .cloned()
             .collect()
     }
@@ -762,6 +808,9 @@ pub struct TantivyEngine {
     opts: EngineOptions,
     /// Changed by `promote` and `demote`, read on every write.
     leadership: RwLock<Leadership>,
+    /// The publish and poll loops, when replication goes through a bucket.
+    /// Held so that dropping the engine stops them.
+    replication_tickers: std::sync::Mutex<Vec<crate::object_replication::Ticker>>,
     schemas: SchemaRegistry,
     indices: RwLock<BTreeMap<String, Arc<Shards>>>,
     tokenizers: TokenizerManager,
@@ -792,6 +841,7 @@ impl TantivyEngine {
 
         let engine = TantivyEngine {
             tokenizers: kaus_index::default_tokenizers(),
+            replication_tickers: std::sync::Mutex::new(Vec::new()),
             leadership: RwLock::new(Leadership {
                 role: opts.role,
                 epoch: opts.epoch.clone(),
@@ -1009,11 +1059,16 @@ impl TantivyEngine {
             return Err(follower_refusal());
         }
 
-        if ctx.follows_peer() {
+        if ctx.follows_anyone() {
+            let how = if ctx.follows_object() {
+                "which publishes them to the bucket this node reads"
+            } else {
+                "which replicates them here"
+            };
             return Err(KausError::BadRequest(format!(
                 "shard `{}` is a copy of one another node leads; writes to it must \
-                 go to that node, which replicates them here. Applying it locally \
-                 would give the two copies different histories.",
+                 go to that node, {how}. Applying it locally would give the two \
+                 copies different histories.",
                 ctx.name
             )));
         }
@@ -1030,13 +1085,7 @@ impl TantivyEngine {
         };
         let guard = stream.shared.write_lock.lock().expect("write lock");
         let mut batch = stream.shared.log.batch();
-        let out = stamp_and_apply(
-            ctx,
-            std::slice::from_ref(&stream.writer),
-            &leadership,
-            &mut batch,
-            op,
-        );
+        let out = stamp_and_apply(ctx, &stream.writer, &leadership, &mut batch, op);
         let flushed = batch.finish();
         drop(guard);
         flushed?;
@@ -1060,13 +1109,7 @@ impl TantivyEngine {
         let mut batch = stream.shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
         for (at, op) in run {
-            out[at] = stamp_and_apply(
-                ctx,
-                std::slice::from_ref(&stream.writer),
-                leadership,
-                &mut batch,
-                op,
-            );
+            out[at] = stamp_and_apply(ctx, &stream.writer, leadership, &mut batch, op);
             applied.push(at);
         }
         let flushed = batch.finish();
@@ -1129,15 +1172,58 @@ impl TantivyEngine {
             .map(|p| p.streams[stream].writer.clone())
             .collect();
         let Some(shared) = here.first().map(|p| p.streams[stream].shared.clone()) else {
+            // This node holds copies of these shards but leads none of
+            // them, so there is no log here to append to. Leaving the
+            // slots empty made the caller report "write was never routed",
+            // which is true and tells an operator nothing. Say where the
+            // write belongs instead.
+            //
+            // Reachable whenever a node is a pure replica: always in the
+            // object-storage mode, where a follower leads nothing by
+            // definition, and in the peer mode on any node that holds only
+            // copies.
+            for (slot, ctx, _) in run {
+                let leader = shards
+                    .parts
+                    .iter()
+                    .position(|p| p.as_ref().is_some_and(|p| p.name == ctx.name))
+                    .and_then(|i| shards.owners.get(i))
+                    .and_then(|copies| copies.first())
+                    .cloned()
+                    .unwrap_or_else(|| "another node".to_string());
+                out[slot] = Some(Err(KausError::BadRequest(format!(
+                    "this node holds a copy of shard `{}` but does not lead it, so \
+                     it has no log to write to. Writes to it go to `{leader}`. A \
+                     `_bulk` request sent here is forwarded for you; a \
+                     single-document write is not, so send that to the leader or \
+                     use `_bulk`.",
+                    ctx.name
+                ))));
+            }
             return;
         };
 
         let guard = shared.write_lock.lock().expect("write lock");
         let mut batch = shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
+        let mut end: Option<kaus_core::LogOffset> = None;
         for (slot, ctx, op) in run {
-            out[slot] = Some(stamp_and_apply(&ctx, &writers, leadership, &mut batch, op));
+            let writer = ctx.streams[stream].writer.clone();
+            let ack = stamp_and_apply(&ctx, &writer, leadership, &mut batch, op);
+            if let Ok(ack) = &ack {
+                end = Some(ack.offset + 1);
+            }
+            out[slot] = Some(ack);
             applied.push(slot);
+        }
+        // Every other shard's writer learns where the log got to, once,
+        // rather than being handed each of this batch's events in turn.
+        // Their fences end up exactly where the old per-event fan-out put
+        // them; the difference is one lock each instead of one per event.
+        if let Some(end) = end {
+            for w in &writers {
+                w.skip_to(end);
+            }
         }
         let flushed = batch.finish();
         drop(guard);
@@ -1191,7 +1277,7 @@ impl TantivyEngine {
                 Some(i) => {
                     let ack = stamp_and_apply(
                         ctx,
-                        std::slice::from_ref(&ctx.streams[i].writer),
+                        &ctx.streams[i].writer,
                         leadership,
                         &mut batches[i],
                         op,
@@ -1204,7 +1290,7 @@ impl TantivyEngine {
                     for (i, stream) in ctx.streams.iter().enumerate() {
                         let ack = stamp_and_apply(
                             ctx,
-                            std::slice::from_ref(&stream.writer),
+                            &stream.writer,
                             leadership,
                             &mut batches[i],
                             op.clone(),
@@ -1307,9 +1393,14 @@ impl TantivyEngine {
             let shared = first.streams[stream].shared.clone();
             let guard = shared.write_lock.lock().expect("write lock");
             let mut batch = shared.log.batch();
+            let mut end: Option<kaus_core::LogOffset> = None;
             for part in &parts {
-                match stamp_and_apply(part, &writers, &leadership, &mut batch, op.clone()) {
-                    Ok(ack) => applied = Some(ack),
+                let writer = part.streams[stream].writer.clone();
+                match stamp_and_apply(part, &writer, &leadership, &mut batch, op.clone()) {
+                    Ok(ack) => {
+                        end = Some(ack.offset + 1);
+                        applied = Some(ack)
+                    }
                     Err(KausError::DocNotFound(id)) => {
                         missing.get_or_insert(KausError::DocNotFound(id));
                     }
@@ -1318,6 +1409,13 @@ impl TantivyEngine {
                     Err(e) => {
                         failure.get_or_insert(e);
                     }
+                }
+            }
+            // As in `apply_sharded_run`: the writers that did not own any
+            // of these events are told where the log reached, once.
+            if let Some(end) = end {
+                for w in &writers {
+                    w.skip_to(end);
                 }
             }
             let flushed = batch.finish();
@@ -1450,7 +1548,11 @@ fn follower_refusal() -> KausError {
 /// the rest merely keep up.
 fn stamp_and_apply(
     ctx: &Arc<IndexCtx>,
-    writers: &[Arc<Writer>],
+    // The writer that owns this event -- this shard's, on this stream.
+    // Not every writer on the log: see `Writer::apply_after_foreign` for
+    // why handing the event to all of them was costing nearly half the
+    // indexing throughput at sixteen shards.
+    writer: &Arc<Writer>,
     leadership: &Leadership,
     batch: &mut kaus_ingest::write_log::LogBatch<'_>,
     op: WriteOp,
@@ -1488,9 +1590,7 @@ fn stamp_and_apply(
         };
 
         let offset = batch.append(&mut event)?;
-        for writer in writers {
-            writer.apply(&event)?;
-        }
+        writer.apply_after_foreign(&event)?;
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
@@ -1707,15 +1807,20 @@ impl TantivyEngine {
             } else {
                 base.join(format!("shard-{i}"))
             };
-            // Whose writes this shard follows, when they are not its own.
-            // A replica's events come from the node that is primary for the
-            // shard, over the wire, and never from this node's log.
-            let replicates_from = schema
+            // Whose writes this shard follows, when they are not its own,
+            // and by which route. A peer replica's events come over the
+            // wire from the node that leads the shard; an object replica's
+            // come out of a bucket, on nobody's schedule but the poller's.
+            let leader = schema
                 .shard_nodes
                 .as_ref()
                 .and_then(|nodes| nodes.primary(i))
-                .filter(|primary| *primary != self.opts.node_id)
-                .map(ToString::to_string);
+                .filter(|primary| *primary != self.opts.node_id);
+            let following = match (leader, self.opts.object_replication.is_some()) {
+                (None, _) => Following::Nobody,
+                (Some(_), true) => Following::Object,
+                (Some(primary), false) => Following::Peer(primary.to_string()),
+            };
             parts.push(Some(self.open_one(
                 shard_name(&name, i, n),
                 dir,
@@ -1723,7 +1828,7 @@ impl TantivyEngine {
                 recovered,
                 threads_each,
                 &logs,
-                replicates_from.as_deref(),
+                &following,
             )?));
         }
         let shards = Arc::new(Shards {
@@ -1809,6 +1914,253 @@ impl TantivyEngine {
     // name, where it lives, which of the index's shards it is, and which
     // node it follows. Bundling them into a struct would move the same
     // fields behind one more name without making any of them optional.
+    /// Close an index and open it again under a new placement.
+    ///
+    /// The close has to come first and has to be complete. Tantivy takes a
+    /// lock file per directory, so opening the new set while the old one is
+    /// still alive fails on every shard this node already held -- which is
+    /// every shard that matters, since those are the ones whose leadership
+    /// is changing. Taking the old `Arc` out of the map and dropping it
+    /// before opening anything is what makes the second open possible.
+    fn reopen_under(&self, index: &str, schema: IndexSchema) -> Result<()> {
+        let previous = self.indices.write().expect("indices lock").remove(index);
+        drop(previous);
+
+        // Dropping this node's handle is not the same as the index being
+        // closed: a search that started before the removal still holds an
+        // `Arc`, and so still holds Tantivy's directory lock. Those are
+        // short, so a few tries over a second is the difference between
+        // reopening and failing on a request that was about to finish
+        // anyway. Failing after that is right -- something is holding the
+        // index open for longer than a search, and retrying forever would
+        // hide it.
+        let mut recovered = Recovered::default();
+        let mut attempt = 0;
+        let reopened = loop {
+            match self.open_shards(schema.clone(), &mut recovered) {
+                Ok(ctx) => break ctx,
+                Err(e) if attempt < 10 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(100));
+                    let _ = e;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        self.indices
+            .write()
+            .expect("indices lock")
+            .insert(index.to_string(), reopened);
+        Ok(())
+    }
+
+    /// Publish every shard this node leads whose contents have moved on.
+    ///
+    /// One generation per shard per tick, and only where the committed
+    /// offset has advanced: a bucket write costs money and an index nobody
+    /// is writing to would otherwise be re-uploaded every interval forever.
+    pub fn publish_generations(&self) -> Result<usize> {
+        use kaus_core::store::Snapshotter;
+        let Some(cfg) = self.opts.object_replication.clone() else {
+            return Ok(0);
+        };
+        let repos = kaus_snapshot::repository::Repositories::load(&self.opts.data_dir)?;
+        let repo = repos.get(&cfg.repo)?;
+        let scratch = self.opts.data_dir.join("object-replication");
+        std::fs::create_dir_all(&scratch)?;
+
+        let mut published = 0;
+        for shards in self.all_shards() {
+            for ctx in shards.led() {
+                let offset: u64 = ctx.streams.iter().map(|s| s.writer.next_offset()).sum();
+                let id = crate::object_replication::generation_id(offset);
+                let store = repo.store_for(&ctx.name, &scratch)?;
+                // The listing is the record of what has been published, so
+                // this is also what makes a restarted leader pick up where
+                // it left off without keeping a file to say where that was.
+                if store.list()?.contains(&id) {
+                    continue;
+                }
+
+                let local = ctx.snapshotter.snapshot(&Checkpoint::default())?;
+                let from = ctx.snapshotter.snapshot_path(&local).ok_or_else(|| {
+                    KausError::Storage(format!("snapshot {local} has no local path"))
+                })?;
+                let staging = store.staging_dir(&id)?;
+                kaus_ingest::fsutil::copy_dir_all(&from, &staging)?;
+                // The schema travels with the generation for the same
+                // reason it travels with a backup: a follower that has
+                // never held this index has no other way to know what the
+                // fields mean.
+                std::fs::write(
+                    staging.join(BACKUP_SCHEMA_FILE),
+                    serde_json::to_vec_pretty(ctx.schema.as_ref())
+                        .map_err(|e| KausError::Storage(e.to_string()))?,
+                )?;
+                kaus_ingest::fsutil::fsync_tree(&staging)?;
+                store.publish(&id, &staging)?;
+                published += 1;
+
+                // Older generations, beyond what a follower that is a
+                // little behind might still be fetching. Keeping them all
+                // would grow the bucket without bound; keeping one would
+                // delete a generation out from under a slow follower.
+                let keep = self.opts.snapshot_retain.max(2);
+                let all = store.list()?;
+                for stale in all.iter().rev().skip(keep) {
+                    if crate::object_replication::generation_offset(stale).is_some() {
+                        let _ = store.delete(stale);
+                    }
+                }
+            }
+        }
+        Ok(published)
+    }
+
+    /// Fetch any generation newer than what each followed shard holds.
+    ///
+    /// Returns the indices that moved, which the caller reopens. The fetch
+    /// and the reopen are separated because the fetch is slow and holds no
+    /// lock, while the reopen is quick and takes every lock the index has:
+    /// doing them together would hold an index closed for the length of a
+    /// download.
+    pub fn fetch_generations(&self) -> Result<Vec<String>> {
+        use kaus_core::store::Snapshotter;
+        let Some(cfg) = self.opts.object_replication.clone() else {
+            return Ok(Vec::new());
+        };
+        let repos = kaus_snapshot::repository::Repositories::load(&self.opts.data_dir)?;
+        let repo = repos.get(&cfg.repo)?;
+        let scratch = self.opts.data_dir.join("object-replication");
+        std::fs::create_dir_all(&scratch)?;
+
+        let mut moved = Vec::new();
+        for shards in self.all_shards() {
+            let mut index_moved = false;
+            for ctx in shards.parts.iter().flatten() {
+                if !ctx.follows_object() {
+                    continue;
+                }
+                let store = repo.store_for(&ctx.name, &scratch)?;
+                let Some(newest) = store
+                    .list()?
+                    .into_iter()
+                    .rfind(|id| crate::object_replication::generation_offset(id).is_some())
+                else {
+                    // Nothing published yet. Not an error: a follower that
+                    // starts before its leader has written anything is a
+                    // follower with an empty shard, which is the truth.
+                    continue;
+                };
+
+                // What this shard already has, which is the newest
+                // generation sitting in its own snapshot directory. Asked
+                // of the directory rather than kept in memory so that a
+                // restart does not re-download what is already here.
+                let held = ctx
+                    .snapshotter
+                    .list()?
+                    .into_iter()
+                    .rfind(|id| crate::object_replication::generation_offset(id).is_some());
+                if held.as_deref() == Some(newest.as_str()) {
+                    continue;
+                }
+
+                let into = ctx.dir.join("snapshots").join(&newest);
+                if into.exists() {
+                    std::fs::remove_dir_all(&into)?;
+                }
+                std::fs::create_dir_all(&into)?;
+                match store.local_path(&newest) {
+                    Some(path) => kaus_ingest::fsutil::copy_dir_all(&path, &into)?,
+                    None => store.fetch(&newest, &into)?,
+                }
+                index_moved = true;
+                tracing::info!(
+                    shard = %ctx.name,
+                    generation = %newest,
+                    "fetched a generation from the replication bucket"
+                );
+            }
+            if index_moved {
+                moved.push(shards.schema.name.clone());
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Start the two background loops object replication needs.
+    ///
+    /// Takes an `Arc` and keeps only a `Weak`: a ticker owned by the engine
+    /// that held an `Arc` to the engine is a cycle, and the engine would
+    /// never drop, which on a node that is shutting down means the threads
+    /// never stop.
+    pub fn start_object_replication(self: &Arc<Self>) {
+        use crate::object_replication::Ticker;
+        let Some(cfg) = self.opts.object_replication.clone() else {
+            return;
+        };
+
+        let publisher = Arc::downgrade(self);
+        let publish = Ticker::start("kaus-publish", cfg.publish_every, move || {
+            let Some(engine) = publisher.upgrade() else {
+                return;
+            };
+            match engine.publish_generations() {
+                Ok(0) => {}
+                Ok(n) => tracing::debug!(generations = n, "published to the bucket"),
+                // Logged and retried on the next tick. A bucket that is
+                // briefly unreachable must not take the node down with it:
+                // the writes are already durable in this node's own log,
+                // and the only cost of a missed publish is that followers
+                // stay one generation further behind.
+                Err(e) => tracing::error!(error = %e, "publishing to the bucket failed"),
+            }
+        });
+
+        let puller = Arc::downgrade(self);
+        let pull = Ticker::start("kaus-pull", cfg.poll_every, move || {
+            let Some(engine) = puller.upgrade() else {
+                return;
+            };
+            let moved = match engine.fetch_generations() {
+                Ok(moved) => moved,
+                Err(e) => {
+                    tracing::error!(error = %e, "fetching from the bucket failed");
+                    return;
+                }
+            };
+            for index in moved {
+                let Ok(schema) = engine.schemas.get(&index) else {
+                    continue;
+                };
+                // Reopening is what makes the fetched generation the
+                // index: opening restores the newest snapshot over the
+                // live directories, which is the same path a restart
+                // takes, so a follower converges on exactly what a fresh
+                // node reading the same bucket would hold.
+                match engine.reopen_under(&index, IndexSchema::clone(&schema)) {
+                    Ok(()) => tracing::info!(%index, "opened a newer generation"),
+                    Err(e) => tracing::error!(%index, error = %e,
+                        "could not open the generation just fetched; it stays on \
+                         disk and the next tick will try again"),
+                }
+            }
+        });
+
+        *self.replication_tickers.lock().expect("ticker lock") = vec![publish, pull];
+    }
+
+    /// Every index's shards, for the loops above.
+    fn all_shards(&self) -> Vec<Arc<Shards>> {
+        self.indices
+            .read()
+            .expect("indices lock")
+            .values()
+            .cloned()
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn open_one(
         &self,
@@ -1818,10 +2170,9 @@ impl TantivyEngine {
         recovered: &mut Recovered,
         writer_threads: usize,
         logs: &[Arc<SharedLog>],
-        // The node whose log this shard follows, when this node holds a
-        // replica of it rather than the primary. `None` means this shard's
-        // writes are its own.
-        replicates_from: Option<&str>,
+        // How this shard gets its contents: its own writes, a peer's
+        // pushes, or a bucket.
+        following: &crate::object_replication::Following,
     ) -> Result<Arc<IndexCtx>> {
         std::fs::create_dir_all(&dir)?;
         let live = LiveDirs::under(&dir);
@@ -1901,9 +2252,16 @@ impl TantivyEngine {
             // land as a duplicate or a gap depending on which log had got
             // further. Two names, two offset sequences, no overlap.
             let local_name = shared_log.source_name.clone();
-            let source_name = match replicates_from {
-                None => local_name,
-                Some(primary) => format!("{PEER_SOURCE_PREFIX}{primary}:{local_name}"),
+            let source_name = match following {
+                Following::Nobody => local_name,
+                Following::Peer(primary) => {
+                    format!("{PEER_SOURCE_PREFIX}{primary}:{local_name}")
+                }
+                // No node in the name: a shard read out of a bucket does
+                // not care which node filled it, and naming one would make
+                // the checkpoint key change the moment leadership moved,
+                // which would read as "start again from nothing".
+                Following::Object => format!("{OBJECT_SOURCE_PREFIX}{local_name}"),
             };
             let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), &source_name);
 
@@ -1934,7 +2292,7 @@ impl TantivyEngine {
             // primary's log, not this one. It resumes at the checkpoint and
             // waits to be pushed the rest.
             let mut replay_next = resume_from;
-            if replicates_from.is_none() {
+            if !following.is_follower() {
                 loop {
                     let batch = log.read_from(&source_name, replay_next, 1024)?;
                     let Some(last) = batch.last() else { break };
@@ -1966,7 +2324,12 @@ impl TantivyEngine {
             // it a checkpoint -- so the whole log comes back over events it
             // already has. Paying a delete per replicated write is what
             // makes that safe instead of doubling the index.
-            if replicates_from.is_none() {
+            // Nor does a shard read out of a bucket: a generation is
+            // restored whole over the shard's directories, so what the
+            // index holds and what the store holds are whatever the leader
+            // had, and the idempotent mode costs nothing because no event
+            // is ever applied to it one at a time.
+            if !following.is_follower() {
                 sink.done_replaying();
             }
             // Releasing the log is deliberately *not* done here any more.
@@ -2025,6 +2388,7 @@ impl TantivyEngine {
 
         Ok(Arc::new(IndexCtx {
             name,
+            dir,
             schema: Arc::new(schema),
             index,
             counters,
@@ -2527,7 +2891,7 @@ impl Engine for TantivyEngine {
             &self.open_shared_logs(&staging_name, &staging_dir)?,
             // A rebuild writes from this node's own replay, whatever the
             // live index's placement says.
-            None,
+            &Following::Nobody,
         )?;
 
         // Replay every document into the new index. Failing here costs only the
@@ -3163,6 +3527,163 @@ impl Engine for TantivyEngine {
             )));
         }
         Ok(next.unwrap_or(0))
+    }
+
+    fn schema_of(&self, index: &str) -> Result<IndexSchema> {
+        self.schemas.get(index).map(|s| IndexSchema::clone(&s))
+    }
+
+    fn adopt_placement(&self, index: &str, incoming: IndexSchema) -> Result<()> {
+        let current = self.schemas.get(index)?;
+
+        // Everything but the placement has to be what is already here. The
+        // comparison is made by putting the incoming placement onto a copy
+        // of the current schema and requiring the result to be identical:
+        // that way a field added to `IndexSchema` later is covered by this
+        // check without anyone remembering to add it, which is the sort of
+        // thing nobody remembers.
+        let mut as_if = IndexSchema::clone(&current);
+        as_if.shard_nodes = incoming.shard_nodes.clone();
+        if as_if != incoming {
+            return Err(KausError::BadRequest(format!(
+                "this is a placement change for index `{index}`, and the schema \
+                 sent differs from the one here in more than its placement. Only \
+                 `shard_nodes` may be changed this way; everything else is an \
+                 index change, which goes through the index routes."
+            )));
+        }
+        if current.shard_nodes == incoming.shard_nodes {
+            return Ok(());
+        }
+
+        self.schemas.put(incoming.clone())?;
+        if let Err(e) = self.reopen_under(index, incoming) {
+            let restore = IndexSchema::clone(&current);
+            let _ = self.schemas.put(restore.clone());
+            // Opened again as it was, so the index is served rather than
+            // left closed by a placement change that did not take.
+            let _ = self.reopen_under(index, restore);
+            return Err(KausError::Internal(format!(
+                "the placement for index `{index}` was accepted and then the \
+                 shards it asks for could not be opened ({e}). The placement \
+                 has been put back as it was."
+            )));
+        }
+        Ok(())
+    }
+
+    fn take_over_shards(
+        &self,
+        index: &str,
+        shard: Option<usize>,
+    ) -> Result<crate::engine::Promotion> {
+        use crate::engine::{Promoted, Promotion, Skipped};
+
+        let schema = self.schemas.get(index)?;
+        let me = self.opts.node_id.clone();
+        let Some(nodes) = schema.shard_nodes.as_ref() else {
+            return Err(KausError::BadRequest(format!(
+                "index `{index}` does not place its shards across nodes, so there \
+                 is no leadership to take over."
+            )));
+        };
+
+        let count = schema.shards.max(1);
+        let targets: Vec<usize> = match shard {
+            Some(s) if s >= count => {
+                return Err(KausError::BadRequest(format!(
+                    "index `{index}` has {count} shard(s), so there is no shard {s}."
+                )))
+            }
+            Some(s) => vec![s],
+            // Every shard this node could take over. Asking for the whole
+            // index is the normal case: a node dies holding several shards,
+            // and whoever is taking over wants them all in one call rather
+            // than a call per shard, each of which could half-succeed.
+            None => (0..count).collect(),
+        };
+
+        let mut out = Promotion::default();
+        // The placement as it will be, built whole before anything is
+        // written. A promotion that changed two shards and failed on the
+        // third would leave a placement nobody asked for.
+        let mut placement: Vec<Vec<String>> =
+            (0..count).map(|i| nodes.copies(i).to_vec()).collect();
+
+        for s in targets {
+            let copies = &placement[s];
+            if copies.first().map(String::as_str) == Some(me.as_str()) {
+                out.skipped.push(Skipped {
+                    index: index.to_string(),
+                    shard: s,
+                    reason: format!("node `{me}` already leads this shard"),
+                });
+                continue;
+            }
+            let Some(at) = copies.iter().position(|n| *n == me) else {
+                out.skipped.push(Skipped {
+                    index: index.to_string(),
+                    shard: s,
+                    reason: format!(
+                        "node `{me}` holds no copy of this shard, so it has nothing \
+                         to lead with. Its copies are on {}.",
+                        copies.join(", ")
+                    ),
+                });
+                continue;
+            };
+            let from = placement[s][0].clone();
+            // Rotated, not swapped. The order of the copies after the leader
+            // is the order the next promotion will walk, so an unrelated
+            // node must not be moved up the queue by a promotion it was not
+            // part of.
+            let mine = placement[s].remove(at);
+            placement[s].insert(0, mine);
+            out.promoted.push(Promoted {
+                index: index.to_string(),
+                shard: s,
+                from,
+                epoch: kaus_core::Epoch::none(),
+            });
+        }
+
+        if out.promoted.is_empty() {
+            return Ok(out);
+        }
+
+        // Written before the reopen, because the schema is what a restart
+        // reads. A node that reopened as leader and then failed to record it
+        // would lead until it next restarted and then quietly stop, which is
+        // the worst of both.
+        let mut next = IndexSchema::clone(&schema);
+        next.shard_nodes = Some(kaus_core::schema::ShardNodes::Replicated(placement));
+        self.schemas.put(next.clone())?;
+
+        if let Err(e) = self.reopen_under(index, next) {
+            // Put the placement back, and open the index again under it.
+            // The shards on disk are untouched, so the node can be exactly
+            // what it was, and leaving it serving beats leaving it closed
+            // by a promotion that did not take.
+            let restore = IndexSchema::clone(&schema);
+            let _ = self.schemas.put(restore.clone());
+            let _ = self.reopen_under(index, restore);
+            return Err(KausError::Internal(format!(
+                "node `{me}` recorded itself as leader of index `{index}` and \
+                 then could not open the shards to lead them ({e}). The \
+                 placement has been put back as it was."
+            )));
+        }
+
+        let epoch = self
+            .leadership
+            .read()
+            .expect("leadership lock")
+            .epoch
+            .clone();
+        for p in &mut out.promoted {
+            p.epoch = epoch.clone();
+        }
+        Ok(out)
     }
 
     fn census(&self) -> Result<Vec<crate::engine::IndexCensus>> {

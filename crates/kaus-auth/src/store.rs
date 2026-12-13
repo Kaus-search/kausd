@@ -1,9 +1,10 @@
 //! The credentials file: what it looks like, and what makes one invalid.
 //!
 //! One JSON file holds users, API keys and roles. It is read once at startup
-//! and can be re-read on demand; nothing here writes it, because a server that
-//! can rewrite its own credentials is a server whose credentials an attacker
-//! can rewrite.
+//! and not again: changing a credential means restarting the node, which is
+//! a real limitation and is listed as one. Nothing here writes the file,
+//! because a server that can rewrite its own credentials is a server whose
+//! credentials an attacker can rewrite.
 //!
 //! Loading is strict. A role named by a user but not defined, a password hash
 //! that does not parse, an empty name: each stops the server from starting

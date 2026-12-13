@@ -153,7 +153,8 @@ configuration you benchmark is not the configuration you run.
   OpenSearch. A second copy costs Kaus a synchronous round trip per write.
   Comparing them fairly needs two machines, which this harness does not have.
 - **Recovery.** Neither engine was killed mid-write and restarted here.
-  [docs/durability.md](durability.md) covers what Kaus promises.
+  [docs/design-decisions.md](design-decisions.md) covers what Kaus promises
+  and why.
 - **Scale.** 200,000 documents fit in page cache on both sides. This measures
   the engines, not what either does when the index exceeds memory — where
   OpenSearch's many years of work on exactly that problem would likely tell.
