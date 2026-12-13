@@ -390,10 +390,80 @@ pub const EPOCH_SPAN_MS: i64 = 720 * 24 * 60 * 60 * 1000;
 ///
 /// Every value is a pure function of the seed and the document's ordinal, so
 /// two runs with the same arguments produce the same corpus.
-pub fn generate(n: usize, seed: u64) -> Vec<Doc> {
+/// Where a run's documents come from.
+///
+/// A benchmark corpus is read twice, once per engine, and at the sizes worth
+/// measuring it cannot be held in memory beside the engines. So it is
+/// described rather than materialised, and handed over as a fresh stream each
+/// time it is needed.
+pub enum Corpus {
+    /// A corpus read from a file, small enough to hold. The demo corpus.
+    Fixed(Vec<Doc>),
+    /// A corpus the generator makes on demand, deterministic in `seed`.
+    Generated { docs: usize, seed: u64 },
+}
+
+impl Corpus {
+    /// How many documents this corpus holds.
+    pub fn len(&self) -> usize {
+        match self {
+            Corpus::Fixed(docs) => docs.len(),
+            Corpus::Generated { docs, .. } => *docs,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The documents, from the beginning, without holding them.
+    pub fn stream(&self) -> Box<dyn Iterator<Item = Doc> + '_> {
+        match self {
+            Corpus::Fixed(docs) => Box::new(docs.iter().cloned()),
+            Corpus::Generated { docs, seed } => Box::new(stream(*docs, *seed)),
+        }
+    }
+
+    /// The first `max` documents, for things that need to look at the corpus
+    /// rather than load it: picking query terms, picking ids to bump.
+    ///
+    /// A sample, not the whole corpus, because the whole corpus may be a
+    /// billion documents. The generator draws each document independently, so
+    /// a prefix has the same shape as the whole: the terms that are common in
+    /// it are the terms that are common everywhere. What a sample cannot give
+    /// is an absolute frequency, and nothing here asks for one -- the suite
+    /// compares the two engines against each other at run time, never against
+    /// a count worked out here.
+    pub fn sample(&self, max: usize) -> Vec<Doc> {
+        self.stream().take(max).collect()
+    }
+}
+
+/// The corpus as a stream, one document at a time.
+///
+/// Identical, document for document, to what [`generate`] returns for the same
+/// `n` and `seed` -- it is the same loop -- but it never holds more than the
+/// document it is handing over. A `Doc` is a `Map<String, Value>` of nineteen
+/// fields, well over a kilobyte of heap once its keys and strings are counted,
+/// so a corpus big enough to be worth measuring does not fit in memory beside
+/// the engines it is meant to be measuring.
+///
+/// The generator is one rolling RNG, so it cannot be seeked: a caller that
+/// needs the corpus twice -- once per engine -- asks for a fresh stream with
+/// the same seed and gets the same documents in the same order.
+pub fn stream(n: usize, seed: u64) -> impl Iterator<Item = Doc> {
     let mut rng = Rng::new(seed);
-    let mut docs = Vec::with_capacity(n);
-    for i in 0..n {
+    (0..n).map(move |i| make_doc(&mut rng, i))
+}
+
+/// The corpus, all of it resident. Prefer [`stream`] for anything large.
+pub fn generate(n: usize, seed: u64) -> Vec<Doc> {
+    stream(n, seed).collect()
+}
+
+fn make_doc(rng: &mut Rng, i: usize) -> Doc {
+    {
+        let rng = &mut *rng;
         let language = LANGUAGES[rng.below(LANGUAGES.len())];
         let vocab = vocabulary(language);
 
@@ -455,9 +525,8 @@ pub fn generate(n: usize, seed: u64) -> Vec<Doc> {
             doc.insert("region".into(), json!(REGIONS[rng.below(REGIONS.len())]));
         }
 
-        docs.push(doc);
+        doc
     }
-    docs
 }
 
 // ------------------------------------------------------------------ schema ---
@@ -747,5 +816,47 @@ mod tests {
             body["settings"]["index"]["refresh_interval"],
             json!("1000ms")
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_gives_the_same_corpus_as_holding_it() {
+        // The whole point: a run that streams its corpus must measure the same
+        // documents as a run that held it, or every number moves for a reason
+        // that has nothing to do with the engines.
+        let held = generate(5_000, 20251211);
+        let streamed: Vec<Doc> = stream(5_000, 20251211).collect();
+        assert_eq!(held, streamed);
+    }
+
+    #[test]
+    fn a_fresh_stream_repeats_itself() {
+        // Each engine is loaded from its own stream, so the second must be the
+        // first, document for document.
+        let a: Vec<Doc> = stream(2_000, 7).collect();
+        let b: Vec<Doc> = stream(2_000, 7).collect();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_sample_is_a_prefix_of_the_corpus() {
+        let c = Corpus::Generated {
+            docs: 10_000,
+            seed: 3,
+        };
+        let sample = c.sample(100);
+        let full: Vec<Doc> = stream(10_000, 3).take(100).collect();
+        assert_eq!(sample, full);
+        assert_eq!(c.len(), 10_000);
+    }
+
+    #[test]
+    fn a_sample_cannot_exceed_the_corpus() {
+        let c = Corpus::Generated { docs: 50, seed: 1 };
+        assert_eq!(c.sample(1_000).len(), 50);
     }
 }

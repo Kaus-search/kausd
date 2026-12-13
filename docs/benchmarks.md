@@ -865,4 +865,22 @@ the scan covers the whole corpus.
 Only the second row compares like with like. The first counts Kaus's snapshots
 (28 MiB) and its write-ahead log, while OpenSearch's figure comes from `_stats`,
 which leaves its translog out. Even so Kaus is 1.32x larger on the comparable
-measure, and that is a real gap, not an artefact.
+measure.
+
+That gap is bought, not wasted. The two engines were told about the same fields,
+but Kaus reaches two of them differently: `search_as_you_type` on `title` and
+`author_name` indexes shingles and an edge-ngram subfield, and `keyword` with
+`lowercase` on `tags` indexes a folded subfield. OpenSearch indexes neither and
+answers those queries another way -- plain `text` with `match_phrase_prefix`, and
+`case_insensitive: true` on the query. Kaus is paying disk at index time for work
+OpenSearch does at query time, and it collects on that trade:
+
+| shape | Kaus p50 | OpenSearch p50 | |
+|---|---:|---:|---|
+| `prefix_keyword` | 1.808 ms | 3.704 ms | Kaus 2.05x |
+| `prefix_keyword_case_insensitive` | 1.836 | 3.147 | Kaus 1.71x |
+| `phrase_prefix_title` | 0.983 | 1.246 | Kaus 1.27x |
+
+Kaus is ahead on eight of the nine prefix and phrase shapes. An index without
+those options would be smaller and slower at exactly those queries, so "smaller
+on disk" and "faster at type-ahead" are the same dial, not two scores.

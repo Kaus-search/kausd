@@ -184,10 +184,13 @@ async fn main() -> Result<()> {
             )
             .context("parsing the demo schema")?;
             schema["name"] = Value::String(cli.index.clone());
-            (docs, schema)
+            (corpus::Corpus::Fixed(docs), schema)
         }
         Mode::Full => {
-            let docs = corpus::generate(cli.docs, cli.seed);
+            let docs = corpus::Corpus::Generated {
+                docs: cli.docs,
+                seed: cli.seed,
+            };
             let schema = serde_json::to_value(corpus::kaus_schema(&cli.index))?;
             (docs, schema)
         }

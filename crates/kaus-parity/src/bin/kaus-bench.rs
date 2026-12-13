@@ -228,7 +228,7 @@ async fn main() -> Result<()> {
     kaus.create_index(&serde_json::to_value(&schema)?).await?;
 
     eprintln!("==> loading");
-    let load = kaus.load(&docs, cli.bulk_batch).await?;
+    let load = kaus.load(docs.iter().cloned(), cli.bulk_batch).await?;
     kaus.refresh().await?;
     let index_rate = load.docs_per_second();
     eprintln!("    {index_rate:.0} docs/s");
@@ -265,7 +265,7 @@ async fn main() -> Result<()> {
             k.delete_index().await.ok();
             k.create_index(&serde_json::to_value(&schema)?).await?;
             eprintln!("==> loading the comparison engine");
-            let l = k.load(&docs, cli.bulk_batch).await?;
+            let l = k.load(docs.iter().cloned(), cli.bulk_batch).await?;
             k.refresh().await?;
             eprintln!("    {:.0} docs/s", l.docs_per_second());
             wait_until_settled(&other_dir, "comparison").await;

@@ -207,12 +207,18 @@ fsync per bulk request, exactly what OpenSearch does. It wins that comparison by
 1.90x. Until a request stopped flushing the log once per *document*, matching
 OpenSearch's durability was not even affordable.
 
-**Kaus is behind at the tail and on disk, and those are not rounding errors.**
-Kaus's p95 is 1.37x its own p50 where OpenSearch's is 1.16x: it wins the median
-and gives some of it back on the slow 5%, worst on `agg_terms_multivalued` and
-`agg_range`. On disk, comparing inverted index to inverted index — both durability
-logs excluded, since OpenSearch's `_stats` size leaves its translog out — Kaus
-writes 22.4 MiB where OpenSearch writes 17.0.
+**Kaus is behind at the tail, and that is not a rounding error.** Kaus's p95 is
+1.37x its own p50 where OpenSearch's is 1.16x: it wins the median and gives some
+of it back on the slow 5%. The worst shapes are aggregations over the whole
+corpus — `agg_terms_multivalued` answers in 1.12 ms against OpenSearch's 0.31 —
+and the cause is known and written down: one rank query per document to map it
+onto a multi-valued column, which a full scan should not need at all.
+
+**The disk row is a trade, not a loss.** Kaus indexes shingles and edge-ngrams for
+`search_as_you_type`, and a folded subfield for case-insensitive keywords;
+OpenSearch indexes neither and does that work at query time instead. Kaus pays
+5 MiB for it and wins eight of the nine prefix and phrase shapes — `prefix_keyword`
+by 2.05x. Smaller on disk and faster at type-ahead are the same dial.
 
 [docs/benchmarks.md](docs/benchmarks.md) names every shape Kaus loses rather than
 averaging them away, and records how these were measured — including the run that

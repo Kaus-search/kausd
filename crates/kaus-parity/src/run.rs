@@ -115,11 +115,17 @@ fn summarise(samples: Vec<f64>) -> Latency {
     }
 }
 
+/// How many documents the probes and the counter benchmark look at.
+///
+/// Enough that the term-frequency tables settle; small enough that a billion-
+/// document run does not try to hold its corpus. See `Corpus::sample`.
+const PROBE_SAMPLE_MAX: usize = 2_000_000;
+
 /// Load both engines and run everything.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     plan: &Plan,
-    docs: &[Doc],
+    corpus: &crate::corpus::Corpus,
     kaus_schema: &Value,
     os_index_body: &Value,
     kaus: &Kaus,
@@ -136,15 +142,16 @@ pub async fn run(
         .await
         .context("creating the OpenSearch index")?;
 
-    eprintln!("-> loading {} documents into kaus", docs.len());
-    let kaus_load = kaus.load(docs, plan.bulk_batch).await?;
+    eprintln!("-> loading {} documents into kaus", corpus.len());
+    let kaus_load = kaus.load(corpus.stream(), plan.bulk_batch).await?;
     eprintln!(
         "   {:.0} ms ({:.0} docs/s)",
         kaus_load.total_ms(),
         kaus_load.docs_per_second()
     );
-    eprintln!("-> loading {} documents into opensearch", docs.len());
-    let os_load = os.load(docs, plan.bulk_batch).await?;
+    eprintln!("-> loading {} documents into opensearch", corpus.len());
+    // A fresh stream: the same seed gives the same documents in the same order.
+    let os_load = os.load(corpus.stream(), plan.bulk_batch).await?;
     eprintln!(
         "   {:.0} ms ({:.0} docs/s)",
         os_load.total_ms(),
@@ -206,7 +213,9 @@ pub async fn run(
         );
     }
 
-    let probes = Probes::from_corpus(docs);
+    // A bounded sample, not the corpus: see `Corpus::sample`.
+    let corpus_sample = corpus.sample(PROBE_SAMPLE_MAX);
+    let probes = Probes::from_corpus(&corpus_sample);
     let schema: kaus_core::IndexSchema = serde_json::from_value(kaus_schema.clone())
         .context("parsing the Kaus schema back into IndexSchema")?;
     let (cases, skipped) = suite::build(&schema, &probes);
@@ -275,7 +284,7 @@ pub async fn run(
             "-> write path: {} counter bumps per engine",
             plan.counter_ops
         );
-        Some(counter_benchmark(kaus, os, docs, plan.counter_ops).await?)
+        Some(counter_benchmark(kaus, os, &corpus_sample, plan.counter_ops).await?)
     } else {
         None
     };
@@ -283,7 +292,7 @@ pub async fn run(
     env.finish();
     Ok(RunResult {
         plan_mode: plan.mode,
-        docs: docs.len(),
+        docs: corpus.len(),
         seed: plan.seed,
         reps: plan.reps,
         warmup: plan.warmup,

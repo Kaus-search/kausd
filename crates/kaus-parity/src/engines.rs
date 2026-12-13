@@ -349,11 +349,26 @@ impl Kaus {
 
     /// Load the corpus through `_bulk`, one `{"op":"index","doc":{...}}` per
     /// line, then commit.
-    pub async fn load(&self, docs: &[Doc], batch: usize) -> Result<LoadStats> {
+    /// Load a corpus, taking it a batch at a time.
+    ///
+    /// Takes an iterator rather than a slice so the caller can hand over a
+    /// corpus it never holds: at the sizes worth measuring, the documents
+    /// would not fit in memory beside the engine being measured.
+    pub async fn load<I>(&self, docs: I, batch: usize) -> Result<LoadStats>
+    where
+        I: IntoIterator<Item = Doc>,
+    {
         let started = Instant::now();
-        for chunk in docs.chunks(batch) {
+        let mut docs = docs.into_iter();
+        let mut count: usize = 0;
+        loop {
+            let chunk: Vec<Doc> = docs.by_ref().take(batch).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            count += chunk.len();
             let mut body = String::with_capacity(chunk.len() * 400);
-            for d in chunk {
+            for d in &chunk {
                 body.push_str(&serde_json::to_string(&json!({"op": "index", "doc": d}))?);
                 body.push('\n');
             }
@@ -383,7 +398,7 @@ impl Kaus {
         let refresh_started = Instant::now();
         self.refresh().await?;
         Ok(LoadStats {
-            docs: docs.len(),
+            docs: count,
             index_ms,
             refresh_ms: refresh_started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -642,11 +657,22 @@ impl OpenSearch {
         Ok(())
     }
 
-    pub async fn load(&self, docs: &[Doc], batch: usize) -> Result<LoadStats> {
+    /// Load a corpus, taking it a batch at a time. See [`Kaus::load`].
+    pub async fn load<I>(&self, docs: I, batch: usize) -> Result<LoadStats>
+    where
+        I: IntoIterator<Item = Doc>,
+    {
         let started = Instant::now();
-        for chunk in docs.chunks(batch) {
+        let mut docs = docs.into_iter();
+        let mut count: usize = 0;
+        loop {
+            let chunk: Vec<Doc> = docs.by_ref().take(batch).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            count += chunk.len();
             let mut body = String::with_capacity(chunk.len() * 400);
-            for d in chunk {
+            for d in &chunk {
                 let id = d["id"].as_str().unwrap_or_default();
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n"));
                 body.push_str(&serde_json::to_string(d)?);
@@ -678,7 +704,7 @@ impl OpenSearch {
         let refresh_started = Instant::now();
         self.refresh().await?;
         Ok(LoadStats {
-            docs: docs.len(),
+            docs: count,
             index_ms,
             refresh_ms: refresh_started.elapsed().as_secs_f64() * 1000.0,
         })
