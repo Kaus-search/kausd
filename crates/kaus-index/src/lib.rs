@@ -51,6 +51,10 @@ pub const DEFAULT_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
 /// room above its own floor of 15 MiB so rounding cannot land underneath it.
 const MIN_WRITER_HEAP_PER_THREAD: usize = 16 * 1024 * 1024;
 
+/// Shards of the uncommitted-writes map. Enough that threads feeding one index
+/// rarely meet; small enough that clearing them all on commit is nothing.
+const PENDING_SHARDS: usize = 64;
+
 /// Tantivy indexing threads.
 ///
 /// Tantivy defaults to one per core, and **each one seals its own segment at
@@ -137,7 +141,13 @@ struct Inner {
     generation: AtomicU64,
     /// Documents written since the last commit, so a read-modify-write sees its
     /// own uncommitted writes. `None` marks a delete. Cleared on commit.
-    pending_docs: Mutex<HashMap<DocId, Option<Document>>>,
+    ///
+    /// Sharded by document id, and not for the usual reason. One mutex here is
+    /// touched by every single indexed document -- and holds a clone of it --
+    /// so it serialised writing however many threads were feeding the index.
+    /// It was the last thing holding one index below what sixteen separate
+    /// indices could do, since each of those had a map of its own.
+    pending_docs: Box<[Mutex<HashMap<DocId, Option<Document>>>]>,
 }
 
 struct Committer {
@@ -235,7 +245,9 @@ impl KausIndex {
             current,
             pending: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            pending_docs: Mutex::new(HashMap::new()),
+            pending_docs: (0..PENDING_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
         });
 
         let committer = if options.background_commit && inner.schema.commit_interval_ms > 0 {
@@ -279,7 +291,7 @@ impl KausIndex {
         writer.delete_term(self.inner.fields.id_term(&doc.id));
         writer.add_document(td).map_err(tv)?;
         self.inner
-            .pending_docs
+            .pending_shard(&doc.id)
             .lock()
             .insert(doc.id.clone(), Some(doc.clone()));
         self.inner.pending.fetch_add(1, Ordering::Release);
@@ -314,7 +326,7 @@ impl KausIndex {
     pub fn delete_doc(&self, id: &DocId) -> Result<()> {
         let writer = self.inner.writer.read();
         writer.delete_term(self.inner.fields.id_term(id));
-        self.inner.pending_docs.lock().insert(id.clone(), None);
+        self.inner.pending_shard(id).lock().insert(id.clone(), None);
         self.inner.pending.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -334,7 +346,7 @@ impl KausIndex {
     /// The document as the writer currently sees it: uncommitted writes first,
     /// then the committed index. This is what `update_doc` reads.
     pub fn get_document(&self, id: &DocId) -> Result<Option<Document>> {
-        if let Some(pending) = self.inner.pending_docs.lock().get(id) {
+        if let Some(pending) = self.inner.pending_shard(id).lock().get(id) {
             return Ok(pending.clone());
         }
         self.reader().get_document(id)
@@ -418,13 +430,29 @@ impl Drop for KausIndex {
 }
 
 impl Inner {
+    /// The uncommitted-writes map a document belongs to.
+    ///
+    /// FNV-1a, so the choice is the same in every process and every release.
+    /// It never leaves memory, so it would survive a weaker hash, but a map
+    /// whose shard can move is a map that loses a read-your-own-write.
+    fn pending_shard(&self, id: &DocId) -> &Mutex<HashMap<DocId, Option<Document>>> {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in id.as_str().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        &self.pending_docs[(h % PENDING_SHARDS as u64) as usize]
+    }
+
     fn commit(&self) -> Result<()> {
         // The exclusive side of the writer lock covers the counter reset too, so
         // a write racing with a commit is never counted as committed.
         let mut writer = self.writer.write();
         writer.commit().map_err(tv)?;
         self.pending.store(0, Ordering::Release);
-        self.pending_docs.lock().clear();
+        for shard in self.pending_docs.iter() {
+            shard.lock().clear();
+        }
         self.tantivy_reader.reload().map_err(tv)?;
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.current.store(Arc::new(ReaderInner {
