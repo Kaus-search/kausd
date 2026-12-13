@@ -100,6 +100,7 @@ pub fn router(state: AppState) -> Router {
         )
         // Operations.
         .route("/v1/_logging", get(logging_get).put(logging_put))
+        .route("/v1/_cluster/role", get(role_get).put(role_put))
         .route("/v1/_snapshot", post(snapshot).get(repositories::list))
         .route(
             "/v1/_snapshot/{repo}",
@@ -408,6 +409,74 @@ async fn logging_put(Json(req): Json<LoggingRequest>) -> ApiResult<Json<LoggingR
     tracing::warn!(level = %req.level, "log filter changed at runtime");
 
     Ok(Json(LoggingResponse { level: req.level }))
+}
+
+#[derive(Serialize)]
+struct RoleResponse {
+    role: String,
+    /// Log offset this node's leadership was taken at. Absent if it has never
+    /// held one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RoleRequest {
+    role: String,
+}
+
+fn role_response(l: crate::tantivy_engine::Leadership) -> RoleResponse {
+    let claimed = l.epoch.is_claimed();
+    RoleResponse {
+        role: match l.role {
+            crate::tantivy_engine::Role::Leader => "leader".to_string(),
+            crate::tantivy_engine::Role::Follower => "follower".to_string(),
+        },
+        epoch_at: claimed.then_some(l.epoch.at),
+        epoch_by: claimed.then_some(l.epoch.by),
+    }
+}
+
+/// What this node is right now.
+///
+/// The thing an operator needs before it takes a node down: whether this is
+/// the one that accepts writes.
+async fn role_get(State(state): State<AppState>) -> ApiResult<Json<RoleResponse>> {
+    Ok(Json(role_response(state.engine.leadership())))
+}
+
+/// Change what this node is, without restarting it.
+///
+/// This exists for a rollout. Restarting the leader is the last step of every
+/// rolling update, and for the length of that restart nothing accepts writes.
+/// Promoting a follower first shortens that to the length of this call.
+///
+/// Promotion is deliberately not conditional on being caught up: a node that
+/// cannot reach the end of the log is exactly the node you are promoting away
+/// from. Safety does not come from the new leader being ahead -- it comes from
+/// the old one's writes ceasing to count the moment the new epoch lands in the
+/// log, which every applier works out for itself.
+///
+/// Not persisted. A role someone changed by hand should not survive the next
+/// restart and quietly contradict the deployment that started the process.
+async fn role_put(
+    State(state): State<AppState>,
+    Json(req): Json<RoleRequest>,
+) -> ApiResult<Json<RoleResponse>> {
+    let engine = state.engine.clone();
+    let wanted = req.role.to_ascii_lowercase();
+    let next = blocking(move || match wanted.as_str() {
+        "leader" => engine.promote(),
+        "follower" => engine.demote(),
+        other => Err(KausError::BadRequest(format!(
+            "role must be \"leader\" or \"follower\", got {other:?}"
+        ))),
+    })
+    .await?;
+
+    Ok(Json(role_response(next)))
 }
 
 async fn snapshot(State(state): State<AppState>) -> ApiResult<Json<SnapshotResponse>> {
