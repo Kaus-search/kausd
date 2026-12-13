@@ -85,6 +85,35 @@ smaller, so there is a point past which more shards buy nothing.
 The whole of the difference is whether the query has to visit shards that
 cannot contain its answer.
 
+### Routing against filtering, which is the honest comparison
+
+The routed figure above flatters routing, because the two sides are not
+answering the same question: a routed query searches one shard and returns what
+is in it, while the unsharded query searches everything. The smaller search is
+quicker because it is a smaller search.
+
+What a multi-tenant application actually writes on the unsharded engine is a
+filter — `tenant = T` alongside the query — which returns exactly what a shard
+routed on tenant returns. `crates/kaus-index/tests/routing_vs_filter.rs`
+measures that, using the same `ConstScoreQuery(.., 0.0)` filter clause
+`kaus-query` itself compiles, and asserts both sides return an identical set of
+documents before reporting any timing.
+
+| 200,000 documents, 16 tenants | queries/s | |
+|---|---:|---:|
+| one index, tenant filter | 5,777 | — |
+| 16 shards, routed | **125,917** | **21.8x** |
+
+Both return the same documents. The difference is all mechanism: the filtered
+query walks the text query's postings across the whole corpus and throws away
+fifteen sixteenths of what it finds, while the routed query never looks at
+those documents at all. Filtering pays for the data it excludes; routing does
+not have it to exclude.
+
+This is the strongest case for sharding in this document, and it is also the
+narrowest: it holds only where a query is naturally confined to one partition.
+A search that spans tenants gets no part of it.
+
 ## What the network adds
 
 The measurements above are all in one process. Everything a multi-machine
