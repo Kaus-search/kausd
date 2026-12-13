@@ -49,7 +49,10 @@ impl Follower {
     /// Start following `log` from `from`, applying through `writer`.
     pub fn start(
         index: String,
-        source_name: &'static str,
+        // Owned, not `&'static str`: an index with several write streams names
+        // each stream's log separately, and those names are built at open time
+        // rather than being constants.
+        source_name: String,
         log: WriteLog,
         writer: Arc<Writer>,
         from: u64,
@@ -68,7 +71,7 @@ impl Follower {
                         return;
                     }
 
-                    let wait = match read_and_apply(source_name, &log, &writer, next) {
+                    let wait = match read_and_apply(&source_name, &log, &writer, next) {
                         Ok(None) => IDLE,
                         // The cursor is the log's own offset, never a count of
                         // what was applied. `apply_batch` skips what the

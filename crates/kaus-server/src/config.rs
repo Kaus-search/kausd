@@ -109,6 +109,26 @@ pub struct Config {
     #[arg(long, env = "KAUS_WRITER_THREADS", default_value_t = 2)]
     pub writer_threads: usize,
 
+    /// Write streams per index.
+    ///
+    /// A stream is one write-ahead log, one writer and one apply gate. A write
+    /// goes to a stream chosen by hashing its document id, so a document keeps
+    /// all its history in one stream and its own writes stay ordered. Streams
+    /// do not wait on each other, and they all feed one index, so searching,
+    /// scoring and aggregation are unchanged.
+    ///
+    /// One stream is the historical behaviour, and is why indexing used a
+    /// single core's worth of work however many were free: every write in the
+    /// process queued for the same lock.
+    ///
+    /// The count is part of the on-disk layout -- each stream has its own WAL
+    /// directory -- so it cannot be changed on an index that already has data.
+    /// Starting with a different one is refused rather than silently reading
+    /// a document's history out of the wrong log. Not available with
+    /// `--kafka-brokers`: a replicated index has one log.
+    #[arg(long, env = "KAUS_WRITE_STREAMS", default_value_t = 1)]
+    pub write_streams: usize,
+
     /// Snapshots kept per index. Older ones are pruned after each new one.
     #[arg(long, env = "KAUS_SNAPSHOT_RETAIN", default_value_t = 3)]
     pub snapshot_retain: usize,
@@ -256,6 +276,7 @@ impl Config {
             snapshot_retain: 3,
             search_threads: 1,
             writer_threads: 2,
+            write_streams: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             kafka_brokers: None,
             kafka_topic_prefix: "kaus".to_string(),

@@ -68,7 +68,7 @@ impl Booted {
                     index: Arc::clone(&index) as Arc<dyn IndexSink>,
                     counters: Arc::clone(&counters) as Arc<dyn CounterStore>,
                     docs: Arc::clone(&docs) as Arc<dyn DocStore>,
-                    gate: writer.gate(),
+                    gates: vec![writer.gate()],
                 }),
         );
         Booted {
@@ -345,7 +345,7 @@ fn retention_keeps_the_newest_and_deletes_the_rest() {
             index: Arc::clone(&index) as Arc<dyn IndexSink>,
             counters: Arc::clone(&counters) as Arc<dyn CounterStore>,
             docs: Arc::clone(&docs) as Arc<dyn DocStore>,
-            gate: writer.gate(),
+            gates: vec![writer.gate()],
         });
 
     let mut ids = Vec::new();
