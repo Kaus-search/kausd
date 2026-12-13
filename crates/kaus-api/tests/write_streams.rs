@@ -382,3 +382,57 @@ fn documents_deleted_by_query_do_not_come_back_after_a_restart() {
         "a restart brought deleted documents back"
     );
 }
+
+#[test]
+fn an_update_sees_the_write_it_follows_even_before_a_commit() {
+    // The index keeps the documents written since the last commit in a map so
+    // that a read-modify-write sees its own uncommitted write. That map is
+    // sharded by document id; shard a document one way on write and another
+    // on read and the update would read the committed index instead, find
+    // nothing, and quietly drop the field it was meant to change.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = TantivyEngine::open(opts(dir.path(), 8)).expect("open");
+    engine.create_index(schema()).expect("create");
+
+    let mut ops = Vec::new();
+    for id in names(300) {
+        ops.push(doc(&id, "first"));
+        ops.push(WriteOp::Update {
+            id: DocId::from(id.clone()),
+            ops: vec![kaus_core::UpdateOp::Set {
+                field: "state".into(),
+                value: Value::Str("updated".into()),
+            }],
+            upsert: None,
+        });
+    }
+    for result in engine.apply_batch("t", ops) {
+        result.expect("write");
+    }
+
+    // Every document must have both the field the update set and the field
+    // only the original write had: an update that read nothing would have
+    // written a document with just `state`.
+    assert_eq!(
+        ids_matching(
+            &engine,
+            Query::Term {
+                field: "state".into(),
+                value: Value::Str("updated".into()),
+            }
+        ),
+        names(300),
+        "an update did not take"
+    );
+    assert_eq!(
+        ids_matching(
+            &engine,
+            Query::Term {
+                field: "grp".into(),
+                value: Value::Str("all".into()),
+            }
+        ),
+        names(300),
+        "an update lost the fields of the write it followed"
+    );
+}
