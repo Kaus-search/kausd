@@ -32,6 +32,21 @@ pub enum KausError {
     Storage(String),
     #[error("internal: {0}")]
     Internal(String),
+    /// No credentials, or credentials that did not verify. The message is
+    /// deliberately the same whichever it was: telling a caller that the user
+    /// exists but the password is wrong is the first half of a password
+    /// attack done for them.
+    #[error("{0}")]
+    Unauthenticated(String),
+    /// Authenticated, and not permitted.
+    #[error("{0}")]
+    Forbidden(String),
+    /// The request asks for more than this server will spend on it.
+    #[error("{0}")]
+    TooCostly(String),
+    /// Too many requests from this caller.
+    #[error("{0}")]
+    TooManyRequests(String),
 }
 
 impl KausError {
@@ -45,6 +60,14 @@ impl KausError {
             | KausError::Schema(_)
             | KausError::Expr(_)
             | KausError::Query(_) => 400,
+            KausError::Unauthenticated(_) => 401,
+            KausError::Forbidden(_) => 403,
+            // 400, because the request itself is the problem and retrying it
+            // unchanged will fail again: the client has to ask for less.
+            // That is a different instruction from 429 below, which means
+            // the same request would be fine later.
+            KausError::TooCostly(_) => 400,
+            KausError::TooManyRequests(_) => 429,
             KausError::Timeout(_) => 504,
             KausError::Storage(_) | KausError::Internal(_) => 500,
         }

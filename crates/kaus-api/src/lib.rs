@@ -26,6 +26,7 @@ pub mod error;
 pub mod es_aliases;
 pub mod exprs;
 pub mod forward;
+pub mod guard;
 pub mod log_control;
 pub mod mem;
 pub mod named;

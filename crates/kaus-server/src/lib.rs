@@ -19,6 +19,8 @@
 //! and exit 0.
 
 pub mod config;
+pub mod credtool;
+pub mod tls;
 pub mod logging;
 pub mod recover;
 pub mod seed;
@@ -97,6 +99,30 @@ impl Engines {
     }
 }
 
+/// Load the credentials file, or run open and say so.
+///
+/// The warning is deliberately loud and repeated in the readiness log,
+/// because the failure it guards against -- a port reachable from somewhere
+/// nobody meant it to be -- produces no symptom at all until it does.
+fn build_authenticator(cfg: &config::Config) -> Result<std::sync::Arc<kaus_auth::Authenticator>> {
+    let Some(path) = &cfg.auth_file else {
+        tracing::warn!(
+            "no --auth-file: this server authenticates nobody and permits everything, \
+             including deleting every index. Do not expose this port."
+        );
+        return Ok(kaus_auth::Authenticator::open());
+    };
+    let creds = kaus_auth::Credentials::load(path).map_err(anyhow::Error::msg)?;
+    let auth = kaus_auth::Authenticator::secured(creds, cfg.anonymous_roles.clone())
+        .map_err(anyhow::Error::msg)?;
+    tracing::info!(
+        path = %path.display(),
+        anonymous_roles = ?cfg.anonymous_roles,
+        "authentication is on"
+    );
+    Ok(auth)
+}
+
 /// A running server, with the pieces shutdown needs.
 pub struct Running {
     pub addr: SocketAddr,
@@ -148,24 +174,71 @@ pub async fn start(cfg: Config) -> Result<Running> {
         NamedQueries::with_file(cfg.data_dir.join("named_queries.json"))
             .context("loading named queries")?,
     );
+    let auth = build_authenticator(&cfg)?;
     let state = AppState::new(engines.as_engine())
         .with_queries(queries)
+        .with_auth(auth)
         .with_default_timeout_ms(cfg.search_timeout_ms);
     let app = router(state);
 
-    let listener = tokio::net::TcpListener::bind(&cfg.addr)
-        .await
-        .with_context(|| format!("binding {}", cfg.addr))?;
-    let addr = listener.local_addr()?;
+    // The TLS config is built before anything binds, so a bad certificate is
+    // a server that does not start rather than one that accepts connections
+    // and fails every handshake.
+    let tls = match (&cfg.tls_cert, &cfg.tls_key) {
+        (Some(cert), Some(key)) => Some(tls::load(cert, key)?),
+        _ => None,
+    };
 
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
+    let grace = Duration::from_millis(cfg.shutdown_grace_ms);
+
+    let (addr, server) = match tls {
+        None => {
+            let listener = tokio::net::TcpListener::bind(&cfg.addr)
+                .await
+                .with_context(|| format!("binding {}", cfg.addr))?;
+            let addr = listener.local_addr()?;
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await
+            });
+            (addr, server)
+        }
+        Some(config) => {
+            // Bound here rather than inside axum-server so that `--addr
+            // 127.0.0.1:0` still reports the port it actually got, which is
+            // what the tests and anything reading the startup line need.
+            let listener = std::net::TcpListener::bind(&cfg.addr)
+                .with_context(|| format!("binding {}", cfg.addr))?;
+            let addr = listener.local_addr()?;
+            listener
+                .set_nonblocking(true)
+                .context("putting the listener in non-blocking mode")?;
+
+            let handle = axum_server::Handle::new();
+            // The handshake happens in each connection's own task, so a
+            // client that opens a socket and then says nothing stalls itself
+            // and not the accept loop.
+            let shutdown = handle.clone();
+            tokio::spawn(async move {
                 let _ = rx.await;
-            })
-            .await
-    });
+                shutdown.graceful_shutdown(Some(grace));
+            });
+            let server = tokio::spawn(async move {
+                axum_server::from_tcp_rustls(
+                    listener,
+                    axum_server::tls_rustls::RustlsConfig::from_config(config),
+                )
+                .handle(handle)
+                .serve(app.into_make_service())
+                .await
+            });
+            (addr, server)
+        }
+    };
 
     let mut timers = Vec::new();
     timers.push(spawn_commit_timer(&cfg, engines.clone()));
@@ -179,6 +252,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         %addr,
         engine = ?cfg.engine,
         data_dir = %cfg.data_dir.display(),
+        tls = cfg.tls_cert.is_some(),
         "kausd listening"
     );
 
@@ -189,7 +263,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         shutdown: tx,
         server,
         timers,
-        grace: Duration::from_millis(cfg.shutdown_grace_ms),
+        grace,
     })
 }
 

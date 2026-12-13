@@ -24,6 +24,10 @@ pub fn error_type(e: &KausError) -> &'static str {
         KausError::Timeout(_) => "timeout",
         KausError::Storage(_) => "storage",
         KausError::Internal(_) => "internal",
+        KausError::Unauthenticated(_) => "unauthenticated",
+        KausError::Forbidden(_) => "forbidden",
+        KausError::TooCostly(_) => "too_costly",
+        KausError::TooManyRequests(_) => "too_many_requests",
     }
 }
 

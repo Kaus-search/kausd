@@ -19,10 +19,33 @@ pub static malloc_conf: &[u8] = b"dirty_decay_ms:1000,muzzy_decay_ms:1000\0";
 
 use anyhow::Result;
 use clap::Parser;
-use kaus_server::{config::Config, logging, run};
+use kaus_server::{config::Config, credtool, logging, run};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Two subcommands, checked before the flags are parsed because they take
+    // none of them and exist only to help write a credentials file.
+    let argv: Vec<String> = std::env::args().collect();
+    match argv.get(1).map(String::as_str) {
+        Some("hash-password") => {
+            let code = credtool::hash_password(&argv[2..]);
+            std::process::exit(if code == std::process::ExitCode::SUCCESS {
+                0
+            } else {
+                1
+            });
+        }
+        Some("generate-api-key") => {
+            let code = credtool::generate_api_key(&argv[2..]);
+            std::process::exit(if code == std::process::ExitCode::SUCCESS {
+                0
+            } else {
+                1
+            });
+        }
+        _ => {}
+    }
+
     let cfg = Config::parse();
     if let Err(why) = cfg.check() {
         eprintln!("kausd: {why}");

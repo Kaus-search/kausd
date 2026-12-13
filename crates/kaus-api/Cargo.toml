@@ -13,6 +13,7 @@ description = "HTTP API, named queries and OpenAPI."
 
 [dependencies]
 kaus-core.workspace = true
+kaus-auth.workspace = true
 kaus-schema.workspace = true
 kaus-es.workspace = true
 kaus-analysis.workspace = true
@@ -47,3 +48,4 @@ tempfile.workspace = true
 # Test-only: `tower::ServiceExt::oneshot` drives the router without a socket.
 # Already in the lockfile as an axum dependency.
 tower = { version = "0.5", features = ["util"] }
+base64.workspace = true

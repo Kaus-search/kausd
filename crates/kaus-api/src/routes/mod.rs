@@ -31,6 +31,9 @@ pub struct AppState {
     pub engine: Arc<dyn Engine>,
     /// For sending a request on to the node that holds its shard.
     pub peers: Arc<crate::forward::Peers>,
+    /// Who may do what. `Authenticator::open()` by default, which
+    /// authenticates nobody and permits everything.
+    pub auth: Arc<kaus_auth::Authenticator>,
     pub queries: Arc<NamedQueries>,
     /// Index aliases, which only the Elasticsearch-compatible routes use.
     pub aliases: Arc<crate::es_aliases::Aliases>,
@@ -51,12 +54,18 @@ impl AppState {
                 node_id,
                 std::time::Duration::from_secs(30),
             )),
+            auth: kaus_auth::Authenticator::open(),
             queries: Arc::new(NamedQueries::new()),
             aliases,
             metrics: obs::install(),
             default_timeout_ms: 5_000,
             wait_for_timeout_ms: 10_000,
         }
+    }
+
+    pub fn with_auth(mut self, auth: Arc<kaus_auth::Authenticator>) -> Self {
+        self.auth = auth;
+        self
     }
 
     pub fn with_queries(mut self, queries: Arc<NamedQueries>) -> Self {
@@ -177,6 +186,14 @@ pub fn router(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/openapi.yaml", get(openapi))
         .fallback(not_found)
+        // Layers wrap outside-in, so the one added first runs last. The gate
+        // goes on first and so sits closest to the handlers: everything it
+        // refuses is still counted by `obs::track` and still traced, which is
+        // how an operator sees a rise in 401s at all.
+        .layer(middleware::from_fn_with_state(
+            state.auth.clone(),
+            crate::guard::guard,
+        ))
         .layer(middleware::from_fn(obs::track))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

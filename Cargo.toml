@@ -23,6 +23,7 @@ kaus-snapshot  = { path = "crates/kaus-snapshot" }
 kaus-api       = { path = "crates/kaus-api" }
 kaus-painless  = { path = "crates/kaus-painless" }
 kaus-es        = { path = "crates/kaus-es" }
+kaus-auth      = { path = "crates/kaus-auth" }
 
 tantivy    = "0.26"
 serde      = { version = "1", features = ["derive"] }
@@ -52,6 +53,17 @@ clap       = { version = "4", features = ["derive"] }
 reqwest    = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 metrics    = "0.24"
 metrics-exporter-prometheus = "0.16"
+base64     = "0.22"
+sha2       = "0.10"
+subtle     = "2"
+rand       = "0.8"
+# argon2id for user passwords, which are low-entropy and need a slow hash.
+# API keys are 256-bit random and use SHA-256: see crates/kaus-auth/src/secret.rs.
+argon2     = "0.5"
+percent-encoding = "2"
+rustls-pemfile = "2"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 proptest   = "1"
 tempfile   = "3"
 

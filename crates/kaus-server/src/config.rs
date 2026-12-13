@@ -208,6 +208,38 @@ pub struct Config {
     )]
     pub peers: Vec<String>,
 
+    /// Credentials file: users, API keys and roles, as JSON.
+    ///
+    /// Without it Kaus authenticates nobody and permits everything, which is
+    /// what a laptop wants and what no exposed port does. With it, every
+    /// request must carry credentials that some role permits -- except the
+    /// health probes, which answer either way because a probe cannot present
+    /// any and a 401 there takes the pod down.
+    ///
+    /// Make one with `kausd hash-password` and `kausd generate-api-key`.
+    #[arg(long, env = "KAUS_AUTH_FILE")]
+    pub auth_file: Option<PathBuf>,
+
+    /// Give unauthenticated requests this role. Repeatable.
+    ///
+    /// Only meaningful with --auth-file. The usual use is a read-only role
+    /// for a dashboard that cannot hold a secret. Without it, a request with
+    /// no credentials is refused.
+    #[arg(
+        long = "anonymous-role",
+        env = "KAUS_ANONYMOUS_ROLES",
+        value_delimiter = ','
+    )]
+    pub anonymous_roles: Vec<String>,
+
+    /// PEM certificate chain to serve HTTPS with. Needs --tls-key.
+    #[arg(long, env = "KAUS_TLS_CERT")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// PEM private key for --tls-cert. PKCS#8, PKCS#1 or SEC1.
+    #[arg(long, env = "KAUS_TLS_KEY")]
+    pub tls_key: Option<PathBuf>,
+
     /// JSON corpus to load at boot, so `docker run` gives a working demo.
     #[arg(long, env = "KAUS_SEED")]
     pub seed: Option<PathBuf>,
@@ -322,6 +354,24 @@ impl Config {
         if self.kafka_topic_prefix.trim().is_empty() {
             return Err("--kafka-topic-prefix must not be empty".to_string());
         }
+        if !self.anonymous_roles.is_empty() && self.auth_file.is_none() {
+            return Err(
+                "--anonymous-role needs --auth-file: without a credentials file there \
+                 are no roles to name, and every request is already permitted \
+                 everything. Naming a role here would read as a restriction and \
+                 impose none"
+                    .to_string(),
+            );
+        }
+        match (&self.tls_cert, &self.tls_key) {
+            (Some(_), None) => {
+                return Err("--tls-cert needs --tls-key".to_string());
+            }
+            (None, Some(_)) => {
+                return Err("--tls-key needs --tls-cert".to_string());
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -347,6 +397,10 @@ impl Config {
             kafka_topic_prefix: "kaus".to_string(),
             follower: false,
             node_id: None,
+            auth_file: None,
+            anonymous_roles: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
             peers: Vec::new(),
             seed: None,
             seed_index: None,
