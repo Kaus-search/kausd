@@ -317,3 +317,98 @@ fn what_needs_one_shard_says_so() {
         .search(&req, None)
         .expect("a routed search is a single-index search");
 }
+
+/// A scroll walks one shard, and it has to be the right one.
+///
+/// The failure this guards against is quiet: looking the index up by name
+/// again on the second page lands on shard zero, and the walk carries on
+/// through another shard's documents without erroring. So this checks which
+/// documents came back, not that the calls succeeded.
+#[test]
+fn a_routed_scroll_walks_its_own_shard() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, Some("tenant"), 400);
+
+    let mut req: SearchRequest =
+        serde_json::from_value(serde_json::json!({"index": "t", "size": 7})).expect("request");
+    req.routing = Some("t2".into());
+
+    let (first, id) = engine
+        .scroll_start(&req, 60_000, None)
+        .expect("a routed scroll has one shard to pin");
+    let total = first.total;
+    let mut seen: Vec<String> = first.hits.iter().map(|h| h.id.to_string()).collect();
+    loop {
+        // The id does not change between pages; the second element is the
+        // index the scroll is walking, which is what the HTTP layer echoes.
+        let (page, _index) = engine.scroll_next(&id, 60_000, None).expect("next page");
+        if page.hits.is_empty() {
+            break;
+        }
+        seen.extend(page.hits.iter().map(|h| h.id.to_string()));
+        assert!(seen.len() <= 400, "the scroll did not terminate");
+    }
+
+    // Documents are spread over four tenants, so a quarter belong to t2.
+    let expected = search(&engine, Query::MatchAll, Some("t2"));
+    assert_eq!(
+        total,
+        expected.len(),
+        "the total is the shard's, not the index's"
+    );
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen, expected, "the walk returned exactly its own shard");
+}
+
+/// Without a routing key there is no single shard to pin, and a cursor from
+/// merged results would describe a position in no index at all.
+#[test]
+fn an_unrouted_scroll_says_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, Some("tenant"), 80);
+
+    let req: SearchRequest =
+        serde_json::from_value(serde_json::json!({"index": "t", "size": 10})).expect("request");
+    let err = engine
+        .scroll_start(&req, 60_000, None)
+        .expect_err("a scroll across eight shards cannot be answered");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("scroll") && msg.contains("shard"),
+        "the error should say what could not be done: {msg}"
+    );
+}
+
+/// Explain has to find the shard the document is on, which its id does not
+/// say when documents are routed by another field.
+#[test]
+fn explain_finds_a_document_on_any_shard() {
+    use kaus_api::engine::ExplainRequest;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, Some("tenant"), 400);
+
+    // Consecutive ids go to different tenants and so to different shards.
+    for id in ["d0000", "d0137", "d0399"] {
+        let req = ExplainRequest {
+            id: DocId::from(id),
+            query: Query::MatchAll,
+            params: Default::default(),
+        };
+        let resp = engine
+            .explain("t", &req)
+            .unwrap_or_else(|e| panic!("explain for {id} should find its shard: {e}"));
+        assert!(resp.matched, "{id} should match match_all");
+    }
+
+    let missing = ExplainRequest {
+        id: DocId::from("nope"),
+        query: Query::MatchAll,
+        params: Default::default(),
+    };
+    assert!(
+        engine.explain("t", &missing).is_err(),
+        "a document on no shard is not found"
+    );
+}

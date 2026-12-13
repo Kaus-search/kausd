@@ -1737,6 +1737,13 @@ impl Engine for TantivyEngine {
     /// which is exactly the part that cannot answer questions about a field it
     /// was not built with.
     fn add_fields(&self, index: &str, fields: Vec<kaus_core::schema::FieldDef>) -> Result<()> {
+        // Still one shard only, and deliberately so. Adding a field rebuilds
+        // the index into a staging directory and swaps it over the live one,
+        // and on a sharded index that live directory holds every shard -- so
+        // rebuilding from one shard would swap a sixteenth of the data over
+        // all of it. Doing this properly means rebuilding each shard and
+        // swapping them together, with a half-finished swap recoverable on
+        // boot, which is more than a routing change.
         let ctx = self.ctx_sole(index, "adding fields to an index")?;
         let current = IndexSchema::clone(&ctx.schema);
 
@@ -2117,7 +2124,17 @@ impl Engine for TantivyEngine {
         ttl_ms: u64,
         deadline: Option<Instant>,
     ) -> Result<(SearchResponse, String)> {
-        let ctx = self.ctx_sole(&req.index, "scroll")?;
+        // A scroll is a position in one reader, so it needs one shard. With a
+        // routing key that is no restriction: the shard that can answer the
+        // query is the shard the walk belongs on. Without one there is nothing
+        // sensible to return -- a cursor from a merged result describes a
+        // position in no single index -- so this refuses rather than inventing
+        // one.
+        let shards = self.shards(&req.index)?;
+        let ctx = match req.routing.as_deref() {
+            Some(key) if shards.is_sharded() => shards.route(key).clone(),
+            _ => shards.sole("scroll")?.clone(),
+        };
         // This reader is the scroll's point in time. It is held until the
         // scroll is cleared or expires, so every page walks the same index.
         let reader = ctx.index.reader();
@@ -2128,6 +2145,7 @@ impl Engine for TantivyEngine {
         let resp = self.search_on(&ctx, &reader, &first, deadline)?;
         let id = self.scrolls.open(
             reader,
+            ctx.clone(),
             first,
             resp.cursor.clone(),
             resp.total,
@@ -2163,7 +2181,13 @@ impl Engine for TantivyEngine {
             return Ok((spent, index));
         };
 
-        let ctx = self.ctx_sole(&held.req.index, "scroll")?;
+        // The shard this scroll was opened on. The page itself comes from
+        // `held.reader`, which is already pinned to that shard, so this is not
+        // what keeps the walk on the right data -- it is the counters and the
+        // schema the query is compiled against, which belong to the shard the
+        // reader came from. Looking the index up by name again would take them
+        // from shard zero.
+        let ctx = held.ctx.clone();
         let mut req = held.req.clone();
         req.cursor = Some(cursor);
         match self.search_on(&ctx, &held.reader, &req, deadline) {
@@ -2237,11 +2261,24 @@ impl Engine for TantivyEngine {
     }
 
     fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse> {
-        let ctx = self.ctx_sole(index, "explain")?;
-        let reader = ctx.index.reader();
-        let address = reader
-            .doc_address(&req.id)?
-            .ok_or_else(|| KausError::DocNotFound(req.id.clone()))?;
+        // Explaining needs the shard the document is actually on, and the id
+        // alone does not say which that is when documents are routed by some
+        // other field. So this asks each candidate shard for the document and
+        // explains against the one that has it -- the same search the id
+        // lookups do, for the same reason.
+        let shards = self.shards(index)?;
+        let (ctx, reader, address) = {
+            let mut found = None;
+            for i in shards.shard_indices_for_id(&req.id) {
+                let ctx = shards.all()[i].clone();
+                let reader = ctx.index.reader();
+                if let Some(address) = reader.doc_address(&req.id)? {
+                    found = Some((ctx, reader, address));
+                    break;
+                }
+            }
+            found.ok_or_else(|| KausError::DocNotFound(req.id.clone()))?
+        };
         let counters = ctx.counters.snapshot();
         let qctx = self.query_ctx(&reader, counters, &req.params, now_ms());
         let compiled = kaus_query::compile(&req.query, &qctx)?;

@@ -29,6 +29,11 @@ pub(crate) const MAX_LIVE_SCROLLS: usize = 512;
 pub(crate) struct Scroll {
     /// The point in time the walk sees. Held for the scroll's whole life.
     pub reader: kaus_index::IndexReader,
+    /// The index the reader came from. Held rather than looked up again per
+    /// page, because on a sharded index the name alone no longer says which
+    /// one: the scroll is pinned to a single shard and every page has to come
+    /// from that same one.
+    pub ctx: std::sync::Arc<super::IndexCtx>,
     /// The original request. Re-run for each page with `cursor` moved on.
     pub req: SearchRequest,
     /// Where the next page starts. `None` means the walk reached the end, and
@@ -71,9 +76,11 @@ impl Scrolls {
     }
 
     /// Open a scroll and return its id.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         &self,
         reader: kaus_index::IndexReader,
+        ctx: std::sync::Arc<super::IndexCtx>,
         req: SearchRequest,
         cursor: Option<String>,
         total: usize,
@@ -93,6 +100,7 @@ impl Scrolls {
             id.clone(),
             Scroll {
                 reader,
+                ctx,
                 req,
                 cursor,
                 total,
