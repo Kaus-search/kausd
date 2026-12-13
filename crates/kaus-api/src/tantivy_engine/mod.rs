@@ -1967,15 +1967,42 @@ impl Engine for TantivyEngine {
                 Err(e) => results[slot] = Some(Err(e)),
             }
         }
-        for (i, bucket) in buckets.into_iter().enumerate() {
-            if bucket.is_empty() {
-                continue;
-            }
-            let (slots, batch): (Vec<usize>, Vec<WriteOp>) = bucket.into_iter().unzip();
-            for (slot, r) in slots
+        // Each shard's batch runs on its own thread rather than in turn.
+        //
+        // This is not about spreading CPU. Every shard is a complete index
+        // with its own write-ahead log, so a batch that touches N shards ends
+        // in N fsyncs -- and done in sequence those fsyncs add up, which costs
+        // a sharded index about two thirds of its write throughput at matched
+        // durability. They are independent files, so issued together they
+        // overlap and the request waits for the slowest rather than the sum.
+        //
+        // The shards are disjoint by construction -- a document is in exactly
+        // one -- so nothing here needs coordinating beyond putting the answers
+        // back in the caller's order.
+        let work: Vec<(usize, Vec<usize>, Vec<WriteOp>)> = buckets
+            .into_iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, bucket)| {
+                let (slots, batch): (Vec<usize>, Vec<WriteOp>) = bucket.into_iter().unzip();
+                (i, slots, batch)
+            })
+            .collect();
+        let done: Vec<(Vec<usize>, Vec<Result<WriteAck>>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = work
                 .into_iter()
-                .zip(self.apply_many_to(&shards.all()[i], batch))
-            {
+                .map(|(i, slots, batch)| {
+                    let shards = &shards;
+                    scope.spawn(move || (slots, self.apply_many_to(&shards.all()[i], batch)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("shard write thread"))
+                .collect()
+        });
+        for (slots, acks) in done {
+            for (slot, r) in slots.into_iter().zip(acks) {
                 results[slot] = Some(r);
             }
         }
