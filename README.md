@@ -149,7 +149,7 @@ operate one binary than a cluster.
 
 | | |
 |---|---|
-| **Your data outgrows one machine** | No sharding, no routing, no cross-node merging, and gaining them is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). Write throughput is one writer per index and does not improve by adding nodes. |
+| **Your data outgrows one machine** | No sharding, no routing, no cross-node merging, and gaining them is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). `--write-streams` gives one index several writers, which is a throughput change on one machine and not a capacity one: adding nodes still adds no room. |
 | **You need authentication today** | There is none. No auth, no authorization, no TLS, no rate limiting ([SECURITY.md](SECURITY.md)). A gateway buys you authentication but not authorization: Kaus has no concept of a user or a role, so anyone past it can delete any index. |
 | **You need automatic failover today** | Replication works and promotion is safe, but nothing yet decides *when* to promote. That is an operator action or an API call. |
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash/Beats, no official client libraries, no Stack Overflow answers. The source is the documentation. |
@@ -264,6 +264,9 @@ had to be thrown out.
 | [docs/architecture.md](docs/architecture.md) | The read path and the write path |
 | [docs/deployment.md](docs/deployment.md) | Docker, Helm, the Kubernetes operator, replication |
 | [docs/opensearch.md](docs/opensearch.md) | Compatibility layer and migrating an index |
+| [docs/sizing.md](docs/sizing.md) | What it costs to run: memory, disk and CPU against OpenSearch on the same corpus |
+| [docs/throughput.md](docs/throughput.md) | Where the write ceiling is, and the five explanations that were wrong |
+| [examples/](examples/README.md) | Ten worked cases, each runnable, each checked by CI |
 | [docs/faq.md](docs/faq.md) | Short answers |
 | [SPEC.md](SPEC.md) | The source of truth for behaviour |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, verify, benchmark |
@@ -290,6 +293,13 @@ constant-score filters.
 nested.
 **Documents** — upsert, field-level updates, create-if-absent, compare-and-set on a
 version, get/mget, read-your-writes.
+**Paging** — `search_after` cursors, signed and refused once the index commits
+underneath them; `scroll` on a pinned point-in-time reader for jobs that walk a
+whole index.
+**Write streams** — one index can have several logs and writers, chosen by
+hashing the document id, so writes to different documents stop queueing behind
+each other. Still one index on one machine: see
+[docs/throughput.md](docs/throughput.md) for what that is and is not worth.
 **Replication** — followers replay a shared Kafka/Redpanda log; roles change at
 runtime through `PUT /v1/_cluster/role`, fenced by epoch.
 **Backup** — snapshot repositories in OpenSearch's shape, `fs` and `s3`.
@@ -305,6 +315,13 @@ scores are not — if you tier results by absolute score, that logic needs re-tu
 
 ## What is not built yet
 
+- **Sharding, of any kind.** Not across machines and not within one. Write
+  streams split the *write path* inside a single index; they do not split the
+  data, and the read path has no fan-out, no merged term statistics and no
+  cross-shard cursors. Every replica holds a full copy, on purpose
+  ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). This is the single
+  biggest thing Kaus does not do, and it is why "your data fits one machine"
+  is the first line of the section above.
 - **Authentication, authorization, TLS, rate limiting.** None of it. There is no
   concept of a user or a role, and an expensive-but-valid query is bounded only by
   its deadline.
