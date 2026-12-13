@@ -109,6 +109,19 @@ pub struct Config {
     #[arg(long, env = "KAUS_WRITER_THREADS", default_value_t = 2)]
     pub writer_threads: usize,
 
+    /// Megabytes of indexing buffer per index, divided across the indexing
+    /// threads.
+    ///
+    /// A thread seals a segment when its share fills, so this and
+    /// `--writer-threads` together decide how large a segment gets and how
+    /// much there is to merge afterwards. Tantivy refuses less than about
+    /// 15 MB a thread; a value too small for the thread count is raised to
+    /// meet it rather than failing to start, and the raise is logged.
+    ///
+    /// `0` keeps the built-in default of 128 MB.
+    #[arg(long, env = "KAUS_WRITER_HEAP_MB", default_value_t = 0)]
+    pub writer_heap_mb: usize,
+
     /// Write streams per index.
     ///
     /// A stream is one write-ahead log, one writer and one apply gate. A write
@@ -276,6 +289,7 @@ impl Config {
             snapshot_retain: 3,
             search_threads: 1,
             writer_threads: 2,
+            writer_heap_mb: 0,
             write_streams: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             kafka_brokers: None,

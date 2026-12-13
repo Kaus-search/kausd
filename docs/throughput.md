@@ -53,6 +53,13 @@ inside the noise. The fsync was not what anything was waiting for.
 
 **Not the shutdown path.** A SIGTERM was handled in one second.
 
+**Not the shared body file either** -- this one tested later, once streams
+existed. Document bodies from every stream go into one file behind one mutex,
+which looks exactly like a serialization point. Building with the body file
+disabled entirely, so bodies stayed in the heap, gave 66,772 docs/s against
+65,044 with it. No difference. The reading was wrong and the sharded body file
+it would have justified was never written.
+
 A `perf` profile said where the time actually went: 4.8% in
 `_raw_spin_unlock_irqrestore` on the tokio workers, which is what lock
 contention looks like from the kernel's side, and 2.2% in `ZSTD_createCCtx` --
