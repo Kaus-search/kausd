@@ -291,9 +291,33 @@ impl KausIndex {
 
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
+        self.write_doc(doc, true)
+    }
+
+    /// [`index_doc`](Self::index_doc) for a document the index is known not to
+    /// hold, so no tombstone is written for the one it would have replaced.
+    ///
+    /// Tantivy keeps deletes in a queue belonging to the index, and every
+    /// writer feeding it contends on that queue. Replacing a document that is
+    /// not there costs a trip through it for nothing: on a bulk load of new
+    /// documents across sixteen write streams, not writing the tombstone was
+    /// worth 16% -- 78,874 docs/s against 67,646.
+    ///
+    /// Be wrong about "known not to hold" and the index keeps both copies, and
+    /// no later write repairs it. The only safe caller is one that has just
+    /// learned it from a store that decides the question, which is why this
+    /// takes no `if_version`: there is no version to compare against a
+    /// document that does not exist.
+    pub fn index_doc_new(&self, doc: &Document) -> Result<()> {
+        self.write_doc(doc, false)
+    }
+
+    fn write_doc(&self, doc: &Document, replaces_existing: bool) -> Result<()> {
         let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;
         let writer = self.inner.writer.read();
-        writer.delete_term(self.inner.fields.id_term(&doc.id));
+        if replaces_existing {
+            writer.delete_term(self.inner.fields.id_term(&doc.id));
+        }
         writer.add_document(td).map_err(tv)?;
         self.inner
             .pending_shard(&doc.id)

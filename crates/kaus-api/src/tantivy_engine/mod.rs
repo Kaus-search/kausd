@@ -1126,6 +1126,9 @@ impl TantivyEngine {
             // tail is in the index and findable by nothing, which looks exactly
             // like losing it.
             writer.commit_now()?;
+            // From here the store and the index move together, so a write can
+            // trust the store's verdict on whether the index holds a document.
+            sink.done_replaying();
             if let Some(release) = &release {
                 let mut source = release.lock().expect("release lock");
                 writer.release_log(&mut *source)?;
