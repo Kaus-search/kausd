@@ -108,6 +108,12 @@ on the same machine and the same corpus:
 
 So the engine above Tantivy was the constraint, not Tantivy.
 
+Two million documents at 310,504 docs/s is a six-second run, which is not long
+enough to have any merging in it and so not a number to plan with. Repeated
+later on twenty million it settles at 268,380 — see
+[where the ceiling actually is](#where-the-ceiling-actually-is). The shape held;
+the figure came down a little, as a short run's figure usually does.
+
 **One Tantivy index is not the constraint either.** A direct probe
 (`crates/kaus-index/tests/write_concurrency.rs`, ten cores) feeding threads
 straight into one `KausIndex`:
