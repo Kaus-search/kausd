@@ -5,9 +5,10 @@ How Kaus is put together, at three levels of detail. The short version is in the
 
 ## High level
 
-One process, one machine, three stores per index. Every mutation — a document, a
+One process, one machine, three stores per shard — and one shard per index unless
+the schema says otherwise ([Shards](#shards)). Every mutation — a document, a
 counter bump, a delete — becomes an event in an ordered log, and **one writer per
-index** applies it. Nothing in the engine needs retry-on-conflict, because nothing
+shard** applies it. Nothing in the engine needs retry-on-conflict, because nothing
 else writes.
 
 ```mermaid
@@ -104,3 +105,77 @@ log to the checkpoint it recorded, replay the tail. A torn final record is detec
 by its CRC and discarded. `/readyz` stays red until that has finished, so a client
 cannot observe a half-recovered node.
 
+
+## Shards
+
+Everything above describes one index. Since 0.2 an index can be several, under
+one name, in the same process.
+
+A schema that declares `shards: N` opens N complete Tantivy indices in
+`indices/<name>/shard-0` … `shard-N-1`, each with its own write-ahead log,
+writer, doc store, counters and snapshotter. `shards: 1`, the default, is the
+unsharded engine unchanged — same directory, same name, no routing and no
+merging anywhere on either path. Nothing above this section is different for
+it.
+
+A document's shard is `FNV-1a(routing key) mod N`, where the routing key is the
+value of `routing_field` or, where none is declared, the document's id. FNV-1a
+rather than Rust's `DefaultHasher` because the result has to be the same in
+every process and every release: it decides where a document lives, so a
+hasher that is allowed to change its mind would strand data.
+
+### Reading
+
+```
+                    ┌─ with ?routing=k ──► shard FNV(k) mod N ──► ordinary search
+  search ───────────┤
+                    └─ without ────────► every shard ──► merge by score
+                                              │
+                                    summed collection statistics
+```
+
+A **routed** search is an ordinary single-index search. It costs what the
+unsharded engine costs and does everything the unsharded engine does.
+
+A **scattered** search asks every shard for `from + size` and merges by score,
+breaking ties on id. Each shard is given the collection statistics of all of
+them — `Bm25StatisticsProvider`, summed — so a term is weighed against the whole
+corpus rather than against the sixteenth of it that one shard happens to hold.
+Without that, scores from different shards are computed on different scales and
+merging them orders the results wrongly; with it, sharded scores match unsharded
+ones to 1e-4 (`crates/kaus-index/tests/global_idf.rs`).
+
+Aggregations, collapse, an explicit sort and cursors refuse on a scattered
+search and work on a routed one. None can be merged correctly from each shard's
+*finished* results: an average has lost its count, terms buckets have lost the
+tail each shard trimmed, a collapse can return one group twice, and a cursor
+describes a position in one reader. Each could return a plausible number
+instead, which is the worst outcome available, because nothing downstream can
+tell it is wrong.
+
+A get by id asks every shard, because with a routing field the id alone does not
+say where the document is. Explain does the same, for the same reason.
+
+### Writing
+
+A batch is bucketed by shard and the buckets run on their own threads, so a bulk
+request waits for the slowest shard rather than the sum of them. A delete is
+scattered — the id does not say which shard holds it — and succeeds if any shard
+had the document.
+
+This is where sharding costs something. Every shard has its own log, so a
+request split sixteen ways ends in sixteen fsyncs, and on one device those
+serialise inside the device however they are issued. The measurements are in
+[comparison.md](comparison.md); the short version is that routed sharding buys
+queries and costs most of the write throughput.
+
+### What is still one shard
+
+Adding a field rebuilds the index into a staging directory and swaps it over the
+live one, and on a sharded index that directory holds every shard. Doing it
+properly means rebuilding each shard and swapping them together, with a
+half-finished swap recoverable on boot. Until then it refuses, and says so.
+
+Sharding across machines is not this. Every replica still holds a full copy
+([ADR 0001](adr/0001-single-machine-full-copy.md)), so adding nodes adds no
+room. That is 1.0.
