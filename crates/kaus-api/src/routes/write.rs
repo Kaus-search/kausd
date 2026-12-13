@@ -9,6 +9,7 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kaus_core::KausError;
 use kaus_core::{CounterOp, DocId, Document, UpdateOp, WriteOp};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -200,73 +201,111 @@ pub async fn bulk(
     let text = std::str::from_utf8(&body)
         .map_err(|e| ApiError::bad_request(format!("bulk body is not utf-8: {e}")))?;
 
-    // The whole batch runs in one blocking hop.
+    // The whole request runs in one blocking hop, and its operations reach the
+    // engine as one run.
     //
-    // It used to await a `spawn_blocking` per document, so a thousand-document
-    // request paid a thousand task hands-off, a thousand WAL lock cycles and a
-    // thousand writer-gate acquisitions to do work that is serialised behind one
-    // writer anyway. The ops still apply one at a time and in order -- nothing
-    // about the write path changed -- they just stop crossing a thread boundary
-    // between each one.
+    // It used to await a `spawn_blocking` per document and then call the engine
+    // once per document, so a thousand-document request paid a thousand task
+    // hand-offs, a thousand index write-lock acquisitions, a thousand log-lock
+    // acquisitions and a thousand pushes of the log's buffer to the OS -- to do
+    // work that is serialised behind one writer anyway. The ops still apply one
+    // at a time and in order, and each still sees what the ones before it did;
+    // only the per-operation overhead around that work is now paid once.
     let engine = state.engine.clone();
     let idx = index.clone();
     let text = text.to_string();
     let (items, errors, last_offset) = blocking(move || {
-        let mut items: Vec<BulkItem> = Vec::new();
-        let mut errors = false;
-        let mut last_offset: Option<u64> = None;
+        // One pass to parse, so that the operations that did parse can go to
+        // the engine as a single run. A line that does not parse keeps its
+        // place in the reply: `slots` is one entry per item in request order,
+        // holding either the error to report or the position of that item's
+        // result in what the engine sends back.
+        enum Slot {
+            Parsed { name: String, id: Option<String> },
+            Failed { name: String, error: ErrorBody },
+        }
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut ops: Vec<WriteOp> = Vec::new();
 
         for (n, line) in text.lines().enumerate() {
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            let parsed: std::result::Result<WriteOp, _> = serde_json::from_str(line);
-            let op = match parsed {
-                Ok(op) => op,
+            match serde_json::from_str::<WriteOp>(line) {
+                Ok(op) => {
+                    obs::record_write(&idx, op_name(&op));
+                    slots.push(Slot::Parsed {
+                        name: op_name(&op).to_string(),
+                        id: op_id(&op),
+                    });
+                    ops.push(op);
+                }
                 Err(e) => {
-                    errors = true;
                     let err = ApiError::bad_request(format!("line {}: {e}", n + 1));
+                    slots.push(Slot::Failed {
+                        name: "unknown".into(),
+                        error: err.body(),
+                    });
+                }
+            }
+        }
+
+        let mut acks = engine.apply_batch(&idx, ops).into_iter();
+        let mut items: Vec<BulkItem> = Vec::with_capacity(slots.len());
+        let mut errors = false;
+        let mut last_offset: Option<u64> = None;
+
+        for slot in slots {
+            let item = items.len();
+            match slot {
+                Slot::Failed { name, error } => {
+                    errors = true;
                     items.push(BulkItem {
-                        item: items.len(),
-                        op: "unknown".into(),
-                        status: err.status().as_u16(),
+                        item,
+                        op: name,
+                        status: 400,
                         id: None,
                         offset: None,
                         version: None,
-                        error: Some(err.body().error),
-                    });
-                    continue;
-                }
-            };
-            let name = op_name(&op).to_string();
-            let id = op_id(&op);
-            obs::record_write(&idx, op_name(&op));
-            match engine.apply(&idx, op) {
-                Ok(ack) => {
-                    last_offset = Some(ack.offset);
-                    items.push(BulkItem {
-                        item: items.len(),
-                        op: name,
-                        status: if ack.created { 201 } else { 200 },
-                        id,
-                        offset: Some(ack.offset),
-                        version: ack.version,
-                        error: None,
+                        error: Some(error.error),
                     });
                 }
-                Err(e) => {
-                    errors = true;
-                    let e = ApiError::from(e);
-                    items.push(BulkItem {
-                        item: items.len(),
-                        op: name,
-                        status: e.status().as_u16(),
-                        id,
-                        offset: None,
-                        version: None,
-                        error: Some(ErrorBody::of(&e.0).error),
-                    });
+                Slot::Parsed { name, id } => {
+                    // One ack per parsed op, in order: `apply_batch` returns
+                    // exactly as many results as it was given operations.
+                    let ack = acks.next().ok_or_else(|| {
+                        KausError::Internal(
+                            "bulk: the engine returned fewer results than operations".into(),
+                        )
+                    })?;
+                    match ack {
+                        Ok(ack) => {
+                            last_offset = Some(ack.offset);
+                            items.push(BulkItem {
+                                item,
+                                op: name,
+                                status: if ack.created { 201 } else { 200 },
+                                id,
+                                offset: Some(ack.offset),
+                                version: ack.version,
+                                error: None,
+                            });
+                        }
+                        Err(e) => {
+                            errors = true;
+                            let e = ApiError::from(e);
+                            items.push(BulkItem {
+                                item,
+                                op: name,
+                                status: e.status().as_u16(),
+                                id,
+                                offset: None,
+                                version: None,
+                                error: Some(ErrorBody::of(&e.0).error),
+                            });
+                        }
+                    }
                 }
             }
         }

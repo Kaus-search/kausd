@@ -41,6 +41,20 @@ pub enum WriteLog {
 }
 
 impl WriteLog {
+    /// Hold the log open for a run of appends, ended once by `finish`.
+    ///
+    /// What this saves depends on the log. A local WAL takes its lock and
+    /// pushes its buffer to the OS once for the run instead of once per event.
+    /// A broker is told one event at a time either way -- the caller applies
+    /// each before it knows the next -- but the connection's lock is taken
+    /// once, and a leader replaying its own tail cannot interleave.
+    pub fn batch(&self) -> LogBatch<'_> {
+        match self {
+            WriteLog::Local(wal) => LogBatch::Local(wal.batch()),
+            WriteLog::Remote(kafka) => LogBatch::Remote(kafka.lock().expect("kafka log lock")),
+        }
+    }
+
     /// Append `event`, giving it the offset the log assigned.
     ///
     /// The offset is written back into the event because that is what the
@@ -118,6 +132,40 @@ impl std::fmt::Debug for WriteLog {
                 let topic = k.lock().map(|k| k.topic().to_string()).unwrap_or_default();
                 write!(f, "WriteLog::Remote({topic})")
             }
+        }
+    }
+}
+
+/// A run of appends on one log. See [`WriteLog::batch`].
+pub enum LogBatch<'a> {
+    /// The local WAL's own batch, flushed when the run ends.
+    Local(crate::wal::WalBatch<'a>),
+    /// The broker connection, held for the run.
+    Remote(std::sync::MutexGuard<'a, KafkaSource>),
+}
+
+impl LogBatch<'_> {
+    /// Append one event, giving it the offset the log assigned.
+    pub fn append(&mut self, event: &mut WriteEvent) -> Result<LogOffset> {
+        match self {
+            LogBatch::Local(batch) => batch.append(event),
+            LogBatch::Remote(kafka) => {
+                let offsets = kafka.produce(std::slice::from_ref(event))?;
+                let offset = offsets.first().copied().ok_or_else(|| {
+                    KausError::Storage("kafka: produce returned no offset".into())
+                })?;
+                event.offset = offset;
+                Ok(offset)
+            }
+        }
+    }
+
+    /// End the run. For a local WAL this is where the buffer reaches the OS;
+    /// a broker has already taken each event, so there is nothing left to do.
+    pub fn finish(self) -> Result<()> {
+        match self {
+            LogBatch::Local(batch) => batch.finish(),
+            LogBatch::Remote(_) => Ok(()),
         }
     }
 }

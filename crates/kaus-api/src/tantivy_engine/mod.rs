@@ -439,14 +439,83 @@ impl TantivyEngine {
         // follower's epoch, which every applier would then fence.
         let leadership = self.leadership.read().expect("leadership lock").clone();
         if leadership.role == Role::Follower {
-            return Err(KausError::BadRequest(
-                "this node is a follower and does not accept writes. Send them to the \
-                 leader, which appends to the shared log; this node applies what it \
-                 finds there"
-                    .into(),
-            ));
+            return Err(follower_refusal());
         }
 
+        let guard = ctx.write_lock.lock().expect("write lock");
+        let mut batch = ctx.log.batch();
+        let out = stamp_and_apply(ctx, &leadership, &mut batch, op);
+        let flushed = batch.finish();
+        drop(guard);
+        flushed?;
+        out
+    }
+
+    /// [`apply_to`](Self::apply_to) for a run of operations, under one lock.
+    ///
+    /// Each operation still applies before the next one is looked at, so a
+    /// request that indexes a document and then updates it behaves exactly as
+    /// two requests would. What the run saves is the overhead around that: the
+    /// index's write lock, the log's lock and the push of the log's buffer to
+    /// the OS are paid once instead of once per document.
+    fn apply_many_to(&self, ctx: &Arc<IndexCtx>, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
+        let leadership = self.leadership.read().expect("leadership lock").clone();
+        if leadership.role == Role::Follower {
+            return ops.iter().map(|_| Err(follower_refusal())).collect();
+        }
+
+        let guard = ctx.write_lock.lock().expect("write lock");
+        let mut batch = ctx.log.batch();
+        let mut out: Vec<Result<WriteAck>> = Vec::with_capacity(ops.len());
+        for op in ops {
+            out.push(stamp_and_apply(ctx, &leadership, &mut batch, op));
+        }
+        let flushed = batch.finish();
+        drop(guard);
+
+        // The run's records reached the OS together or not at all. If that
+        // push failed, every operation in the run that had reported success is
+        // applied in memory but may not be in the log, so none of them can be
+        // acknowledged: the caller is told they failed, which is the one answer
+        // that does not overstate what is on disk.
+        if let Err(e) = flushed {
+            let reason = e.to_string();
+            for slot in out.iter_mut() {
+                if slot.is_ok() {
+                    *slot = Err(KausError::Internal(format!(
+                        "the write log could not be flushed, so this operation is not \
+                         durable even though it was applied in memory: {reason}"
+                    )));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What a follower says to a write. See [`TantivyEngine::apply_to`].
+fn follower_refusal() -> KausError {
+    KausError::BadRequest(
+        "this node is a follower and does not accept writes. Send them to the \
+         leader, which appends to the shared log; this node applies what it \
+         finds there"
+            .into(),
+    )
+}
+
+/// Check one operation's preconditions, write it to the log and apply it.
+///
+/// The caller holds the index's write lock and the log's batch for the whole
+/// run: the writer refuses an offset that is not exactly the next one, so two
+/// threads interleaving an append with an apply would look like a gap in the
+/// log.
+fn stamp_and_apply(
+    ctx: &Arc<IndexCtx>,
+    leadership: &Leadership,
+    batch: &mut kaus_ingest::write_log::LogBatch<'_>,
+    op: WriteOp,
+) -> Result<WriteAck> {
+    {
         let index = ctx.name.as_str();
         // Preconditions worth refusing before the event reaches the log: a
         // failed apply still advances the writer's fence, so an event that was
@@ -478,14 +547,8 @@ impl TantivyEngine {
             epoch: leadership.epoch.clone(),
         };
 
-        // Append and apply as one critical section: the writer refuses an offset
-        // that is not exactly the next one, so two threads interleaving an
-        // append with an apply would look like a gap in the log.
-        let guard = ctx.write_lock.lock().expect("write lock");
-        let offset = ctx.log.append(&mut event)?;
-        let outcome = ctx.writer.apply(&event);
-        drop(guard);
-        outcome?;
+        let offset = batch.append(&mut event)?;
+        ctx.writer.apply(&event)?;
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
@@ -494,7 +557,9 @@ impl TantivyEngine {
             created: version.is_some() && !existed,
         })
     }
+}
 
+impl TantivyEngine {
     /// What this node currently is.
     pub fn leadership(&self) -> Leadership {
         self.leadership.read().expect("leadership lock").clone()
@@ -1122,6 +1187,22 @@ impl Engine for TantivyEngine {
     fn apply(&self, index: &str, op: WriteOp) -> Result<WriteAck> {
         let ctx = self.ctx(index)?;
         self.apply_to(&ctx, op)
+    }
+
+    fn apply_batch(&self, index: &str, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
+        let ctx = match self.ctx(index) {
+            Ok(ctx) => ctx,
+            // The index itself is the problem, so it is every operation's
+            // problem; each gets the same answer it would have got alone.
+            Err(e) => {
+                let reason = e.to_string();
+                return ops
+                    .iter()
+                    .map(|_| Err(KausError::IndexNotFound(reason.clone())))
+                    .collect();
+            }
+        };
+        self.apply_many_to(&ctx, ops)
     }
 
     fn replay(&self, event: &WriteEvent) -> Result<()> {
