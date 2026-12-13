@@ -281,6 +281,33 @@ pub trait Engine: Send + Sync + 'static {
         )))
     }
 
+    /// Every node this one is configured to talk to, by name and base URL.
+    ///
+    /// For the few requests that are about the cluster rather than an index,
+    /// and so cannot work out who to ask from a placement.
+    fn peer_nodes(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Rebuild an index from a backup, and open it.
+    ///
+    /// Returns the shards this node restored, which is empty when the
+    /// placement in the backup names other nodes for all of them. Refuses an
+    /// index that already exists here: swapping the files under an index
+    /// that is being read from is a different and much harder problem than
+    /// creating one, and getting it wrong costs data rather than uptime.
+    fn restore_from(
+        &self,
+        _repo: &kaus_snapshot::repository::Repository,
+        _name: &str,
+        index: &str,
+        _scratch: &std::path::Path,
+    ) -> Result<Vec<usize>> {
+        Err(kaus_core::KausError::BadRequest(format!(
+            "this engine cannot restore `{index}` from a backup"
+        )))
+    }
+
     /// Whether this index has shards on other nodes.
     ///
     /// Lets a caller keep one path for the ordinary case and reach for the

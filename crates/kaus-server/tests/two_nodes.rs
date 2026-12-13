@@ -841,3 +841,143 @@ async fn a_replica_does_not_apply_a_write_of_its_own() {
     );
     let _ = a.shutdown().await;
 }
+
+// ------------------------------------------------- backup across the cluster ---
+
+async fn delete(base: &str, path: &str) -> (u16, Value) {
+    let r = reqwest::Client::new()
+        .delete(format!("{base}{path}"))
+        .send()
+        .await
+        .expect("request");
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+/// Four shards split across two nodes, no replication: the plainest case in
+/// which a backup has to span machines to be a backup at all.
+fn split() -> Value {
+    json!(["a", "a", "b", "b"])
+}
+
+#[tokio::test]
+async fn a_backup_and_restore_span_the_cluster() {
+    let repo_dir = tempfile::tempdir().unwrap();
+    let (a_url, b_url, a, b, _da, _db) = start_pair(split()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    // The repository has to exist on both nodes: each writes its own shards
+    // into it, and here that means the same directory.
+    let repo = json!({"type": "fs", "settings": {"location": repo_dir.path().to_string_lossy()}});
+    for (who, base) in [("a", &a_url), ("b", &b_url)] {
+        let (status, body) = put(base, "/v1/_snapshot/backups", repo.clone()).await;
+        assert_eq!(status, 200, "registering the repository on {who}: {body}");
+    }
+
+    // One call, which reaches both nodes: a backup that covered only the
+    // shards of the node that was asked would be a fraction of the index,
+    // and nothing in the result would say which fraction.
+    let (status, body) = put(&a_url, "/v1/_snapshot/backups/monday", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let covered: Vec<&str> = body["indices"]
+        .as_array()
+        .expect("indices")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        covered,
+        vec!["posts$0", "posts$1", "posts$2", "posts$3"],
+        "every shard, from both nodes, in one call: {body}"
+    );
+
+    // Now lose the index entirely.
+    for (who, base) in [("a", &a_url), ("b", &b_url)] {
+        let (status, body) = delete(base, "/v1/indices/posts").await;
+        assert_eq!(status, 200, "deleting on {who}: {body}");
+    }
+    let (status, body) = post(
+        &a_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}}),
+    )
+    .await;
+    assert_eq!(status, 404, "the index should be gone: {body}");
+
+    // One restore call, which reaches both nodes.
+    let (status, body) = post(&a_url, "/v1/_snapshot/backups/monday/_restore", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    let restored = &body["indices"][0];
+    assert_eq!(restored["index"], "posts", "{body}");
+    assert_eq!(
+        restored["shards"]["a"],
+        json!([0, 1]),
+        "node a should have restored the shards it owns: {body}"
+    );
+    assert_eq!(
+        restored["shards"]["b"],
+        json!([2, 3]),
+        "node b should have restored its own, from the same one call: {body}"
+    );
+
+    // Every document is back, and the index works for writes again.
+    for (who, base) in [("a", &a_url), ("b", &b_url)] {
+        let (status, body) = post(
+            base,
+            "/v1/indices/posts/_search",
+            json!({"query": {"type": "match_all"}, "size": 20}),
+        )
+        .await;
+        assert_eq!(status, 200, "asking {who}: {body}");
+        assert_eq!(body["total"], 8, "node {who} is missing documents: {body}");
+    }
+    write_tenants(
+        &a_url,
+        &["t-after".to_string()],
+        "written after the restore",
+    )
+    .await;
+    let (status, body) = post(
+        &b_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 20}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["total"], 9,
+        "a restored index must take writes: {body}"
+    );
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restore_will_not_overwrite_an_index_that_is_there() {
+    // Swapping the files under an index that is being read from is a
+    // different problem from creating one, and this refuses it rather than
+    // getting it half right.
+    let repo_dir = tempfile::tempdir().unwrap();
+    let (a_url, b_url, a, b, _da, _db) = start_pair(split()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    let repo = json!({"type": "fs", "settings": {"location": repo_dir.path().to_string_lossy()}});
+    for base in [&a_url, &b_url] {
+        put(base, "/v1/_snapshot/backups", repo.clone()).await;
+    }
+    put(&a_url, "/v1/_snapshot/backups/monday", json!({})).await;
+
+    let (status, body) = post(&a_url, "/v1/_snapshot/backups/monday/_restore", json!({})).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Delete it first"),
+        "the refusal should say what to do instead: {body}"
+    );
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}

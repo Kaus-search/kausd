@@ -156,6 +156,10 @@ pub fn router(state: AppState) -> Router {
                 .delete(repositories::delete),
         )
         .route(
+            "/v1/_snapshot/{repo}/{name}/_restore",
+            post(repositories::restore),
+        )
+        .route(
             "/v1/_snapshot/{repo}/{name}",
             put(repositories::backup)
                 .get(repositories::list_backups)

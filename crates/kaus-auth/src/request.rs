@@ -92,9 +92,10 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
 
         // ------------------------------------------------------- operations
         ["v1", "_logging"] | ["v1", "_cluster", "role"] => act(Action::Administer),
-        ["v1", "_snapshot"] | ["v1", "_snapshot", _] | ["v1", "_snapshot", _, _] => {
-            act(Action::Administer)
-        }
+        ["v1", "_snapshot"]
+        | ["v1", "_snapshot", _]
+        | ["v1", "_snapshot", _, _]
+        | ["v1", "_snapshot", _, _, "_restore"] => act(Action::Administer),
 
         // --------------------------------- the Elasticsearch-compatible API
         ["_cluster", "health"] => act(Action::Monitor),
@@ -254,6 +255,12 @@ mod tests {
         assert_eq!(action("PUT", "/v1/_snapshot/repo"), Action::Administer);
         assert_eq!(
             action("PUT", "/v1/_snapshot/repo/backup"),
+            Action::Administer
+        );
+        // Restoring makes an index out of a backup, which is as much power
+        // as anything on this server has.
+        assert_eq!(
+            action("POST", "/v1/_snapshot/repo/backup/_restore"),
             Action::Administer
         );
     }

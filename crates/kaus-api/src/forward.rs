@@ -95,13 +95,58 @@ impl Peers {
         content_type: &str,
         authorization: Option<&str>,
     ) -> Result<(StatusCode, Bytes), String> {
+        self.send(
+            axum::http::Method::POST,
+            base_url,
+            path,
+            query,
+            body,
+            content_type,
+            authorization,
+        )
+        .await
+    }
+
+    /// The same, as a PUT. A handful of endpoints are PUTs, and a peer's
+    /// router matches on the method as much as on the path.
+    pub async fn put(
+        &self,
+        base_url: &str,
+        path: &str,
+        body: Bytes,
+        content_type: &str,
+        authorization: Option<&str>,
+    ) -> Result<(StatusCode, Bytes), String> {
+        self.send(
+            axum::http::Method::PUT,
+            base_url,
+            path,
+            None,
+            body,
+            content_type,
+            authorization,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send(
+        &self,
+        method: axum::http::Method,
+        base_url: &str,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+        content_type: &str,
+        authorization: Option<&str>,
+    ) -> Result<(StatusCode, Bytes), String> {
         let url = match query {
             Some(q) if !q.is_empty() => format!("{base_url}{path}?{q}"),
             _ => format!("{base_url}{path}"),
         };
         let mut sending = self
             .http
-            .post(&url)
+            .request(method, &url)
             .header("content-type", content_type)
             .header(FORWARDED_BY, &self.node_id)
             .body(body);

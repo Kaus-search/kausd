@@ -735,6 +735,9 @@ impl Shards {
 
 /// The physical name of one shard, which is what travels in a write event.
 /// Unsharded indices keep their bare name so nothing about them changes.
+/// Where a backup keeps the index's schema, beside the snapshot's own files.
+const BACKUP_SCHEMA_FILE: &str = "schema.json";
+
 fn shard_name(index: &str, shard: usize, shards: usize) -> String {
     if shards <= 1 {
         index.to_string()
@@ -3161,6 +3164,187 @@ impl Engine for TantivyEngine {
         Ok(next.unwrap_or(0))
     }
 
+    fn peer_nodes(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .opts
+            .peers
+            .iter()
+            .map(|(node, url)| (node.clone(), url.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn restore_from(
+        &self,
+        repo: &kaus_snapshot::repository::Repository,
+        name: &str,
+        index: &str,
+        scratch: &std::path::Path,
+    ) -> Result<Vec<usize>> {
+        if self.schemas.try_get(index).is_some() {
+            return Err(KausError::AlreadyExists(format!(
+                "index `{index}` exists on this node. Restoring over an index that \
+                 is being read from would swap its files underneath the searches \
+                 running against them. Delete it first, or restore onto a cluster \
+                 that does not have it."
+            )));
+        }
+
+        // Which physical shards of this index the repository holds, and what
+        // the index was when it was backed up. Both come out of the backup:
+        // a restore that needed the cluster to already know the index would
+        // not be a restore.
+        let mut shards_in_backup: Vec<(usize, String)> = Vec::new();
+        for physical in repo.indices(scratch)? {
+            let (logical, shard) = split_shard_name(&physical);
+            if logical == index {
+                shards_in_backup.push((shard, physical));
+            }
+        }
+        if shards_in_backup.is_empty() {
+            return Err(KausError::IndexNotFound(format!(
+                "no backup of index `{index}` in this repository"
+            )));
+        }
+        shards_in_backup.sort();
+
+        let fetched_root = scratch.join(format!("restore-{index}-{name}"));
+        let _ = std::fs::remove_dir_all(&fetched_root);
+        std::fs::create_dir_all(&fetched_root)?;
+
+        // Every shard's copy is fetched before anything is written where the
+        // engine would find it. A restore that opened the shards it had
+        // managed to fetch and then failed would leave an index that looked
+        // whole and was missing documents, which is worse than one that is
+        // not there.
+        let mut staged: Vec<(usize, std::path::PathBuf)> = Vec::new();
+        let mut schema: Option<IndexSchema> = None;
+        for (shard, physical) in &shards_in_backup {
+            let store = repo.store_for(physical, scratch)?;
+            if !store.list()?.iter().any(|existing| existing == name) {
+                return Err(KausError::IndexNotFound(format!(
+                    "the repository has no backup `{name}` of shard {shard} of index \
+                     `{index}`, though it has other shards of it. Restoring part of \
+                     an index would silently lose the rest."
+                )));
+            }
+            let here = fetched_root.join(physical);
+            match store.local_path(name) {
+                Some(path) => kaus_ingest::fsutil::copy_dir_all(&path, &here)?,
+                None => store.fetch(name, &here)?,
+            }
+            if schema.is_none() {
+                let raw = std::fs::read(here.join(BACKUP_SCHEMA_FILE)).map_err(|e| {
+                    KausError::Storage(format!(
+                        "backup `{name}` of index `{index}` carries no schema ({e}). It \
+                         was taken by a version that did not store one; create the \
+                         index first and restore onto a cluster that has it."
+                    ))
+                })?;
+                schema = Some(
+                    serde_json::from_slice(&raw)
+                        .map_err(|e| KausError::Storage(format!("unreadable schema: {e}")))?,
+                );
+            }
+            staged.push((*shard, here));
+        }
+
+        let schema = schema.expect("at least one shard, so at least one schema");
+        if schema.name != index {
+            return Err(KausError::Storage(format!(
+                "backup `{name}` is filed under index `{index}` but its schema names \
+                 `{}`. The repository has been edited by hand.",
+                schema.name
+            )));
+        }
+        let n = schema.shards.max(1);
+        if staged.len() != n {
+            return Err(KausError::IndexNotFound(format!(
+                "index `{index}` had {n} shard(s) when it was backed up and the \
+                 repository holds {}. Restoring would lose the rest.",
+                staged.len()
+            )));
+        }
+
+        // Which of them are this node's. A node named by none of the shards
+        // restores nothing and says so, rather than failing: on a
+        // distributed index most nodes are in exactly that position for most
+        // indices, and a restore that spans the cluster asks every one.
+        let mine: Vec<usize> = (0..n)
+            .filter(|i| match schema.shard_nodes.as_ref() {
+                None => true,
+                Some(nodes) => nodes.copies(*i).contains(&self.opts.node_id),
+            })
+            .collect();
+        if mine.is_empty() {
+            let _ = std::fs::remove_dir_all(&fetched_root);
+            return Ok(Vec::new());
+        }
+
+        // Put each one where a boot would look for it. Restoring through the
+        // snapshot directory rather than over the live files means the code
+        // that reads it is the code that runs on every boot, already proven
+        // by every restart -- and an interrupted restore leaves an index
+        // that was never created rather than one half-overwritten.
+        let base = self.opts.data_dir.join("indices").join(index);
+        for (shard, from) in &staged {
+            if !mine.contains(shard) {
+                continue;
+            }
+            let dir = if n == 1 {
+                base.clone()
+            } else {
+                base.join(format!("shard-{shard}"))
+            };
+            let into = dir.join("snapshots").join(name);
+            if into.exists() {
+                return Err(KausError::AlreadyExists(format!(
+                    "{} already exists; a previous restore was interrupted here. \
+                     Remove it and try again.",
+                    into.display()
+                )));
+            }
+            std::fs::create_dir_all(into.parent().expect("snapshots dir has a parent"))?;
+            kaus_ingest::fsutil::copy_dir_all(from, &into)?;
+
+            // The offsets in the backup's checkpoint count a log that no
+            // longer exists. The restored index starts with an empty one, so
+            // its first write gets offset 0 -- which the writer would drop as
+            // already applied if it resumed at the offset the backup
+            // recorded. The write is accepted, acknowledged, and silently
+            // never indexed.
+            //
+            // Clearing them is right rather than merely convenient: a
+            // snapshot's files already hold everything below its offsets, so
+            // a fence of zero against a fresh log replays nothing and loses
+            // nothing. What the offsets were for was resuming against the
+            // same log, and there isn't one.
+            let cp_path = into.join(kaus_snapshot::CHECKPOINT_FILE);
+            if cp_path.exists() {
+                let raw = std::fs::read(&cp_path)?;
+                let mut cp: kaus_core::event::Checkpoint = serde_json::from_slice(&raw)
+                    .map_err(|e| KausError::Storage(format!("unreadable checkpoint: {e}")))?;
+                cp.offsets.clear();
+                std::fs::write(
+                    &cp_path,
+                    serde_json::to_vec_pretty(&cp)
+                        .map_err(|e| KausError::Storage(e.to_string()))?,
+                )?;
+            }
+            kaus_ingest::fsutil::fsync_tree(&into)?;
+        }
+        let _ = std::fs::remove_dir_all(&fetched_root);
+
+        // Only now does the index exist. `create_index` writes the schema and
+        // opens the shards, and opening one restores the newest snapshot in
+        // its directory -- which is the one just put there.
+        match self.create_index(schema)? {
+            Created::Yes | Created::AlreadyIdentical => {}
+        }
+        Ok(mine)
+    }
+
     fn is_distributed(&self, index: &str) -> bool {
         self.shards(index)
             .map(|s| !s.primary_for_whole_index(&self.opts.node_id))
@@ -3439,6 +3623,18 @@ impl Engine for TantivyEngine {
             // on different storage, where a link is impossible, and sharing an
             // inode with the live index would defeat the point even where it is not.
             kaus_ingest::fsutil::copy_dir_all(&from, &staging)?;
+            // The schema travels with the data. A snapshot holds the index,
+            // the counters, the documents and the offsets -- everything
+            // except what the fields mean, which lives in `schemas/` and is
+            // never snapshotted because boot reads it from there. A backup
+            // that left it behind could only be restored onto a cluster that
+            // still had the index, which is the one case where a backup is
+            // not needed.
+            std::fs::write(
+                staging.join(BACKUP_SCHEMA_FILE),
+                serde_json::to_vec_pretty(ctx.schema.as_ref())
+                    .map_err(|e| kaus_core::KausError::Storage(e.to_string()))?,
+            )?;
             kaus_ingest::fsutil::fsync_tree(&staging)?;
             store.publish(name, &staging)?;
             done.push(ctx.name.clone());

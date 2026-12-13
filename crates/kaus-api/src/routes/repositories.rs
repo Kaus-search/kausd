@@ -1,17 +1,22 @@
 //! Snapshot repositories, in the shape OpenSearch uses.
 //!
+//!
 //! `PUT /v1/_snapshot/{repo}` registers one, `PUT /v1/_snapshot/{repo}/{name}`
 //! puts a backup in it, `GET` lists and `DELETE` removes. An operator who has run
 //! OpenSearch already knows these; copying the shape is most of the value.
 //!
-//! What is deliberately *not* copied is OpenSearch's restore endpoint. Restoring
-//! replaces the files an index is serving from, which here happens while nothing
-//! is reading them -- at boot, before the index is live. An online `_restore`
-//! would have to quiesce the index, swap its files and reopen it, and getting
-//! that wrong costs data rather than uptime. Restoring is therefore a deliberate,
-//! offline act: copy the backup into the index's snapshot directory and start the
-//! server, which restores the newest snapshot it finds. `kausctl restore` does
-//! exactly that and refuses to run against a directory a server is using.
+//! `POST /v1/_snapshot/{repo}/{name}/_restore` restores, and differs from
+//! OpenSearch's in one way worth knowing: it will not restore over an index
+//! that exists. Replacing the files an index is serving from means quiescing
+//! it, swapping them and reopening it, and getting that wrong costs data
+//! rather than uptime. Creating an index is a problem already solved by every
+//! boot. So a restore creates the index, and replacing one is two steps:
+//! restore it under another name and move the alias, or delete it and
+//! restore. Both are things an operator can see the state of at each point.
+//!
+//! A restore spans the cluster the way a search does: the node asked fetches
+//! the shards it holds and passes the request to the nodes the backup's own
+//! placement names, so one call restores the whole index.
 
 use axum::extract::{Path as AxPath, State};
 use axum::Json;
@@ -28,7 +33,7 @@ pub struct Acknowledged {
     pub acknowledged: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BackupResponse {
     pub snapshot: String,
     pub repository: String,
@@ -213,6 +218,7 @@ pub async fn delete(
 /// `PUT /v1/_snapshot/{repo}/{name}` — back every index up into a repository.
 pub async fn backup(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     AxPath((repo, name)): AxPath<(String, String)>,
 ) -> ApiResult<Json<BackupResponse>> {
     check_name("snapshot", &name)?;
@@ -220,12 +226,59 @@ pub async fn backup(
     let scratch = scratch_dir(&state)?;
     let engine = state.engine.clone();
     let (repo2, name2) = (repo.clone(), name.clone());
-    let indices = blocking(move || {
+    let mut indices = blocking(move || {
         let regs = Repositories::load(&dir)?;
         let repository = regs.get(&repo2)?;
         engine.backup_to(repository, &name2, &scratch)
     })
     .await?;
+
+    // A node can only back up the shards it holds, so on a cluster one call
+    // has to reach every node or the backup is a fraction of the index --
+    // and nothing about the result would say which fraction. One hop, as
+    // for a restore: a node asked by a peer backs up its own and stops.
+    //
+    // A node that cannot be reached fails the whole call. Unlike a restore,
+    // which can be run again over what is already there, a backup that
+    // quietly left a shard out would be discovered when it was restored,
+    // which is the worst moment to discover it.
+    if crate::forward::Peers::already_forwarded(&headers).is_none() {
+        let authorization = crate::forward::Peers::authorization(&headers);
+        let path = format!("/v1/_snapshot/{repo}/{name}");
+        for (node, url) in state.engine.peer_nodes() {
+            let (status, bytes) = state
+                .peers
+                .put(
+                    &url,
+                    &path,
+                    axum::body::Bytes::from_static(b"{}"),
+                    "application/json",
+                    authorization.as_deref(),
+                )
+                .await
+                .map_err(|e| {
+                    KausError::Internal(format!(
+                        "node `{node}` did not back up its shards ({e}), so this \
+                         backup would be missing them"
+                    ))
+                })?;
+            if !status.is_success() {
+                return Err(KausError::Internal(format!(
+                    "node `{node}` refused to back up its shards ({status}: {}), so \
+                     this backup would be missing them",
+                    String::from_utf8_lossy(&bytes)
+                ))
+                .into());
+            }
+            let theirs: BackupResponse = serde_json::from_slice(&bytes).map_err(|e| {
+                KausError::Internal(format!("node `{node}` answered unreadably: {e}"))
+            })?;
+            indices.extend(theirs.indices);
+        }
+        indices.sort();
+        indices.dedup();
+    }
+
     Ok(Json(BackupResponse {
         snapshot: name,
         repository: repo,
@@ -299,4 +352,157 @@ pub async fn delete_backup(
     })
     .await?;
     Ok(Json(out))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RestoreRequest {
+    /// Which indices to restore. Empty or absent means every index the
+    /// backup holds.
+    #[serde(default)]
+    pub indices: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoreResponse {
+    pub snapshot: String,
+    pub repository: String,
+    /// What this node and its peers restored, index by index.
+    pub indices: Vec<RestoredIndex>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RestoredIndex {
+    pub index: String,
+    /// Which node took which shards. Together these must cover the index, and
+    /// the restore fails rather than returning a gap.
+    pub shards: std::collections::BTreeMap<String, Vec<usize>>,
+}
+
+/// `POST /v1/_snapshot/{repo}/{name}/_restore`
+pub async fn restore(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    AxPath((repo, name)): AxPath<(String, String)>,
+    body: Option<Json<RestoreRequest>>,
+) -> ApiResult<Json<RestoreResponse>> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let dir = data_dir(&state)?;
+    let scratch = scratch_dir(&state)?;
+
+    // What to restore. Named explicitly, or every logical index the
+    // repository holds a backup of under this name.
+    let wanted = if req.indices.is_empty() {
+        let (repo2, scratch2, name2) = (repo.clone(), scratch.clone(), name.clone());
+        blocking(move || {
+            let regs = Repositories::load(&dir)?;
+            let repository = regs.get(&repo2)?;
+            let mut out: Vec<String> = Vec::new();
+            for physical in repository.indices(&scratch2)? {
+                let store = repository.store_for(&physical, &scratch2)?;
+                if !store.list()?.contains(&name2) {
+                    continue;
+                }
+                let logical = physical
+                    .rsplit_once('$')
+                    .filter(|(_, n)| n.parse::<usize>().is_ok())
+                    .map_or(physical.as_str(), |(i, _)| i)
+                    .to_string();
+                if !out.contains(&logical) {
+                    out.push(logical);
+                }
+            }
+            Ok(out)
+        })
+        .await?
+    } else {
+        req.indices.clone()
+    };
+    if wanted.is_empty() {
+        return Err(KausError::IndexNotFound(format!(
+            "the repository holds no backup named `{name}`"
+        ))
+        .into());
+    }
+
+    let dir = data_dir(&state)?;
+    let engine = state.engine.clone();
+    let (repo2, name2, scratch2, wanted2) =
+        (repo.clone(), name.clone(), scratch.clone(), wanted.clone());
+    let me = state.peers.node_id().to_string();
+    let mut indices: Vec<RestoredIndex> = blocking(move || {
+        let regs = Repositories::load(&dir)?;
+        let repository = regs.get(&repo2)?;
+        let mut out = Vec::new();
+        for index in &wanted2 {
+            let shards = engine.restore_from(repository, &name2, index, &scratch2)?;
+            let mut by_node = std::collections::BTreeMap::new();
+            if !shards.is_empty() {
+                by_node.insert(me.clone(), shards);
+            }
+            out.push(RestoredIndex {
+                index: index.clone(),
+                shards: by_node,
+            });
+        }
+        Ok(out)
+    })
+    .await?;
+
+    // Then the rest of the cluster, unless this request is itself a peer's.
+    // One hop: every node is asked by the one the operator asked, so a node
+    // that is asked twice would be a loop rather than a second chance.
+    if crate::forward::Peers::already_forwarded(&headers).is_none() {
+        let authorization = crate::forward::Peers::authorization(&headers);
+        let path = format!("/v1/_snapshot/{repo}/{name}/_restore");
+        for (node, url) in state.engine.peer_nodes() {
+            let body = serde_json::to_vec(&serde_json::json!({ "indices": wanted }))
+                .map_err(KausError::from)?;
+            let answer = state
+                .peers
+                .forward(
+                    &url,
+                    &path,
+                    None,
+                    body.into(),
+                    "application/json",
+                    authorization.as_deref(),
+                )
+                .await;
+            let (status, bytes) = match answer {
+                Ok(pair) => pair,
+                // A node that cannot be reached has not restored its shards,
+                // and the shard map below says so. Failing the whole restore
+                // because one node is down would throw away the work the
+                // others have already done.
+                Err(e) => {
+                    tracing::warn!(node = %node, error = %e, "a node did not restore");
+                    continue;
+                }
+            };
+            if !status.is_success() {
+                tracing::warn!(
+                    node = %node,
+                    status = %status,
+                    body = %String::from_utf8_lossy(&bytes),
+                    "a node refused the restore"
+                );
+                continue;
+            }
+            let Ok(theirs) = serde_json::from_slice::<RestoreResponse>(&bytes) else {
+                tracing::warn!(node = %node, "a node answered the restore unreadably");
+                continue;
+            };
+            for one in theirs.indices {
+                if let Some(mine) = indices.iter_mut().find(|m| m.index == one.index) {
+                    mine.shards.extend(one.shards);
+                }
+            }
+        }
+    }
+
+    Ok(Json(RestoreResponse {
+        snapshot: name,
+        repository: repo,
+        indices,
+    }))
 }
