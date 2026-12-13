@@ -67,6 +67,16 @@ pub enum AuthError {
     Unauthenticated(&'static str),
     /// Verified, but not permitted. 403.
     Forbidden { who: String, what: String },
+    /// More passwords are being verified at once than this node will spend
+    /// cores on. 429.
+    ///
+    /// argon2 is slow on purpose, which makes an unauthenticated flood of
+    /// distinct wrong passwords an efficient way to use up every core: the
+    /// verification cache cannot help, because no guess repeats. Capping how
+    /// many run at once bounds what that attack can take, and costs a
+    /// legitimate caller nothing -- a repeat of a credential that has
+    /// already verified is served from the cache and never reaches the cap.
+    Busy,
 }
 
 impl std::fmt::Display for AuthError {
@@ -79,6 +89,10 @@ impl std::fmt::Display for AuthError {
             AuthError::Forbidden { who, what } => {
                 write!(f, "{who} is not permitted to {what}")
             }
+            AuthError::Busy => write!(
+                f,
+                "too many credentials are being verified at once; try again shortly"
+            ),
         }
     }
 }
@@ -125,6 +139,9 @@ impl VerifiedCache {
 pub struct Authenticator {
     /// None means no credentials file: authenticate nobody, permit everything.
     creds: Option<Credentials>,
+    /// Password verifications running right now, and the most allowed.
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: usize,
     /// Roles given to a request that presents no credentials. Empty means
     /// credentials are required.
     anonymous_roles: Vec<String>,
@@ -137,6 +154,8 @@ impl Authenticator {
     pub fn open() -> Arc<Self> {
         Arc::new(Authenticator {
             creds: None,
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight: verification_cap(),
             anonymous_roles: Vec::new(),
             cache: Mutex::new(VerifiedCache::default()),
         })
@@ -153,6 +172,8 @@ impl Authenticator {
         }
         Ok(Arc::new(Authenticator {
             creds: Some(creds),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            max_in_flight: verification_cap(),
             anonymous_roles,
             cache: Mutex::new(VerifiedCache::default()),
         }))
@@ -220,6 +241,9 @@ impl Authenticator {
             });
         }
 
+        let Some(_permit) = Permit::take(self) else {
+            return Err(AuthError::Busy);
+        };
         if !secret::password_matches(password, &user.password_hash) {
             return Err(AuthError::Unauthenticated("wrong password"));
         }
@@ -274,6 +298,41 @@ impl Authenticator {
                 what: describe(action),
             })
         }
+    }
+}
+
+/// How many argon2 verifications may run at once.
+///
+/// Half the cores, so a flood cannot take the machine and leave nothing for
+/// the searches it is meant to be serving. Never below two: on a one-core
+/// box a cap of zero would refuse everybody.
+fn verification_cap() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(2)
+        .max(2)
+}
+
+/// Holds one verification slot, and gives it back however the caller leaves.
+struct Permit<'a>(&'a Authenticator);
+
+impl<'a> Permit<'a> {
+    fn take(auth: &'a Authenticator) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let taken = auth.in_flight.fetch_add(1, Ordering::AcqRel);
+        if taken >= auth.max_in_flight {
+            auth.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Permit(auth))
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0
+            .in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -508,6 +567,50 @@ mod tests {
             warm * 5 < cold,
             "a cached verification ({warm:?}) should be far cheaper than argon2 ({cold:?})"
         );
+    }
+
+    #[test]
+    fn the_verification_cap_bounds_what_a_password_flood_can_take() {
+        let (a, _) = secured();
+        let cap = a.max_in_flight;
+        // Hold every slot, as a flood of distinct wrong passwords would.
+        let held: Vec<_> = (0..cap).map(|_| Permit::take(&a).unwrap()).collect();
+        assert!(Permit::take(&a).is_none(), "the cap did not hold");
+
+        // With every slot taken, a cold verification is refused rather than
+        // queued behind argon2.
+        let e = a.authenticate(Some(&basic("admin", "a-new-wrong-password")));
+        assert_eq!(e.unwrap_err(), AuthError::Busy);
+
+        drop(held);
+        // And once they are given back, the right password works again.
+        assert!(a.authenticate(Some(&basic("admin", "admin-pw"))).is_ok());
+    }
+
+    #[test]
+    fn a_cached_credential_does_not_need_a_slot() {
+        // The legitimate case must not be refused while an attack is under
+        // way: a credential that has already verified is served from the
+        // cache and never reaches the cap.
+        let (a, _) = secured();
+        a.authenticate(Some(&basic("admin", "admin-pw"))).unwrap();
+        let _held: Vec<_> = (0..a.max_in_flight)
+            .map(|_| Permit::take(&a).unwrap())
+            .collect();
+        assert!(
+            a.authenticate(Some(&basic("admin", "admin-pw"))).is_ok(),
+            "a cached credential was refused because an attacker filled the slots"
+        );
+    }
+
+    #[test]
+    fn an_api_key_does_not_need_a_slot_either() {
+        // SHA-256 is cheap; there is nothing here worth capping.
+        let (a, sec) = secured();
+        let _held: Vec<_> = (0..a.max_in_flight)
+            .map(|_| Permit::take(&a).unwrap())
+            .collect();
+        assert!(a.authenticate(Some(&api("shipper", &sec))).is_ok());
     }
 
     #[test]

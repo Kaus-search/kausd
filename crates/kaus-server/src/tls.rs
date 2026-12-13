@@ -104,17 +104,31 @@ mod tests {
         let key_path = dir.path().join("key.pem");
         let out = std::process::Command::new("openssl")
             .args([
-                "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                "-subj", "/CN=localhost",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
                 // Without an extension OpenSSL emits an X.509 v1 certificate,
                 // which rustls refuses. Real certificates always have some.
-                "-addext", "subjectAltName=DNS:localhost",
-                "-keyout", key_path.to_str().unwrap(),
-                "-out", cert_path.to_str().unwrap(),
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                cert_path.to_str().unwrap(),
             ])
             .output()
             .expect("openssl is needed for these tests");
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         (dir, cert_path, key_path)
     }
 
@@ -172,7 +186,10 @@ mod tests {
     fn an_empty_key_file_is_refused() {
         let (_d, cert, _key) = self_signed();
         let empty = _d.path().join("empty.pem");
-        std::fs::File::create(&empty).unwrap().write_all(b"").unwrap();
+        std::fs::File::create(&empty)
+            .unwrap()
+            .write_all(b"")
+            .unwrap();
         let e = load(&cert, &empty).unwrap_err();
         assert!(format!("{e:#}").contains("no private key"), "{e:#}");
     }

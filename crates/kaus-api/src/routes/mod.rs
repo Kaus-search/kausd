@@ -34,10 +34,14 @@ pub struct AppState {
     /// Who may do what. `Authenticator::open()` by default, which
     /// authenticates nobody and permits everything.
     pub auth: Arc<kaus_auth::Authenticator>,
+    /// How fast one caller may ask. Off by default.
+    pub limiter: Arc<crate::ratelimit::RateLimiter>,
     pub queries: Arc<NamedQueries>,
     /// Index aliases, which only the Elasticsearch-compatible routes use.
     pub aliases: Arc<crate::es_aliases::Aliases>,
     pub metrics: Option<PrometheusHandle>,
+    /// What one request is allowed to cost. See `kaus_core::limits`.
+    pub limits: Arc<kaus_core::limits::Limits>,
     /// Applied when a `SearchRequest` does not set `timeout_ms`.
     pub default_timeout_ms: u64,
     /// How long `?refresh=wait_for` waits before giving up with 504.
@@ -55,6 +59,8 @@ impl AppState {
                 std::time::Duration::from_secs(30),
             )),
             auth: kaus_auth::Authenticator::open(),
+            limiter: crate::ratelimit::RateLimiter::off(),
+            limits: Arc::new(kaus_core::limits::Limits::default()),
             queries: Arc::new(NamedQueries::new()),
             aliases,
             metrics: obs::install(),
@@ -65,6 +71,16 @@ impl AppState {
 
     pub fn with_auth(mut self, auth: Arc<kaus_auth::Authenticator>) -> Self {
         self.auth = auth;
+        self
+    }
+
+    pub fn with_rate_limit(mut self, limiter: Arc<crate::ratelimit::RateLimiter>) -> Self {
+        self.limiter = limiter;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: kaus_core::limits::Limits) -> Self {
+        self.limits = Arc::new(limits);
         self
     }
 
@@ -191,7 +207,10 @@ pub fn router(state: AppState) -> Router {
         // refuses is still counted by `obs::track` and still traced, which is
         // how an operator sees a rise in 401s at all.
         .layer(middleware::from_fn_with_state(
-            state.auth.clone(),
+            crate::guard::Gate {
+                auth: state.auth.clone(),
+                limiter: state.limiter.clone(),
+            },
             crate::guard::guard,
         ))
         .layer(middleware::from_fn(obs::track))

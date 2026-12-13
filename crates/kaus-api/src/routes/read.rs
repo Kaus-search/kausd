@@ -97,6 +97,10 @@ pub(crate) async fn run_search_from(
         return Ok(Json(response));
     }
 
+    // Checked before anything is allocated on its behalf. A deadline ends a
+    // request; it does not give back the memory an oversized one already took.
+    state.limits.check(&req)?;
+
     let index = req.index.clone();
     let (ms, budget) = search_deadline(state, req.timeout_ms);
     let deadline = Instant::now() + budget;
@@ -178,6 +182,7 @@ pub async fn count(
     let CountBody { query } = parse_json(&body)?;
     let engine = state.engine.clone();
     let idx = index.clone();
+    state.limits.check_query(&query)?;
     let count = blocking(move || engine.count(&idx, &query)).await?;
     Ok(Json(CountResponse { index, count }))
 }

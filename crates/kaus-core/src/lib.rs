@@ -8,6 +8,7 @@
 pub mod doc;
 pub mod error;
 pub mod event;
+pub mod limits;
 pub mod query;
 pub mod schema;
 pub mod search;

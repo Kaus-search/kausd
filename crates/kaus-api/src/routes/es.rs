@@ -399,6 +399,7 @@ pub async fn search(
         .map(|ms| started + std::time::Duration::from_millis(ms));
     // `?scroll=1m` asks for a walk over the whole result set that keeps seeing
     // the index as it was now, rather than a single page of it.
+    state.limits.check(&req)?;
     if let Some(ttl) = params.get("scroll") {
         let ttl = scroll_ttl_ms(ttl)?;
         let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
@@ -527,6 +528,7 @@ pub async fn count(
         None => kaus_core::Query::MatchAll,
     };
     let engine = state.engine.clone();
+    state.limits.check_query(&query)?;
     let total = blocking(move || engine.count(&index, &query)).await?;
     Ok(Json(json!({
         "count": total,
@@ -1175,6 +1177,16 @@ fn es_error_type(kaus_type: &str) -> &'static str {
         "version_conflict" => "version_conflict_engine_exception",
         "timeout" => "search_phase_execution_exception",
         "bad_request" | "schema" | "query" | "expr" => "illegal_argument_exception",
+        // What Elasticsearch returns when `size` exceeds max_result_window,
+        // which is the same refusal for the same reason. Spelled out rather
+        // than left to the catch-all below, so that changing the catch-all
+        // cannot quietly change this.
+        "too_costly" => "illegal_argument_exception",
+        // Elasticsearch's security plugin returns this for both "who are
+        // you" and "not you"; the status code tells them apart.
+        "unauthenticated" | "forbidden" => "security_exception",
+        // What Elasticsearch says when it sheds load rather than queue it.
+        "too_many_requests" => "es_rejected_execution_exception",
         "internal" | "storage" => "internal_error",
         _ => "illegal_argument_exception",
     }

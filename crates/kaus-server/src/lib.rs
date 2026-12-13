@@ -20,10 +20,10 @@
 
 pub mod config;
 pub mod credtool;
-pub mod tls;
 pub mod logging;
 pub mod recover;
 pub mod seed;
+pub mod tls;
 pub mod wal;
 
 use anyhow::{Context, Result};
@@ -175,9 +175,18 @@ pub async fn start(cfg: Config) -> Result<Running> {
             .context("loading named queries")?,
     );
     let auth = build_authenticator(&cfg)?;
+    let limiter = if cfg.rate_limit_rps == 0 {
+        kaus_api::ratelimit::RateLimiter::off()
+    } else {
+        let burst = cfg.rate_limit_burst.unwrap_or(cfg.rate_limit_rps);
+        tracing::info!(rps = cfg.rate_limit_rps, burst, "rate limiting is on");
+        kaus_api::ratelimit::RateLimiter::new(cfg.rate_limit_rps, burst)
+    };
     let state = AppState::new(engines.as_engine())
         .with_queries(queries)
         .with_auth(auth)
+        .with_rate_limit(limiter)
+        .with_limits(cfg.limits())
         .with_default_timeout_ms(cfg.search_timeout_ms);
     let app = router(state);
 
@@ -198,12 +207,19 @@ pub async fn start(cfg: Config) -> Result<Running> {
                 .await
                 .with_context(|| format!("binding {}", cfg.addr))?;
             let addr = listener.local_addr()?;
+            // `into_make_service_with_connect_info` rather than the plain
+            // service: without it the peer address never reaches a handler,
+            // and an unauthenticated caller has nothing to be rate limited
+            // by.
             let server = tokio::spawn(async move {
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        let _ = rx.await;
-                    })
-                    .await
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = rx.await;
+                })
+                .await
             });
             (addr, server)
         }
@@ -233,7 +249,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
                     axum_server::tls_rustls::RustlsConfig::from_config(config),
                 )
                 .handle(handle)
-                .serve(app.into_make_service())
+                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             });
             (addr, server)

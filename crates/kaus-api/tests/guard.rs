@@ -577,3 +577,155 @@ async fn anonymous_roles_open_exactly_what_they_name() {
     .await;
     assert_eq!(no, StatusCode::FORBIDDEN);
 }
+
+// ------------------------------------------------- cost and rate limits ---
+
+#[tokio::test]
+async fn an_oversized_search_is_refused_on_every_route_that_takes_one() {
+    let app = open_app();
+    call(&app, "PUT", "/v1/indices/posts", None, Some(schema())).await;
+
+    let huge = json!({"size": 50_000_000});
+    for (method, uri) in [
+        ("POST", "/v1/indices/posts/_search"),
+        ("POST", "/posts/_search"),
+        ("POST", "/_search"),
+    ] {
+        let (status, body, _) = call(&app, method, uri, None, Some(huge.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {uri} let an oversized search through: {body}"
+        );
+        // The native routes say `too_costly`; the Elasticsearch-compatible
+        // ones say what Elasticsearch says when `size` is over
+        // max_result_window, because a client written against Elasticsearch
+        // switches on that.
+        let etype = body["error"]["type"].as_str().unwrap_or_default();
+        let expected = if uri.starts_with("/v1/") {
+            "too_costly"
+        } else {
+            "illegal_argument_exception"
+        };
+        assert_eq!(etype, expected, "{method} {uri}");
+    }
+}
+
+#[tokio::test]
+async fn an_enormous_query_is_refused_by_count_as_well_as_search() {
+    let app = open_app();
+    call(&app, "PUT", "/v1/indices/posts", None, Some(schema())).await;
+
+    let values: Vec<Value> = (0..200_000).map(|i| json!(i)).collect();
+    let body = json!({"query": {"type": "terms", "field": "id", "values": values}});
+    for (method, uri) in [
+        ("POST", "/v1/indices/posts/_count"),
+        ("POST", "/v1/indices/posts/_search"),
+    ] {
+        let (status, got, _) = call(&app, method, uri, None, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}: {got}");
+        assert_eq!(got["error"]["type"], "too_costly");
+    }
+}
+
+#[tokio::test]
+async fn an_ordinary_search_is_not_refused() {
+    let app = open_app();
+    call(&app, "PUT", "/v1/indices/posts", None, Some(schema())).await;
+    let (status, _, _) = call(
+        &app,
+        "POST",
+        "/v1/indices/posts/_search",
+        None,
+        Some(json!({"size": 20})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_rate_limit_refuses_with_429_and_a_retry_after() {
+    let auth = Authenticator::open();
+    let app = router(
+        AppState::new(Arc::new(MemEngine::new()))
+            .with_auth(auth)
+            .with_rate_limit(kaus_api::ratelimit::RateLimiter::new(1, 2)),
+    );
+
+    // Two in hand, then nothing until a token refills.
+    for i in 0..2 {
+        let (status, _, _) = call(&app, "GET", "/healthz", None, None).await;
+        assert_eq!(status, StatusCode::OK, "request {i} of the burst");
+    }
+    let req = Request::builder()
+        .method("GET")
+        .uri("/healthz")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        res.headers().contains_key("retry-after"),
+        "a 429 without Retry-After invites an immediate retry, which is the thing \
+         the limit exists to stop"
+    );
+}
+
+#[tokio::test]
+async fn the_rate_limit_is_per_caller_not_per_server() {
+    let (creds, _) = credentials();
+    let auth = Authenticator::secured(creds, vec![]).unwrap();
+    let app = router(
+        AppState::new(Arc::new(MemEngine::new()))
+            .with_auth(auth)
+            .with_rate_limit(kaus_api::ratelimit::RateLimiter::new(1, 2)),
+    );
+
+    let admin = basic("admin", "admin-pw");
+    for _ in 0..2 {
+        call(&app, "GET", "/v1/indices", Some(&admin), None).await;
+    }
+    let (spent, _, _) = call(&app, "GET", "/v1/indices", Some(&admin), None).await;
+    assert_eq!(spent, StatusCode::TOO_MANY_REQUESTS);
+
+    // A different caller still has its own budget.
+    let (other, _, _) = call(
+        &app,
+        "GET",
+        "/v1/indices",
+        Some(&basic("wide", "wide-pw")),
+        None,
+    )
+    .await;
+    assert_ne!(
+        other,
+        StatusCode::TOO_MANY_REQUESTS,
+        "one caller exhausting its budget must not refuse everybody"
+    );
+}
+
+#[tokio::test]
+async fn the_probes_are_never_rate_limited() {
+    // Deliberate, and the opposite of what "limit everything" would suggest.
+    // A liveness probe that gets a 429 is a pod Kubernetes restarts, so
+    // rate limiting the probes turns a busy node into a crash-looping one --
+    // the limiter would cause exactly the outage it exists to prevent.
+    // /healthz and /readyz touch no index and allocate nothing, so a flood
+    // of them costs about what dropping the packets would.
+    let (creds, _) = credentials();
+    let auth = Authenticator::secured(creds, vec![]).unwrap();
+    let app = router(
+        AppState::new(Arc::new(MemEngine::new()))
+            .with_auth(auth)
+            .with_rate_limit(kaus_api::ratelimit::RateLimiter::new(1, 1)),
+    );
+    for i in 0..20 {
+        let (status, _, _) = call(&app, "GET", "/healthz", None, None).await;
+        assert_eq!(status, StatusCode::OK, "probe {i} was refused");
+    }
+    // Everything else on the same server still is limited.
+    let admin = basic("admin", "admin-pw");
+    call(&app, "GET", "/v1/indices", Some(&admin), None).await;
+    let (limited, _, _) = call(&app, "GET", "/v1/indices", Some(&admin), None).await;
+    assert_eq!(limited, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -232,6 +232,42 @@ pub struct Config {
     )]
     pub anonymous_roles: Vec<String>,
 
+    /// Requests a second, per caller. 0, the default, is no limit.
+    ///
+    /// A caller is the authenticated user or API key, not the address: behind
+    /// a load balancer every request arrives from one address, and a
+    /// per-address bucket would be one bucket for everybody. With no
+    /// credentials file there are no identities, and the address is used.
+    #[arg(long, env = "KAUS_RATE_LIMIT_RPS", default_value_t = 0)]
+    pub rate_limit_rps: u32,
+
+    /// How many requests a caller may make at once after being idle.
+    /// Defaults to one second's worth.
+    #[arg(long, env = "KAUS_RATE_LIMIT_BURST")]
+    pub rate_limit_burst: Option<u32>,
+
+    /// Hits one search may return. See `kaus_core::limits` for the rest and
+    /// why they default where they do.
+    #[arg(long, env = "KAUS_MAX_SEARCH_SIZE", default_value_t = 10_000)]
+    pub max_search_size: usize,
+
+    /// Leaf clauses one query may hold. Lucene stops at the same number.
+    #[arg(long, env = "KAUS_MAX_CLAUSES", default_value_t = 1024)]
+    pub max_clauses: usize,
+
+    /// Buckets one set of aggregations may produce.
+    #[arg(long, env = "KAUS_MAX_AGG_BUCKETS", default_value_t = 65_536)]
+    pub max_agg_buckets: usize,
+
+    /// Turn off every per-request cost limit.
+    ///
+    /// For a single-tenant deployment that would rather have the query than
+    /// the ceiling. The limits exist because the alternative to refusing an
+    /// enormous request is an out-of-memory kill that takes every other
+    /// request on the node with it.
+    #[arg(long, env = "KAUS_NO_COST_LIMITS", default_value_t = false)]
+    pub no_cost_limits: bool,
+
     /// PEM certificate chain to serve HTTPS with. Needs --tls-key.
     #[arg(long, env = "KAUS_TLS_CERT")]
     pub tls_cert: Option<PathBuf>,
@@ -375,6 +411,20 @@ impl Config {
         Ok(())
     }
 
+    /// What one request may cost.
+    pub fn limits(&self) -> kaus_core::limits::Limits {
+        if self.no_cost_limits {
+            return kaus_core::limits::Limits::unlimited();
+        }
+        kaus_core::limits::Limits {
+            max_size: self.max_search_size,
+            max_from: self.max_search_size,
+            max_clauses: self.max_clauses,
+            max_agg_buckets: self.max_agg_buckets,
+            ..Default::default()
+        }
+    }
+
     /// A config suitable for tests: ephemeral port, no snapshots on a timer.
     pub fn for_test(data_dir: PathBuf) -> Self {
         Config {
@@ -399,6 +449,12 @@ impl Config {
             node_id: None,
             auth_file: None,
             anonymous_roles: Vec::new(),
+            rate_limit_rps: 0,
+            rate_limit_burst: None,
+            max_search_size: 10_000,
+            max_clauses: 1024,
+            max_agg_buckets: 65_536,
+            no_cost_limits: false,
             tls_cert: None,
             tls_key: None,
             peers: Vec::new(),

@@ -9,6 +9,7 @@
 //! that wants to know who is calling can ask. Nothing is required to.
 
 use crate::error::ErrorBody;
+use crate::ratelimit::RateLimiter;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
@@ -16,21 +17,37 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use kaus_auth::{AuthError, Authenticator, Identity};
 use kaus_core::KausError;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// Put in the request's extensions once a request is through the gate.
 #[derive(Clone, Debug)]
 pub struct Caller(pub Identity);
 
-pub async fn guard(
-    State(auth): State<Arc<Authenticator>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    // The open server has no file, no identities and no refusals. Checking
-    // this first keeps the cost of the layer at one branch for the people
-    // running Kaus on a laptop.
+/// What the gate needs. One value, because a middleware carries one state.
+#[derive(Clone)]
+pub struct Gate {
+    pub auth: Arc<Authenticator>,
+    pub limiter: Arc<RateLimiter>,
+}
+
+pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Response {
+    let (auth, limiter) = (&gate.auth, &gate.limiter);
+
+    // Nothing configured: no file, no limit, no refusals. Checking this
+    // first keeps the cost of the layer at two loads for the people running
+    // Kaus on a laptop.
+    if auth.is_open() && limiter.is_off() {
+        return next.run(request).await;
+    }
+
+    // An open server still rate limits, keyed by address because there are
+    // no identities to key by.
     if auth.is_open() {
+        let key = peer_key(&request);
+        if !limiter.allow(&key) {
+            return refuse(too_many(&key), false);
+        }
         return next.run(request).await;
     }
 
@@ -65,8 +82,30 @@ pub async fn guard(
 
     let who = match auth.authenticate(header_value.as_deref()) {
         Ok(who) => who,
+        // Being too busy to verify is not the same as being refused, and a
+        // client told 401 would go and fetch new credentials it does not
+        // need. 429 tells it the truth: come back.
+        Err(AuthError::Busy) => {
+            return refuse(
+                KausError::TooManyRequests(AuthError::Busy.to_string()),
+                false,
+            )
+        }
         Err(e) => return refuse(KausError::Unauthenticated(e.to_string()), true),
     };
+
+    // Keyed by who is calling rather than where from, because behind a load
+    // balancer every request shares one address and a per-address bucket
+    // would be one bucket for the whole world.
+    let key = match &who {
+        Identity::User { name, .. } => format!("user:{name}"),
+        Identity::Key { id, .. } => format!("key:{id}"),
+        Identity::Anonymous { .. } => peer_key(&request),
+    };
+    if !limiter.allow(&key) {
+        tracing::debug!(caller = %key, "rate limited");
+        return refuse(too_many(&key), false);
+    }
 
     if let Err(e) = auth.authorize(&who, &action) {
         // Logged at info: a refusal is an ordinary event on a server with
@@ -84,6 +123,23 @@ pub async fn guard(
     next.run(request).await
 }
 
+fn too_many(key: &str) -> KausError {
+    KausError::TooManyRequests(format!(
+        "{key} is sending requests faster than this node accepts"
+    ))
+}
+
+/// Who to charge when there is no identity. `ConnectInfo` is absent when the
+/// router is driven directly, as the tests do, and then everyone shares one
+/// bucket -- which is the right answer for a process with no sockets.
+fn peer_key(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|c| format!("addr:{}", c.0.ip()))
+        .unwrap_or_else(|| "addr:unknown".to_string())
+}
+
 /// Build the refusal. `challenge` adds `WWW-Authenticate`, which is what
 /// tells a client library to try again with credentials rather than give up.
 fn refuse(e: KausError, challenge: bool) -> Response {
@@ -94,6 +150,12 @@ fn refuse(e: KausError, challenge: bool) -> Response {
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        // Without this a client has to guess, and the usual guess is "retry
+        // immediately", which is the behaviour the limit exists to stop.
+        res.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+    }
     if challenge {
         res.headers_mut().insert(
             header::WWW_AUTHENTICATE,
