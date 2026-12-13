@@ -93,6 +93,9 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         timeout_ms,
         track_total_hits,
         cursor: None,
+        // OpenSearch carries `routing` in the query string rather than the
+        // body, so it is attached by the route layer that can see it.
+        routing: None,
     })
 }
 

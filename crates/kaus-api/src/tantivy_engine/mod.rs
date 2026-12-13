@@ -234,7 +234,6 @@ struct Stream {
 struct IndexCtx {
     name: String,
     schema: Arc<IndexSchema>,
-    dir: PathBuf,
     index: Arc<KausIndex>,
     counters: Arc<MemCounterStore>,
     docs: Arc<MemDocStore>,
@@ -400,12 +399,152 @@ pub struct Leadership {
     pub epoch: Epoch,
 }
 
+/// One logical index: a single physical index when unsharded, N when sharded.
+///
+/// The distinction is load-bearing rather than cosmetic. An unsharded index is
+/// exactly what it was before sharding existed -- one directory, one name, one
+/// of everything -- so every index already on disk opens unchanged and nothing
+/// routes or merges on its behalf. Sharding is the other case entirely.
+struct Shards {
+    schema: Arc<IndexSchema>,
+    /// Never empty. Element `i` holds the documents whose routing key hashes
+    /// to `i`, which is the whole of the placement rule.
+    parts: Vec<Arc<IndexCtx>>,
+}
+
+impl Shards {
+    fn is_sharded(&self) -> bool {
+        self.parts.len() > 1
+    }
+
+    fn all(&self) -> &[Arc<IndexCtx>] {
+        &self.parts
+    }
+
+    /// The shard holding documents with this routing key.
+    fn route(&self, routing_key: &str) -> &Arc<IndexCtx> {
+        &self.parts[self.schema.shard_of(routing_key)]
+    }
+
+    /// Which shard, or shards, a write belongs to.
+    ///
+    /// Two regimes, and the difference is the whole cost of naming a routing
+    /// field. Routing on the document id -- the default -- means every write
+    /// carries its own address: the id is in the operation, so one shard takes
+    /// it and the rest never hear about it.
+    ///
+    /// Routing on a named field means only operations carrying a document can
+    /// be placed. A delete or a counter bump arrives with an id and nothing
+    /// else, and the id says nothing about where the document went, so those
+    /// go to every shard. That is correct -- only the shard holding the
+    /// document does anything -- and it is the price OpenSearch charges too,
+    /// which is why its API lets a caller pass `routing` on a delete.
+    fn route_write(&self, op: &WriteOp) -> Result<ShardsFor> {
+        if !self.is_sharded() {
+            return Ok(ShardsFor::One(0));
+        }
+        // Deleting by query can match anything anywhere.
+        if matches!(op, WriteOp::DeleteByQuery { .. }) {
+            return Ok(ShardsFor::Every);
+        }
+        match self.schema.routing_field.as_deref() {
+            None => {
+                // Routing on the id, which every placeable operation carries.
+                let id = write_op_id(op).ok_or_else(|| {
+                    KausError::Internal(format!("write operation has no id to route on: {op:?}"))
+                })?;
+                Ok(ShardsFor::One(self.schema.shard_of(id)))
+            }
+            Some(field) => match routing_value(op, field) {
+                Some(key) => Ok(ShardsFor::One(self.schema.shard_of(&key))),
+                // An indexing write must say where it goes: placing it by
+                // guesswork would put the document somewhere no query routed
+                // on that field will ever look.
+                None if matches!(op, WriteOp::Index { .. }) => Err(KausError::BadRequest(format!(
+                    "index `{}` routes on `{field}`, but the document does not carry it",
+                    self.schema.name
+                ))),
+                None => Ok(ShardsFor::Every),
+            },
+        }
+    }
+
+    /// Which shards could hold the document with this id.
+    ///
+    /// One, when routing is on the id, because the id is the address. Every
+    /// shard when a routing field is named, since the id then says nothing
+    /// about placement -- the same reason OpenSearch wants `routing` on a get.
+    fn shard_indices_for_id(&self, id: &str) -> Vec<usize> {
+        if !self.is_sharded() {
+            return vec![0];
+        }
+        if self.schema.routing_field.is_none() {
+            return vec![self.schema.shard_of(id)];
+        }
+        (0..self.parts.len()).collect()
+    }
+
+    /// The shards to ask for a document, in order.
+    fn lookup_by_id(&self, id: &str) -> Vec<&Arc<IndexCtx>> {
+        self.shard_indices_for_id(id)
+            .into_iter()
+            .map(|i| &self.parts[i])
+            .collect()
+    }
+
+    /// Any shard, for work that reads the schema and not the documents --
+    /// analysing text, reporting the mapping. Every shard carries the same
+    /// schema, so the choice does not matter.
+    fn any(&self) -> &Arc<IndexCtx> {
+        &self.parts[0]
+    }
+
+    /// The one and only shard, for an operation that has not been taught to
+    /// work across several.
+    ///
+    /// This refuses rather than quietly returning shard zero. Returning it
+    /// would make a sharded index answer with a fraction of its documents and
+    /// look like it had worked, which is the worst failure available here: it
+    /// is wrong, it is silent, and the answer is plausible. An error names the
+    /// operation so there is something to fix.
+    fn sole(&self, operation: &str) -> Result<&Arc<IndexCtx>> {
+        if self.is_sharded() {
+            return Err(KausError::BadRequest(format!(
+                "{operation} does not support a sharded index yet ({} shards)",
+                self.parts.len()
+            )));
+        }
+        Ok(&self.parts[0])
+    }
+}
+
+/// The physical name of one shard, which is what travels in a write event.
+/// Unsharded indices keep their bare name so nothing about them changes.
+fn shard_name(index: &str, shard: usize, shards: usize) -> String {
+    if shards <= 1 {
+        index.to_string()
+    } else {
+        format!("{index}${shard}")
+    }
+}
+
+/// Split a physical name back into its logical index and shard number.
+fn split_shard_name(physical: &str) -> (&str, usize) {
+    match physical.rsplit_once('$') {
+        Some((index, n)) => match n.parse() {
+            Ok(n) => (index, n),
+            Err(_) => (physical, 0),
+        },
+        None => (physical, 0),
+    }
+}
+
 pub struct TantivyEngine {
     opts: EngineOptions,
     /// Changed by `promote` and `demote`, read on every write.
     leadership: RwLock<Leadership>,
     schemas: SchemaRegistry,
-    indices: RwLock<BTreeMap<String, Arc<IndexCtx>>>,
+    indices: RwLock<BTreeMap<String, Arc<Shards>>>,
     tokenizers: TokenizerManager,
     cursor_key: CursorKey,
     ready: AtomicBool,
@@ -449,12 +588,12 @@ impl TantivyEngine {
 
         let mut recovered = Recovered::default();
         for schema in engine.schemas.all() {
-            let ctx = engine.open_index(IndexSchema::clone(&schema), &mut recovered)?;
+            let ctx = engine.open_shards(IndexSchema::clone(&schema), &mut recovered)?;
             engine
                 .indices
                 .write()
                 .expect("indices lock")
-                .insert(ctx.name.clone(), ctx);
+                .insert(schema.name.clone(), ctx);
             recovered.indices += 1;
         }
         tracing::info!(
@@ -541,16 +680,20 @@ impl TantivyEngine {
         }
     }
 
+    /// Every physical index, shards included. Used by the paths that act on
+    /// all of them regardless of which logical index they belong to: shutdown,
+    /// the commit tick, boot.
     fn all(&self) -> Vec<Arc<IndexCtx>> {
         self.indices
             .read()
             .expect("indices lock")
             .values()
-            .cloned()
+            .flat_map(|s| s.all().to_vec())
             .collect()
     }
 
-    fn ctx(&self, index: &str) -> Result<Arc<IndexCtx>> {
+    /// One logical index, with however many shards it has.
+    fn shards(&self, index: &str) -> Result<Arc<Shards>> {
         self.indices
             .read()
             .expect("indices lock")
@@ -559,7 +702,21 @@ impl TantivyEngine {
             .ok_or_else(|| KausError::IndexNotFound(index.to_string()))
     }
 
+    /// One logical index that must not be sharded. See [`Shards::sole`] for
+    /// why this refuses instead of picking a shard.
+    fn ctx_sole(&self, index: &str, operation: &str) -> Result<Arc<IndexCtx>> {
+        Ok(Arc::clone(self.shards(index)?.sole(operation)?))
+    }
+
     /// Build one index's stack. See the module docs for why the order matters.
+    /// Stop every shard's background work, so the whole index can be moved
+    /// or removed.
+    fn close_shards(&self, shards: &Arc<Shards>) {
+        for part in shards.all() {
+            self.close_ctx(part);
+        }
+    }
+
     /// Stop a context's background work so its directory can be moved.
     fn close_ctx(&self, ctx: &Arc<IndexCtx>) {
         if let Some(s) = ctx.scheduler.lock().expect("scheduler lock").take() {
@@ -746,6 +903,35 @@ impl TantivyEngine {
     /// two requests would. What the run saves is the overhead around that: the
     /// index's write lock, the log's lock and the push of the log's buffer to
     /// the OS are paid once instead of once per document.
+    /// A write that has to reach every shard, because the operation does not
+    /// say which one holds the document -- a delete or a counter bump under a
+    /// named routing field, or a delete by query.
+    ///
+    /// Exactly one shard can hold a given id, so at most one of these does any
+    /// work and the rest answer `DocNotFound`. That makes the result rule
+    /// simple: a success anywhere is the answer, and only if no shard had the
+    /// document is it genuinely not found. Returning the first shard's reply
+    /// would report "not found" for most successful deletes.
+    fn apply_to_every(&self, shards: &Arc<Shards>, op: &WriteOp) -> Result<WriteAck> {
+        let mut missing: Option<KausError> = None;
+        let mut applied: Option<WriteAck> = None;
+        for part in shards.all() {
+            match self.apply_to(part, op.clone()) {
+                Ok(ack) => applied = Some(ack),
+                Err(KausError::DocNotFound(id)) => {
+                    missing.get_or_insert(KausError::DocNotFound(id));
+                }
+                // Anything else is a real failure. Reporting success because
+                // another shard was fine would hide it.
+                Err(e) => return Err(e),
+            }
+        }
+        applied.map_or_else(
+            || Err(missing.unwrap_or_else(|| KausError::Internal("index has no shards".into()))),
+            Ok,
+        )
+    }
+
     fn apply_many_to(&self, ctx: &Arc<IndexCtx>, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
         let leadership = self.leadership.read().expect("leadership lock").clone();
         if leadership.role == Role::Follower {
@@ -985,9 +1171,51 @@ impl TantivyEngine {
         Ok(next)
     }
 
-    fn open_index(&self, schema: IndexSchema, recovered: &mut Recovered) -> Result<Arc<IndexCtx>> {
+    /// Open every shard of one logical index.
+    ///
+    /// An unsharded index opens in its own directory under its own name,
+    /// exactly as it always has: `shards: 1` is not a special case of
+    /// sharding here, it is the original path untouched, so nothing already
+    /// on disk moves or is rewritten.
+    ///
+    /// A sharded index opens N of them under `indices/{name}/shard-{i}`, each
+    /// a complete index in its own right -- own writer, own write streams, own
+    /// WAL, own snapshots. That is what makes a shard the unit of write
+    /// parallelism rather than another lock to contend on.
+    fn open_shards(&self, schema: IndexSchema, recovered: &mut Recovered) -> Result<Arc<Shards>> {
         let name = schema.name.clone();
-        let dir = self.opts.data_dir.join("indices").join(&name);
+        let base = self.opts.data_dir.join("indices").join(&name);
+        let n = schema.shards.max(1);
+
+        let mut parts = Vec::with_capacity(n);
+        for i in 0..n {
+            let dir = if n == 1 {
+                base.clone()
+            } else {
+                base.join(format!("shard-{i}"))
+            };
+            parts.push(self.open_one(shard_name(&name, i, n), dir, schema.clone(), recovered)?);
+        }
+        Ok(Arc::new(Shards {
+            schema: Arc::new(schema),
+            parts,
+        }))
+    }
+
+    /// Open one physical index: one Tantivy index, its stores, streams and
+    /// snapshotter.
+    ///
+    /// `name` is the *physical* name, which for a shard is `index$N`. It is
+    /// what travels in a `WriteEvent` and what a follower replays, so each
+    /// shard needs its own. `schema.name` stays the logical name throughout,
+    /// because that is what the API and the schema registry talk about.
+    fn open_one(
+        &self,
+        name: String,
+        dir: PathBuf,
+        schema: IndexSchema,
+        recovered: &mut Recovered,
+    ) -> Result<Arc<IndexCtx>> {
         std::fs::create_dir_all(&dir)?;
         let live = LiveDirs::under(&dir);
 
@@ -1191,7 +1419,6 @@ impl TantivyEngine {
         Ok(Arc::new(IndexCtx {
             name,
             schema: Arc::new(schema),
-            dir,
             index,
             counters,
             docs,
@@ -1210,12 +1437,115 @@ impl TantivyEngine {
     /// A scroll instead keeps one reader for its whole walk, so every page sees
     /// the documents that existed when the scroll began; that is the only
     /// reason this is separate from `search`.
+    /// A search with no routing key, which has to ask every shard and merge.
+    ///
+    /// Two things make this more than a loop. The first is scoring: each shard
+    /// is told the collection statistics of all of them, so a term is weighed
+    /// against the whole corpus and scores from different shards can be
+    /// compared at all. Without it the merge would order results by numbers
+    /// computed on different scales.
+    ///
+    /// The second is what this refuses. Aggregations, collapsing and cursors
+    /// cannot be merged correctly from finished per-shard results -- an
+    /// average has lost its count, terms buckets have lost the tail each shard
+    /// trimmed, a collapse can return one group twice, and a cursor describes
+    /// a position in one reader. Each of those could be made to return a
+    /// plausible number, and a plausible wrong number is worse here than an
+    /// error, because nothing downstream can tell it is wrong. They work on a
+    /// routed search, and the error says so.
+    fn search_scattered(
+        &self,
+        shards: &Arc<Shards>,
+        req: &SearchRequest,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        let unsupported = |what: &str| -> KausError {
+            KausError::BadRequest(format!(
+                "{what} needs a single shard: pass `routing` so index `{}` can answer from \
+                 one of its {} shards, because merging {what} across shards cannot be done \
+                 correctly from each shard's finished results",
+                shards.schema.name,
+                shards.all().len()
+            ))
+        };
+        if !req.aggs.is_empty() {
+            return Err(unsupported("aggregations"));
+        }
+        if req.collapse.is_some() {
+            return Err(unsupported("collapse"));
+        }
+        if req.cursor.is_some() {
+            return Err(unsupported("a cursor"));
+        }
+        if !req.sort.is_empty() {
+            return Err(unsupported("an explicit sort"));
+        }
+
+        let started = Instant::now();
+        let readers: Vec<_> = shards.all().iter().map(|ctx| ctx.index.reader()).collect();
+        let stats: Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync> =
+            Arc::new(SummedStats {
+                searchers: readers.iter().map(|r| r.searcher().clone()).collect(),
+            });
+
+        // Every shard must offer its best `from + size`, because the global
+        // top `size` after `from` could all come from one of them.
+        let want = req.from.saturating_add(req.size);
+        let mut per_shard = req.clone();
+        per_shard.from = 0;
+        per_shard.size = want;
+
+        let mut hits: Vec<Hit> = Vec::new();
+        let mut total = 0usize;
+        let mut timed_out = false;
+        for (ctx, reader) in shards.all().iter().zip(&readers) {
+            let got =
+                self.search_on_with(ctx, reader, &per_shard, deadline, Some(Arc::clone(&stats)))?;
+            total += got.total;
+            timed_out |= got.timed_out;
+            hits.extend(got.hits);
+        }
+
+        // Scores are comparable because every shard used the same statistics.
+        // The id breaks ties so that two runs over the same data agree, which
+        // a float comparison alone would not guarantee across shards.
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let hits = hits.into_iter().skip(req.from).take(req.size).collect();
+
+        Ok(SearchResponse {
+            took_ms: started.elapsed().as_millis() as u64,
+            total,
+            timed_out,
+            hits,
+            aggs: BTreeMap::new(),
+            cursor: None,
+        })
+    }
+
     fn search_on(
         &self,
         ctx: &Arc<IndexCtx>,
         reader: &kaus_index::IndexReader,
         req: &SearchRequest,
         deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        self.search_on_with(ctx, reader, req, deadline, None)
+    }
+
+    /// [`Self::search_on`], optionally scoring against statistics that are not
+    /// this reader's own. See [`Self::search_scattered`].
+    fn search_on_with(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        reader: &kaus_index::IndexReader,
+        req: &SearchRequest,
+        deadline: Option<Instant>,
+        stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
     ) -> Result<SearchResponse> {
         let counters = ctx.counters.snapshot();
         let now = now_ms();
@@ -1234,6 +1564,9 @@ impl TantivyEngine {
 
         let mut sctx = SearchCtx::new(reader, &self.cursor_key)
             .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
+        if let Some(stats) = stats {
+            sctx = sctx.with_statistics(stats);
+        }
         sctx.now_ms = now;
 
         let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
@@ -1381,7 +1714,7 @@ impl Engine for TantivyEngine {
         // event on the log, so the schema is the thing read back at boot.
         let stored = self.schemas.create(schema)?;
         let mut recovered = Recovered::default();
-        let ctx = match self.open_index(IndexSchema::clone(&stored), &mut recovered) {
+        let ctx = match self.open_shards(IndexSchema::clone(&stored), &mut recovered) {
             Ok(ctx) => ctx,
             Err(e) => {
                 let _ = self.schemas.delete(&stored.name);
@@ -1391,7 +1724,7 @@ impl Engine for TantivyEngine {
         self.indices
             .write()
             .expect("indices lock")
-            .insert(ctx.name.clone(), ctx);
+            .insert(stored.name.clone(), ctx);
         Ok(Created::Yes)
     }
 
@@ -1404,7 +1737,7 @@ impl Engine for TantivyEngine {
     /// which is exactly the part that cannot answer questions about a field it
     /// was not built with.
     fn add_fields(&self, index: &str, fields: Vec<kaus_core::schema::FieldDef>) -> Result<()> {
-        let ctx = self.ctx(index)?;
+        let ctx = self.ctx_sole(index, "adding fields to an index")?;
         let current = IndexSchema::clone(&ctx.schema);
 
         // Work out what is genuinely new. Re-declaring a field exactly as it
@@ -1448,7 +1781,12 @@ impl Engine for TantivyEngine {
         let mut staging_schema = next.clone();
         staging_schema.name = staging_name.clone();
         let mut recovered = Recovered::default();
-        let staging = self.open_index(staging_schema, &mut recovered)?;
+        let staging = self.open_one(
+            staging_name.clone(),
+            staging_dir.clone(),
+            staging_schema,
+            &mut recovered,
+        )?;
 
         // Replay every document into the new index. Failing here costs only the
         // staging directory; the live index has not been touched.
@@ -1506,7 +1844,7 @@ impl Engine for TantivyEngine {
         let mut guard = self.indices.write().expect("indices lock");
         self.close_ctx(&staging);
         if let Some(old) = guard.remove(index) {
-            self.close_ctx(&old);
+            self.close_shards(&old);
             drop(old);
         }
         std::fs::rename(&live_dir, &retired_dir)?;
@@ -1514,7 +1852,7 @@ impl Engine for TantivyEngine {
             // Put the old one back rather than leaving nothing there.
             let _ = std::fs::rename(&retired_dir, &live_dir);
             drop(guard);
-            let reopened = self.open_index(current, &mut Recovered::default())?;
+            let reopened = self.open_shards(current, &mut Recovered::default())?;
             self.indices
                 .write()
                 .expect("indices lock")
@@ -1528,7 +1866,7 @@ impl Engine for TantivyEngine {
         self.schemas.put(next.clone())?;
         remove_dir_if_present(&retired_dir)?;
 
-        let reopened = self.open_index(next, &mut Recovered::default())?;
+        let reopened = self.open_shards(next, &mut Recovered::default())?;
         self.indices
             .write()
             .expect("indices lock")
@@ -1539,28 +1877,47 @@ impl Engine for TantivyEngine {
     }
 
     fn index_info(&self, index: &str) -> Result<IndexInfo> {
-        let ctx = self.ctx(index)?;
+        let shards = self.shards(index)?;
+        // One logical index, so one set of numbers: a caller asking how many
+        // documents an index holds wants the total, not one shard's share.
+        let mut stats = IndexStats {
+            num_docs: 0,
+            num_doc_store_records: 0,
+            num_counter_records: 0,
+            last_offset: 0,
+            committed_offset: 0,
+        };
+        for ctx in shards.all() {
+            let s = ctx.stats();
+            stats.num_docs += s.num_docs;
+            stats.num_doc_store_records += s.num_doc_store_records;
+            stats.num_counter_records += s.num_counter_records;
+            stats.last_offset += s.last_offset;
+            stats.committed_offset += s.committed_offset;
+        }
         Ok(IndexInfo {
-            schema: IndexSchema::clone(&ctx.schema),
-            stats: ctx.stats(),
+            schema: IndexSchema::clone(&shards.schema),
+            stats,
         })
     }
 
     fn delete_index(&self, index: &str) -> Result<()> {
-        let ctx = self
+        let shards = self
             .indices
             .write()
             .expect("indices lock")
             .remove(index)
             .ok_or_else(|| KausError::IndexNotFound(index.to_string()))?;
         self.schemas.delete(index)?;
-        if let Some(s) = ctx.scheduler.lock().expect("scheduler lock").take() {
-            drop(s);
-        }
-        let dir = ctx.dir.clone();
-        drop(ctx);
-        // Everything for this index lives under its own directory: index,
-        // counters, docs, WAL and snapshots all go at once.
+        self.close_shards(&shards);
+        drop(shards);
+        // Everything for this index lives under one directory -- index,
+        // counters, docs, WAL and snapshots -- and a sharded index puts every
+        // shard in a subdirectory of the same one, so removing it removes all
+        // of them together. Deleting shard directories one at a time would
+        // leave the parent behind and, worse, could half-delete an index if it
+        // failed partway.
+        let dir = self.opts.data_dir.join("indices").join(index);
         if dir.is_dir() {
             std::fs::remove_dir_all(&dir)?;
         }
@@ -1568,13 +1925,16 @@ impl Engine for TantivyEngine {
     }
 
     fn apply(&self, index: &str, op: WriteOp) -> Result<WriteAck> {
-        let ctx = self.ctx(index)?;
-        self.apply_to(&ctx, op)
+        let shards = self.shards(index)?;
+        match shards.route_write(&op)? {
+            ShardsFor::One(i) => self.apply_to(&shards.all()[i], op),
+            ShardsFor::Every => self.apply_to_every(&shards, &op),
+        }
     }
 
     fn apply_batch(&self, index: &str, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
-        let ctx = match self.ctx(index) {
-            Ok(ctx) => ctx,
+        let shards = match self.shards(index) {
+            Ok(s) => s,
             // The index itself is the problem, so it is every operation's
             // problem; each gets the same answer it would have got alone.
             Err(e) => {
@@ -1585,11 +1945,61 @@ impl Engine for TantivyEngine {
                     .collect();
             }
         };
-        self.apply_many_to(&ctx, ops)
+        if !shards.is_sharded() {
+            return self.apply_many_to(&shards.all()[0], ops);
+        }
+
+        // Sharded: sort the batch into per-shard batches so each shard still
+        // gets one batched write rather than one call per document, then put
+        // the answers back in the caller's order. A bulk request is the hot
+        // path and losing its batching to sharding would cost more than
+        // sharding gains.
+        let n = shards.all().len();
+        let mut buckets: Vec<Vec<(usize, WriteOp)>> = vec![Vec::new(); n];
+        let mut results: Vec<Option<Result<WriteAck>>> = (0..ops.len()).map(|_| None).collect();
+
+        for (slot, op) in ops.into_iter().enumerate() {
+            match shards.route_write(&op) {
+                Ok(ShardsFor::One(i)) => buckets[i].push((slot, op)),
+                // Rare, and not worth a second batching path: apply it on its
+                // own across every shard.
+                Ok(ShardsFor::Every) => results[slot] = Some(self.apply_to_every(&shards, &op)),
+                Err(e) => results[slot] = Some(Err(e)),
+            }
+        }
+        for (i, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let (slots, batch): (Vec<usize>, Vec<WriteOp>) = bucket.into_iter().unzip();
+            for (slot, r) in slots
+                .into_iter()
+                .zip(self.apply_many_to(&shards.all()[i], batch))
+            {
+                results[slot] = Some(r);
+            }
+        }
+        results
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(KausError::Internal("write was never routed".into()))))
+            .collect()
     }
 
     fn replay(&self, event: &WriteEvent) -> Result<()> {
-        let ctx = self.ctx(&event.index)?;
+        // An event carries the *physical* index it was written for, which for
+        // a shard is `index$N`. Replay has to land on that exact shard: the
+        // offsets in the event were numbered against that shard's log, and
+        // re-routing by the document would send it somewhere those offsets
+        // mean nothing.
+        let (logical, shard) = split_shard_name(&event.index);
+        let shards = self.shards(logical)?;
+        let ctx = shards.all().get(shard).cloned().ok_or_else(|| {
+            KausError::IndexNotFound(format!(
+                "{} has {} shards, but an event arrived for shard {shard}",
+                logical,
+                shards.all().len()
+            ))
+        })?;
         // The same routing the write took on the way in, so the event meets
         // the stream whose offsets it was numbered against.
         let stream = match ctx.stream_for(&event.op) {
@@ -1602,17 +2012,40 @@ impl Engine for TantivyEngine {
     }
 
     fn refresh(&self, index: &str) -> Result<()> {
-        let ctx = self.ctx(index)?;
-        // One commit, every stream's visibility point moved: a caller that
-        // asked for a refresh expects all of them to have moved, but the index
-        // only needs committing once to do it.
-        let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
-        Writer::commit_group_now(&writers)
+        // One commit per shard, every stream's visibility point moved. A
+        // caller that asked for a refresh expects to see everything it wrote,
+        // and on a sharded index that means every shard: a refresh that moved
+        // only some of them would make a search return a prefix of the
+        // writes, which is exactly the thing refresh exists to rule out.
+        for ctx in self.shards(index)?.all() {
+            let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
+            Writer::commit_group_now(&writers)?;
+        }
+        Ok(())
     }
 
     fn wait_for_offset(&self, index: &str, offset: LogOffset, timeout_ms: u64) -> Result<()> {
-        let ctx = self.ctx(index)?;
+        let shards = self.shards(index)?;
         let budget = Duration::from_millis(timeout_ms);
+        if shards.is_sharded() {
+            // An offset names a position in one shard's log and carries
+            // nothing to say which shard, so the only answerable question is
+            // whether every shard has caught up with what it has accepted.
+            // That is stronger than what was asked, so it cannot return early.
+            let deadline = Instant::now() + budget;
+            for ctx in shards.all() {
+                for stream in &ctx.streams {
+                    let accepted = stream.writer.next_offset();
+                    if accepted == 0 {
+                        continue;
+                    }
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    stream.writer.wait_for_offset(accepted - 1, left)?;
+                }
+            }
+            return Ok(());
+        }
+        let ctx = &shards.all()[0];
         if ctx.streams.len() == 1 {
             return ctx.streams[0].writer.wait_for_offset(offset, budget);
         }
@@ -1633,10 +2066,22 @@ impl Engine for TantivyEngine {
     }
 
     fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse> {
-        let ctx = self.ctx(&req.index)?;
-        // One reader and one counter snapshot for the whole request.
-        let reader = ctx.index.reader();
-        self.search_on(&ctx, &reader, req, deadline)
+        let shards = self.shards(&req.index)?;
+
+        // One shard, either because the index has one or because the caller
+        // said which. Both are ordinary single-index searches and support
+        // everything a single-index search supports.
+        if !shards.is_sharded() {
+            let ctx = &shards.all()[0];
+            let reader = ctx.index.reader();
+            return self.search_on(ctx, &reader, req, deadline);
+        }
+        if let Some(key) = &req.routing {
+            let ctx = shards.route(key);
+            let reader = ctx.index.reader();
+            return self.search_on(ctx, &reader, req, deadline);
+        }
+        self.search_scattered(&shards, req, deadline)
     }
 
     fn scroll_start(
@@ -1645,7 +2090,7 @@ impl Engine for TantivyEngine {
         ttl_ms: u64,
         deadline: Option<Instant>,
     ) -> Result<(SearchResponse, String)> {
-        let ctx = self.ctx(&req.index)?;
+        let ctx = self.ctx_sole(&req.index, "scroll")?;
         // This reader is the scroll's point in time. It is held until the
         // scroll is cleared or expires, so every page walks the same index.
         let reader = ctx.index.reader();
@@ -1691,7 +2136,7 @@ impl Engine for TantivyEngine {
             return Ok((spent, index));
         };
 
-        let ctx = self.ctx(&held.req.index)?;
+        let ctx = self.ctx_sole(&held.req.index, "scroll")?;
         let mut req = held.req.clone();
         req.cursor = Some(cursor);
         match self.search_on(&ctx, &held.reader, &req, deadline) {
@@ -1723,20 +2168,30 @@ impl Engine for TantivyEngine {
     }
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {
-        let ctx = self.ctx(index)?;
-        let reader = ctx.index.reader();
-        let counters = ctx.counters.snapshot();
-        let params = BTreeMap::new();
-        let qctx = self.query_ctx(&reader, counters, &params, now_ms());
-        let compiled = kaus_query::compile(query, &qctx)?;
-        reader
-            .searcher()
-            .search(compiled.as_ref(), &Count)
-            .map_err(|e| KausError::Internal(format!("count failed: {e}")))
+        let shards = self.shards(index)?;
+        // Counting needs no scores, so shards are independent and the total is
+        // the sum: no statistics have to be shared and nothing has to be
+        // merged beyond addition.
+        let mut total = 0usize;
+        for ctx in shards.all() {
+            let reader = ctx.index.reader();
+            let counters = ctx.counters.snapshot();
+            let params = BTreeMap::new();
+            let qctx = self.query_ctx(&reader, counters, &params, now_ms());
+            let compiled = kaus_query::compile(query, &qctx)?;
+            total += reader
+                .searcher()
+                .search(compiled.as_ref(), &Count)
+                .map_err(|e| KausError::Internal(format!("count failed: {e}")))?;
+        }
+        Ok(total)
     }
 
     fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse> {
-        let ctx = self.ctx(index)?;
+        // Reads the schema and no documents, so any shard answers; every
+        // shard carries the same schema.
+        let shards = self.shards(index)?;
+        let ctx = shards.any();
         let analyzer = match (&req.field, &req.analyzer) {
             (Some(field), _) => analyzer_for(&ctx.schema, field)?,
             (None, Some(a)) => a.clone(),
@@ -1755,7 +2210,7 @@ impl Engine for TantivyEngine {
     }
 
     fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse> {
-        let ctx = self.ctx(index)?;
+        let ctx = self.ctx_sole(index, "explain")?;
         let reader = ctx.index.reader();
         let address = reader
             .doc_address(&req.id)?
@@ -1786,29 +2241,68 @@ impl Engine for TantivyEngine {
     }
 
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
-        let ctx = self.ctx(index)?;
-        Ok(ctx.docs.get(id)?.map(|(version, source)| StoredDoc {
-            id: id.clone(),
-            version,
-            source,
-        }))
-    }
-
-    fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
-        let ctx = self.ctx(index)?;
-        Ok(ctx
-            .docs
-            .mget(ids)?
-            .into_iter()
-            .zip(ids)
-            .map(|(rec, id)| {
-                rec.map(|(version, source)| StoredDoc {
+        let shards = self.shards(index)?;
+        for ctx in shards.lookup_by_id(id) {
+            if let Some((version, source)) = ctx.docs.get(id)? {
+                return Ok(Some(StoredDoc {
                     id: id.clone(),
                     version,
                     source,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
+        let shards = self.shards(index)?;
+        if !shards.is_sharded() {
+            let ctx = &shards.all()[0];
+            return Ok(ctx
+                .docs
+                .mget(ids)?
+                .into_iter()
+                .zip(ids)
+                .map(|(rec, id)| {
+                    rec.map(|(version, source)| StoredDoc {
+                        id: id.clone(),
+                        version,
+                        source,
+                    })
                 })
-            })
-            .collect())
+                .collect());
+        }
+
+        // Group the ids by the shard that can hold them, so each shard still
+        // gets one batched lookup rather than one per id, then restore the
+        // caller's order. Routing on a named field makes that grouping
+        // impossible -- an id says nothing about where its document went --
+        // and every shard sees every id.
+        let n = shards.all().len();
+        let mut buckets: Vec<Vec<(usize, DocId)>> = vec![Vec::new(); n];
+        for (slot, id) in ids.iter().enumerate() {
+            for ctx_i in shards.shard_indices_for_id(id) {
+                buckets[ctx_i].push((slot, id.clone()));
+            }
+        }
+
+        let mut out: Vec<Option<StoredDoc>> = (0..ids.len()).map(|_| None).collect();
+        for (i, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let (slots, want): (Vec<usize>, Vec<DocId>) = bucket.into_iter().unzip();
+            for (slot, rec) in slots.into_iter().zip(shards.all()[i].docs.mget(&want)?) {
+                if let Some((version, source)) = rec {
+                    out[slot] = Some(StoredDoc {
+                        id: ids[slot].clone(),
+                        version,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn snapshot(&self) -> Result<String> {
@@ -1896,6 +2390,88 @@ impl Engine for TantivyEngine {
 }
 
 /// The document id a write op names, where it names one.
+/// Every shard's collection statistics, added together.
+///
+/// This is what lets a fanned-out search score as though the shards were one
+/// index: a term's document frequency is its frequency across all of them, and
+/// the collection size is their total. Scoring each shard against its own
+/// slice instead would weigh the same term differently in each, and the merged
+/// order would be meaningless.
+struct SummedStats {
+    searchers: Vec<tantivy::Searcher>,
+}
+
+impl tantivy::query::Bm25StatisticsProvider for SummedStats {
+    fn total_num_tokens(&self, field: tantivy::schema::Field) -> tantivy::Result<u64> {
+        self.searchers
+            .iter()
+            .try_fold(0u64, |acc, s| s.total_num_tokens(field).map(|n| acc + n))
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        self.searchers
+            .iter()
+            .try_fold(0u64, |acc, s| s.total_num_docs().map(|n| acc + n))
+    }
+
+    fn doc_freq(&self, term: &tantivy::Term) -> tantivy::Result<u64> {
+        self.searchers
+            .iter()
+            .try_fold(0u64, |acc, s| s.doc_freq(term).map(|n| acc + n))
+    }
+}
+
+/// Where one write goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShardsFor {
+    /// Exactly one shard, by index.
+    One(usize),
+    /// Every shard, because which one holds the document cannot be known from
+    /// the operation alone. Only the shard that has it will do anything.
+    Every,
+}
+
+/// The document id in any operation that names one.
+///
+/// Distinct from [`op_id`], which answers a different question: that one is
+/// about which ids a write touches for precondition checks and deliberately
+/// returns `None` for deletes. Routing needs the id whenever there is one.
+fn write_op_id(op: &WriteOp) -> Option<&str> {
+    match op {
+        WriteOp::Index { doc, .. } => Some(doc.id.as_str()),
+        WriteOp::Update { id, .. }
+        | WriteOp::Delete { id }
+        | WriteOp::Counters { id, .. }
+        | WriteOp::DocPut { id, .. }
+        | WriteOp::DocDelete { id } => Some(id.as_str()),
+        WriteOp::DeleteByQuery { .. } => None,
+    }
+}
+
+/// The routing field's value, from whatever document the operation carries.
+fn routing_value(op: &WriteOp, field: &str) -> Option<String> {
+    let doc = match op {
+        WriteOp::Index { doc, .. } => doc,
+        // An upsert carries the document that would be created, which is the
+        // only thing in an update that can say where it belongs.
+        WriteOp::Update { upsert, .. } => upsert.as_ref()?,
+        _ => return None,
+    };
+    doc.fields.get(field).and_then(scalar_as_routing_key)
+}
+
+/// A field value as a routing key. Only scalars: routing on a list would mean
+/// a document belonging to several shards at once, which is not a document.
+fn scalar_as_routing_key(v: &kaus_core::Value) -> Option<String> {
+    match v {
+        kaus_core::Value::Str(s) => Some(s.clone()),
+        kaus_core::Value::I64(n) => Some(n.to_string()),
+        kaus_core::Value::F64(n) => Some(n.to_string()),
+        kaus_core::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 fn op_id(op: &WriteOp) -> Option<&str> {
     match op {
         WriteOp::Index { doc, .. } => Some(doc.id.as_str()),

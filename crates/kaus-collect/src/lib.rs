@@ -93,6 +93,17 @@ pub struct SearchCtx<'a> {
     pub cursor_ttl_ms: u64,
     /// Epoch milliseconds, fixed for the request.
     pub now_ms: i64,
+    /// Collection statistics to score against, when they are not this
+    /// reader's own.
+    ///
+    /// BM25 weights a term by how rare it is in a collection. One index is its
+    /// own collection and this stays `None`. A query fanned out over shards is
+    /// not: each shard would weigh terms against its own slice, and the
+    /// resulting scores could not be compared, so merging them would order the
+    /// results wrongly. Passing the summed statistics of every shard makes
+    /// each shard score as though it held the whole corpus, which is what
+    /// makes a merged ranking mean anything.
+    pub stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
     /// Documents between two readings of the clock. The default amortises
     /// `Instant::now` away; lower it to make a deadline bite sooner at the cost of
     /// a clock read per few documents.
@@ -108,11 +119,23 @@ impl<'a> SearchCtx<'a> {
             cursor_ttl_ms: DEFAULT_TTL_MS,
             now_ms: now_ms(),
             deadline_check_every: deadline::DEFAULT_CHECK_EVERY,
+            stats: None,
         }
     }
 
     pub fn with_counters(mut self, counters: Arc<dyn CounterView>) -> Self {
         self.counters = Some(counters);
+        self
+    }
+
+    /// Score against these collection statistics instead of the reader's own.
+    /// See the field's documentation for when that is necessary.
+    #[must_use]
+    pub fn with_statistics(
+        mut self,
+        stats: Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>,
+    ) -> Self {
+        self.stats = Some(stats);
         self
     }
 }
@@ -214,10 +237,15 @@ pub fn search(
         collector = collector.with_aggs(AggsCollector::new(plan, env.clone(), deadline.clone()));
     }
 
-    let collected = reader
-        .searcher()
-        .search(query, &collector)
-        .map_err(|e| KausError::Internal(format!("collection failed: {e}")))?;
+    let collected = match &ctx.stats {
+        Some(stats) => {
+            reader
+                .searcher()
+                .search_with_statistics_provider(query, &collector, stats.as_ref())
+        }
+        None => reader.searcher().search(query, &collector),
+    }
+    .map_err(|e| KausError::Internal(format!("collection failed: {e}")))?;
 
     let total = collected.total();
     let mut last: Option<Candidate> = None;

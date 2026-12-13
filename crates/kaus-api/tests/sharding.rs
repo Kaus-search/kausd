@@ -1,0 +1,319 @@
+//! A sharded index, against the same index unsharded.
+//!
+//! Sharding splits one logical index into N Tantivy indices and routes a
+//! document to one of them by hashing its routing key. Almost everything that
+//! can go wrong with that is invisible from the outside until it matters: a
+//! document written to one shard and looked for on another, a delete that only
+//! reached the shard that did not have it, a search that quietly answered from
+//! a fraction of the corpus.
+//!
+//! So the shape of these tests is mostly differential. The same documents and
+//! the same queries go to an unsharded index and to a sharded one, and the
+//! answers have to match. A test that only checked the sharded index "looked
+//! reasonable" would pass while returning a sixteenth of the data.
+
+use kaus_api::engine::Engine;
+use kaus_api::{EngineOptions, TantivyEngine};
+use kaus_core::doc::Document;
+use kaus_core::schema::{FieldDef, FieldType, IndexSchema};
+use kaus_core::{DocId, Query, SearchRequest, Value, WriteOp};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn keyword(name: &str) -> FieldDef {
+    FieldDef {
+        name: name.into(),
+        ftype: FieldType::Keyword { lowercase: false },
+        stored: true,
+        indexed: true,
+        fast: true,
+        multi: false,
+    }
+}
+
+fn text(name: &str) -> FieldDef {
+    FieldDef {
+        name: name.into(),
+        ftype: FieldType::Text {
+            analyzer: "standard".into(),
+            search_as_you_type: false,
+            positions: true,
+        },
+        stored: true,
+        indexed: true,
+        fast: false,
+        multi: false,
+    }
+}
+
+fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
+    IndexSchema {
+        name: "t".into(),
+        id_field: "id".into(),
+        fields: vec![keyword("id"), keyword("tenant"), text("body")],
+        counters: Vec::new(),
+        commit_interval_ms: 10,
+        shards,
+        routing_field: routing_field.map(ToString::to_string),
+    }
+}
+
+fn opts(dir: &Path) -> EngineOptions {
+    EngineOptions {
+        data_dir: dir.to_path_buf(),
+        snapshot_interval: None,
+        ..Default::default()
+    }
+}
+
+const WORDS: &[&str] = &["alpha", "beta", "gamma", "delta", "common", "rare"];
+
+fn doc(i: usize) -> WriteOp {
+    let mut fields = BTreeMap::new();
+    fields.insert("id".to_string(), Value::Str(format!("d{i:04}")));
+    fields.insert("tenant".to_string(), Value::Str(format!("t{}", i % 4)));
+    let body: String = (0..6)
+        .map(|k| WORDS[(i + k) % WORDS.len()])
+        .collect::<Vec<_>>()
+        .join(" ");
+    fields.insert("body".to_string(), Value::Str(body));
+    WriteOp::Index {
+        doc: Document {
+            id: DocId::from(format!("d{i:04}")),
+            fields,
+        },
+        if_version: None,
+    }
+}
+
+/// An engine with `n` documents loaded into an index of the given shape.
+fn loaded(dir: &Path, shards: usize, routing_field: Option<&str>, n: usize) -> TantivyEngine {
+    let engine = TantivyEngine::open(opts(dir)).expect("open");
+    engine
+        .create_index(schema(shards, routing_field))
+        .expect("create");
+    for r in engine.apply_batch("t", (0..n).map(doc).collect()) {
+        r.expect("write");
+    }
+    engine.refresh("t").expect("refresh");
+    engine
+}
+
+fn search(engine: &TantivyEngine, query: Query, routing: Option<&str>) -> Vec<String> {
+    let mut req: SearchRequest =
+        serde_json::from_value(serde_json::json!({"index": "t", "size": 10_000})).expect("request");
+    req.query = query;
+    req.routing = routing.map(ToString::to_string);
+    let mut ids: Vec<String> = engine
+        .search(&req, None)
+        .expect("search")
+        .hits
+        .into_iter()
+        .map(|h| h.id.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn a_sharded_index_returns_what_an_unsharded_one_returns() {
+    let plain_dir = tempfile::tempdir().expect("tempdir");
+    let plain = loaded(plain_dir.path(), 1, None, 400);
+
+    for shards in [2usize, 4, 16] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sharded = loaded(dir.path(), shards, None, 400);
+
+        for query in [
+            Query::MatchAll,
+            Query::Term {
+                field: "tenant".into(),
+                value: Value::Str("t2".into()),
+            },
+            Query::Match {
+                field: "body".into(),
+                text: "common".into(),
+                operator: None,
+                fuzziness: None,
+                boost: None,
+            },
+        ] {
+            assert_eq!(
+                search(&sharded, query.clone(), None),
+                search(&plain, query.clone(), None),
+                "{shards} shards disagreed with one index on {query:?}"
+            );
+        }
+
+        assert_eq!(
+            sharded.index_info("t").expect("info").stats.num_docs,
+            plain.index_info("t").expect("info").stats.num_docs,
+            "{shards} shards reported a different document count"
+        );
+        assert_eq!(
+            sharded.count("t", &Query::MatchAll).expect("count"),
+            400,
+            "{shards} shards counted wrongly"
+        );
+    }
+}
+
+#[test]
+fn every_document_is_reachable_by_id() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, None, 200);
+    for i in 0..200 {
+        let id = DocId::from(format!("d{i:04}"));
+        assert!(
+            engine.doc_get("t", &id).expect("get").is_some(),
+            "{id} was written but cannot be found"
+        );
+    }
+    // And one that was never written must not appear on any shard.
+    assert!(engine
+        .doc_get("t", &DocId::from("nope".to_string()))
+        .expect("get")
+        .is_none());
+}
+
+#[test]
+fn multi_get_keeps_the_callers_order() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, None, 100);
+    // Deliberately jumbled, and with a miss in the middle: the answers have to
+    // line up with the ids asked for, which is the thing bucketing by shard
+    // can quietly break.
+    let ids: Vec<DocId> = ["d0005", "d0099", "missing", "d0000", "d0042"]
+        .iter()
+        .map(|s| DocId::from((*s).to_string()))
+        .collect();
+    let got = engine.doc_mget("t", &ids).expect("mget");
+    let seen: Vec<Option<String>> = got
+        .into_iter()
+        .map(|o| o.map(|d| d.id.to_string()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            Some("d0005".to_string()),
+            Some("d0099".to_string()),
+            None,
+            Some("d0000".to_string()),
+            Some("d0042".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_delete_finds_the_shard_holding_the_document() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, None, 100);
+    for i in (0..100).step_by(7) {
+        let id = DocId::from(format!("d{i:04}"));
+        engine
+            .apply("t", WriteOp::Delete { id: id.clone() })
+            .unwrap_or_else(|e| panic!("deleting {id} failed: {e}"));
+    }
+    engine.refresh("t").expect("refresh");
+    let left = search(&engine, Query::MatchAll, None);
+    assert_eq!(left.len(), 100 - (0..100).step_by(7).count());
+    for i in (0..100).step_by(7) {
+        assert!(!left.contains(&format!("d{i:04}")));
+    }
+}
+
+#[test]
+fn deleting_something_absent_is_still_not_found() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, None, 50);
+    // Every shard says not-found; the engine must not turn that into success
+    // just because it asked several.
+    let err = engine
+        .apply(
+            "t",
+            WriteOp::Delete {
+                id: DocId::from("never-existed".to_string()),
+            },
+        )
+        .expect_err("deleting a document that does not exist should fail");
+    assert!(
+        format!("{err}").contains("never-existed"),
+        "unhelpful error: {err}"
+    );
+}
+
+#[test]
+fn routing_on_a_field_keeps_a_tenant_together() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 8, Some("tenant"), 400);
+
+    // Routed to the one shard that can hold t2, this must return exactly the
+    // documents an unrouted search over the whole index returns for t2.
+    let q = Query::Term {
+        field: "tenant".into(),
+        value: Value::Str("t2".into()),
+    };
+    let routed = search(&engine, q.clone(), Some("t2"));
+    let scattered = search(&engine, q, None);
+    assert_eq!(
+        routed, scattered,
+        "routing to t2's shard lost documents, so they are not all on one shard"
+    );
+    assert_eq!(routed.len(), 100, "expected a quarter of 400 documents");
+}
+
+#[test]
+fn routing_on_a_field_rejects_a_document_without_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+    engine
+        .create_index(schema(8, Some("tenant")))
+        .expect("create");
+
+    let mut fields = BTreeMap::new();
+    fields.insert("id".to_string(), Value::Str("x".into()));
+    let err = engine
+        .apply(
+            "t",
+            WriteOp::Index {
+                doc: Document {
+                    id: DocId::from("x".to_string()),
+                    fields,
+                },
+                if_version: None,
+            },
+        )
+        .expect_err("a document with no routing value has nowhere to go");
+    assert!(
+        format!("{err}").contains("tenant"),
+        "the error should name the routing field: {err}"
+    );
+}
+
+/// What cannot be merged correctly must say so rather than answer.
+#[test]
+fn what_needs_one_shard_says_so() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = loaded(dir.path(), 4, None, 100);
+
+    let mut req: SearchRequest = serde_json::from_value(serde_json::json!({
+        "index": "t",
+        "size": 10,
+        "aggs": {"by_tenant": {"type": "terms", "field": "tenant"}}
+    }))
+    .expect("request");
+    let err = engine
+        .search(&req, None)
+        .expect_err("aggregations cannot be merged across shards");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("routing"),
+        "the error should say what to do: {msg}"
+    );
+
+    // And the same request routed is fine, because it is one shard.
+    req.routing = Some("t2".to_string());
+    engine
+        .search(&req, None)
+        .expect("a routed search is a single-index search");
+}

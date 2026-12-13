@@ -31,6 +31,16 @@ pub struct SearchRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub track_total_hits: bool,
+    /// Routing key, sending this search to the one shard that can hold the
+    /// matching documents instead of asking all of them.
+    ///
+    /// Only meaningful on a sharded index, and only correct when the query
+    /// genuinely cannot match documents on other shards -- it is an assertion
+    /// by the caller, not a filter. A routed search is a single-index search:
+    /// it costs what the unsharded engine costs and supports everything the
+    /// unsharded engine supports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<String>,
     /// Open or continue a point-in-time cursor for deep iteration.
     #[serde(default)]
     pub cursor: Option<String>,

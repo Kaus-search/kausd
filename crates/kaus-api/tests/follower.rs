@@ -60,6 +60,7 @@ fn match_all() -> SearchRequest {
         params: Default::default(),
         timeout_ms: None,
         track_total_hits: false,
+        routing: None,
         cursor: None,
     }
 }
