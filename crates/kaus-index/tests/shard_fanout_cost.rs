@@ -350,6 +350,25 @@ fn what_fanning_out_costs_under_load() {
                 qps / base
             );
         }
+
+        // Routed: the query carries a key, so it goes to exactly one shard and
+        // the other N-1 never hear about it. There is no fan-out to pay for and
+        // no merge, and the one shard searched holds 1/N of the documents. This
+        // is the case `_routing` exists for, and the only sharding that makes a
+        // query cheaper rather than merely spreading it.
+        let qps = run(&|r| {
+            let q = query_for(r, body, title);
+            let shard = r % shards; // the routing key's hash, in effect
+            let hits = readers[shard]
+                .searcher()
+                .search(&q, &TopDocs::with_limit(TOP_K).order_by_score())
+                .expect("search");
+            std::hint::black_box(hits);
+        });
+        println!(
+            "  {shards:>2} shards, routed   {qps:9.0} queries/s   x{:.2} the unsharded engine",
+            qps / base
+        );
     }
     println!();
 }

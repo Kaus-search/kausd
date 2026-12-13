@@ -43,15 +43,21 @@ query at a time, in which case you do not have a scale problem.
 
 ### Every core busy, which is what a server does
 
+**routed** is the third case: the query carries a key, so it goes to exactly
+one shard and the other N-1 never hear about it.
+
 | | queries/s | against the unsharded engine |
 |---|---:|---:|
-| one index | 10,532 | — |
-| 4 shards, local | 11,438 | **1.09x** |
-| 4 shards, global | 11,272 | 1.07x |
-| 8 shards, local | 10,367 | 0.98x |
-| 8 shards, global | 9,474 | 0.90x |
-| 16 shards, local | 7,588 | 0.72x |
-| 16 shards, global | 5,570 | **0.53x** |
+| one index | 10,507 | — |
+| 4 shards, local | 11,542 | 1.10x |
+| 4 shards, global | 11,219 | 1.07x |
+| **4 shards, routed** | **44,669** | **4.25x** |
+| 8 shards, local | 10,130 | 0.96x |
+| 8 shards, global | 9,313 | 0.89x |
+| **8 shards, routed** | **79,537** | **7.57x** |
+| 16 shards, local | 7,630 | 0.73x |
+| 16 shards, global | 5,462 | 0.52x |
+| **16 shards, routed** | **119,169** | **11.34x** |
 
 This is the real shape of it. With the machine saturated there is no idle core
 for a fan-out to exploit, and all that is left of sharding is its cost: N
@@ -62,8 +68,22 @@ global IDF roughly doubles the penalty**, because every shard must ask every
 other shard for term statistics before it can score.
 
 The rule this gives: a query touches every shard, so every shard multiplies the
-work that query costs the cluster. Query throughput does not scale with
-machines added this way. Capacity does.
+work that query costs the cluster. Scatter-gather query throughput does not
+scale with machines added this way. Capacity does.
+
+Routing changes the arithmetic completely, and it is the same machine and the
+same cores in every row above. A routed query searches 1/N of the documents and
+nothing merges anything, so **sharding stops spreading a query's cost and starts
+dividing it**: 11.3x the throughput at sixteen shards, against 0.52x for the
+same sixteen shards scattered. A factor of twenty-two separates the two ways of
+sharding the same data.
+
+The scaling is slightly sub-linear -- 11.3x rather than 16x -- because the fixed
+cost of a query does not shrink with the corpus. That gap widens as shards get
+smaller, so there is a point past which more shards buy nothing.
+
+The whole of the difference is whether the query has to visit shards that
+cannot contain its answer.
 
 ## What the network adds
 
@@ -120,8 +140,19 @@ adding machines adds capacity and throughput together, linearly.
 That requires a routing key — a tenant, a customer, a region — chosen so that
 nearly every query carries one. It is what OpenSearch's `_routing` is for. For
 workloads that have such a key, routed sharding keeps every advantage in the
-table above and still scales past one machine. For workloads that do not,
-scatter-gather is the only option and the numbers above apply.
+table above, scales past one machine, and is measured at 11.3x the query
+throughput at sixteen shards. For workloads that do not, scatter-gather is the
+only option and the slower numbers apply.
+
+Three things routing does not fix, which matter when choosing the key:
+
+- **Keyless queries still scatter.** A search across every tenant pays the
+  scatter-gather cost, and so does any aggregation over the whole corpus.
+- **Skew is not balanced away.** Hashing a key spreads keys evenly, not
+  documents. One tenant with a tenth of the corpus puts a tenth of the corpus
+  on one shard and sends all of its traffic there.
+- **The key is part of the data model, not configuration.** Choosing it wrongly
+  is corrected by reindexing, because it decides where every document lives.
 
 ## What has not been measured
 
