@@ -111,6 +111,11 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
             counters: Vec::<CounterDef>::new(),
             shards,
             routing_field,
+            // An OpenSearch mapping says how many shards, never which machine
+            // holds them -- that is its cluster's business, not the mapping's.
+            // So a translated index is local, and spreading it across nodes is
+            // a separate, deliberate decision.
+            shard_nodes: None,
         },
         unsupported,
         approximations,

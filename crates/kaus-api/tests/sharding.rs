@@ -55,6 +55,7 @@ fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
         commit_interval_ms: 10,
         shards,
         routing_field: routing_field.map(ToString::to_string),
+        shard_nodes: None,
     }
 }
 

@@ -239,6 +239,67 @@ contract: sixteen independent indexes each fresh within a second is sixteen
 commits a second. It is the honest price of local sharding, it is about 32%,
 and it is paid in disk rather than CPU.
 
+## Spreading an index across machines: what works now
+
+An index can say which node holds each of its shards:
+
+```json
+{
+  "name": "posts",
+  "shards": 4,
+  "routing_field": "tenant",
+  "shard_nodes": ["a", "a", "b", "b"]
+}
+```
+
+Each node is started with its own name and the addresses of the others:
+
+```
+kausd --node-id a --peer b=http://10.0.0.2:9200 ...
+kausd --node-id b --peer a=http://10.0.0.1:9200 ...
+```
+
+Placement lives in the schema rather than in each node's configuration so
+that every node reads the same answer. Two nodes configured separately could
+disagree about where a document belongs, and there is no protocol here for
+noticing that they have; one copy of the placement, read by all of them,
+cannot disagree with itself.
+
+A node opens the shards named for it and nothing else -- the other shards'
+directories are never created on it, so it never holds or writes data another
+node owns. A request routed to a shard it holds is served exactly as it was
+before any of this existed, at the same cost.
+
+**Forwarding between nodes is not built yet.** Until it is, a request for a
+shard on another node is refused, and the refusal names the node to ask:
+
+```
+shard 2 of index `posts` is held by node `b`, not by this one.
+Send this request to that node; forwarding between nodes is not built yet
+```
+
+That is a deliberate half-step rather than an oversight. The alternative --
+answering from the shards that happen to be local -- gives a count short by
+the other nodes' documents, a search missing their hits, and a get that
+reports a document as absent when it is merely elsewhere. Every one of those
+looks like a correct answer. So anything that cannot be placed on a shard
+this node holds refuses instead:
+
+| | on a distributed index |
+|---|---|
+| routed search, routed write | served, if the shard is here; refused naming the node if not |
+| unrouted search | refused: it would be this node's hits reported as the index's |
+| count, index statistics | refused: a smaller number is not a partial number |
+| get by id, with a routing field | refused: "not found" and "not here" are different answers |
+| delete by query, id-only writes | refused: they must reach shards this node cannot write to |
+| an index naming no nodes | unchanged, in every respect |
+
+What this buys today is the hard half: the placement rule, agreed by every
+node, with each node holding exactly its share and saying plainly what it
+cannot answer. What it does not buy yet is a client that can send one request
+anywhere and have it answered. A client that routes its own requests -- which
+is to say, one that knows its tenants -- already works across machines.
+
 ## What has not been measured
 
 Everything involving an actual second machine. The round-trip figures here are

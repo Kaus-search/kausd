@@ -785,6 +785,7 @@ fn from_schema_takes_the_counters_section() {
         commit_interval_ms: 1000,
         shards: 1,
         routing_field: None,
+        shard_nodes: None,
     };
     let s = MemCounterStore::from_schema(&schema).unwrap();
     assert_eq!(s.defs().len(), 1);

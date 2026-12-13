@@ -613,6 +613,7 @@ pub fn kaus_schema(index: &str) -> IndexSchema {
         // comparable at all.
         shards: 1,
         routing_field: None,
+        shard_nodes: None,
     }
 }
 

@@ -119,6 +119,22 @@ pub struct IndexSchema {
     /// makes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_field: Option<String>,
+    /// Which node holds each shard: one node id per shard, in shard order.
+    ///
+    /// `None` -- the default -- means every shard is held by whichever node
+    /// opens the index, which is the single-machine engine exactly as it was.
+    ///
+    /// Naming nodes spreads the index across machines. It lives in the schema
+    /// rather than in each node's configuration on purpose: every node reads
+    /// the same placement, so they agree on where a document belongs without
+    /// having to be told separately and without a protocol for disagreeing.
+    /// A node opens the shards whose id matches its own `--node-id` and
+    /// forwards anything else to the node named here.
+    ///
+    /// Like `shards`, this decides where documents live, so changing it means
+    /// moving data rather than editing a field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_nodes: Option<Vec<String>>,
 }
 
 fn default_id_field() -> String {
@@ -169,6 +185,31 @@ impl IndexSchema {
         (hash % self.shards as u64) as usize
     }
 
+    /// Whether this index is spread across machines at all.
+    #[must_use]
+    pub fn is_distributed(&self) -> bool {
+        self.shard_nodes.is_some()
+    }
+
+    /// The node holding a shard, or `None` when the index names no nodes and
+    /// every shard belongs to whoever opens it.
+    #[must_use]
+    pub fn node_of(&self, shard: usize) -> Option<&str> {
+        self.shard_nodes.as_ref()?.get(shard).map(String::as_str)
+    }
+
+    /// Every distinct node this index is spread over, in first-use order.
+    #[must_use]
+    pub fn nodes(&self) -> Vec<&str> {
+        let mut seen: Vec<&str> = Vec::new();
+        for node in self.shard_nodes.iter().flatten() {
+            if !seen.contains(&node.as_str()) {
+                seen.push(node);
+            }
+        }
+        seen
+    }
+
     pub fn field(&self, name: &str) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.name == name)
     }
@@ -190,6 +231,7 @@ mod routing_tests {
             commit_interval_ms: 1000,
             shards,
             routing_field: routing_field.map(ToString::to_string),
+            shard_nodes: None,
         }
     }
 

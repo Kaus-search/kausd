@@ -179,8 +179,10 @@ pub struct Config {
     #[arg(long, env = "KAUS_FOLLOWER", default_value_t = false)]
     pub follower: bool,
 
-    /// This node's name, used to break a tie between two nodes promoted
-    /// against the same log offset.
+    /// This node's name: it breaks a tie between two nodes promoted against
+    /// the same log offset, and it says which shards of a distributed index
+    /// this node holds -- the ones whose entry in the index's `shard_nodes`
+    /// is this string.
     ///
     /// Defaults to the hostname, which in a StatefulSet is the pod name and so
     /// differs between replicas and survives a restart. Two nodes sharing one
@@ -190,6 +192,21 @@ pub struct Config {
     /// unique.
     #[arg(long, env = "KAUS_NODE_ID")]
     pub node_id: Option<String>,
+
+    /// Where another node is: `--peer b=http://10.0.0.2:9200`. Repeatable.
+    ///
+    /// Only needed for an index whose `shard_nodes` places shards elsewhere.
+    /// Every node such an index names must be here, and that is checked when
+    /// the index opens rather than at the first request that needs it: a
+    /// placement pointing at a node nobody configured is a deployment
+    /// mistake, and finding it at boot is cheaper than finding it in traffic.
+    #[arg(
+        long = "peer",
+        value_name = "ID=URL",
+        env = "KAUS_PEERS",
+        value_delimiter = ','
+    )]
+    pub peers: Vec<String>,
 
     /// JSON corpus to load at boot, so `docker run` gives a working demo.
     #[arg(long, env = "KAUS_SEED")]
@@ -253,7 +270,41 @@ impl Config {
             .unwrap_or_else(|| "kaus".to_string())
     }
 
+    /// `--peer id=url` pairs, as a map.
+    pub fn peer_map(&self) -> Result<std::collections::BTreeMap<String, String>, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for peer in &self.peers {
+            let Some((id, url)) = peer.split_once('=') else {
+                return Err(format!(
+                    "--peer {peer:?} is not `id=url`, for example \
+                     --peer b=http://10.0.0.2:9200"
+                ));
+            };
+            let (id, url) = (id.trim(), url.trim());
+            if id.is_empty() || url.is_empty() {
+                return Err(format!("--peer {peer:?} has an empty id or url"));
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(format!(
+                    "--peer {peer:?}: the url must start with http:// or https://"
+                ));
+            }
+            if let Some(existing) =
+                map.insert(id.to_string(), url.trim_end_matches('/').to_string())
+            {
+                return Err(format!(
+                    "--peer names `{id}` twice, as {existing:?} and {url:?}"
+                ));
+            }
+        }
+        Ok(map)
+    }
+
     pub fn check(&self) -> Result<(), String> {
+        self.peer_map()?;
+        if self.node_id().is_empty() {
+            return Err("--node-id must not be empty".to_string());
+        }
         if self.follower && self.kafka_brokers.is_none() {
             return Err(
                 "--follower needs --kafka-brokers: a follower applies what it finds in \
@@ -296,6 +347,7 @@ impl Config {
             kafka_topic_prefix: "kaus".to_string(),
             follower: false,
             node_id: None,
+            peers: Vec::new(),
             seed: None,
             seed_index: None,
             search_timeout_ms: 5_000,

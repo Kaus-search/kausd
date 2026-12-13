@@ -96,6 +96,11 @@ pub struct EngineOptions {
     pub writer_heap_bytes: usize,
     /// Tantivy indexing threads per index. See `kaus_index::DEFAULT_WRITER_THREADS`.
     pub writer_threads: usize,
+    /// Where the other nodes are: node id to base URL, such as
+    /// `http://10.0.0.2:9200`. Only the nodes this one has to reach need to
+    /// be here, but a missing one is an error at open time rather than at the
+    /// first request that needs it.
+    pub peers: BTreeMap<String, String>,
     /// Write streams per index.
     ///
     /// One stream is one log, one writer and one apply gate. A write is routed
@@ -145,8 +150,11 @@ pub struct EngineOptions {
     /// the newest it has seen -- which is how a deposed leader's writes are
     /// discarded without the two nodes ever speaking to each other.
     pub epoch: Epoch,
-    /// This node's name, used to break a tie between two promotions against
-    /// the same log offset. Must differ between nodes; a hostname does.
+    /// This node's name. Two jobs, and they want the same answer: breaking a
+    /// tie between two promotions against the same log offset, and saying
+    /// which of a distributed index's shards this node holds -- it holds the
+    /// ones whose entry in `shard_nodes` is this string. Must differ between
+    /// nodes; a hostname does.
     pub node_id: String,
 }
 
@@ -167,6 +175,7 @@ impl Default for EngineOptions {
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
+            peers: BTreeMap::new(),
             writer_threads: kaus_index::DEFAULT_WRITER_THREADS,
             write_streams: 1,
             snapshot_interval: Some(Duration::from_secs(300)),
@@ -423,7 +432,34 @@ struct Shards {
     schema: Arc<IndexSchema>,
     /// Never empty. Element `i` holds the documents whose routing key hashes
     /// to `i`, which is the whole of the placement rule.
-    parts: Vec<Arc<IndexCtx>>,
+    ///
+    /// `None` where the shard belongs to another node. A node opens only what
+    /// it holds, so a distributed index is a full set of slots of which this
+    /// node has filled some -- the shard numbering stays the index's, not the
+    /// node's, because that numbering is what the routing hash produces and
+    /// what every node has to agree on.
+    parts: Vec<Option<Arc<IndexCtx>>>,
+    /// Where each shard lives, by node id, when the index names nodes at all.
+    /// Empty for an index that does not.
+    owners: Vec<String>,
+}
+
+/// A shard that is not on this node.
+#[derive(Debug, Clone)]
+pub struct Elsewhere {
+    pub index: String,
+    pub shard: usize,
+    pub node: String,
+}
+
+impl std::fmt::Display for Elsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "shard {} of index `{}` is held by node `{}`, not by this one",
+            self.shard, self.index, self.node
+        )
+    }
 }
 
 impl Shards {
@@ -431,13 +467,82 @@ impl Shards {
         self.parts.len() > 1
     }
 
-    fn all(&self) -> &[Arc<IndexCtx>] {
-        &self.parts
+    /// Every shard this node holds, in shard order.
+    ///
+    /// Not every shard of the index: on a distributed index the rest are on
+    /// other nodes. Work that is a node's own -- committing, syncing,
+    /// snapshotting, releasing logs -- wants exactly this set.
+    fn all(&self) -> Vec<Arc<IndexCtx>> {
+        self.parts.iter().flatten().cloned().collect()
+    }
+
+    /// Whether this node holds every shard of the index, which is the only
+    /// case in which a scatter over `all()` is a scatter over the index.
+    fn whole_index_is_here(&self) -> bool {
+        self.parts.iter().all(Option::is_some)
+    }
+
+    /// Refuse work that has to see every shard when some are on other nodes.
+    ///
+    /// Everything this guards would otherwise answer from the shards that
+    /// happen to be here and look like a complete answer: a count short by
+    /// the other nodes' documents, a search missing their hits, a delete that
+    /// left the document where it actually was. Partial is worse than
+    /// refused, because refused is visible.
+    fn require_whole_index(&self, what: &str) -> Result<()> {
+        if self.whole_index_is_here() {
+            return Ok(());
+        }
+        let elsewhere: Vec<String> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_none())
+            .map(|(i, _)| format!("{i} on `{}`", self.owner(i).node))
+            .collect();
+        Err(KausError::BadRequest(format!(
+            "{what} has to see every shard of index `{}`, and this node does not hold \
+             shard(s) {}. Answering from the shards here would be a partial answer \
+             reported as a whole one. Scattering across nodes is not built yet; a \
+             request carrying a routing key goes to one shard and does work.",
+            self.schema.name,
+            elsewhere.join(", ")
+        )))
+    }
+
+    /// The node holding a shard, for an error that says where to go.
+    fn owner(&self, shard: usize) -> Elsewhere {
+        Elsewhere {
+            index: self.schema.name.clone(),
+            shard,
+            node: self
+                .owners
+                .get(shard)
+                .cloned()
+                .unwrap_or_else(|| "unknown".into()),
+        }
+    }
+
+    /// One shard by its index-wide number, if this node holds it.
+    fn at(&self, shard: usize) -> Result<&Arc<IndexCtx>> {
+        match self.parts.get(shard) {
+            Some(Some(ctx)) => Ok(ctx),
+            Some(None) => Err(KausError::BadRequest(format!(
+                "{}. Send this request to that node; forwarding between nodes is not \
+                 built yet",
+                self.owner(shard)
+            ))),
+            None => Err(KausError::Internal(format!(
+                "shard {shard} is out of range for index `{}`, which has {}",
+                self.schema.name,
+                self.parts.len()
+            ))),
+        }
     }
 
     /// The shard holding documents with this routing key.
-    fn route(&self, routing_key: &str) -> &Arc<IndexCtx> {
-        &self.parts[self.schema.shard_of(routing_key)]
+    fn route(&self, routing_key: &str) -> Result<&Arc<IndexCtx>> {
+        self.at(self.schema.shard_of(routing_key))
     }
 
     /// Which shard, or shards, a write belongs to.
@@ -499,18 +604,36 @@ impl Shards {
     }
 
     /// The shards to ask for a document, in order.
-    fn lookup_by_id(&self, id: &str) -> Vec<&Arc<IndexCtx>> {
-        self.shard_indices_for_id(id)
+    ///
+    /// Refuses when any shard that could hold the document is on another
+    /// node, rather than answering from the ones here. Dropping those
+    /// quietly would turn "it is on node b" into "no such document", which
+    /// is the same answer a caller gets for a document that never existed.
+    fn lookup_by_id(&self, id: &str) -> Result<Vec<&Arc<IndexCtx>>> {
+        let candidates = self.shard_indices_for_id(id);
+        if let Some(missing) = candidates.iter().find(|i| self.parts[**i].is_none()) {
+            return Err(KausError::BadRequest(format!(
+                "{}, and it could hold `{id}`. Ask that node; a lookup here would \
+                 report the document as missing rather than as elsewhere",
+                self.owner(*missing)
+            )));
+        }
+        Ok(candidates
             .into_iter()
-            .map(|i| &self.parts[i])
-            .collect()
+            .filter_map(|i| self.parts[i].as_ref())
+            .collect())
     }
 
     /// Any shard, for work that reads the schema and not the documents --
     /// analysing text, reporting the mapping. Every shard carries the same
     /// schema, so the choice does not matter.
-    fn any(&self) -> &Arc<IndexCtx> {
-        &self.parts[0]
+    fn any(&self) -> Result<&Arc<IndexCtx>> {
+        self.parts.iter().flatten().next().ok_or_else(|| {
+            KausError::BadRequest(format!(
+                "this node holds no shard of index `{}`, so it cannot answer for it",
+                self.schema.name
+            ))
+        })
     }
 
     /// The one and only shard, for an operation that has not been taught to
@@ -528,7 +651,7 @@ impl Shards {
                 self.parts.len()
             )));
         }
-        Ok(&self.parts[0])
+        self.at(0)
     }
 }
 
@@ -674,11 +797,10 @@ impl TantivyEngine {
             if !committed {
                 continue;
             }
-            let logs: Vec<Arc<SharedLog>> = shards.all()[0]
-                .streams
-                .iter()
-                .map(|s| s.shared.clone())
-                .collect();
+            let Some(here) = shards.all().into_iter().next() else {
+                continue;
+            };
+            let logs: Vec<Arc<SharedLog>> = here.streams.iter().map(|s| s.shared.clone()).collect();
             if let Err(e) = release_shared_logs(&logs, &shards) {
                 tracing::warn!(index = %shards.schema.name, error = %e, "releasing the log failed");
             }
@@ -698,7 +820,9 @@ impl TantivyEngine {
             .cloned()
             .collect();
         for shards in indices {
-            let ctx = &shards.all()[0];
+            let Some(ctx) = shards.all().into_iter().next() else {
+                continue;
+            };
             for stream in &ctx.streams {
                 if let Err(e) = stream.shared.log.sync() {
                     tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
@@ -764,7 +888,7 @@ impl TantivyEngine {
     /// or removed.
     fn close_shards(&self, shards: &Arc<Shards>) {
         for part in shards.all() {
-            self.close_ctx(part);
+            self.close_ctx(&part);
         }
     }
 
@@ -890,28 +1014,26 @@ impl TantivyEngine {
         shards: &Shards,
         leadership: &Leadership,
         stream: usize,
-        run: Vec<(usize, usize, WriteOp)>,
+        run: Vec<(usize, Arc<IndexCtx>, WriteOp)>,
         out: &mut [Option<Result<WriteAck>>],
     ) {
-        let parts = shards.all();
-        // Every writer on this log, in shard order.
-        let writers: Vec<Arc<Writer>> = parts
+        let here = shards.all();
+        // Every writer on this log: the shards this node holds, which are
+        // exactly the ones sharing it. A shard on another node has its own
+        // log over there and nothing to do with this one's offsets.
+        let writers: Vec<Arc<Writer>> = here
             .iter()
             .map(|p| p.streams[stream].writer.clone())
             .collect();
-        let shared = parts[0].streams[stream].shared.clone();
+        let Some(shared) = here.first().map(|p| p.streams[stream].shared.clone()) else {
+            return;
+        };
 
         let guard = shared.write_lock.lock().expect("write lock");
         let mut batch = shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
-        for (slot, shard, op) in run {
-            out[slot] = Some(stamp_and_apply(
-                &parts[shard],
-                &writers,
-                leadership,
-                &mut batch,
-                op,
-            ));
+        for (slot, ctx, op) in run {
+            out[slot] = Some(stamp_and_apply(&ctx, &writers, leadership, &mut batch, op));
             applied.push(slot);
         }
         let flushed = batch.finish();
@@ -1053,6 +1175,7 @@ impl TantivyEngine {
     /// from some of them is the normal case and only means something when it
     /// comes from all.
     fn apply_to_every(&self, shards: &Arc<Shards>, op: &WriteOp) -> Result<WriteAck> {
+        shards.require_whole_index("an operation that cannot be placed on one shard")?;
         let leadership = self.leadership.read().expect("leadership lock").clone();
         if leadership.role == Role::Follower {
             return Err(follower_refusal());
@@ -1074,7 +1197,7 @@ impl TantivyEngine {
             let shared = parts[0].streams[stream].shared.clone();
             let guard = shared.write_lock.lock().expect("write lock");
             let mut batch = shared.log.batch();
-            for part in parts {
+            for part in &parts {
                 match stamp_and_apply(part, &writers, &leadership, &mut batch, op.clone()) {
                     Ok(ack) => applied = Some(ack),
                     Err(KausError::DocNotFound(id)) => {
@@ -1168,12 +1291,12 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
         // Every shard's writer, so the minimum is over all of them. A shard
         // whose stream is missing would make this unsound, so take the whole
         // set or none.
-        let writers: Vec<_> = shards
-            .parts
+        let here = shards.all();
+        let writers: Vec<_> = here
             .iter()
             .filter_map(|p| p.streams.get(i).map(|s| s.writer.clone()))
             .collect();
-        if writers.len() != shards.parts.len() {
+        if writers.len() != here.len() {
             continue;
         }
         let min = writers.iter().map(|w| w.durable_next()).min().unwrap_or(0);
@@ -1415,28 +1538,68 @@ impl TantivyEngine {
         // measured over 200,000 documents. At least one each, so a shard
         // count above the budget still writes.
         let threads_each = (self.opts.writer_threads / n).max(1);
+        // Which of these shards are this node's. An index that names no nodes
+        // is wholly this node's, which is the single-machine engine.
+        let mine: Vec<bool> = (0..n)
+            .map(|i| match schema.node_of(i) {
+                None => true,
+                Some(node) => node == self.opts.node_id,
+            })
+            .collect();
+        if !mine.iter().any(|m| *m) {
+            return Err(KausError::BadRequest(format!(
+                "index `{name}` places its {n} shard(s) on {:?}, and this node is \
+                 `{}`: it holds none of them. Give this node one of those ids with \
+                 --node-id, or open the index on a node that is named.",
+                schema.nodes(),
+                self.opts.node_id
+            )));
+        }
+        // Every node named by the index has to be reachable, and that is
+        // worth finding out now rather than on the first request that needs
+        // it: a placement pointing at a node nobody configured is a
+        // deployment mistake, not a runtime condition to degrade through.
+        for node in schema.nodes() {
+            if node != self.opts.node_id && !self.opts.peers.contains_key(node) {
+                return Err(KausError::BadRequest(format!(
+                    "index `{name}` places shards on node `{node}`, which is not in \
+                     this node's peers. Pass --peer {node}=<url>."
+                )));
+            }
+        }
+
         // One set of logs for the whole index. Every shard appends to these,
         // so a request that touches several of them is one append run and one
         // fsync, as it is for an unsharded index.
+        //
+        // The logs are this node's: they carry the writes to the shards it
+        // holds. A distributed index has one such log per node, not one for
+        // the index, because a log that spanned machines would be the very
+        // thing the shards were split up to avoid.
         let logs = self.open_shared_logs(&name, &base)?;
 
-        let mut parts = Vec::with_capacity(n);
-        for i in 0..n {
+        let mut parts: Vec<Option<Arc<IndexCtx>>> = Vec::with_capacity(n);
+        for (i, &is_mine) in mine.iter().enumerate() {
+            if !is_mine {
+                parts.push(None);
+                continue;
+            }
             let dir = if n == 1 {
                 base.clone()
             } else {
                 base.join(format!("shard-{i}"))
             };
-            parts.push(self.open_one(
+            parts.push(Some(self.open_one(
                 shard_name(&name, i, n),
                 dir,
                 schema.clone(),
                 recovered,
                 threads_each,
                 &logs,
-            )?);
+            )?));
         }
         let shards = Arc::new(Shards {
+            owners: schema.shard_nodes.clone().unwrap_or_default(),
             schema: Arc::new(schema),
             parts,
         });
@@ -1724,6 +1887,7 @@ impl TantivyEngine {
         req: &SearchRequest,
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
+        shards.require_whole_index("a search without a routing key")?;
         let unsupported = |what: &str| -> KausError {
             KausError::BadRequest(format!(
                 "{what} needs a single shard: pass `routing` so index `{}` can answer from \
@@ -2154,6 +2318,7 @@ impl Engine for TantivyEngine {
 
     fn index_info(&self, index: &str) -> Result<IndexInfo> {
         let shards = self.shards(index)?;
+        shards.require_whole_index("reporting an index's statistics")?;
         // One logical index, so one set of numbers: a caller asking how many
         // documents an index holds wants the total, not one shard's share.
         let mut stats = IndexStats {
@@ -2214,7 +2379,7 @@ impl Engine for TantivyEngine {
                 .unwrap_or_else(|| Err(KausError::Internal("write was never routed".into())));
         }
         match shards.route_write(&op)? {
-            ShardsFor::One(i) => self.apply_to(&shards.all()[i], op),
+            ShardsFor::One(i) => self.apply_to(shards.at(i)?, op),
             ShardsFor::Every => self.apply_to_every(&shards, &op),
         }
     }
@@ -2233,7 +2398,15 @@ impl Engine for TantivyEngine {
             }
         };
         if !shards.is_sharded() {
-            return self.apply_many_to(&shards.all()[0], ops);
+            return match shards.at(0) {
+                Ok(ctx) => self.apply_many_to(ctx, ops),
+                Err(e) => {
+                    let reason = e.to_string();
+                    ops.iter()
+                        .map(|_| Err(KausError::BadRequest(reason.clone())))
+                        .collect()
+                }
+            };
         }
 
         // Sharded: one append run for the whole request, not one per shard.
@@ -2246,20 +2419,35 @@ impl Engine for TantivyEngine {
         // paid one, and gave up about four fifths of its write throughput for
         // it -- 11,697 documents a second against 58,348, measured over
         // 200,000 of them with a sync on every write.
-        let parts = shards.all();
-        let streams = parts[0].streams.len();
+        let here = shards.all();
+        let Some(first) = here.first() else {
+            let reason = format!("this node holds no shard of index `{index}`");
+            return ops
+                .iter()
+                .map(|_| Err(KausError::BadRequest(reason.clone())))
+                .collect();
+        };
+        let streams = first.streams.len();
         let mut results: Vec<Option<Result<WriteAck>>> = (0..ops.len()).map(|_| None).collect();
 
         // (slot, shard, op) per stream, each group keeping its arrival order.
-        let mut groups: Vec<Vec<(usize, usize, WriteOp)>> = vec![Vec::new(); streams];
+        // The shard travels as its context and not as its number: a shard
+        // number is the index's, and this node holds a subset of them, so
+        // using one to index this node's list is how a four-shard index split
+        // across two nodes reaches past the end of a list of two.
+        let mut groups: Vec<Vec<(usize, Arc<IndexCtx>, WriteOp)>> = vec![Vec::new(); streams];
         let mut spanning: Vec<(usize, WriteOp)> = Vec::new();
         for (slot, op) in ops.into_iter().enumerate() {
             match shards.route_write(&op) {
-                Ok(ShardsFor::One(shard)) => match parts[shard].stream_for(&op) {
-                    Some(stream) => groups[stream].push((slot, shard, op)),
-                    // Touches every stream: rare, and done on its own below
-                    // rather than given a second batching path.
-                    None => spanning.push((slot, op)),
+                Ok(ShardsFor::One(shard)) => match shards.at(shard) {
+                    Ok(ctx) => match ctx.stream_for(&op) {
+                        Some(stream) => groups[stream].push((slot, ctx.clone(), op)),
+                        // Touches every stream: rare, and done on its own
+                        // below rather than given a second batching path.
+                        None => spanning.push((slot, op)),
+                    },
+                    // The shard is on another node.
+                    Err(e) => results[slot] = Some(Err(e)),
                 },
                 Ok(ShardsFor::Every) => spanning.push((slot, op)),
                 Err(e) => results[slot] = Some(Err(e)),
@@ -2297,7 +2485,7 @@ impl Engine for TantivyEngine {
         // mean nothing.
         let (logical, shard) = split_shard_name(&event.index);
         let shards = self.shards(logical)?;
-        let ctx = shards.all().get(shard).cloned().ok_or_else(|| {
+        let ctx = shards.at(shard).ok().cloned().ok_or_else(|| {
             KausError::IndexNotFound(format!(
                 "{} has {} shards, but an event arrived for shard {shard}",
                 logical,
@@ -2349,7 +2537,7 @@ impl Engine for TantivyEngine {
             }
             return Ok(());
         }
-        let ctx = &shards.all()[0];
+        let ctx = shards.at(0)?;
         if ctx.streams.len() == 1 {
             return ctx.streams[0].writer.wait_for_offset(offset, budget);
         }
@@ -2376,12 +2564,12 @@ impl Engine for TantivyEngine {
         // said which. Both are ordinary single-index searches and support
         // everything a single-index search supports.
         if !shards.is_sharded() {
-            let ctx = &shards.all()[0];
+            let ctx = shards.at(0)?;
             let reader = ctx.index.reader();
             return self.search_on(ctx, &reader, req, deadline);
         }
         if let Some(key) = &req.routing {
-            let ctx = shards.route(key);
+            let ctx = shards.route(key)?;
             let reader = ctx.index.reader();
             return self.search_on(ctx, &reader, req, deadline);
         }
@@ -2402,7 +2590,7 @@ impl Engine for TantivyEngine {
         // one.
         let shards = self.shards(&req.index)?;
         let ctx = match req.routing.as_deref() {
-            Some(key) if shards.is_sharded() => shards.route(key).clone(),
+            Some(key) if shards.is_sharded() => shards.route(key)?.clone(),
             _ => shards.sole("scroll")?.clone(),
         };
         // This reader is the scroll's point in time. It is held until the
@@ -2490,6 +2678,7 @@ impl Engine for TantivyEngine {
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {
         let shards = self.shards(index)?;
+        shards.require_whole_index("counting an index")?;
         // Counting needs no scores, so shards are independent and the total is
         // the sum: no statistics have to be shared and nothing has to be
         // merged beyond addition.
@@ -2512,7 +2701,7 @@ impl Engine for TantivyEngine {
         // Reads the schema and no documents, so any shard answers; every
         // shard carries the same schema.
         let shards = self.shards(index)?;
-        let ctx = shards.any();
+        let ctx = shards.any()?;
         let analyzer = match (&req.field, &req.analyzer) {
             (Some(field), _) => analyzer_for(&ctx.schema, field)?,
             (None, Some(a)) => a.clone(),
@@ -2540,7 +2729,7 @@ impl Engine for TantivyEngine {
         let (ctx, reader, address) = {
             let mut found = None;
             for i in shards.shard_indices_for_id(&req.id) {
-                let ctx = shards.all()[i].clone();
+                let ctx = shards.at(i)?.clone();
                 let reader = ctx.index.reader();
                 if let Some(address) = reader.doc_address(&req.id)? {
                     found = Some((ctx, reader, address));
@@ -2576,7 +2765,7 @@ impl Engine for TantivyEngine {
 
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
         let shards = self.shards(index)?;
-        for ctx in shards.lookup_by_id(id) {
+        for ctx in shards.lookup_by_id(id)? {
             if let Some((version, source)) = ctx.docs.get(id)? {
                 return Ok(Some(StoredDoc {
                     id: id.clone(),
@@ -2591,7 +2780,7 @@ impl Engine for TantivyEngine {
     fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
         let shards = self.shards(index)?;
         if !shards.is_sharded() {
-            let ctx = &shards.all()[0];
+            let ctx = shards.at(0)?;
             return Ok(ctx
                 .docs
                 .mget(ids)?
@@ -2626,7 +2815,7 @@ impl Engine for TantivyEngine {
                 continue;
             }
             let (slots, want): (Vec<usize>, Vec<DocId>) = bucket.into_iter().unzip();
-            for (slot, rec) in slots.into_iter().zip(shards.all()[i].docs.mget(&want)?) {
+            for (slot, rec) in slots.into_iter().zip(shards.at(i)?.docs.mget(&want)?) {
                 if let Some((version, source)) = rec {
                     out[slot] = Some(StoredDoc {
                         id: ids[slot].clone(),

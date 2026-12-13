@@ -99,6 +99,7 @@ fn kaus_schema() -> IndexSchema {
         commit_interval_ms: 1000,
         shards: 1,
         routing_field: None,
+        shard_nodes: None,
     }
 }
 

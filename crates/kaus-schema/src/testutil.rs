@@ -47,5 +47,6 @@ pub fn schema(name: impl Into<String>, fields: Vec<FieldDef>) -> IndexSchema {
         commit_interval_ms: 1000,
         shards: 1,
         routing_field: None,
+        shard_nodes: None,
     }
 }

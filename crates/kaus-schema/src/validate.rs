@@ -118,6 +118,41 @@ pub fn validate(schema: &IndexSchema) -> Result<()> {
 
     validate_id_field(schema)?;
     validate_counters(schema)?;
+    validate_placement(schema)?;
+    Ok(())
+}
+
+/// Where each shard lives, when the index names nodes at all.
+///
+/// Placement decides which machine holds which document, so a placement that
+/// does not say something definite for every shard is refused here rather
+/// than resolved by a default at open time on each node separately -- two
+/// nodes guessing differently is how documents go missing.
+fn validate_placement(schema: &IndexSchema) -> Result<()> {
+    let Some(nodes) = &schema.shard_nodes else {
+        return Ok(());
+    };
+    if nodes.len() != schema.shards {
+        return Err(schema_err(format!(
+            "shard_nodes names {} node(s) for {} shard(s): it must name exactly one \
+             per shard, in shard order",
+            nodes.len(),
+            schema.shards
+        )));
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        if node.trim().is_empty() {
+            return Err(schema_err(format!(
+                "shard_nodes[{i}] is empty: every shard must name the node that holds it"
+            )));
+        }
+        if node != node.trim() {
+            return Err(schema_err(format!(
+                "shard_nodes[{i}] is {node:?}, which has surrounding whitespace: node ids \
+                 are compared exactly, so this would never match a node's --node-id"
+            )));
+        }
+    }
     Ok(())
 }
 

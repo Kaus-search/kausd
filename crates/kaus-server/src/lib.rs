@@ -233,6 +233,9 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                     kaus_api::tantivy_engine::Role::Leader
                 },
                 node_id: cfg.node_id(),
+                // Checked by `cfg.check()` before the server starts, so this
+                // cannot be the first place a malformed --peer is noticed.
+                peers: cfg.peer_map().unwrap_or_default(),
                 ..EngineOptions::default()
             })
             .context("opening the index directory")?;
