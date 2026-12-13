@@ -173,49 +173,6 @@ impl EventSource for VecSource {
     }
 }
 
-/// Where a Kafka/Redpanda source goes.
-///
-/// **Not implemented, and deliberately not stubbed.** The workspace carries no
-/// Kafka client (`rdkafka` is not in `[workspace.dependencies]`), and a fake
-/// implementation of a replicated log would be worse than none: it would make
-/// the replicated mode in SPEC.md look finished when nothing has ever consumed
-/// a partition.
-///
-/// The shape it must take, so that adding it is a new file and not a redesign:
-///
-/// ```ignore
-/// pub struct KafkaSource {
-///     consumer: rdkafka::consumer::BaseConsumer,
-///     topic: String,
-///     partition: i32,
-///     next: LogOffset,
-/// }
-///
-/// impl EventSource for KafkaSource {
-///     // name()          -> "<topic>-<partition>", stable across restarts so the
-///     //                    checkpoint key survives.
-///     // next_batch(max) -> poll up to `max` messages, deserialise the payload as
-///     //                    a WriteEvent, and overwrite `event.offset` with the
-///     //                    Kafka offset. The Kafka offset IS the log offset:
-///     //                    there must not be two numbering schemes.
-///     // commit_offset   -> consumer.commit(offset + 1, Async). Advisory only.
-///     // seek            -> consumer.seek(topic, partition, Offset::Offset(o)).
-///     //                    Called after a snapshot restore.
-///     // position        -> self.next
-/// }
-/// ```
-///
-/// Two things the implementation must get right, both of which the rest of this
-/// crate is already built for:
-///
-/// 1. **One partition per index.** Ordering is per-partition in Kafka, and SPEC
-///    non-negotiable 4 is one ordered log per index. Spreading an index across
-///    partitions silently gives up the ordering the single-writer design rests on.
-/// 2. **At-least-once is fine.** The consumer-group offset will lag the applied
-///    offset after a crash, so events get redelivered. The writer's offset fence
-///    already drops them; see the idempotence section on [`crate::Writer`].
-pub mod kafka {}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -754,34 +754,29 @@ so it is a retention operation, not a hot path.
 Being specific, because "early" on its own is useless. Each item below is a thing
 the documentation or the trait surface implies exists and which does not.
 
-### Multi-replica mode and the shared log
+### Index creation is not replicated
 
-`EventSource` (`crates/kaus-ingest/src/source.rs`) is implemented by `WalSource`
-(the local WAL) and `VecSource` (tests). **There is no Kafka/Redpanda source.** The
-module contains a `pub mod kafka {}` — an empty module with a doc comment sketching
-the implementation — and the workspace carries no Kafka client at all.
+`EventSource` has a Kafka/Redpanda implementation (`crates/kaus-ingest/src/kafka.rs`),
+exercised in CI against a real broker, so replicas replaying one shared partition stay
+in step. Roles change at runtime through `PUT /v1/_cluster/role`, fenced by epoch.
 
-Consequence: running more than one replica gives you N independent engines, each
-holding only the writes that happened to reach it. **They will diverge.** The Helm
-chart warns in `NOTES.txt` and the operator sets `ReplicationSupported: False`;
-neither will stop you. One replica is the only correct configuration, which makes a
-single-replica Kaus a single point of failure with a restart-time RTO and a
-snapshot-interval RPO.
+What is still missing is schema propagation. Index creation is not an event on the log
+— the schema registry writes `schemas/{name}.json` directly — so a follower does not
+learn about a new index from the log. Create the index on each replica, or restore a
+snapshot that already holds it, before writes to it arrive.
 
-Index creation is not an event on the log either — the schema registry writes
-`schemas/{name}.json` directly — so even with a shared log, schema propagation
-would need separate work.
+Automatic failover is also absent: promotion is safe and fenced, but nothing decides
+*when* to promote. That is an operator action or an API call.
 
-### S3 / object-storage snapshots
+### Online restore
 
-`SnapshotStore` has exactly one implementation, `LocalDirStore`
-(`crates/kaus-snapshot/src/store.rs`). `pub mod s3 {}` is an empty module with a
-doc comment describing what the implementation must do. The workspace carries no
-object-storage client.
+`SnapshotStore` has an object-storage implementation (`crates/kaus-snapshot/src/remote.rs`,
+on `object_store`), exercised in CI against a real S3 server, and repositories take
+OpenSearch's shape in both `fs` and `s3` flavours. A replica can be rebuilt from a
+backup without its original volume.
 
-Consequence: a replica cannot be rebuilt without its original volume, and backup is
-a volume-snapshot workaround rather than a feature. If the PVC is lost, **there is
-nothing to recover from**.
+Restoring, however, is offline: copy a backup into the index's snapshot directory and
+start the server. There is no restore API that works against a running node.
 
 ### Authentication
 
