@@ -93,6 +93,21 @@ impl SegKey {
 /// Every value of `doc` for one slot, as segment-local keys.
 ///
 /// The same values [`for_each_key`] yields, but without resolving text: see [`SegKey`].
+/// Every term ordinal of `doc` for one slot, for a text column.
+///
+/// The counting path for a terms aggregation over a text field, which is the
+/// common case. Going through [`for_each_seg_key`] instead costs a `SegKey` to
+/// build, a second closure to call through and a match to take back apart, per
+/// value per document -- all to carry a number this function hands over as it
+/// is. A slot that is not a text column yields nothing, and the caller keeps
+/// its own fallback for that.
+#[inline]
+pub fn for_each_ord(ff: &SegmentFastFields, slot: usize, doc: u32, f: &mut impl FnMut(u64)) {
+    if let Some(FastColumn::Str(c)) = ff.column(slot) {
+        c.term_ords(doc).for_each(f);
+    }
+}
+
 pub fn for_each_seg_key(ff: &SegmentFastFields, slot: usize, doc: u32, f: &mut impl FnMut(SegKey)) {
     match ff.column(slot) {
         Some(FastColumn::Str(c)) => c.term_ords(doc).for_each(|ord| f(SegKey::Ord(ord))),

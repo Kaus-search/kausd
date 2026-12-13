@@ -243,9 +243,22 @@ impl AggsPlan {
     fn collect(&self, state: &mut SegAggs, doc: u32, ff: &SegmentFastFields, eval: &SegmentEval) {
         for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
             match (node, spec) {
-                (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
-                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| counts.bump(k));
-                }
+                (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => match counts {
+                    // Counting by ordinal is the hot path, so it does not build a
+                    // `SegKey` per value only to match it apart again.
+                    TermCounts::Ords(by_ord) => {
+                        fields::for_each_ord(ff, *slot, doc, &mut |ord| {
+                            if let Some(c) = by_ord.get_mut(ord as usize) {
+                                *c += 1;
+                            }
+                        });
+                    }
+                    TermCounts::Keys(by_key) => {
+                        fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
+                            *by_key.entry(k).or_insert(0) += 1;
+                        });
+                    }
+                },
                 (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
                     fields::for_each_num(ff, *slot, doc, |v| {
                         for (i, r) in ranges.iter().enumerate() {
@@ -494,25 +507,6 @@ impl TermCounts {
     /// aggregates on by mistake cannot allocate unboundedly, not from a
     /// measurement: the array is faster everywhere below it.
     const MAX_ORDS: u64 = 1 << 20;
-
-    #[inline]
-    fn bump(&mut self, key: SegKey) {
-        match self {
-            TermCounts::Ords(counts) => match key {
-                SegKey::Ord(ord) => {
-                    // The ordinal came from this segment's own dictionary, so
-                    // it is in range. Bounds-checked anyway: a panic here
-                    // would be a very expensive way to find out otherwise.
-                    if let Some(n) = counts.get_mut(ord as usize) {
-                        *n += 1;
-                    }
-                }
-                // A slot holding a string column yields nothing else.
-                other => debug_assert!(false, "ordinal counter got {other:?}"),
-            },
-            TermCounts::Keys(counts) => *counts.entry(key).or_insert(0) += 1,
-        }
-    }
 
     fn len(&self) -> usize {
         match self {
