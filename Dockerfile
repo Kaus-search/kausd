@@ -32,9 +32,20 @@ ENV CARGO_TERM_COLOR=never \
 # Note: `rust-toolchain.toml` is NOT copied. It pins `channel = "stable"`,
 # which would make rustup download whatever stable is on the day of the build
 # and quietly defeat the pinned base image above.
+# One line per crate, and it has to be one line per crate: a single
+# `COPY crates crates` here would pull in the sources too and defeat the
+# whole point of this stage, which is to let the third-party dependency
+# graph cache independently of our own code.
+#
+# The cost is that the list rots. It did: `kaus-auth` was added and this was
+# not, so every image build failed on a workspace member whose manifest was
+# missing. CI's "the Dockerfile lists every crate" step catches exactly this
+# and did catch it -- the failure was sitting in a red build nobody had
+# opened. Adding a crate means adding a line here.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/kaus-analysis/Cargo.toml  crates/kaus-analysis/Cargo.toml
 COPY crates/kaus-api/Cargo.toml       crates/kaus-api/Cargo.toml
+COPY crates/kaus-auth/Cargo.toml      crates/kaus-auth/Cargo.toml
 COPY crates/kaus-cli/Cargo.toml       crates/kaus-cli/Cargo.toml
 COPY crates/kaus-collect/Cargo.toml   crates/kaus-collect/Cargo.toml
 COPY crates/kaus-core/Cargo.toml      crates/kaus-core/Cargo.toml
