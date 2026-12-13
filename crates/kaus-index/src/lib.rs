@@ -47,9 +47,27 @@ pub use fields::{FieldMap, MappedField, SubField, ValueKind};
 /// tuned per index.
 pub const DEFAULT_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
 
+/// Tantivy indexing threads.
+///
+/// Tantivy defaults to one per core, and **each one seals its own segment at
+/// every commit**: on an eight-core machine a single commit could leave eight
+/// segments where one would do. Measured, feeding documents fast enough to
+/// engage them all left nine segments against three, and every query then paid
+/// the per-segment overhead -- about 10% at p95, which does not come back,
+/// because the merge policy does not consider segments in the same size tier
+/// worth merging.
+///
+/// Two is enough to overlap analysis with serialisation and few enough that
+/// commits stay tidy. The other reason to keep this small is the request path:
+/// these threads compete with it for cores, and that competition is what makes
+/// Kaus's tail latency spread under load.
+pub const DEFAULT_WRITER_THREADS: usize = 2;
+
 /// Knobs that are not part of the schema.
 pub struct IndexOptions {
     pub writer_heap_bytes: usize,
+    /// Tantivy indexing threads. See [`DEFAULT_WRITER_THREADS`].
+    pub writer_threads: usize,
     /// Analyzers to register. `None` builds the standard registry from
     /// `kaus-analysis` on top of Tantivy's built-ins.
     pub tokenizers: Option<TokenizerManager>,
@@ -74,6 +92,7 @@ impl Default for IndexOptions {
     fn default() -> Self {
         IndexOptions {
             writer_heap_bytes: DEFAULT_WRITER_HEAP_BYTES,
+            writer_threads: DEFAULT_WRITER_THREADS,
             tokenizers: None,
             background_commit: true,
             search_threads: 1,
@@ -156,8 +175,12 @@ impl KausIndex {
         index.set_tokenizers(tokenizers.clone());
         index.set_fast_field_tokenizers(tokenizers);
 
-        let writer: IndexWriter<TantivyDocument> =
-            index.writer(options.writer_heap_bytes).map_err(tv)?;
+        // `writer_with_num_threads`, not `writer`: the latter picks one thread
+        // per core, and each thread seals a segment of its own at every commit.
+        let threads = options.writer_threads.max(1);
+        let writer: IndexWriter<TantivyDocument> = index
+            .writer_with_num_threads(threads, options.writer_heap_bytes)
+            .map_err(tv)?;
         if options.search_threads > 1 {
             index
                 .set_multithread_executor(options.search_threads)

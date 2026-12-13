@@ -730,3 +730,67 @@ columns are not an interleaved A/B, which is the standard this document otherwis
 holds itself to, and the load was not controlled. What is solid is the within-run
 comparison — Kaus against OpenSearch on the same machine at the same time, twice —
 and both runs agree that Kaus's spread is the wider one.
+
+---
+
+## 8. Indexing: one thread boundary per document, and eight segment-sealers
+
+Measured 2026-12-13. Indexing was the headline number OpenSearch won by the widest
+margin -- 13,977 docs/s against 26,140, **1.87x slower** -- so it got profiled rather
+than guessed at.
+
+The profile did not show document analysis. It showed `ManagedDirectory::register_file`,
+`save_managed_paths`, `Segment::open_write` and `SegmentSerializer::for_segment/close`:
+segment creation and the file bookkeeping around it, not indexing.
+
+Two causes, found separately and measured separately.
+
+**A bulk request crossed a thread boundary once per document.** The handler looped over
+the body calling `apply().await`, and `apply` was a `spawn_blocking` of a single
+operation. A thousand-document request paid a thousand task hand-offs, a thousand WAL
+lock cycles and a thousand writer-gate acquisitions to do work that is serialised
+behind one writer regardless. `Wal::append_batch` already existed and this path never
+reached it.
+
+**Tantivy ran one indexing thread per core, and each seals its own segment at every
+commit.** On eight cores a commit could leave eight segments where one would do. This
+is the subtler of the two, because it does not look like an indexing problem: it is
+paid later, by every query, as per-segment overhead -- and it does not come back,
+because the merge policy does not consider segments in one size tier worth merging.
+Sixty seconds of waiting did not reduce nine segments to three.
+
+Attributed, on the 50,000-document corpus, interleaved against the previous binary:
+
+| | docs/s | vs baseline | segments |
+|---|---:|---|---|
+| Baseline: per-document bulk, one thread per core | ~17,000 | 1.00x | 3 |
+| Bulk batched into one blocking hop | 20,370 | 1.19x | 9 |
+| Indexing threads capped at 2 | 27,474 | 1.65x | 2 |
+| **Both** | **48,500** | **2.85x** | **2** |
+
+They compound beyond their product, which is the useful part: fewer threads stop the
+writer fighting itself, and batched submission stops it idling between documents.
+
+Note the third row against the second. Batching alone made indexing faster and left
+*nine* segments -- faster ingest outruns the merger -- and the harness flagged it
+rather than letting it pass as a query regression:
+`segments 9 (other: 3) <-- NOT COMPARABLE`. Capping the threads is what fixed the
+segment count, and it is why query latency improved rather than regressed.
+
+Against OpenSearch, same machine, same corpus, before and after:
+
+| | before | after |
+|---|---|---|
+| Indexing | 13,977 docs/s vs 26,140 (**1.87x slower**) | 25,844 vs 31,314 (**1.21x slower**) |
+| Kaus faster at p50 | 31 of 60 | **45 of 60** |
+| Kaus faster at p95 | 20 of 60 | **47 of 60** |
+
+OpenSearch's own number moved too -- 26,140 to 31,314 -- because the machine was
+quieter for the second run. That is exactly why only the within-run comparison is
+quoted as a result: both columns were measured against each other at the same time.
+
+**Still open.** Indexing is 1.21x behind, not ahead, and Kaus writes 66 MiB where
+OpenSearch writes 17 MiB -- 40 MiB of that is the write-ahead log, about 800 bytes
+per document for sources averaging under 500. Every document is written twice by
+design, which is what makes replication and recovery work, but the WAL encoding has
+not been looked at once.

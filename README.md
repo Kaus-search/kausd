@@ -168,7 +168,7 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 | **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
 | **Query latency** | parity at the median; wider tail under load | the baseline |
-| **Indexing** | 17k docs/s | 33k docs/s |
+| **Indexing** | 26k docs/s | 31k docs/s |
 | **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** | a fixed heap, 1.5 GB as shipped, independent of corpus |
 | **Ranking** | compiled expressions over fast fields and live counters | Painless scripts |
 | **API** | its own, plus the Elasticsearch API on the same port | the Elasticsearch API |
@@ -191,19 +191,23 @@ comparison it could not run.
 
 | | |
 |---|---|
-| Median p50 | **parity** — 1.63 ms vs 1.57 ms |
-| Kaus faster at p50 | 31 of 60 shapes |
-| Kaus faster at p95 | 20 of 60 shapes |
+| Kaus faster at p50 | **45 of 60 shapes** |
+| Kaus faster at p95 | **47 of 60 shapes** |
 | Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
+| Indexing | 25,844 docs/s against 31,314 — **1.21x slower** |
 | Counter bump | **0.06 ms p50, 13,354 ops/s** vs 0.40 ms and 2,247 ops/s |
 
-**The median is parity; the tail is not.** On an idle machine Kaus is tight —
-`match_en` at p50 0.50 ms, p95 0.54, p99 0.56. Under load the same case measured p50
-0.88 and p95 2.08: Kaus's p95 reaches 3.2x its own p50, where OpenSearch's never
-exceeds 1.8x. The harness sends one request at a time, so that is background commit
-and segment-merge work competing for the same cores, not the query path. It is a
-scheduling problem, it is the next thing worth fixing, and it is written down in
-[docs/benchmarks.md](docs/benchmarks.md) rather than averaged away.
+Indexing is the one headline number OpenSearch still wins, and it used to win it by
+1.87x. Two changes closed most of that: a bulk request stopped crossing a thread
+boundary once per document, and Tantivy's indexing threads were capped at two.
+Tantivy defaults to one per core and **each seals a segment of its own at every
+commit**, so eight cores meant a commit scattered across nine segments and every
+later query paying the per-segment overhead -- which is also why capping them moved
+query latency as much as it moved indexing. Measured: 13,977 to 25,844 docs/s, and
+p95 wins against OpenSearch from 20 of 60 to 47 of 60.
+
+Where Kaus still loses, [docs/benchmarks.md](docs/benchmarks.md) says so by name
+rather than averaging it away.
 
 ---
 

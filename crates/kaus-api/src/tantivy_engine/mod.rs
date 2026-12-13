@@ -93,6 +93,8 @@ pub struct EngineOptions {
     pub wal_segment_bytes: u64,
     /// Tantivy writer heap, per index.
     pub writer_heap_bytes: usize,
+    /// Tantivy indexing threads per index. See `kaus_index::DEFAULT_WRITER_THREADS`.
+    pub writer_threads: usize,
     /// How often each index snapshots. `None` disables the scheduler — which
     /// also means the WAL is never released, because `kaus-ingest` only retires
     /// log at the last *published snapshot's* offset, not at the last commit.
@@ -150,6 +152,7 @@ impl Default for EngineOptions {
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
+            writer_threads: kaus_index::DEFAULT_WRITER_THREADS,
             snapshot_interval: Some(Duration::from_secs(300)),
             snapshot_retain: 3,
             cursor_secret: None,
@@ -658,6 +661,7 @@ impl TantivyEngine {
             schema.clone(),
             IndexOptions {
                 writer_heap_bytes: self.opts.writer_heap_bytes,
+                writer_threads: self.opts.writer_threads,
                 tokenizers: Some(self.tokenizers.clone()),
                 // The writer owns the commit cadence: it holds the apply gate
                 // across a commit, so the committed offset describes exactly the

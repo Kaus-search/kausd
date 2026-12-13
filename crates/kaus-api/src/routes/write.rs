@@ -200,62 +200,79 @@ pub async fn bulk(
     let text = std::str::from_utf8(&body)
         .map_err(|e| ApiError::bad_request(format!("bulk body is not utf-8: {e}")))?;
 
-    let mut items = Vec::new();
-    let mut errors = false;
-    let mut last_offset = None;
+    // The whole batch runs in one blocking hop.
+    //
+    // It used to await a `spawn_blocking` per document, so a thousand-document
+    // request paid a thousand task hands-off, a thousand WAL lock cycles and a
+    // thousand writer-gate acquisitions to do work that is serialised behind one
+    // writer anyway. The ops still apply one at a time and in order -- nothing
+    // about the write path changed -- they just stop crossing a thread boundary
+    // between each one.
+    let engine = state.engine.clone();
+    let idx = index.clone();
+    let text = text.to_string();
+    let (items, errors, last_offset) = blocking(move || {
+        let mut items: Vec<BulkItem> = Vec::new();
+        let mut errors = false;
+        let mut last_offset: Option<u64> = None;
 
-    for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parsed: std::result::Result<WriteOp, _> = serde_json::from_str(line);
-        let op = match parsed {
-            Ok(op) => op,
-            Err(e) => {
-                errors = true;
-                let err = ApiError::bad_request(format!("line {}: {e}", n + 1));
-                items.push(BulkItem {
-                    item: items.len(),
-                    op: "unknown".into(),
-                    status: err.status().as_u16(),
-                    id: None,
-                    offset: None,
-                    version: None,
-                    error: Some(err.body().error),
-                });
+        for (n, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
                 continue;
             }
-        };
-        let name = op_name(&op).to_string();
-        let id = op_id(&op);
-        match apply(&state, &index, op).await {
-            Ok(ack) => {
-                last_offset = Some(ack.offset);
-                items.push(BulkItem {
-                    item: items.len(),
-                    op: name,
-                    status: if ack.created { 201 } else { 200 },
-                    id,
-                    offset: Some(ack.offset),
-                    version: ack.version,
-                    error: None,
-                });
-            }
-            Err(e) => {
-                errors = true;
-                items.push(BulkItem {
-                    item: items.len(),
-                    op: name,
-                    status: e.status().as_u16(),
-                    id,
-                    offset: None,
-                    version: None,
-                    error: Some(ErrorBody::of(&e.0).error),
-                });
+            let parsed: std::result::Result<WriteOp, _> = serde_json::from_str(line);
+            let op = match parsed {
+                Ok(op) => op,
+                Err(e) => {
+                    errors = true;
+                    let err = ApiError::bad_request(format!("line {}: {e}", n + 1));
+                    items.push(BulkItem {
+                        item: items.len(),
+                        op: "unknown".into(),
+                        status: err.status().as_u16(),
+                        id: None,
+                        offset: None,
+                        version: None,
+                        error: Some(err.body().error),
+                    });
+                    continue;
+                }
+            };
+            let name = op_name(&op).to_string();
+            let id = op_id(&op);
+            obs::record_write(&idx, op_name(&op));
+            match engine.apply(&idx, op) {
+                Ok(ack) => {
+                    last_offset = Some(ack.offset);
+                    items.push(BulkItem {
+                        item: items.len(),
+                        op: name,
+                        status: if ack.created { 201 } else { 200 },
+                        id,
+                        offset: Some(ack.offset),
+                        version: ack.version,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    errors = true;
+                    let e = ApiError::from(e);
+                    items.push(BulkItem {
+                        item: items.len(),
+                        op: name,
+                        status: e.status().as_u16(),
+                        id,
+                        offset: None,
+                        version: None,
+                        error: Some(ErrorBody::of(&e.0).error),
+                    });
+                }
             }
         }
-    }
+        Ok((items, errors, last_offset))
+    })
+    .await?;
 
     if items.is_empty() {
         return Err(ApiError::bad_request("bulk body had no operations"));
