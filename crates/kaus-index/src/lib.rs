@@ -25,7 +25,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use kaus_core::event::UpdateOp;
 use kaus_core::{DocId, Document, IndexSchema, KausError, Result};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::TermQuery;
@@ -46,6 +46,10 @@ pub use fields::{FieldMap, MappedField, SubField, ValueKind};
 /// least 15MB per thread, so this is sized for a machine-sized box rather than
 /// tuned per index.
 pub const DEFAULT_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
+
+/// The least heap Tantivy will accept for one indexing thread, with a little
+/// room above its own floor of 15 MiB so rounding cannot land underneath it.
+const MIN_WRITER_HEAP_PER_THREAD: usize = 16 * 1024 * 1024;
 
 /// Tantivy indexing threads.
 ///
@@ -120,7 +124,13 @@ struct Inner {
     schema: Arc<IndexSchema>,
     fields: Arc<FieldMap>,
     index: Index,
-    writer: Mutex<IndexWriter<TantivyDocument>>,
+    /// Tantivy's `add_document`, `delete_term` and `delete_query` all take
+    /// `&self`: they stamp the operation and hand it to the writer's own
+    /// threads, so several callers may use them at once. Only `commit` needs
+    /// `&mut`. A plain mutex here would serialise every write for the sake of
+    /// commit alone, which is what used to hold indexing to one core's worth
+    /// of work however many were free.
+    writer: RwLock<IndexWriter<TantivyDocument>>,
     tantivy_reader: tantivy::IndexReader,
     current: ArcSwap<ReaderInner>,
     pending: AtomicU64,
@@ -178,9 +188,25 @@ impl KausIndex {
         // `writer_with_num_threads`, not `writer`: the latter picks one thread
         // per core, and each thread seals a segment of its own at every commit.
         let threads = options.writer_threads.max(1);
-        let writer: IndexWriter<TantivyDocument> = index
-            .writer_with_num_threads(threads, options.writer_heap_bytes)
-            .map_err(tv)?;
+        // Tantivy splits the heap evenly across its indexing threads and
+        // refuses to start if a thread's share falls under its minimum. Asking
+        // for more threads than the configured heap can feed used to fail at
+        // startup with a message about an arena, which reads as a
+        // misconfiguration rather than what it is: the heap, not the thread
+        // count, is what needs to grow. Grow it here instead of refusing.
+        let heap = options
+            .writer_heap_bytes
+            .max(threads.saturating_mul(MIN_WRITER_HEAP_PER_THREAD));
+        if heap > options.writer_heap_bytes {
+            tracing::info!(
+                threads,
+                asked_for = options.writer_heap_bytes,
+                using = heap,
+                "index writer heap raised to the minimum these threads need"
+            );
+        }
+        let writer: IndexWriter<TantivyDocument> =
+            index.writer_with_num_threads(threads, heap).map_err(tv)?;
         if options.search_threads > 1 {
             index
                 .set_multithread_executor(options.search_threads)
@@ -204,7 +230,7 @@ impl KausIndex {
             schema,
             fields,
             index,
-            writer: Mutex::new(writer),
+            writer: RwLock::new(writer),
             tantivy_reader,
             current,
             pending: AtomicU64::new(0),
@@ -249,7 +275,7 @@ impl KausIndex {
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
         let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.read();
         writer.delete_term(self.inner.fields.id_term(&doc.id));
         writer.add_document(td).map_err(tv)?;
         self.inner
@@ -286,7 +312,7 @@ impl KausIndex {
     }
 
     pub fn delete_doc(&self, id: &DocId) -> Result<()> {
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.read();
         writer.delete_term(self.inner.fields.id_term(id));
         self.inner.pending_docs.lock().insert(id.clone(), None);
         self.inner.pending.fetch_add(1, Ordering::Release);
@@ -299,7 +325,7 @@ impl KausIndex {
     /// uncommitted-write cache: an update to a document deleted by a query
     /// earlier in the same commit window may still see the old document.
     pub fn delete_by_query(&self, query: Box<dyn tantivy::query::Query>) -> Result<()> {
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.read();
         writer.delete_query(query).map_err(tv)?;
         self.inner.pending.fetch_add(1, Ordering::Release);
         Ok(())
@@ -393,9 +419,9 @@ impl Drop for KausIndex {
 
 impl Inner {
     fn commit(&self) -> Result<()> {
-        // The writer lock covers the counter reset too, so a write racing with a
-        // commit is never counted as committed.
-        let mut writer = self.writer.lock();
+        // The exclusive side of the writer lock covers the counter reset too, so
+        // a write racing with a commit is never counted as committed.
+        let mut writer = self.writer.write();
         writer.commit().map_err(tv)?;
         self.pending.store(0, Ordering::Release);
         self.pending_docs.lock().clear();
