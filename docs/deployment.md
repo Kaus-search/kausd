@@ -151,6 +151,8 @@ Every flag has a matching `KAUS_*` environment variable. The flag wins.
 | `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | lower = fresher reads, more CPU and segment churn |
 | `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown |
 | `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
+| `--writer-threads` | `KAUS_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core |
+| `--write-streams` | `KAUS_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data. See [docs/throughput.md](throughput.md) |
 | `--log-format` | `KAUS_LOG_FORMAT` | `text` (image: `json`) | — |
 | `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter |
 | `--seed` | `KAUS_SEED` | unset | a JSON corpus loaded at boot |

@@ -1,0 +1,202 @@
+# Indexing throughput: where it goes, and what fixed it
+
+Kaus indexed at about 34,000 documents a second on a 64-core machine, using
+1.7 cores. The other 62 were idle. This page is how that was found, the two
+defects behind it, and what the numbers are now.
+
+It is also a worked example of a rule this project keeps returning to: measure,
+do not reason. Every hypothesis below that came from thinking about the code was
+wrong, and every one that came from an instrument was right.
+
+- [The symptom](#the-symptom)
+- [What it was not](#what-it-was-not)
+- [What it was](#what-it-was)
+- [Write streams](#write-streams)
+- [The commit that multiplied](#the-commit-that-multiplied)
+- [The delete that came back](#the-delete-that-came-back)
+- [Running it yourself](#running-it-yourself)
+
+---
+
+## The symptom
+
+One index, 2,000,000 documents of about 630 bytes, loaded over HTTP in bulk
+requests of 2,000, against a 64-vCPU machine with 1.3 TB of RAM and four SSDs in
+a stripe.
+
+```
+34,205 docs/s     173% CPU     1.7 of 64 cores
+```
+
+At that rate a billion documents takes about eight hours. The machine is not
+short of anything: not cores, not memory, not disk. Something is serializing.
+
+## What it was not
+
+Four hypotheses, each cheap to test, each wrong.
+
+**Not the client.** More concurrent loaders changed nothing.
+
+| Concurrent clients | docs/s |
+|---:|---:|
+| 1 | 29,524 |
+| 4 | 33,947 |
+| 16 | 33,641 |
+| 64 | 33,458 |
+
+**Not the indexing threads.** Raising `--writer-threads` from 2 to 8 made it
+slower (28,063), because each thread seals a segment of its own at every commit
+and the extra segments cost more to merge than the parallelism gains.
+
+**Not durability.** `--wal-sync never` gave 31,044 against `always`'s 29,524 --
+inside the noise. The fsync was not what anything was waiting for.
+
+**Not the shutdown path.** A SIGTERM was handled in one second.
+
+A `perf` profile said where the time actually went: 4.8% in
+`_raw_spin_unlock_irqrestore` on the tokio workers, which is what lock
+contention looks like from the kernel's side, and 2.2% in `ZSTD_createCCtx` --
+a compression context allocated per document.
+
+## What it was
+
+One mutex. `IndexCtx` held a single `write_lock`, taken for an entire bulk
+request. Inside it, per document: two string allocations, a doc-store lookup, a
+JSON serialization for the log, a fresh ZSTD context, the body compression, the
+log append, and the submit to Tantivy. At 2,000 documents and 58 ms a request,
+that lock was held essentially all the time.
+
+Two measurements settled what to do about it.
+
+**Separate indices scale.** Sixteen independent indices, each with its own lock,
+on the same machine and the same corpus:
+
+| Indices | docs/s | CPU | Scaling |
+|---:|---:|---:|---:|
+| 1 | 34,205 | 173% | 1.0x |
+| 4 | 103,623 | 526% | 3.0x |
+| 16 | 310,504 | 1413% | 9.1x |
+
+So the engine above Tantivy was the constraint, not Tantivy.
+
+**One Tantivy index is not the constraint either.** A direct probe
+(`crates/kaus-index/tests/write_concurrency.rs`, ten cores) feeding threads
+straight into one `KausIndex`:
+
+| Feeder threads | Writer threads | docs/s |
+|---:|---:|---:|
+| 1 | 8 | 51,456 |
+| 4 | 8 | 151,315 |
+| 16 | 8 | 200,245 |
+| 32 | 8 | 229,860 |
+| 16 | 2 | **433,755** |
+| 16 | 16 | 150,254 |
+
+A single index absorbs 433,000 documents a second from sixteen threads on ten
+cores. Tantivy's `IndexWriter::add_document` takes `&self` -- it stamps an
+opstamp and sends on a channel -- so it was never the thing that needed one
+writer at a time. Only `commit` does.
+
+That second table is what decided the design. If one index can take that much,
+then the parallelism does not need separate indices, and the read path -- search,
+scoring, BM25 term statistics, aggregations, cursors, snapshots -- does not have
+to change at all. There is still exactly one index to compute all of it from.
+
+The first fix followed directly: `KausIndex`'s writer moved from a `Mutex` to an
+`RwLock`, with `add_document`, `delete_term` and `delete_query` taking the read
+side and only `commit` taking the write side.
+
+On its own it changed nothing: 34,569 against 34,205. Necessary, not sufficient,
+because the engine's own lock above it was still there.
+
+## Write streams
+
+An index now has one or more **write streams**. A stream is one write-ahead log,
+one writer and one apply gate. A write is routed to a stream by hashing its
+document id.
+
+That routing is the whole design in one sentence, and each half of it matters:
+
+- **Hashed by id**, so a document's entire history lives in one stream. Two
+  writes to the same document are therefore in one log, in order, and replay
+  cannot invert them.
+- **Streams do not wait on each other**, so writes to different documents no
+  longer queue behind a single mutex.
+
+All the streams feed one Tantivy index and one document store. Nothing on the
+read path knows they exist.
+
+The stream count is part of the on-disk layout: each stream keeps its own WAL
+directory. Opening an index with a different count is refused, because the hash
+would send a document to a log that does not hold its history -- part of its past
+would replay and part would not, and the index would come up quietly wrong. The
+error names the count to use instead.
+
+One stream writes plain `wal/`, exactly as before, so the default layout is
+unchanged byte for byte and an index written by an older build opens here.
+
+```
+kausd --write-streams 16
+```
+
+## The commit that multiplied
+
+The first measurement of sixteen streams was **432 docs/s** -- eighty times
+*worse* than one stream. The machine was 97% idle.
+
+`/proc/diskstats` said what the CPU could not: 176 GB written to index 250,000
+documents of 630 bytes. About 700 kB per document. That is not slowness, it is
+write amplification, and it points at exactly one thing.
+
+A Tantivy commit covers the whole index whichever writer calls it. Each writer
+had its own clock and its own dirty flag, so sixteen writers on a one-second
+cadence meant sixteen global commits a second, each re-sealing and re-merging
+all the others' segments for an identical result. Roughly 1,900 commits over a
+growing 100 MB index is 190 GB of rewriting -- which is what the disk counter
+said.
+
+The commit is now a group operation: one clock for the index, every gate held
+across it so each writer's published offset still describes exactly the events
+that commit included, and the index committed once. A group of one behaves as
+before.
+
+This is the part worth taking away. The lock fix was found by profiling, but the
+commit storm was invisible to the profiler -- the process was idle, waiting on a
+disk that was busy doing work nobody asked for. Different instrument, different
+bug.
+
+## The delete that came back
+
+Recovery replays the streams one after another, not interleaved. A
+`delete_by_query` recorded in a single stream's log therefore ran, on restart,
+*before* the other streams had replayed the documents it was meant to delete --
+and those documents came back.
+
+The record for an operation that spans streams is now appended to every stream's
+log, so it appears in each history at the point it happened.
+
+The test for it fails without the fix with 175 of 200 deleted documents back
+from the dead; the 25 that stayed gone are the ones that hashed to the single
+stream that held the record. That ratio is the signature of the bug, and it is
+why the test asserts on the set of surviving ids rather than on a count.
+
+## Running it yourself
+
+The concurrency probe, which needs no server:
+
+```sh
+cargo test --release -p kaus-index --test write_concurrency -- --ignored --nocapture
+```
+
+The correctness tests for streams -- restart replay, snapshot and restore,
+ordering within a document, deletes across streams, and the layout guard:
+
+```sh
+cargo test -p kaus-api --test write_streams
+```
+
+Every run that produced a number on this page asserted the landed document
+count before reporting a rate. An early version of the harness did not, and
+reported three results from a server that had failed to bind to its port and
+was answering from a previous run's data. A throughput number with no
+correctness check beside it is not a measurement.

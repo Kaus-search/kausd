@@ -952,6 +952,91 @@ mod tests {
         }
     }
 
+    /// Several writers sharing one index, as an index with several write
+    /// streams has.
+    fn group(n: usize) -> (Vec<Arc<Writer>>, Arc<RecordingIndex>) {
+        let index = Arc::new(RecordingIndex::default());
+        let counters = Arc::new(MemCounterStore::new(counter_defs()).unwrap());
+        let docs = Arc::new(TestDocs::default());
+        let writers = (0..n)
+            .map(|i| {
+                Arc::new(Writer::new(
+                    WriterConfig {
+                        index_name: "posts".into(),
+                        source_name: format!("wal#{i}"),
+                        commit_interval: Duration::from_millis(0),
+                        resume_from: 0,
+                    },
+                    Arc::clone(&index) as Arc<dyn IndexSink>,
+                    Arc::clone(&counters) as Arc<dyn CounterStore>,
+                    Arc::clone(&docs) as Arc<dyn DocStore>,
+                ))
+            })
+            .collect();
+        (writers, index)
+    }
+
+    #[test]
+    fn a_group_of_writers_commits_the_index_once() {
+        // A commit covers the whole index whichever writer runs it. Let each
+        // keep its own clock and sixteen writers mean sixteen commits a
+        // cadence, every one re-sealing and re-merging the others' segments.
+        // Measured, that cost 176 GB of writes for 250,000 documents and ran
+        // at a eightieth of one writer's speed.
+        let (writers, index) = group(16);
+        for (i, w) in writers.iter().enumerate() {
+            w.apply(&ev(
+                0,
+                WriteOp::Index {
+                    doc: Document::new(format!("d{i}")),
+                    if_version: None,
+                },
+            ))
+            .unwrap();
+        }
+        assert_eq!(index.commits(), 0, "nothing should have committed yet");
+
+        assert!(Writer::maybe_commit_group(&writers).unwrap());
+        assert_eq!(
+            index.commits(),
+            1,
+            "sixteen writers on one index must commit it once, not once each"
+        );
+        assert_eq!(
+            index.num_docs(),
+            16,
+            "every writer's document must be in it"
+        );
+
+        // And every writer's visibility point moved, not just the first one's:
+        // a caller waiting on any stream has to be released by the commit that
+        // actually included its write.
+        for w in &writers {
+            assert_eq!(
+                w.committed_next(),
+                1,
+                "a writer the group committed for still reports nothing committed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_group_of_one_commits_exactly_as_a_lone_writer_does() {
+        let (writers, index) = group(1);
+        writers[0]
+            .apply(&ev(
+                0,
+                WriteOp::Index {
+                    doc: Document::new("d0"),
+                    if_version: None,
+                },
+            ))
+            .unwrap();
+        assert!(Writer::maybe_commit_group(&writers).unwrap());
+        assert_eq!(index.commits(), 1);
+        assert_eq!(index.num_docs(), 1);
+    }
+
     fn ev(offset: LogOffset, op: WriteOp) -> WriteEvent {
         WriteEvent {
             offset,
