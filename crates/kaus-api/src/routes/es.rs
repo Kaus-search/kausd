@@ -387,6 +387,10 @@ pub async fn search(
     // Elasticsearch always reports a total; Kaus only counts past the window
     // when asked, so a client reading `hits.total.value` gets the real number.
     req.track_total_hits = true;
+    // `?routing=` sends the search to the one shard that can hold the
+    // matching documents, as it does in Elasticsearch. On an unsharded index
+    // it means nothing and is ignored, which is also what happens there.
+    req.routing = params.get("routing").cloned();
 
     let engine = state.engine.clone();
     let started = Instant::now();
