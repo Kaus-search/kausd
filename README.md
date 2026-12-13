@@ -149,7 +149,7 @@ operate one binary than a cluster.
 
 | | |
 |---|---|
-| **Your data outgrows one machine** | No sharding, no routing, no cross-node merging, and gaining them is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). `--write-streams` gives one index several writers, which is a throughput change on one machine and not a capacity one: adding nodes still adds no room. |
+| **Your data outgrows one machine** | Local sharding splits an index across several Tantivy indices in one process, which buys query throughput, not room. There is still no cross-node distribution, and gaining it is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). Every replica holds a full copy: adding nodes adds no capacity. |
 | **You need authentication today** | There is none. No auth, no authorization, no TLS, no rate limiting ([SECURITY.md](SECURITY.md)). A gateway buys you authentication but not authorization: Kaus has no concept of a user or a role, so anyone past it can delete any index. |
 | **You need automatic failover today** | Replication works and promotion is safe, but nothing yet decides *when* to promote. That is an operator action or an API call. |
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash/Beats, no official client libraries, no Stack Overflow answers. The source is the documentation. |
@@ -266,6 +266,9 @@ had to be thrown out.
 | [docs/opensearch.md](docs/opensearch.md) | Compatibility layer and migrating an index |
 | [docs/sizing.md](docs/sizing.md) | What it costs to run: memory, disk and CPU against OpenSearch on the same corpus |
 | [docs/throughput.md](docs/throughput.md) | Where the write ceiling is, and the five explanations that were wrong |
+| [docs/sharding.md](docs/sharding.md) | What sharding costs, what routing buys, and why they are not the same question |
+| [docs/comparison.md](docs/comparison.md) | 0.1, 0.2 and OpenSearch over the same corpus |
+| [CHANGELOG.md](CHANGELOG.md) | What each version added, cost, and still does not do |
 | [examples/](examples/README.md) | Ten worked cases, each runnable, each checked by CI |
 | [docs/faq.md](docs/faq.md) | Short answers |
 | [SPEC.md](SPEC.md) | The source of truth for behaviour |
@@ -296,6 +299,14 @@ version, get/mget, read-your-writes.
 **Paging** — `search_after` cursors, signed and refused once the index commits
 underneath them; `scroll` on a pinned point-in-time reader for jobs that walk a
 whole index.
+**Sharding, within one machine** — an index can be declared with `shards` and a
+`routing_field`, splitting it into that many Tantivy indices in one process. A
+search with `?routing=` goes to the single shard that can hold its answers and
+costs what an unsharded search costs; a search without one asks every shard and
+merges, with collection statistics summed across them so scores mean the same
+thing everywhere. It buys query throughput, not capacity, and it costs write
+throughput — [docs/comparison.md](docs/comparison.md) has both numbers and
+[docs/sharding.md](docs/sharding.md) the reasoning.
 **Write streams** — one index can have several logs and writers, chosen by
 hashing the document id, so writes to different documents stop queueing behind
 each other. Still one index on one machine: see
@@ -309,23 +320,21 @@ input, date ranges are second-granular while fast-field reads are millisecond-gr
 keyword ranges compare lexicographically, and a cursor is invalidated by the next
 commit. [FEATURES.md](FEATURES.md) lists every one against the code.
 
-**BM25 scores will differ from a sharded engine.** Kaus computes IDF globally over
-one full copy; a sharded engine computes it per shard. Rank order is close, absolute
-scores are not — if you tier results by absolute score, that logic needs re-tuning.
+**BM25 scores will differ from OpenSearch.** Kaus computes IDF over the whole
+collection — over one full copy when unsharded, and over statistics summed from
+every shard when sharded, which is why sharding Kaus does not change its scores.
+OpenSearch computes IDF per shard by default. Rank order is close, absolute scores
+are not — if you tier results by absolute score, that logic needs re-tuning.
 
 ## What is not built yet
 
-- **Sharding, of any kind.** Not across machines and not within one. Write
-  streams split the *write path* inside a single index; they do not split the
-  data, and the read path has no fan-out, no merged term statistics and no
-  cross-shard cursors. Every replica holds a full copy, on purpose
-  ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). This is the single
-  biggest thing Kaus does not do, and it is why "your data fits one machine"
-  is the first line of the section above.
-  [ADR 0002](docs/adr/0002-sharding-feasibility.md) works out what building it
-  would take: scoring survives sharding and there is a test proving it,
-  aggregation merging exists upstream, and exact cardinality is the one
-  guarantee that would have to be paid for or given up.
+- **Sharding across machines.** An index can be split into several shards
+  *inside one process* (see above), which buys query throughput. It cannot be
+  split across nodes: every replica still holds a full copy, on purpose
+  ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)), so adding nodes
+  still adds no room. This is the single biggest thing Kaus does not do, and
+  it is why "your data fits one machine" is the first line of the section
+  above. It is what 1.0 is for.
 - **Authentication, authorization, TLS, rate limiting.** None of it. There is no
   concept of a user or a role, and an expensive-but-valid query is bounded only by
   its deadline.

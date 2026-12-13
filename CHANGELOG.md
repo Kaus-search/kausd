@@ -32,7 +32,10 @@ buys write and query throughput, not capacity. Sharding across machines is
 
 ### Measured
 
-Against the same 200,000 documents and the same queries, with every core busy
+Two measurements, and they say different things because they ask different
+questions.
+
+**In process**, against 200,000 documents with every core busy
 (`crates/kaus-index/tests/routing_vs_filter.rs`):
 
 | | queries/s | |
@@ -45,11 +48,34 @@ reports a timing. The difference is mechanism: a filtered query walks the text
 query's postings across the whole corpus and discards fifteen sixteenths of
 what it finds; a routed query never has those documents to discard.
 
-Scattering is the other story, and it is why routing is the headline. The same
-shards queried without a routing key run at 1.07x the unsharded engine at four
-shards, 0.89x at eight and **0.52x at sixteen**: a query touches every shard,
-so every shard multiplies what it costs. Full numbers and method in
-[docs/sharding.md](docs/sharding.md).
+**Over HTTP**, the same corpus through the server
+([docs/comparison.md](docs/comparison.md)):
+
+| | index/s | query/s | p95 ms | memory MB |
+|---|---:|---:|---:|---:|
+| Kaus 0.1 | 62,286 | 3,887 | 22.1 | 335 |
+| Kaus 0.2, unsharded | 62,409 | 3,807 | 23.6 | 381 |
+| Kaus 0.2, 16 shards routed | 11,774 | 9,626 | 7.3 | 483 |
+| OpenSearch 2.17.1 | 45,058 | 4,421 | 17.5 | 2,559 |
+
+Twenty-two times in process becomes **2.5x** through the server, because a
+request carries HTTP and JSON that routing does not make cheaper. The
+in-process figure is the search getting faster; the HTTP figure is what a
+caller sees, and it is the one to plan with.
+
+Three things to take from the second table. 0.2 did not cost 0.1 anything:
+unsharded, the two are the same engine. Routed sharding is worth **2.2x
+OpenSearch's query throughput at a fifth of the memory**, and its p95 is
+better by more than its average is.
+
+And it costs most of the write throughput: **11,774 documents a second
+against 62,409** unsharded, which is also 3.8x slower than OpenSearch. Every
+shard is a complete index with its own write-ahead log, so a bulk request
+split sixteen ways ends in sixteen fsyncs, and on one device they serialise
+inside the device. `--wal-sync interval` recovers part of it. This is the
+reason to think before turning sharding on rather than a detail: 0.2 is
+faster at reading and slower at writing, and which of those matters is a
+property of the workload, not of the engine.
 
 ### Not supported on a scattered search
 
