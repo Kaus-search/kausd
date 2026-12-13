@@ -1,79 +1,107 @@
 # Kaus
 
-A search engine for the case where **your whole dataset fits on one machine**.
+**A search engine for when your whole dataset fits on one machine.**
 
-That one assumption lets Kaus drop sharding, shard routing and cluster consensus, and
-spend the complexity budget somewhere more useful: counters that update in place, and
-ranking you write as an expression instead of a plugin.
-
-> **Status: v0.1, early.** One author, no production users. Read
-> [What is not built yet](#what-is-not-built-yet) before you consider this for anything
-> that matters. There is no authentication: do not expose it to a network you do not
-> control.
+Drop sharding, routing and cluster consensus, and spend the complexity budget on the
+things a ranked feed actually needs: counters that update in place, and ranking you
+write as an expression instead of a plugin.
 
 ```bash
-docker compose up    # kausd on :8080, seeded with a demo corpus, dashboard included
+docker compose up        # kausd on :8080, demo corpus loaded, dashboard included
 ```
 
-## Documentation
+> **v0.1, early.** One author, no production users, **no authentication** — do not put
+> it on a network you do not control. [What is not built yet](#what-is-not-built-yet)
+> is specific about the rest.
 
-| | |
-|---|---|
-| [**docs/queries.md**](docs/queries.md) | **Every query shape, with the OpenSearch equivalent beside it.** 60 pairs, generated from the suite CI runs. |
-| [FEATURES.md](FEATURES.md) | The complete inventory, every caveat attached |
-| [COMPARISON.md](COMPARISON.md) | The alternatives, and when not to use Kaus |
-| [docs/benchmarks.md](docs/benchmarks.md) | Measured against OpenSearch 2.17.1, by a harness that brings both up itself |
-| [docs/performance.md](docs/performance.md) | How the hot paths were found — including two measurements that looked like results and were not |
-| [docs/architecture.md](docs/architecture.md) | The read path and the write path, in detail |
-| [docs/deployment.md](docs/deployment.md) | Helm chart, Kubernetes operator, replication |
-| [docs/migrating-from-opensearch.md](docs/migrating-from-opensearch.md) | Mapping translation and the move itself |
-| [docs/elasticsearch-compatibility.md](docs/elasticsearch-compatibility.md) | What the compatibility layer takes, and what it refuses by name |
-| [docs/dashboard.md](docs/dashboard.md) | The built-in dashboard |
-| [docs/verification.md](docs/verification.md) | `scripts/verify.sh`, which exercises every feature here against a real server |
-| [docs/faq.md](docs/faq.md) | Short answers |
-| [SPEC.md](SPEC.md) | The engine specification, and the source of truth for behaviour |
+---
 
-## Why
+## Try it
 
-Search engines today make you pick a side.
+Everything below is real output from a running server, not an illustration.
 
-**OpenSearch and Elasticsearch** let you write custom ranking, but you take a cluster
-with it: shards, routing, a coordination layer, a JVM to tune, and the operational
-weight that follows. And every counter update — a like, a view, a share — rewrites the
-whole document through the indexing pipeline.
-
-**Typesense and Meilisearch** are a pleasure to run, and cannot express a feed ranking
-that blends recency, engagement counters and per-request personalisation.
-
-**Quickwit** is append-only, so documents cannot be updated at all.
-
-**Vespa** genuinely does all of it. It is also a large system to adopt and operate, and
-it is the honest comparison for Kaus — if you need what Vespa does at Vespa's scale,
-use Vespa.
-
-Kaus is for the gap in the middle: a ranked feed whose counters change constantly,
-multilingual search over the same corpus, and a few key-value collections alongside —
-where the data is tens of gigabytes, not tens of terabytes, and where a cluster is
-mostly cost.
-
-## What it is for
-
-Four shapes, each with the query that serves it. The OpenSearch equivalent of every
-one is in [docs/queries.md](docs/queries.md).
-
-### A ranked feed whose counters move constantly
-
-The case Kaus exists for. A like, a view or a share mutates a column in place; the
-next query sees it. No reindex, no read-modify-write through an indexing pipeline.
+**Create an index** from a schema:
 
 ```bash
-# bump a counter — 0.06 ms, and nothing is reindexed
+curl -XPUT localhost:8080/v1/indices/posts \
+  -H 'content-type: application/json' -d @examples/posts-schema.json
+```
+```json
+{"acknowledged":true,"index":"posts","created":true}
+```
+
+**Index a document.** The response tells you its version and its offset in the write
+log, so you always know what was durable:
+
+```bash
+curl -XPOST localhost:8080/v1/indices/posts/_doc \
+  -H 'content-type: application/json' \
+  -d '{"id":"p2","title":"Hello again","author_id":"a2","language":"en","created_at":1765000500000,"published":true}'
+```
+```json
+{"index":"posts","id":"p2","result":"created","offset":1,"version":1}
+```
+
+**Search:**
+
+```bash
+curl -XPOST localhost:8080/v1/indices/posts/_search \
+  -H 'content-type: application/json' \
+  -d '{"query":{"type":"match","field":"title","text":"hello"},"size":2,"source":["title"]}'
+```
+```json
+{"took_ms":0,"total":2,"timed_out":false,
+ "hits":[{"id":"p1","score":0.1823216,"source":{"title":"Hello world"}},
+         {"id":"p2","score":0.1823216,"source":{"title":"Hello again"}}]}
+```
+
+Two posts, tied on relevance. Now the part Kaus exists for.
+
+---
+
+## The thing it does that the others don't
+
+### A like changes the ranking. Nothing is reindexed.
+
+Bump a counter:
+
+```bash
 curl -XPOST localhost:8080/v1/indices/posts/_counters \
-  -d '{"id":"p1","ops":[{"kind":"incr","name":"likes","by":1}]}'
+  -H 'content-type: application/json' \
+  -d '{"id":"p2","ops":[{"kind":"incr","name":"likes","by":100}]}'
+```
+```json
+{"index":"posts","id":"p2","result":"updated","offset":2}
 ```
 
-Ranking is an expression, compiled once and evaluated per document over fast fields,
-counters and request parameters:
+Run the same query, scored by an expression over that counter:
+
+```bash
+curl -XPOST localhost:8080/v1/indices/posts/_search \
+  -H 'content-type: application/json' -d '{
+  "query": {"type":"script_score",
+            "query": {"type":"match","field":"title","text":"hello"},
+            "expr":  "score() * saturation(counter(\"likes\"), 50.0)",
+            "mode":  "replace"},
+  "size": 2, "source": ["title"]}'
+```
+```
+p2  score=0.1215  Hello again      ← 100 likes
+p1  score=0.0000  Hello world      ← none
+```
+
+The document was never rewritten. No read-modify-write, no indexing pipeline, no
+commit. On the benchmark corpus a counter bump costs **0.06 ms at p50 and sustains
+13,354 ops/s**, against 0.40 ms and 2,247 ops/s for the equivalent OpenSearch
+scripted update.
+
+That is the whole pitch: if your ranking depends on numbers that change far more
+often than your documents do, everything else is downstream of this.
+
+### Ranking is configuration, not a plugin
+
+The expression compiles once and is evaluated per document over fast fields, live
+counters and per-request parameters:
 
 ```
 score() * saturation(counter("likes"), 50)
@@ -81,241 +109,169 @@ score() * saturation(counter("likes"), 50)
        * (contains(param("followed_ids"), field("author_id")) ? 1.5 : 1.0)
 ```
 
-Register it under a name and clients just call it — change the ranking, not the binary:
+Register it under a name, and clients call the name. Change the ranking without
+shipping a binary:
 
 ```bash
 PUT /v1/q/home_feed              # filters + ranking + collapse + sort
 GET /v1/q/home_feed?user_id=42
 ```
 
-On the same hardware, 1,000 single-document counter bumps: **0.06 ms p50 and 13,354
-ops/s**, against 0.40 ms and 2,247 ops/s for an OpenSearch scripted `_update`.
+### Aggregations are exact
 
-### Faceted search
+`cardinality` counts distinct values exactly rather than estimating — the whole
+dataset is local, so there is nothing to approximate:
 
-Counts per distinct value, alongside the hits, in one request. Kaus's `cardinality` is
-**exact** rather than approximate — the whole dataset is local, so there is nothing to
-estimate.
-
+```bash
+-d '{"query":{"type":"match_all"},"size":0,
+     "aggs":{"by_author":{"type":"terms","field":"author_id","size":10}}}'
+```
 ```json
-{"query": {"type": "match_all"},
- "size": 0,
- "aggs": {"by_lang": {"type": "terms", "field": "language", "size": 10}}}
+{"aggs":{"by_author":{"buckets":[{"key":"a1","doc_count":1},
+                                 {"key":"a2","doc_count":1}]}}}
 ```
 
-### Multilingual text over one corpus
+### Indic text tokenises correctly
 
-UAX #29 word segmentation, so Indic scripts tokenise at word boundaries rather than
-fracturing at vowel signs and viramas — the case that quietly breaks highlighting
-elsewhere. Six analyzers; no stemming or synonyms yet.
+UAX #29 word segmentation, so Telugu, Hindi, Tamil, Kannada and Malayalam break at
+word boundaries instead of fracturing at vowel signs and viramas — the failure that
+quietly corrupts highlighting elsewhere.
 
-```json
-{"query": {"type": "match", "field": "title", "text": "హలో ప్రపంచం"}}
-```
+---
 
-### Key-value collections beside the index
+## Is Kaus for you?
 
-A versioned document store with compare-and-set, read-your-writes, and field-level
-updates — so the small mutable records that usually need a second datastore can live
-next to the index that queries them.
+**Use it when** your data fits one machine (tens of gigabytes, not tens of
+terabytes), your ranking depends on fast-moving counters, and you would rather
+operate one binary than a cluster.
 
-```bash
-curl -XPOST localhost:8080/v1/indices/posts/_doc \
-  -d '{"id":"p1","title":"hello world","created_at":1765000000000}'
-```
+**Do not use it when** any one of these is true — each is disqualifying on its own:
 
-## Quick start
+| | |
+|---|---|
+| **Your data outgrows one machine** | No sharding, no routing, no cross-node merging, and gaining them is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). Write throughput is one writer per index and does not improve by adding nodes. |
+| **You need authentication today** | There is none. No auth, no authorization, no TLS, no rate limiting ([SECURITY.md](SECURITY.md)). A gateway buys you authentication but not authorization: Kaus has no concept of a user or a role, so anyone past it can delete any index. |
+| **You need automatic failover today** | Replication works and promotion is safe, but nothing yet decides *when* to promote. That is an operator action or an API call. |
+| **You need a mature ecosystem** | No managed service, no Kibana, no Logstash/Beats, no official client libraries, no Stack Overflow answers. The source is the documentation. |
+| **You want someone else to run it** | There is a Docker image, a Helm chart and an operator. You are the operations team. |
+| **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
-```bash
-docker compose up          # kausd on :8080, seeded with a demo corpus
-```
+**Vespa** is the honest comparison: it genuinely does all of this, at much larger
+scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 
-Then open <http://localhost:8080/> for the dashboard: a search explorer, a ranking
-playground that diffs two expressions and shows how each document moved, and a
-counters view that bumps a counter and shows the score change with the index
-untouched. It needs no build step and no network. Turn it off with `--dashboard=false`;
-the API is unaffected either way.
+---
 
-```bash
-# create an index
-curl -XPUT localhost:8080/v1/indices/posts -d @examples/posts-schema.json
-
-# index a document
-curl -XPOST localhost:8080/v1/indices/posts/_doc \
-  -d '{"id":"p1","title":"hello world","created_at":1765000000000}'
-
-# search
-curl -XPOST localhost:8080/v1/indices/posts/_search -d '{
-  "query": {"type":"match","field":"title","text":"hello"},
-  "size": 10
-}'
-```
-
-### What it looks like
-
-Every screenshot is the dashboard against the 60-document
-`examples/demo-corpus.json`, which is multilingual on purpose.
-
-**Counters — the thing Kaus is for.** `p1` scores 5.558 at rank #7, `likes` is bumped
-by 100, and the same query scores it 6.611 at rank #1 — with the doc store version,
-the indexed document count and the counter row count all unchanged.
-
-![The counters view: a counter bump changes the score with no reindex](docs/images/dashboard-counters.png)
-
-**Ranking playground.** Edit the expression, run again, and the view diffs the two.
-
-![The ranking playground, scoring with an expression over a live counter](docs/images/dashboard-ranking.png)
-
-**Search explorer.** Every example query is the real `kaus_core::query::Query` AST,
-built from the index actually loaded, so nothing shown can drift from what the engine
-accepts.
-
-![The search explorer, running a query against the demo corpus](docs/images/dashboard-search.png)
-
-**Analyzer.** Tokens, positions and byte offsets — the offsets matter, because in Indic
-scripts one token spans several bytes per character.
-
-![The analyzer, showing tokens and byte offsets for Telugu text](docs/images/dashboard-analyzer.png)
-
-![The aggregations view](docs/images/dashboard-aggs.png)
-
-![The overview: health, replay state, per-index stores and request latency](docs/images/dashboard-overview.png)
-
-## Kaus vs OpenSearch, in short
+## Kaus vs OpenSearch
 
 | | Kaus v0.1 | OpenSearch |
 |---|---|---|
 | **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
-| **Query latency** | parity at the median, 57-60/60 within 2x | the baseline |
+| **Query latency** | parity at the median; wider tail under load | the baseline |
 | **Indexing** | 17k docs/s | 33k docs/s |
-| **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** | a fixed heap: 1.5 GB as shipped, independent of corpus |
-| **Ranking** | compiled expressions over fast fields + live counters | Painless scripts |
-| **API** | its own, plus Elasticsearch's on the same port | the Elasticsearch API |
-| **High availability** | followers replay a shared Kafka log; promotion is fenced by epoch | native, mature |
-| **Auth / TLS / rate limiting** | **none** | native |
-| **Aggregations** | terms, range, stats, cardinality, value_count, filter + nested | far richer: date histogram, percentiles, pipelines |
+| **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** | a fixed heap, 1.5 GB as shipped, independent of corpus |
+| **Ranking** | compiled expressions over fast fields and live counters | Painless scripts |
+| **API** | its own, plus the Elasticsearch API on the same port | the Elasticsearch API |
+| **High availability** | followers replay a shared Kafka log, fenced by epoch; failover is manual | native, mature |
+| **Auth / TLS** | **none** | native |
+| **Aggregations** | terms, range, stats, cardinality (exact), value_count, filter, nested | far richer: date histogram, percentiles, pipelines |
 | **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
-| **Backup** | repositories in OpenSearch's shape, `fs` and `s3`; restore is offline | repositories, online restore |
-| **Operational maturity** | v0.1, one author, no production users | years of production use |
+| **Maturity** | v0.1, one author, no production users | years of production use |
 
-**Choose Kaus** when your dataset fits one machine, your ranking depends on numbers
-that change far more often than the documents do, and you would rather operate one
-binary than a cluster.
+Full query-by-query comparison: **[docs/queries.md](docs/queries.md)** — 60 shapes
+with the OpenSearch equivalent beside each, generated from the suite CI runs.
 
-**Choose OpenSearch** when you need the operational maturity, your corpus outgrows one
-machine, or you need the aggregation and analysis surface that is honestly not here.
+---
 
 ## How fast it is
 
 Measured against OpenSearch 2.17.1 on the same machine and the same 50,000-document
 corpus, by a harness that brings both engines up itself and refuses to report a
-comparison it could not run. Full numbers and method in
-[docs/benchmarks.md](docs/benchmarks.md).
+comparison it could not run.
 
 | | |
 |---|---|
 | Median p50 | **parity** — 1.63 ms vs 1.57 ms |
-| Shapes Kaus wins at p50 | **31 of 60** |
-| Shapes Kaus wins at p95 | **20 of 60** |
+| Kaus faster at p50 | 31 of 60 shapes |
+| Kaus faster at p95 | 20 of 60 shapes |
 | Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
 | Counter bump | **0.06 ms p50, 13,354 ops/s** vs 0.40 ms and 2,247 ops/s |
 
-**The median is parity; the tail is not, and the tail is contention-sensitive.** On an
-idle machine Kaus's latencies are tight — `match_en` measured p50 0.50 ms, p95 0.54,
-p99 0.56. On a machine with other work on it, the same case measured p50 0.88 but p95
-2.08: Kaus's p95 reaches 3.2x its own p50, where OpenSearch never exceeds 1.8x.
+**The median is parity; the tail is not.** On an idle machine Kaus is tight —
+`match_en` at p50 0.50 ms, p95 0.54, p99 0.56. Under load the same case measured p50
+0.88 and p95 2.08: Kaus's p95 reaches 3.2x its own p50, where OpenSearch's never
+exceeds 1.8x. The harness sends one request at a time, so that is background commit
+and segment-merge work competing for the same cores, not the query path. It is a
+scheduling problem, it is the next thing worth fixing, and it is written down in
+[docs/benchmarks.md](docs/benchmarks.md) rather than averaged away.
 
-That gap is not the query path. The parity harness sends one request at a time, so a
-p95 spike is a request colliding with background commit and segment-merge work that
-competes for the same cores. OpenSearch isolates merges into a throttled pool of their
-own; Kaus does not yet, which is why its tail holds when there is CPU headroom and
-spreads when there is not. It is the next thing worth fixing, and it is a scheduling
-problem rather than a search one.
+---
 
-Where Kaus loses, the report says so by name rather than averaging it away.
+## Documentation
 
-## Architecture
+| | |
+|---|---|
+| [docs/queries.md](docs/queries.md) | Every query shape, with its OpenSearch equivalent. Generated from the test suite. |
+| [FEATURES.md](FEATURES.md) | Complete feature inventory, every caveat attached |
+| [docs/benchmarks.md](docs/benchmarks.md) | Measured against OpenSearch, and how the hot paths were found |
+| [docs/architecture.md](docs/architecture.md) | The read path and the write path |
+| [docs/deployment.md](docs/deployment.md) | Docker, Helm, the Kubernetes operator, replication |
+| [docs/opensearch.md](docs/opensearch.md) | Compatibility layer and migrating an index |
+| [docs/faq.md](docs/faq.md) | Short answers |
+| [SPEC.md](SPEC.md) | The source of truth for behaviour |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, verify, benchmark |
 
-Three stores per index in one process — a Tantivy index for text and filters, a
-counter store mutated in place, and a versioned document store — fed by an ordered log
-that a single writer per index applies. Snapshots capture all three plus the log offset
-together, so a booting process restores and replays from exactly the right place.
+The dashboard at <http://localhost:8080/> is a search explorer, a ranking playground
+that diffs two expressions and shows how each document moved, an analyzer view, and
+a counters view. No build step, no network.
 
-Followers replay the same log and hold a full copy. Promotion is fenced by an epoch
-stamped into the log itself, so a deposed leader's writes are rejected by every node
-without anyone having to reach it. [docs/architecture.md](docs/architecture.md) has the
-diagrams and the detail; [docs/deployment.md](docs/deployment.md) has the chart and the
-operator.
+![The counters view: a counter bump changes the score with no reindex](docs/images/dashboard-counters.png)
+
+---
 
 ## What it supports
 
-- **Text**: match, multi-match with per-field boosts, phrase, phrase-prefix
-  (search-as-you-type), prefix, fuzzy with length-tiered edit distance, regexp and
-  wildcard, case-insensitive variants.
-- **Unicode**: UAX #29 word segmentation, so Indic scripts tokenise correctly rather
-  than fracturing at vowel signs and viramas.
-- **Structure**: term, terms, range, exists, boolean with `minimum_should_match`,
-  constant-score filters.
-- **Ranking**: expression scoring and filtering, rank features
-  (`saturation`, `log_feature`, `sigmoid`, `linear`), custom sort keys.
-- **Grouping**: collapse by a field, with inner hits.
-- **Aggregations**: terms, range, cardinality (**exact**, not approximate), value_count,
-  stats, filter.
-- **Documents**: upsert, field-level updates, create-if-absent, compare-and-set on a
-  version, get/mget, read-your-writes.
-- **Replication**: followers replay a shared Kafka/Redpanda log; roles change at
-  runtime through `PUT /v1/_cluster/role`, fenced by epoch.
-- **Backup**: snapshot repositories in OpenSearch's shape, `fs` and `s3`.
+**Text** — match, multi-match with per-field boosts, phrase, phrase-prefix
+(search-as-you-type), prefix, fuzzy with length-tiered edit distance, regexp,
+wildcard, case-insensitive variants.
+**Structure** — term, terms, range, exists, boolean with `minimum_should_match`,
+constant-score filters.
+**Ranking** — expression scoring and filtering, rank features (`saturation`,
+`log_feature`, `sigmoid`, `linear`), custom sort keys.
+**Grouping** — collapse by a field, with inner hits.
+**Aggregations** — terms, range, cardinality (exact), value_count, stats, filter,
+nested.
+**Documents** — upsert, field-level updates, create-if-absent, compare-and-set on a
+version, get/mget, read-your-writes.
+**Replication** — followers replay a shared Kafka/Redpanda log; roles change at
+runtime through `PUT /v1/_cluster/role`, fenced by epoch.
+**Backup** — snapshot repositories in OpenSearch's shape, `fs` and `s3`.
 
-Several of these carry caveats that will surprise you — `fuzzy` does not analyse its
+Several of these carry caveats that will surprise you: `fuzzy` does not analyse its
 input, date ranges are second-granular while fast-field reads are millisecond-granular,
 keyword ranges compare lexicographically, and a cursor is invalidated by the next
-commit. [FEATURES.md](FEATURES.md) lists every one of them against the code.
+commit. [FEATURES.md](FEATURES.md) lists every one against the code.
 
-## Known divergence from Elasticsearch-family engines
-
-**BM25 scores will differ.** Kaus computes IDF globally over one full copy; a sharded
-engine computes it per shard. Ranking order is close, absolute scores are not. If you
-are migrating and you tier results by *absolute* score rather than by rank, that logic
-needs re-tuning. This is a design consequence, not a bug, and it is the first thing to
-check when comparing against an existing system.
-
-Kaus's own query DSL is not compatible — its AST is externally tagged, so every node
-carries a `"type"`. That is deliberate, and it is why Kaus also answers the
-Elasticsearch API on the same port: an existing client can be pointed at it unchanged,
-and a request Kaus cannot express is refused by name rather than quietly returning the
-wrong documents. See
-[docs/elasticsearch-compatibility.md](docs/elasticsearch-compatibility.md) for what
-that layer takes and what it refuses, and
-[docs/migrating-from-opensearch.md](docs/migrating-from-opensearch.md) for the move —
-`kausctl migrate schema` translates a mapping and tells you, field by field, what will
-not survive the trip.
+**BM25 scores will differ from a sharded engine.** Kaus computes IDF globally over
+one full copy; a sharded engine computes it per shard. Rank order is close, absolute
+scores are not — if you tier results by absolute score, that logic needs re-tuning.
 
 ## What is not built yet
 
-Being specific, because "early" is not useful on its own.
+- **Authentication, authorization, TLS, rate limiting.** None of it. There is no
+  concept of a user or a role, and an expensive-but-valid query is bounded only by
+  its deadline.
+- **Automatic failover.** Replication and fenced promotion work; nothing decides
+  *when* to promote.
+- **Online restore.** Restoring is offline: copy a backup into the index's snapshot
+  directory and start the server.
+- **Loading an OpenSearch snapshot.** Not possible and not planned — those hold
+  Lucene codec files Tantivy cannot read. Move an index by translating the mapping
+  and bulk-loading; see [docs/opensearch.md](docs/opensearch.md).
+- **Schema changes.** No mapping-update API and no aliases: a different schema for an
+  existing index is a 409, so adding a field means a new index and a reindex.
 
-- **Authentication and authorization.** None. There is no concept of a user or a role.
-  Do not expose this to a network you do not control.
-- **TLS, rate limiting and query cost limits**, each separately from authentication.
-  kausd serves plain HTTP, and an expensive-but-valid query is bounded only by its
-  deadline.
-- **Automatic failover.** Replication works and promotion is safe, but nothing yet
-  decides *when* to promote: it is an operator action or an API call, not a controller
-  watching a lease.
-- **Online restore.** Restoring is an offline act: copy a backup into the index's
-  snapshot directory and start the server. An online `_restore` would have to quiesce
-  the index, swap its files and reopen it, and getting that wrong costs data rather
-  than uptime.
-- **Loading an OpenSearch snapshot.** Not possible and not planned — those hold Lucene
-  codec files that Tantivy cannot read. Moving an index means translating the mapping
-  and bulk-loading from a live cluster.
-- **Schema changes.** There is no mapping-update API and no index aliases: a different
-  schema for an existing index is a 409, so adding a field means a new index and a
-  reindex.
-
-The full list, feature by feature, is in [FEATURES.md](FEATURES.md#not-implemented).
+Feature by feature: [FEATURES.md](FEATURES.md#not-implemented).
 
 ## Build
 
@@ -324,45 +280,16 @@ cargo build --release --bin kausd
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --all
 ```
 
-## Layout
-
-```
-crates/
-  kaus-core        shared types and traits — the contract between every crate
-  kaus-schema      schema definition, validation, registry
-  kaus-analysis    Unicode tokenisers, filters, analyzer registry
-  kaus-index       Tantivy wrapper: writer, commit cadence, atomic reader swap
-  kaus-counters    in-place counter store
-  kaus-docstore    versioned document store
-  kaus-expr        the expression language
-  kaus-query       query AST to Tantivy queries
-  kaus-collect     collectors, collapse, aggregations, cursors
-  kaus-ingest      write-ahead log, shared log, and the single writer
-  kaus-snapshot    consistent snapshot and restore
-  kaus-api         HTTP API and named queries
-  kaus-server      the kausd binary
-  kaus-cli         kausctl
-  kaus-parity      differential + benchmark harness vs OpenSearch, kaus-bench, kaus-queries
-operator/          Kubernetes operator (KausCluster CRD)
-deploy/helm/kaus/  Helm chart
-```
-
-## Contributing
-
-Issues and pull requests are welcome. Every change must pass
-`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --all`;
-CI also runs the differential suite against a real OpenSearch, a real Kafka broker and
-a real S3 server, because the things worth getting right here are the ones that only
-break against the real thing.
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rest: the end-to-end verification script,
+the benchmark loops, and the repository layout.
 
 ## Related
 
 [`Kaus-search/kaus`](https://github.com/Kaus-search/kaus) is the companion project: a
 search engine built from first principles in Go, with a chapter and a lab for each
 piece — inverted index, BM25, Levenshtein automata, FSTs, BKD trees, segments. It is
-where the ideas here are explained rather than optimised, and it doubles as an
-independent implementation to test shared primitives against.
+where these ideas are explained rather than optimised.
 
 ## Licence
 
-Apache-2.0 — the same licence as OpenSearch. See [LICENSE](LICENSE).
+Apache-2.0, the same licence as OpenSearch. See [LICENSE](LICENSE).

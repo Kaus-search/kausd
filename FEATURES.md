@@ -6,7 +6,7 @@ you, and a closing section listing what is **not** implemented.
 Every claim here was checked against the code, and each one names the file you can
 check it against. Where the code and a doc disagreed, the code won.
 
-Companion documents: [COMPARISON.md](COMPARISON.md) for how this stacks up against
+Companion documents: [the README](README.md#is-kaus-for-you) for how this stacks up against
 other engines, [docs/faq.md](docs/faq.md) for the short answers,
 [SPEC.md](SPEC.md) for the intended behaviour and
 [docs/deployment.md](docs/deployment.md) for running it.
@@ -193,7 +193,7 @@ Caveats:
 
 The default. **IDF is computed globally over one full copy, not per shard**, so
 absolute scores differ from any sharded engine. See
-[Migrating from OpenSearch](COMPARISON.md#migrating-from-opensearch) and
+[Migrating from OpenSearch](docs/opensearch.md#migrating-an-index) and
 `docs/adr/0001-single-machine-full-copy.md`.
 
 ### `script_score` and `script_filter`
