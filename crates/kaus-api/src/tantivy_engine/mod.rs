@@ -551,8 +551,9 @@ impl Shards {
         Err(KausError::BadRequest(format!(
             "{what} has to see every shard of index `{}`, and this node does not hold \
              shard(s) {}. Answering from the shards here would be a partial answer \
-             reported as a whole one. Scattering across nodes is not built yet; a \
-             request carrying a routing key goes to one shard and does work.",
+             reported as a whole one. Searches do scatter across nodes and merge; \
+             this does not, because what it returns cannot be merged from parts. A \
+             request carrying a routing key goes to one shard and works.",
             self.schema.name,
             elsewhere.join(", ")
         )))

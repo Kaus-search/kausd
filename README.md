@@ -10,9 +10,10 @@ write as an expression instead of a plugin.
 docker compose up        # kausd on :8080, demo corpus loaded, dashboard included
 ```
 
-> **v0.1, early.** One author, no production users, **no authentication** — do not put
-> it on a network you do not control. [What is not built yet](#what-is-not-built-yet)
-> is specific about the rest.
+> **Early.** One author, no production users. Authentication, authorization and
+> TLS exist but are **off unless configured** — an unconfigured kausd permits
+> everything to anyone who can reach the port.
+> [What is not built yet](#what-is-not-built-yet) is specific about the rest.
 
 ---
 
@@ -149,8 +150,8 @@ operate one binary than a cluster.
 
 | | |
 |---|---|
-| **Your data outgrows one machine** | Local sharding splits an index across several Tantivy indices in one process, which buys query throughput, not room. There is still no cross-node distribution, and gaining it is not a config change ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). Every replica holds a full copy: adding nodes adds no capacity. |
-| **You need authentication today** | There is none. No auth, no authorization, no TLS, no rate limiting ([SECURITY.md](SECURITY.md)). A gateway buys you authentication but not authorization: Kaus has no concept of a user or a role, so anyone past it can delete any index. |
+| **Your data outgrows one machine and you want that handled for you** | An index can now name the node holding each shard, so a dataset can be spread over several machines — but by hand, in the schema, with no rebalancing, no automatic promotion and no schema propagation. Growing a cluster is an operator editing a placement and reindexing, not a number going up ([docs/sharding.md](docs/sharding.md)). |
+| **You need managed, fine-grained security** | Users, API keys, roles and TLS exist, and all of it is off until you configure it. The granularity stops at the index: no document-level or field-level security, no mTLS client certificates, no OIDC, no audit log ([SECURITY.md](SECURITY.md)). |
 | **You need automatic failover today** | Replication works and promotion is safe, but nothing yet decides *when* to promote. That is an operator action or an API call. |
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash/Beats, no official client libraries, no Stack Overflow answers. The source is the documentation. |
 | **You want someone else to run it** | There is a Docker image, a Helm chart and an operator. You are the operations team. |
@@ -173,7 +174,7 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 | **Ranking** | compiled expressions over fast fields and live counters | Painless scripts |
 | **API** | its own, plus the Elasticsearch API on the same port | the Elasticsearch API |
 | **High availability** | followers replay a shared Kafka log, fenced by epoch; failover is manual | native, mature |
-| **Auth / TLS** | **none** | native |
+| **Auth / TLS** | users, API keys, index-level roles, HTTPS served directly — all off by default; no document- or field-level security | native, and finer-grained |
 | **Aggregations** | terms, range, stats, cardinality (exact), value_count, filter, nested | far richer: date histogram, percentiles, pipelines |
 | **Analysis** | 6 analyzers, no stemming or synonyms | stemmers, stop words, synonyms, many languages |
 | **Maturity** | v0.1, one author, no production users | years of production use |
@@ -313,19 +314,33 @@ numbers and [docs/sharding.md](docs/sharding.md) the reasoning.
 id=url`. A node opens only the shards named for it, and a request carrying a
 routing key can go to any node: one that routes elsewhere is forwarded to the
 node that holds the shard and its answer returned unchanged, with a bulk
-request split by node and each share sent once. Work that needs *every* shard
-— an unrouted search, a count, a delete by query — is refused rather than
-answered from the shards that happen to be local, because a partial answer
-reported as a whole one is worse than no answer. Scatter-gather across nodes
-is the remaining piece — [docs/sharding.md](docs/sharding.md) has the table of
-what answers and what refuses.
+request split by node and each share sent once. A search *without* a routing
+key is scattered to every node and merged, with the cluster's term statistics
+summed first so the scores can be compared; `search_type=query_then_fetch`
+skips that round trip, and `allow_partial_search_results` — false by default,
+unlike Elasticsearch — decides whether a search answers at all when a node
+does not. Work that still needs every shard on one node, such as a count or a
+delete by query, is refused rather than answered from the shards that happen
+to be local, because a partial answer reported as a whole one is worse than no
+answer. [docs/sharding.md](docs/sharding.md) has the table of what answers and
+what refuses.
 **Write streams** — one index can have several logs and writers, chosen by
 hashing the document id, so writes to different documents stop queueing behind
 each other. Still one index on one machine: see
 [docs/throughput.md](docs/throughput.md) for what that is and is not worth.
-**Replication** — followers replay a shared Kafka/Redpanda log; roles change at
-runtime through `PUT /v1/_cluster/role`, fenced by epoch.
-**Backup** — snapshot repositories in OpenSearch's shape, `fs` and `s3`.
+**Replication** — two shapes. Followers replay a shared Kafka/Redpanda log, with
+roles changing at runtime through `PUT /v1/_cluster/role`, fenced by epoch; or a
+shard names several nodes, the first leading it and the rest holding copies that
+a write reaches before the client is answered and that reads fall back to when
+the leader does not reply ([docs/replication.md](docs/replication.md)). Neither
+promotes anything on its own.
+**Backup and restore** — snapshot repositories in OpenSearch's shape, `fs` and
+`s3`. One call backs up or restores across the whole cluster; a restore will not
+restore over an index that already exists.
+**Security** — a credentials file of users (argon2id), API keys (SHA-256) and
+Elasticsearch-shaped roles, checked by one middleware in front of every route;
+HTTPS served directly from `--tls-cert`; a cost ceiling on every request; and a
+token-bucket rate limit per caller. All of it off until configured.
 
 Several of these carry caveats that will surprise you: `fuzzy` does not analyse its
 input, date ranges are second-granular while fast-field reads are millisecond-granular,
@@ -340,25 +355,29 @@ are not — if you tier results by absolute score, that logic needs re-tuning.
 
 ## What is not built yet
 
-- **Sharding across machines.** An index can be split into several shards
-  *inside one process* (see above), which buys query throughput. It cannot be
-  split across nodes: every replica still holds a full copy, on purpose
-  ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)), so adding nodes
-  still adds no room. This is the single biggest thing Kaus does not do, and
-  it is why "your data fits one machine" is the first line of the section
-  above. It is what 1.0 is for.
-- **Authentication, authorization, TLS, rate limiting.** None of it. There is no
-  concept of a user or a role, and an expensive-but-valid query is bounded only by
-  its deadline.
-- **Automatic failover.** Replication and fenced promotion work; nothing decides
-  *when* to promote.
-- **Online restore.** Restoring is offline: copy a backup into the index's snapshot
-  directory and start the server.
+- **A cluster that runs itself.** The pieces are there — shards placed on named
+  nodes, a second copy of each, requests forwarded, searches scattered and
+  merged — but the placement is written by hand in the index's schema, and
+  nothing rebalances it, nothing promotes a copy when the node leading a shard
+  goes, and nothing propagates a schema, so an index must be created on every
+  node that will hold part of it. This is the single biggest thing Kaus does
+  not do, and it is what 1.0 is for.
+- **Aggregations, collapse, sorting and cursors across shards.** They need a
+  routing key. None can be merged correctly from each shard's finished results,
+  and a plausible wrong number is worse than a refusal.
+- **Security beyond the index.** No document-level or field-level security, no
+  mTLS client certificates, no OIDC, no audit log. A role grants or refuses a
+  whole index.
+- **Restoring in place.** A restore will not restore over an index that already
+  exists; rolling one back is restore-under-another-name and move the alias, or
+  delete and restore.
 - **Loading an OpenSearch snapshot.** Not possible and not planned — those hold
   Lucene codec files Tantivy cannot read. Move an index by translating the mapping
   and bulk-loading; see [docs/opensearch.md](docs/opensearch.md).
-- **Schema changes.** No mapping-update API and no aliases: a different schema for an
-  existing index is a 409, so adding a field means a new index and a reindex.
+- **Changing a field.** Fields can be *added* to an existing index, which
+  rebuilds it from the doc store; a field that exists cannot be retyped or
+  removed, and that rebuild needs a single-shard index. There is no reindex
+  API.
 
 Feature by feature: [FEATURES.md](FEATURES.md#not-implemented).
 

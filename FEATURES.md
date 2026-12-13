@@ -1,6 +1,6 @@
 # Kaus features
 
-Everything Kaus v0.1 actually does, with the caveats that would otherwise surprise
+Everything Kaus 0.2 actually does, with the caveats that would otherwise surprise
 you, and a closing section listing what is **not** implemented.
 
 Every claim here was checked against the code, and each one names the file you can
@@ -24,6 +24,8 @@ other engines, [docs/faq.md](docs/faq.md) for the short answers,
 - [Aggregations](#aggregations)
 - [Documents and the key-value store](#documents-and-the-key-value-store)
 - [Durability and recovery](#durability-and-recovery)
+- [Sharding and distribution](#sharding-and-distribution)
+- [Security](#security)
 - [Operations and deployment](#operations-and-deployment)
 - [API surface](#api-surface)
 - [Not implemented](#not-implemented)
@@ -191,8 +193,15 @@ Caveats:
 
 ### BM25
 
-The default. **IDF is computed globally over one full copy, not per shard**, so
-absolute scores differ from any sharded engine. See
+The default. **IDF is global, not per shard.** On an unsharded index that costs
+nothing: one copy, one set of collection statistics. On a sharded index, and on
+one spread across machines, the statistics of every shard are summed and every
+shard scores against the total, so a term is weighed against the whole corpus
+and hits from different shards can be merged by score. Across machines that
+costs a round trip, and `search_type=query_then_fetch` is how to decline to pay
+it — see [Sharding and distribution](#sharding-and-distribution). Either way
+absolute scores differ from an engine that scores each shard on its own
+statistics. See
 [Migrating from OpenSearch](docs/opensearch.md#migrating-an-index) and
 `docs/adr/0001-single-machine-full-copy.md`.
 
@@ -401,7 +410,14 @@ Caveats:
   current document, applies the ops and reindexes the whole thing
   (`crates/kaus-index/src/update.rs`). Only *counters* avoid a reindex.
 - **The id field cannot be updated**, and an unknown field name in an update op is
-  a 400 — Kaus has no dynamic mapping.
+  a 400. The native `/v1` routes have no dynamic mapping: a field the schema does
+  not declare is refused rather than guessed at, which is how a typo in a field
+  name is a loud error instead of a document that silently matches nothing. The
+  Elasticsearch-compatible write routes do infer one
+  (`crates/kaus-es/src/dynamic.rs`) and declare it before the document is
+  written, because a client that relies on Elasticsearch's dynamic mapping
+  cannot otherwise write its first document. A JSON object is still refused;
+  there are no nested documents to infer it into.
 - **Nested arrays are rejected** at conversion time
   (`crates/kaus-index/src/convert.rs:74`). There are no nested documents and no
   parent/child.
@@ -498,8 +514,12 @@ Caveats:
 ### The write path
 
 Every mutation becomes a `WriteEvent` on an ordered log and is applied by **one
-writer per index**, so no code path in the engine needs retry-on-conflict. In v0.1
-the log is a local write-ahead log (`crates/kaus-ingest/src/wal.rs`).
+writer per index**, so no code path in the engine needs retry-on-conflict. By
+default the log is a local write-ahead log (`crates/kaus-ingest/src/wal.rs`);
+`--kafka-brokers` puts it on a shared one instead, one topic of one partition per
+index, so that several nodes can replay the same order. The shards of one index
+share a log per write stream: a request is one append run and one flush however
+many shards it touched, and a record names the shard it belongs to.
 
 The WAL is a directory of segment files, each a 16-byte header followed by
 CRC32-checked records whose payload is the JSON encoding of the event. JSON rather
@@ -562,8 +582,10 @@ leaves either a complete snapshot or none
 
 Caveats:
 
-- **Snapshots go to the local data directory only.** There is no object-storage
-  backend — see [Not implemented](#not-implemented).
+- **A periodic or on-demand snapshot goes to the local data directory.** Getting
+  a copy off the machine is a separate operation against a registered
+  repository, which may be a filesystem or S3 — see
+  [Backup and restore](#backup-and-restore).
 - `--snapshot-retain` (default 3) bounds how many are kept **by kausd**. The
   Kubernetes operator's `spec.snapshot.retain` is a different thing and is not
   enforced at all.
@@ -582,22 +604,325 @@ Kubernetes probes are wired the way they are.
 
 ---
 
+## Sharding and distribution
+
+### Shards inside one process
+
+An index declares `shards` and a `routing_field` and becomes that many Tantivy
+indices under one name, with each document placed by hashing its routing key.
+Neither is tuning: both are part of the on-disk layout, because they decide
+where every document lives, so changing either means reindexing. `shards: 1`,
+the default, is the unsharded engine byte for byte.
+
+A search carrying `?routing=` goes to the one shard that can hold its answers
+and is an ordinary single-index search in every respect — it costs what an
+unsharded search costs and does everything an unsharded search does. A search
+without one asks every shard and merges.
+
+[docs/sharding.md](docs/sharding.md) has the measurements and the reasoning,
+including why routing is the mode worth having.
+
+### Shards across machines
+
+An index's `shard_nodes` names the node that holds each shard, and each node is
+started with its own `--node-id` and a `--peer id=url` for every other. A node
+opens the shards named for it and nothing else: the other shards' directories
+are never created on it, so it never holds data another node owns.
+
+Placement lives in the schema rather than in each node's configuration, so
+every node reads the same answer. Nodes configured separately could disagree
+about where a document belongs, and there is no protocol here for noticing
+that they do.
+
+A request can go to any node. One that carries a routing key for a shard this
+node does not hold is sent on to the node that does and the answer returned
+unchanged, so a client needs a routing key rather than the placement.
+Forwarding is one hop: a forwarded request carries the name of the node that
+sent it, and a node that receives one answers or refuses rather than passing
+it on, so two nodes reading different placements fail saying exactly that
+instead of bouncing the request between them.
+
+A bulk request is sorted by node and each node's share sent in one request,
+all of them in flight together. Each share is its own run and so its own
+atomic unit, which means such a request can half-succeed; the per-item results
+say which parts did, and there is no cross-node rollback. A node that cannot
+be reached fails its own operations and nobody else's.
+
+### Scatter-gather, and global IDF
+
+A search with no routing key, on an index whose shards are not all on the node
+asked, is answered by asking every node and merging
+(`scatter`, `crates/kaus-api/src/routes/read.rs`). By default that is two round
+trips rather than one: the first asks every node for the document frequencies
+of the query's terms, those are summed, and the second hands every node the
+same totals to score against (`crates/kaus-core/src/stats.rs`). Without it each
+node scores against the fraction of the corpus it happens to hold, and merging
+those scores orders the results wrongly — not subtly, either: a term that is
+common overall but rare on one node drags that node's documents to the top of
+every page, and the shape of the error depends on how documents landed.
+
+Two query parameters on `POST /v1/indices/{index}/_search` control it:
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `search_type` | `dfs_query_then_fetch` | The default collects the cluster's term statistics first, so scores from different nodes can be compared. `query_then_fetch` skips that round trip and lets each node score against what it holds — Elasticsearch's default, and wrong in the way above. Any other value is a 400 that says so. |
+| `allow_partial_search_results` | `false` | Whether to answer from the nodes that replied when one did not. **Elasticsearch defaults this to true; Kaus defaults it to false.** A search quietly missing a node's documents is a 200 carrying a plausible wrong answer that the caller cannot tell from a right one. When it is set and a shard could not be read, the response is marked `timed_out: true`. |
+
+Caveats:
+
+- **Terms a query cannot name up front are not collected.** A `fuzzy`,
+  `regexp`, `prefix` or `wildcard` query finds its terms by walking each
+  segment's dictionary while it runs, so there is nothing to ask for in the
+  first round trip and those terms fall back to each node's own statistics —
+  which is what Elasticsearch does for every term.
+- **Scatter-gather is on the native route only.** The Elasticsearch-compatible
+  `GET|POST /{index}/_search` goes straight to the engine, so an unrouted
+  search there still refuses on an index whose shards are not all on the node
+  asked. `search_type` and `allow_partial_search_results` are not read on that
+  route either.
+- **Aggregations, collapse, an explicit sort and cursors still need one
+  shard**, whether the shards are on one machine or several, and refuse with an
+  error saying to pass `routing`. None can be merged correctly from each
+  shard's finished results: an average has lost its count, terms buckets have
+  lost the tail each shard trimmed, a collapse can return one group twice, a
+  cursor describes a position in one reader. Each could return a plausible
+  number instead, and a plausible wrong number is the worst outcome available
+  here, because nothing downstream can tell it is wrong.
+- **`_count`, index statistics, `delete_by_query` and a get by id under a
+  routing field still need every shard on the node asked**, and refuse
+  otherwise naming the node to ask. A smaller count is not a partial count, and
+  "not found" and "not here" are different answers.
+
+### Replication
+
+A shard can name several nodes — `"shard_nodes": [["a", "b"], ["b", "a"]]` —
+and the first of each list leads the shard while the rest hold copies. Every
+shard must have the same number of copies and no node may appear twice in one
+shard; an index that breaks either is refused at creation rather than
+half-placed. The older one-node-per-shard form still works and means one copy.
+
+What a copy promises (`crates/kaus-api/src/replicate.rs`,
+[docs/replication.md](docs/replication.md)):
+
+- **An acknowledged write is on every copy that was reachable.** The leader
+  ships the write to the others before answering the client, so losing it
+  immediately afterwards does not lose the write.
+- **Reads go to the leader while it answers**, and fail over to a copy when it
+  does not. Kaus does not spread reads over copies by preference: a copy is a
+  moment behind, and reading from one would let a search miss a write that had
+  already been acknowledged.
+- **A write goes to the leader wherever it is sent.** A node holding only a
+  copy forwards it rather than applying it, because two nodes applying their
+  own writes to one shard would give the copies different histories.
+- **`refresh=true` means visible on every copy.** A copy that held the document
+  but had not committed it answers a failover search exactly as though the
+  write had never arrived.
+
+The protocol is not "here is the write" but "here is the log from where you
+are", and the copy answers with the offset it wants next. That one shape covers
+the steady state, a copy that missed a push while unreachable, and a copy that
+has just restarted. Nothing is persisted about a peer, so nothing about a peer
+can be stale.
+
+Caveats:
+
+- **There is no automatic promotion.** If the node leading a shard goes away,
+  searches keep working from the copies and writes to that shard are refused
+  until an operator changes the placement. A copy that started taking writes
+  because it could not reach the leader would be a second leader, and the two
+  would diverge; choosing between them safely needs agreement among a majority,
+  and Kaus has no component that provides one.
+- A copy more than 4,096 events behind is not caught up by one write — an
+  unrelated client must not wait for a backlog. It stays behind, reads keep
+  going to the leader, and later writes move it along.
+- A copy that cannot be reached is logged and skipped. The write is already
+  durable on the leader, and failing it would throw away work the client has
+  been told nothing about.
+- Each copy multiplies the write work and the disk, and a write waits for the
+  slowest reachable copy. Searches do not get faster with more copies.
+
+---
+
+## Security
+
+Off by default, and loudly. With no credentials file Kaus authenticates nobody
+and permits everything, which is what a laptop and the test suite want; that
+mode announces itself at startup, because the failure it invites — a port open
+to a network nobody meant to expose — is otherwise silent.
+
+### Authentication
+
+`crates/kaus-auth/`. One JSON credentials file, named by `--auth-file`, holds
+users, API keys and roles. It is read at startup and nothing in the server
+writes it: a server that can rewrite its own credentials is a server whose
+credentials an attacker can rewrite.
+
+| Credential | Presented as | Stored as |
+|---|---|---|
+| user password | HTTP basic | argon2id |
+| API key | `Authorization: ApiKey base64(id:secret)` | SHA-256 of the secret, base64 |
+
+The two are hashed differently on purpose. A password is chosen by a person, so
+an attacker holding the file can guess at it and the cost per guess is the
+defence. An API key is 256 bits from the operating system's CSPRNG, so there is
+no guessing attack to slow down, and argon2 there would buy nothing while
+putting a ceiling of a few hundred requests a second on the whole server. Both
+comparisons are constant-time.
+
+Caveats:
+
+- **Loading is strict.** A role named by a user but not defined, a password
+  hash that does not parse, an empty name: each stops the server from starting
+  rather than being skipped, because the alternative is a server running a
+  policy nobody wrote.
+- A verified password is cached for 60 seconds, which is also how long a
+  password removed from the file keeps working.
+- Concurrent argon2 verifications are capped, and over the cap the answer is
+  429. argon2 is slow on purpose, which makes a flood of distinct wrong
+  passwords an efficient way to use every core; the cache cannot help there
+  because no guess repeats.
+- An API key may carry `expires_at`; absent means it never expires.
+- `--anonymous-role` grants a named role to requests that present nothing, for
+  a dashboard that cannot hold a secret. Without it, an unauthenticated request
+  is refused. It needs `--auth-file`, and saying otherwise is refused at
+  startup rather than reading as a restriction and imposing none.
+- **`/healthz` and `/readyz` answer without credentials either way.** Kubernetes
+  cannot present any, and a probe that 401s takes the pod down. Neither reveals
+  anything about documents. `/metrics` is not in that set; it needs `monitor`.
+
+### Authorization
+
+The shape is Elasticsearch's, because people arrive knowing it: a role grants
+cluster privileges and index privileges over name patterns, and an identity
+holds roles. What is deliberately not Elasticsearch's is the default — nothing
+is permitted unless some role permits it, and a request whose required
+privilege cannot be worked out is refused rather than waved through.
+
+| Index privilege | Covers |
+|---|---|
+| `read` | search, count, get, mget, explain, analyze |
+| `write` | index, update, delete, bulk, refresh, counters |
+| `manage` | create, delete or reshape an index, alias changes |
+| `all` | every index privilege, including ones added later |
+
+| Cluster privilege | Covers |
+|---|---|
+| `monitor` | health, metrics, readiness, listing indices and templates |
+| `manage` | snapshots, repositories, role changes, log level — and `monitor` |
+| `all` | both |
+
+Checks happen in one middleware in front of every route
+(`crates/kaus-api/src/guard.rs`), not in each handler, because a handler that
+forgets to check is a hole and there is no way to forget a layer that wraps the
+router. The privilege a request needs is derived from its method and path in
+one place (`crates/kaus-auth/src/request.rs`); a test reads the router's source
+and asserts every registered path reaches an arm there, so adding a route and
+forgetting the permissions fails the build rather than the audit.
+
+Caveats:
+
+- **`write` does not imply `read`.** A pipeline that only ships documents
+  should not be able to read the index back, and saying so costs one more grant
+  in the file.
+- **A request that may touch indices its path does not name needs a grant over
+  every index.** `/_search` with no index, and `/_bulk` whose lines each name
+  their own, cannot have their index set worked out from the path. Narrowing
+  them by reading the body and filtering results is a much larger feature;
+  refusing is the answer that cannot leak a document.
+- A path this build does not serve is a 404 rather than a 403, so a prober
+  cannot read "forbidden" as "that route exists".
+- There is **no document-level or field-level security**, no mTLS client
+  authentication and no OIDC. The granularity stops at the index.
+
+### TLS
+
+`--tls-cert` and `--tls-key` make kausd serve HTTPS itself
+(`crates/kaus-server/src/tls.rs`). Plain HTTP is still the default, because a
+laptop and a test suite want it and because inside a service mesh the sidecar
+already does this job; the flags are for a node reachable across a network you
+do not control, and for the traffic between nodes. Giving one flag without the
+other is refused at startup, as is a certificate or key that cannot be read or
+parsed — a server that boots and then fails every connection is harder to
+diagnose than one that refuses to boot and says why.
+
+The rustls crypto provider is chosen explicitly, and it is `aws-lc-rs`: rustls
+has deprecated `ring` for having no post-quantum algorithms, and `aws-lc-rs`
+offers the X25519MLKEM768 hybrid key exchange, which is what matters for
+traffic recorded today and decrypted later.
+
+There is no client-certificate verification: TLS here protects the connection,
+and who is calling is still the credentials file's question.
+
+### Query cost limits
+
+A query can be perfectly valid and still be a denial of service, and a deadline
+does not help: it ends the request after the memory has already been taken. So
+the shape of a request is checked before any of it runs
+(`crates/kaus-core/src/limits.rs`).
+
+| Limit | Default | What it bounds |
+|---|---:|---|
+| `max_size` | 10,000 | hits returned in one response |
+| `max_from` | 10,000 | how far `from` may skip; deep paging collects the whole prefix to discard it |
+| `max_clauses` | 1,024 | leaf clauses in the whole query tree |
+| `max_depth` | 20 | how deeply queries may nest |
+| `max_terms` | 65,536 | values in one `terms` query |
+| `max_agg_buckets` | 65,536 | buckets one set of aggregations may produce |
+| `max_inner_hits` | 100 | documents per collapsed group |
+| `max_pattern_len` | 1,000 | characters in a `regexp` or `wildcard` pattern |
+| `max_sort_keys` | 16 | sort keys, each another column read per candidate |
+
+1,024 clauses and 65,536 buckets are Lucene's and Elasticsearch's numbers,
+chosen so that a caller porting a working query does not discover a lower
+ceiling here. `--max-search-size`, `--max-clauses` and `--max-agg-buckets` move
+the three worth moving from the command line; `--no-cost-limits` removes all of
+them, for a single-tenant deployment that would rather have the query than the
+ceiling. The walk over the query is iterative rather than recursive, because a
+recursive walk would overflow the stack while measuring how deeply nested the
+query is.
+
+### Rate limiting
+
+A token bucket per caller (`crates/kaus-api/src/ratelimit.rs`), off unless
+`--rate-limit-rps` is set. Tokens refill at a steady rate and a request spends
+one; `--rate-limit-burst` is what accumulates while a caller is quiet, so a
+client that is idle and then sends twenty at once is not punished for the shape
+of its traffic, only for its average. The default burst is one second's worth.
+
+The caller is the authenticated user or API key, not the address: behind a load
+balancer every request arrives from one address, and a per-address bucket would
+be one bucket for everybody. With no credentials file there are no identities
+and the address is used. The map of buckets is capped at 65,536 so that a flood
+from many keys cannot grow it without end.
+
+There is no per-index and no global limit, and nothing weighs an expensive
+request more heavily than a cheap one. The cost limits above are the other half
+of that: this bounds how many requests a caller may send, they bound what one
+request may do.
+
+---
+
 ## Operations and deployment
 
 ### kausd
 
 One binary, configured by flags that each have a matching `KAUS_*` environment
-variable (the flag wins). The full list is in `crates/kaus-server/src/config.rs`.
-`docs/deployment.md` has a table of the ten you will normally set; five more exist
-and are worth knowing about:
+variable (the flag wins). The full list is in `crates/kaus-server/src/config.rs`,
+and [docs/deployment.md](docs/deployment.md#configuration) documents every one of
+them. These are the ones whose behaviour is easiest to get wrong:
 
 | Flag | Env | Default | What it is |
 |---|---|---|---|
 | `--engine` | `KAUS_ENGINE` | `tantivy` | `mem` selects the in-memory reference engine. It exists so the HTTP contract can be tested against two implementations; it is not a deployment option. |
 | `--snapshot-retain` | `KAUS_SNAPSHOT_RETAIN` | `3` | snapshots kept per index |
 | `--search-threads` | `KAUS_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets throughput come from answering many at once; a higher number cuts one query's latency at the cost of cores other queries would have used, and `0` means one per available core. Left at `1` by default, and by the benchmarks, because the engines Kaus is measured against answer one shard on one thread. |
-| `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors. |
+| `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors. Nodes serving one index must share it. |
 | `--seed-index` | `KAUS_SEED_INDEX` | unset | which index a bare-array seed file loads into |
+| `--node-id` | `KAUS_NODE_ID` | the hostname | this node's name: which shards of a distributed index it holds, and the tiebreak between two nodes promoted at the same log offset |
+| `--peer` | `KAUS_PEERS` | none | `--peer b=http://10.0.0.2:9200`, repeatable. Every node a distributed index names must be here, and that is checked when the index opens rather than at the first request that needs it |
+| `--auth-file` | `KAUS_AUTH_FILE` | unset | users, API keys and roles. Unset authenticates nobody and permits everything |
+| `--no-cost-limits` | `KAUS_NO_COST_LIMITS` | `false` | removes every per-request cost limit |
+| `--dashboard` | `KAUS_DASHBOARD` | `true` | serve the web dashboard at `/`. The API is unaffected either way |
 
 | Endpoint | Means |
 |---|---|
@@ -618,9 +943,17 @@ stays bounded), `kaus_writes_total`, `kaus_searches_total`,
 ### kausctl
 
 A CLI over the same API: index lifecycle, document operations, bulk apply, search,
-count, analyze, named-query management, health and snapshot
-(`crates/kaus-cli/src/main.rs`). Schemas and search bodies are checked locally
-before the round trip.
+count, analyze, named-query management, health, snapshot, and `migrate` for
+translating an OpenSearch mapping (`crates/kaus-cli/src/main.rs`). Schemas and
+search bodies are checked locally before the round trip.
+
+It does **not** cover everything the API does. There is no subcommand for
+repositories, for restoring a backup, for roles or for credentials: those are
+HTTP calls, except for the two credential helpers, which are subcommands of the
+server rather than the client — `kausd hash-password` and
+`kausd generate-api-key` (`crates/kaus-server/src/credtool.rs`). Both read the
+password from standard input and never from an argument, because an argument is
+visible in `ps` to every user on the machine and lands in the shell history.
 
 ### Docker
 
@@ -637,7 +970,10 @@ real data.
 ### Helm
 
 `deploy/helm/kaus`. A StatefulSet with `volumeClaimTemplates`, a ClusterIP Service
-(round-robin is correct — every ready replica holds everything), a headless Service
+(round-robin is correct for the shape the chart renders, where every ready
+replica holds everything; it is also fine for an index spread across nodes,
+because any node forwards a routed request and coordinates a scattered one),
+a headless Service
 with `publishNotReadyAddresses: true`, a ConfigMap, a ServiceAccount with no token
 mounted, an optional ServiceMonitor, an HPA that is off by default, and a
 PodDisruptionBudget **only when replicas > 1** — at one replica a `minAvailable: 1`
@@ -651,19 +987,61 @@ Ingress template**, on purpose.
 
 `operator/`, a separate cargo project with its own lockfile. It watches
 `KausCluster` (group `kaus.sh`, `v1alpha1`) and reconciles each into a ConfigMap, a
-ServiceAccount, two Services and a StatefulSet, by server-side apply. Because there
-are no shards, no primary and no quorum, reconciliation is: render, apply, read the
-StatefulSet status, write `status` back. It sets a `ReplicationSupported: False`
-condition. See [Not implemented](#not-implemented) for the long list of what it
-does not do.
+ServiceAccount, two Services and a StatefulSet, by server-side apply. It models
+none of the engine's shards, placement or leadership, so reconciliation is:
+render, apply, read the StatefulSet status, write `status` back. The conditions it
+writes are `Available`, `Progressing` and `ReplicationConfigured` — the last of
+these False with the reason when `spec.replication` cannot work, and True with a
+description of what replication does and does not promise when it can. See
+[Not implemented](#not-implemented) for the long list of what it does not do.
 
-### Backup
+### Backup and restore
 
-In v0.1, backup means backing up the volume — a CSI `VolumeSnapshot`, or
-`kubectl exec … tar`. A crash-consistent volume snapshot is fine: the data
-directory is exactly what kausd recovers from after an unclean stop, and recovery
-is the normal path. Alert on **snapshot age** — if snapshotting silently stops,
-every restore replays more log than the last, and you find out on the worst day.
+A **repository** is where backups live, registered in OpenSearch's shape so that
+an operator who has run OpenSearch already knows these calls
+(`crates/kaus-api/src/routes/repositories.rs`). Two kinds: `fs`, which needs
+`settings.location`, and `s3`, which needs `settings.bucket` and optionally
+`base_path`.
+
+| Call | What it does |
+|---|---|
+| `PUT /v1/_snapshot/{repo}` | register a repository. It is checked before it is written, so a repository in the registry is one that worked at least once |
+| `GET /v1/_snapshot`, `GET /v1/_snapshot/{repo}` | list them, or one |
+| `DELETE /v1/_snapshot/{repo}` | forget it. The backups in it are left alone |
+| `PUT /v1/_snapshot/{repo}/{name}` | back every index up into it |
+| `GET /v1/_snapshot/{repo}/{name}` | list what is in it |
+| `DELETE /v1/_snapshot/{repo}/{name}` | delete a backup |
+| `POST /v1/_snapshot/{repo}/{name}/_restore` | restore, optionally naming `indices` |
+
+Both a backup and a restore span the cluster in one call. A node can only back
+up the shards it holds, so the node asked passes the request to every peer —
+one hop, as for a search — and a node asked by a peer handles its own shards
+and stops. A backup that could not reach a node fails the whole call, because a
+backup quietly missing a shard is discovered when it is restored, which is the
+worst moment to discover it.
+
+Caveats:
+
+- **A restore will not restore over an index that already exists**, and says
+  so. Replacing the files an index is serving from means quiescing it, swapping
+  them and reopening it, and getting that wrong costs data rather than uptime.
+  Creating an index is a problem every boot has already solved. So replacing one
+  is two steps: restore under another name and move the alias, or delete and
+  restore. Both are things an operator can see the state of at each point.
+- **There is no `kausctl restore`.** Restoring is the HTTP call above.
+- **S3 credentials are not accepted in the repository body.** They come from the
+  environment, the way every other AWS client reads them, because the registry
+  is a plain file in the data directory and `GET /v1/_snapshot` hands its
+  contents to anyone permitted to read it.
+- **A repository's `retain` is recorded and nothing more.** Nothing prunes old
+  backups in a repository; `--snapshot-retain` bounds only the local snapshots
+  inside the data directory.
+- Backing up the volume still works and is still worth doing — a CSI
+  `VolumeSnapshot`, or `kubectl exec … tar`. A crash-consistent volume snapshot
+  is fine: the data directory is exactly what kausd recovers from after an
+  unclean stop, and recovery is the normal path.
+- Alert on **snapshot age** either way. If snapshotting silently stops, every
+  restore replays more log than the last, and you find out on the worst day.
 
 ---
 
@@ -694,8 +1072,28 @@ Hand-authored OpenAPI at `crates/kaus-api/openapi.yaml`, served at
 | `PUT` | `/v1/q/{name}` | register a template |
 | `GET` | `/v1/q/{name}?p=…` | run it |
 | `DELETE` | `/v1/q/{name}` | — |
-| `POST` | `/v1/_snapshot` | snapshot now |
+| `POST` | `/v1/_snapshot` | snapshot now, into the local data directory |
+| `GET` | `/v1/_snapshot` | registered repositories |
+| `PUT`, `GET`, `DELETE` | `/v1/_snapshot/{repo}` | register, read, forget a repository |
+| `PUT`, `GET`, `DELETE` | `/v1/_snapshot/{repo}/{name}` | back up, list, delete a backup |
+| `POST` | `/v1/_snapshot/{repo}/{name}/_restore` | restore; refuses over an index that exists |
+| `GET`, `PUT` | `/v1/_cluster/role` | read or change leader/follower, fenced by epoch |
+| `GET`, `PUT` | `/v1/_logging` | read or change the log filter at runtime |
 | `GET` | `/healthz`, `/readyz`, `/metrics`, `/openapi.yaml` | — |
+
+Three internal routes exist for one node to ask another and are not part of the
+API anyone should call: `/_internal/{index}/_term_stats` and
+`/_internal/{index}/_shard_search` during a search that spans nodes, and
+`/_internal/{index}/_replicate` for a leader handing its writes to the other
+copies. The index is in the path so that the ordinary authorization check
+applies to them too.
+
+There is also an Elasticsearch-compatible surface at the root —
+`/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`,
+`/{index}/_mapping`, `/{index}/_delete_by_query`, `/_aliases`,
+`/_cluster/health`, `/_search/scroll` and their kin. It is a translation layer
+over the same engine, not a second implementation, and
+[docs/opensearch.md](docs/opensearch.md) says where it differs.
 
 Errors are always `{"error": {"type": "...", "message": "..."}}`, with the status
 from `KausError::status_code()`: 404 for not-found, 409 for version conflict and
@@ -740,9 +1138,10 @@ HTTP round trips and nothing else — in particular it does not amortise `fsync`
 across the batch under `--wal-sync always`. There is no concurrency within a batch
 and no partial-batch rollback.
 
-`delete_by_query` has no route of its own, but it is a `WriteOp`, so it can be sent
-as a `_bulk` line (`{"op":"delete_by_query","query":{...}}`). Two things it does
-not see, deliberately: **counters** (`counter(...)` evaluates to null, because a
+`delete_by_query` has no native route of its own, but it is a `WriteOp`, so it can
+be sent as a `_bulk` line (`{"op":"delete_by_query","query":{...}}`); the
+Elasticsearch-compatible surface does have `POST /{index}/_delete_by_query`, which
+goes the same way. Two things it does not see, deliberately: **counters** (`counter(...)` evaluates to null, because a
 counter-dependent delete would not be reproducible on replay) and **request
 params** (there is no request behind a replayed event). It forces a commit first,
 so it is a retention operation, not a hot path.
@@ -756,110 +1155,121 @@ the documentation or the trait surface implies exists and which does not.
 
 ### Index creation is not replicated
 
-`EventSource` has a Kafka/Redpanda implementation (`crates/kaus-ingest/src/kafka.rs`),
-exercised in CI against a real broker, so replicas replaying one shared partition stay
-in step. Roles change at runtime through `PUT /v1/_cluster/role`, fenced by epoch.
+There are two ways a write reaches a second machine, and neither carries a
+schema. `EventSource` has a Kafka/Redpanda implementation
+(`crates/kaus-ingest/src/kafka.rs`), exercised in CI against a real broker, so
+replicas replaying one shared partition stay in step; and a shard's leader
+ships its writes to the nodes holding the other copies
+(`crates/kaus-api/src/replicate.rs`). Roles change at runtime through
+`PUT /v1/_cluster/role`, fenced by epoch.
 
-What is still missing is schema propagation. Index creation is not an event on the log
-— the schema registry writes `schemas/{name}.json` directly — so a follower does not
-learn about a new index from the log. Create the index on each replica, or restore a
-snapshot that already holds it, before writes to it arrive.
+What is missing in both is schema propagation. Index creation is not an event on
+the log — the schema registry writes `schemas/{name}.json` directly — and
+`PUT /v1/indices/{index}` is not forwarded to peers, so another node does not
+learn about a new index from either path. Create the index on every node, or
+restore a backup that already holds it, before writes to it arrive.
 
-Automatic failover is also absent: promotion is safe and fenced, but nothing decides
-*when* to promote. That is an operator action or an API call.
+Automatic failover is also absent: promotion is safe and fenced, but nothing
+decides *when* to promote. That is an operator action or an API call. For a
+shard with copies, the same applies in a different shape: reads fail over on
+their own, and writes to the shard the lost node led are refused until an
+operator changes the placement.
 
-### Online restore
+### Nothing moves a shard
 
-`SnapshotStore` has an object-storage implementation (`crates/kaus-snapshot/src/remote.rs`,
-on `object_store`), exercised in CI against a real S3 server, and repositories take
-OpenSearch's shape in both `fs` and `s3` flavours. A replica can be rebuilt from a
-backup without its original volume.
+Placement is `shard_nodes` in the index's schema, and changing it is an
+operator editing a schema. Nothing rebalances when a node is added, nothing
+drains a node that is going away, and nothing copies a shard's data to the node
+newly named for it — a node named for a shard it does not have starts with an
+empty one. Growing a cluster is therefore a reindex, not a number going up.
 
-Restoring, however, is offline: copy a backup into the index's snapshot directory and
-start the server. There is no restore API that works against a running node.
+### Restore over a live index
 
-### Authentication
+`POST /v1/_snapshot/{repo}/{name}/_restore` restores against a running node and
+spans the cluster in one call — see
+[Backup and restore](#backup-and-restore). What it will not do is restore *over*
+an index that already exists: it refuses and says to delete the index first, or
+to restore under another name and move the alias. Swapping the files an index
+is serving from means quiescing it, swapping them and reopening it, and getting
+that wrong costs data rather than uptime.
 
-None. Every endpoint is open to anyone who can reach the port, including
-`PUT /v1/indices/{index}` and `DELETE /v1/indices/{index}`. There is no API key, no
-mTLS client auth, no OIDC, nothing.
+So there is no in-place "roll this index back to last night" in one call. The
+two-step version is available and an operator can see the state at each point,
+which is the trade being made.
 
-### Authorization
+### Security: what is there and what is not
 
-None, and the distinction matters: even if you put an authenticating proxy in
-front, Kaus has no concept of a user, a role, an index-level permission or a
-document-level filter. Anyone who can reach the port can delete any index.
+Authentication, authorization, TLS, query cost limits and rate limiting all
+ship, and [Security](#security) describes each. What is still absent:
 
-### TLS
+- **No document-level or field-level security.** A role grants or refuses a
+  whole index. Filtering a result set by who asked is a much larger feature.
+- **No mTLS client authentication and no OIDC.** TLS here protects the
+  connection; who is calling is the credentials file's question, and the file
+  holds passwords and API keys only.
+- **Nothing narrows a request whose indices the path does not name.** `/_search`
+  with no index and `/_bulk` whose lines name their own are permitted only by a
+  grant over every index, rather than being filtered down to what the caller
+  may see.
+- **The credentials file is not reloaded on its own.** It is read at startup,
+  and a password removed from it keeps working for up to the 60-second
+  verification cache.
+- **No per-index or global rate limit**, and nothing weighs an expensive
+  request more heavily than a cheap one.
+- **No audit log.** A refusal is a log line and a metric; there is no record of
+  who read what.
 
-kausd serves plain HTTP. There is no `--tls-cert` flag. Terminate TLS in front of
-it. The Helm chart deliberately ships no Ingress template.
+### Operator gaps
 
-### Rate limiting
+The operator is a separate project under `operator/`, moving on its own
+schedule, and [`operator/README.md`](operator/README.md) is the list that
+tracks it. Earlier versions of this file carried a copy of that list and the
+copy went stale. What is worth repeating here, because it is about kausd rather
+than about the controller:
 
-None. No per-client, per-index or global request limit.
+- `spec.snapshot.retain` is rendered into the cluster's ConfigMap and nothing
+  prunes against it. kausd's own `--snapshot-retain` bounds the local snapshots;
+  nothing bounds backups in a repository.
+- The operator renders a StatefulSet of interchangeable full copies. It has no
+  model of shards, of `shard_nodes` or of which node leads which shard, so an
+  index spread across named nodes is configured by hand and the operator will
+  not notice if the placement and the StatefulSet disagree.
+- There is no webhook, no CEL validation and no defaulting admission, so a
+  `KausCluster` that cannot work is rejected by the controller writing a
+  condition rather than by the API server refusing it.
 
-### Query cost limits
+### Schema evolution: only additions, and only on one shard
 
-None. `SECURITY.md` names this as a known limitation. There is a per-request
-deadline (`timeout_ms`, default 5000 ms) and a pattern-length cap, and that is the
-whole of it — no limit on `size`, on `from`, on aggregation cardinality, on the
-number of `bool` clauses, on collapse group count, or on how much memory an
-expensive-but-valid query may allocate. A `cardinality` aggregation over a
-high-cardinality field, or a collapse over a near-unique one, allocates
-proportionally to the data and will be stopped only by the deadline, after the
-memory has already been taken.
+Fields can be **added** to an index that already exists, through
+`PUT /{index}/_mapping` on the Elasticsearch-compatible surface, and through
+dynamic mapping on its write routes. Adding one rebuilds the index from the
+documents the doc store already holds, into a sibling directory that is swapped
+in at the end, so a crash leaves either the old index or the new one and never a
+half-converted one.
 
-### Operator: leader election
+What is not there:
 
-None. Run exactly one replica of the operator. Two would reconcile the same objects
-concurrently — server-side apply makes that harmless rather than corrupting, but it
-is pointless write amplification.
-
-### Operator: `spec.indices` is not applied
-
-The operator writes each declared schema into the cluster's ConfigMap at
-`indices/<name>.json` and mounts it at `/etc/kaus/indices/`. **It never calls
-`PUT /v1/indices/{index}`.** Nothing reads those files. Creating the indices is
-still your job.
-
-### Operator: `status.lastSnapshot` is never populated
-
-The field exists in the CRD so that adding it later is not a breaking API change.
-kausd does not expose snapshot progress in a form the operator can read, so the
-field is always absent. Do not write an alert against it.
-
-### Operator: other gaps
-
-- `spec.snapshot.retain` is rendered into the ConfigMap and nothing more; the
-  operator does not prune snapshots. (kausd's own `--snapshot-retain` does.)
-- No health endpoint and no metrics on the operator itself, so its Deployment has
-  no probes. If it wedges, nothing notices.
-- No webhook, no CEL validation, no defaulting admission — so `replicas > 1` cannot
-  be rejected outright.
-- No Kubernetes Events on the `KausCluster`, so `kubectl describe` will not tell
-  you why something is stuck.
-
-### Differential testing against another engine
-
-`crates/kaus-parity` is a **stub**: its entire `main.rs` prints
-`kaus-parity: not wired yet`. There is no harness, no corpus, no comparison and no
-CI gate.
-
-### Schema evolution
-
-There is no mapping-update API. `PUT /v1/indices/{index}` with a different schema
-for an existing index is a 409 (`create_index`,
-`crates/kaus-api/src/tantivy_engine/mod.rs:496`). Adding a field means creating a
-new index and reindexing. There are also no index aliases, so the cutover is
-visible to clients.
+- **A field cannot be changed or removed.** Re-declaring one exactly as it
+  stands is a no-op; re-declaring it differently is refused, because the
+  documents already written mean the old thing and rereading them under a new
+  type would be a guess. `PUT /v1/indices/{index}` with a different schema is
+  still a 409.
+- **Adding a field needs a single-shard index.** The rebuild swaps one staging
+  directory over the live one, and on a sharded index that directory holds every
+  shard, so rebuilding from one shard would swap a fraction of the data over all
+  of it. Doing it properly means rebuilding every shard and swapping them
+  together, recoverably. Until then a sharded index is refused.
+- **There is no native `/v1` route for it**, only the Elasticsearch-compatible
+  one.
+- **No reindex API.** Moving to a schema that is not a pure addition is still
+  create-and-reload, though [index aliases](#api-surface) now make the cutover
+  invisible to clients.
 
 ### Other absences, for the avoidance of doubt
 
 No vector or kNN search. No highlighting. No suggesters or "did you mean". No
 stemming, stop words or synonyms. No nested documents or parent/child joins. No
-percolation. No cross-index search. No index templates. No snapshot restore API
-(restore happens at boot from the local directory). No reindex API. No
-`delete_by_query` HTTP route of its own. No date-histogram, percentile, or
-sub-aggregations other than under `filter`. No distributed tracing export (there
-are `tracing` spans, but no OTLP exporter).
+percolation. No cross-index search — `/_search` with no index names the indices
+there are and refuses. No index templates. No reindex API. No date-histogram,
+percentile, or sub-aggregations other than under `filter`. No distributed
+tracing export (there are `tracing` spans, but no OTLP exporter).

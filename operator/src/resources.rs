@@ -190,8 +190,11 @@ fn ev(k: &str, v: &str) -> EnvVar {
 /// ConfigMap holding a human-readable rendering of the effective config plus
 /// any declared index schemas.
 ///
-/// v0.1: the index schemas are materialised here and mounted into the pod, but
-/// the operator does not create the indices. See `operator/README.md`.
+/// The schemas are also applied to the running replicas over HTTP — see
+/// `kausd::reconcile_indices` — so this copy is not how an index comes to
+/// exist. It is here because the mounted file is what you can read out of a
+/// pod that will not start, which is exactly when you want to know what the
+/// operator thought the schema was.
 pub fn config_map(cluster: &KausCluster) -> ConfigMap {
     let mut data = BTreeMap::new();
 

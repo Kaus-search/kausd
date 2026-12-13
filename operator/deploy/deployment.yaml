@@ -7,13 +7,19 @@ metadata:
     app.kubernetes.io/name: kaus-operator
     app.kubernetes.io/part-of: kaus
 spec:
-  # One. The controller has no leader election, so a second copy would reconcile
-  # the same objects concurrently. Server-side apply makes that harmless rather
-  # than corrupting, but it is still pointless write amplification.
-  # Leader election is on the list in operator/README.md.
-  replicas: 1
+  # Two is now safe: the operator holds a coordination.k8s.io Lease named
+  # `kaus-operator` and only the holder reconciles. The standby costs ~50m of
+  # CPU request and turns a node failure into a 15-second gap instead of
+  # however long the scheduler takes to place a new pod.
+  #
+  # Run one if you would rather not pay for the standby. Do not run two with
+  # --no-leader-election.
+  replicas: 2
   strategy:
-    type: Recreate
+    # Recreate was here because two operators at once was a bug. With the
+    # Lease it is not, and a rolling update means no gap in reconciliation
+    # during a deploy.
+    type: RollingUpdate
   selector:
     matchLabels:
       app.kubernetes.io/name: kaus-operator
@@ -22,6 +28,10 @@ spec:
       labels:
         app.kubernetes.io/name: kaus-operator
         app.kubernetes.io/part-of: kaus
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: /metrics
     spec:
       serviceAccountName: kaus-operator
       securityContext:
@@ -38,9 +48,24 @@ spec:
             # Add --namespace <ns> to confine the operator to one namespace.
             - --log-format=json
             - --log-level=info
+          ports:
+            - name: probes
+              containerPort: 9090
+              protocol: TCP
           env:
             - name: RUST_BACKTRACE
               value: "1"
+            # The operator's name in the Lease, so the logs and
+            # `kubectl get lease kaus-operator -o yaml` agree about which pod
+            # is working.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: KAUS_OPERATOR_LEASE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           resources:
             requests:
               cpu: 50m
@@ -53,11 +78,28 @@ spec:
             runAsNonRoot: true
             capabilities:
               drop: ["ALL"]
-          # No liveness or readiness probe: the operator serves no HTTP
-          # endpoint. If it wedges, the Deployment will not notice. Adding a
-          # health endpoint (and leader election) is tracked in the README's
-          # "not done yet" list — do not pretend otherwise with a TCP probe on a
-          # port nothing listens on.
+          # /healthz is true from the moment the listener is up and touches
+          # nothing else — deliberately. A liveness probe that depended on the
+          # Kubernetes API being reachable would turn an API outage into a
+          # restart loop in every operator in the cluster at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probes
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          # /readyz is 503 until the controller has started, and 200 after
+          # that whether or not this replica holds the Lease. A standby is
+          # working correctly; which one is leading is in the response body
+          # and in the kaus_operator_leader gauge.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probes
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
             - name: tmp
               mountPath: /tmp

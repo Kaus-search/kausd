@@ -121,10 +121,10 @@ async fn a_request_reaches_the_node_that_holds_its_shard() {
 
     // The same index on both, with the same placement: it is the schema that
     // makes them agree, so each is told the same one.
-    for base in [&a_url, &b_url] {
-        let (status, body) = put(base, "/v1/indices/posts", schema(nodes)).await;
-        assert_eq!(status, 201, "creating the index on {base}: {body}");
-    }
+    // One call: the placement names both nodes, so the schema travels with
+    // it. See `creating_an_index_reaches_every_node_it_places_shards_on`.
+    let (status, body) = put(&a_url, "/v1/indices/posts", schema(nodes)).await;
+    assert_eq!(status, 201, "creating the index: {body}");
 
     let by_node = tenants_by_node(nodes);
     let on_a = by_node.get("a").cloned().unwrap_or_default();
@@ -226,10 +226,8 @@ impl Cluster {
         let b = kaus_server::start(node(dir_b.path(), "b", &addr_b, vec![format!("a={a_url}")]))
             .await
             .expect("node b starts");
-        for base in [&a_url, &b_url] {
-            let (status, body) = put(base, "/v1/indices/posts", schema(nodes)).await;
-            assert_eq!(status, 201, "creating the index on {base}: {body}");
-        }
+        let (status, body) = put(&a_url, "/v1/indices/posts", schema(nodes)).await;
+        assert_eq!(status, 201, "creating the index: {body}");
         let by_node = tenants_by_node(nodes);
         assert!(
             by_node.len() == 2 && by_node.values().all(|v| !v.is_empty()),
@@ -519,16 +517,18 @@ async fn a_search_across_nodes_carries_the_callers_credentials() {
     let b = kaus_server::start(cfg_b).await.expect("node b starts");
 
     let nodes = ["a", "a", "b", "b"];
-    for (base, who) in [(&a_url, "a"), (&b_url, "b")] {
-        let res = reqwest::Client::new()
-            .put(format!("{base}/v1/indices/posts"))
-            .basic_auth("reader", Some("reader-pw"))
-            .json(&schema(nodes))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status().as_u16(), 201, "creating the index on {who}");
-    }
+    // One call, which carries the caller's credentials to the other node
+    // along with the schema: a creation that spanned nodes on the strength
+    // of being a node would let anyone who could reach this one create an
+    // index everywhere.
+    let res = reqwest::Client::new()
+        .put(format!("{a_url}/v1/indices/posts"))
+        .basic_auth("reader", Some("reader-pw"))
+        .json(&schema(nodes))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201, "creating the index");
 
     let by_node = tenants_by_node(nodes);
     for (owner, tenants) in &by_node {
@@ -670,13 +670,12 @@ async fn start_pair(
         "routing_field": "tenant",
         "shard_nodes": placement,
     });
-    for (base, who) in [(&a_url, "a"), (&b_url, "b")] {
-        let (status, body) = put(base, "/v1/indices/posts", schema.clone()).await;
-        assert_eq!(
-            status, 201,
-            "creating the replicated index on {who}: {body}"
-        );
-    }
+    // Created once. The placement names both nodes, so the schema reaches b
+    // without being sent there separately -- checked on its own by
+    // `creating_an_index_reaches_every_node_it_places_shards_on`, and
+    // relied on by every test that uses this helper.
+    let (status, body) = put(&a_url, "/v1/indices/posts", schema).await;
+    assert_eq!(status, 201, "creating the index: {body}");
     (a_url, b_url, a, b, dir_a, dir_b)
 }
 
@@ -1099,4 +1098,108 @@ async fn cat_shards_shows_every_copy_and_who_leads_it() {
     );
 
     let _ = a.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_elasticsearch_client_can_search_across_nodes_too() {
+    // The `/v1` route scattered and the Elasticsearch-compatible one did
+    // not, so Kaus was a drop-in replacement only for callers who knew to
+    // stop being one: the same search was answered through one path and
+    // refused through the other.
+    let (a_url, b_url, a, b, _da, _db) = start_pair(split()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    for (who, base) in [("a", &a_url), ("b", &b_url)] {
+        let (status, body) = post(
+            base,
+            "/posts/_search",
+            json!({"query": {"match_all": {}}, "size": 20}),
+        )
+        .await;
+        assert_eq!(status, 200, "asking {who}: {body}");
+        assert_eq!(
+            body["hits"]["total"]["value"], 8,
+            "node {who} answered from its own shards only: {body}"
+        );
+    }
+
+    // And the options mean the same thing on both surfaces.
+    let (status, body) = post(
+        &a_url,
+        "/posts/_search?search_type=nonsense",
+        json!({"query": {"match_all": {}}}),
+    )
+    .await;
+    assert_eq!(status, 400, "an unknown search_type is refused: {body}");
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn creating_an_index_reaches_every_node_it_places_shards_on() {
+    // The schema is a file each node reads at boot, not an event on the
+    // log, so nothing carried it across. A schema on one node alone left
+    // the others rejecting replicated writes and unable to answer a
+    // scattered search, and nothing said so until a write failed.
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (port_a, port_b) = (free_port(), free_port());
+    let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
+    let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
+    let a = kaus_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
+        .await
+        .expect("node a starts");
+    let b = kaus_server::start(node(dir_b.path(), "b", &addr_b, vec![format!("a={a_url}")]))
+        .await
+        .expect("node b starts");
+
+    // Created once, on a only.
+    let (status, body) = put(
+        &a_url,
+        "/v1/indices/posts",
+        json!({
+            "fields": [
+                {"name": "id", "type": "keyword", "fast": true},
+                {"name": "tenant", "type": "keyword", "fast": true},
+                {"name": "title", "type": "text"}
+            ],
+            "shards": 4,
+            "routing_field": "tenant",
+            "shard_nodes": ["a", "a", "b", "b"],
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+
+    // b knows it without being told separately. Asked by listing rather
+    // than by `GET /v1/indices/posts`, which reports statistics and so
+    // needs every shard -- b holds two of the four.
+    let (status, body) = get_json(&b_url, "/v1/indices").await;
+    assert_eq!(status, 200, "{body}");
+    let names: Vec<&str> = body
+        .as_array()
+        .or_else(|| body["indices"].as_array())
+        .expect("a list of indices")
+        .iter()
+        .filter_map(|v| v.as_str().or_else(|| v["name"].as_str()))
+        .collect();
+    assert!(
+        names.contains(&"posts"),
+        "b holds shards of this index and should have been given the schema: {body}"
+    );
+
+    // And the cluster works end to end from the one call.
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+    let (status, body) = post(
+        &b_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 20}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["total"], 8, "{body}");
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
 }

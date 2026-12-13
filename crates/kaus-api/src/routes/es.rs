@@ -420,6 +420,7 @@ pub async fn refresh(
 /// `POST /{index}/_search` and `GET /{index}/_search`
 pub async fn search(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
     body: Bytes,
@@ -457,7 +458,26 @@ pub async fn search(
         with_scroll_id(&mut out, &id);
         return Ok(Json(out));
     }
-    let resp = blocking(move || engine.search(&req, deadline)).await?;
+    // Across nodes by the same path the native route takes. Going straight
+    // to the local engine here meant an Elasticsearch client searching a
+    // distributed index without a routing key was refused, while the same
+    // search through `/v1` was answered -- so Kaus was a drop-in
+    // replacement only for callers who knew to stop being one.
+    //
+    // The defaults match the native route: global IDF on, partial results
+    // off. `search_type` and `allow_partial_search_results` are read from
+    // the query string, where an Elasticsearch client would put them.
+    let opts = crate::routes::read::scatter_from(
+        params.get("search_type").map(String::as_str),
+        params
+            .get("allow_partial_search_results")
+            .map(String::as_str),
+    )?;
+    let authorization = crate::forward::Peers::authorization(&headers);
+    let forwarded_by = crate::forward::Peers::already_forwarded(&headers);
+    let resp = crate::routes::read::run_search_from(&state, req, forwarded_by, authorization, opts)
+        .await?
+        .0;
     Ok(Json(kaus_es::response::search(&name, &resp)))
 }
 

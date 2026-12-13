@@ -10,48 +10,67 @@ assuming Kaus behaves like a sharded engine.
 
 ---
 
-## v0.1: what exists and what does not
+## What exists and what does not
 
 This matters more than anything else on this page.
 
-**Implemented:** a single kausd process. Writes go to a local write-ahead log,
-are applied to the Tantivy index, the counter store and the doc store, and are
-periodically snapshotted together with the log offset. On restart the process
-restores the newest snapshot and replays the log from the saved offset.
+**Implemented:** a kausd process whose writes go to an ordered log, are applied
+to the Tantivy index, the counter store and the doc store, and are periodically
+snapshotted together with the log offset. On restart it restores the newest
+snapshot and replays the log from the saved offset. Beyond one process: an
+index can be split into shards and those shards placed on named nodes, a shard
+can have more than one copy, backups go to a filesystem or to S3 and come back
+with one call, and the API can require credentials and serve HTTPS itself.
 
 **Not implemented:**
 
-- **The Kafka/Redpanda-sourced replicated mode** described in `SPEC.md`. There
-  is no shared ordered log. Running more than one replica gives you N
-  independent engines that each hold only the writes that happened to reach
-  them. **They will diverge.** Until the shared log ships, one replica is the
-  only correct production configuration. The Helm chart warns in `NOTES.txt`
-  and the operator sets a `ReplicationSupported: False` condition; neither will
-  stop you.
-- **Snapshot upload to object storage.** `SPEC.md` describes snapshots going to
-  object storage so a booting replica can restore from there. v0.1 snapshots to
-  the local data directory. Backup therefore means backing up the volume — see
-  [backup and restore](#backup-and-restore).
-- **Authentication and authorisation.** The HTTP API is wide open to anything
-  that can reach the port. Do not put it on a public Ingress; put your own
-  gateway in front. The Helm chart deliberately ships no Ingress template.
-- **TLS.** kausd serves plain HTTP. Terminate TLS in front of it.
-- **Snapshot retention/pruning by the operator.** `spec.snapshot.retain` is
-  recorded, not enforced.
-- **Index creation by the operator.** `spec.indices` is materialised into a
-  ConfigMap and mounted; nothing calls the API to create the indices.
+- **Automatic promotion.** If the node leading a shard goes away, reads fail
+  over to the copies and writes to that shard are refused until an operator
+  changes the placement. Nothing decides *when* to promote, because choosing
+  safely between two candidates needs agreement among a majority of nodes and
+  Kaus has no component that provides one. A refused write is recoverable; two
+  nodes both believing they lead one shard is not.
+- **Rebalancing.** Placement is in the index's schema. Moving a shard to
+  another node is an operator changing it, and nothing moves data on its own.
+- **Schema propagation.** Index creation is not an event on the log and
+  `PUT /v1/indices/{index}` is not forwarded to peers, so an index has to be
+  created on every node that will hold part of it, or restored from a backup
+  that already holds it, before writes to it arrive.
+- **Aggregations and sorting across nodes.** A search that scatters returns
+  hits; aggregations, collapse, an explicit sort and cursors still need a
+  routing key. See [sharding.md](sharding.md).
+- **Snapshot retention/pruning by the operator**, and in a repository.
+  `spec.snapshot.retain` is recorded, not enforced, and a repository's `retain`
+  likewise. kausd's own `--snapshot-retain` prunes the local snapshots and
+  nothing else.
+- **Shard and placement awareness in the operator.** It renders a StatefulSet
+  of interchangeable full copies. An index spread across named nodes is
+  configured by hand, not by the CRD, and the operator will not notice if the
+  placement and the StatefulSet disagree.
+  [`operator/README.md`](../operator/README.md) is the list that tracks the
+  rest of what the operator does and does not do; it moves on its own schedule
+  and a copy of it here goes stale.
 
 ---
 
 ## The state model
 
-Each replica holds a **full copy of all the data**. It is built by replaying an
-ordered write log, with periodic snapshots to bound how much of that log has to
-be replayed.
+The default deployment is still the simple one, and the one both the chart and
+the operator render: each replica holds a **full copy of all the data**, built
+by replaying an ordered write log, with periodic snapshots to bound how much of
+that log has to be replayed.
 
-There is **no sharding**, **no leader election** and **no cluster consensus**.
-Replicas are interchangeable: any of them can answer any query, and none of
-them is a primary.
+There is **no cluster consensus** and **no automatic leader election**. In that
+default, replicas are interchangeable: any of them can answer any query.
+
+The other shape — an index declaring `shards`, `routing_field` and
+`shard_nodes`, so each node holds part of it — is configured by hand, with
+`--node-id` and `--peer`. Everything below about restores, replay times and
+probes applies to a node in either shape; what changes is that a node in the
+second one holds a fraction of the data rather than all of it, and that losing
+it costs the shards it led until an operator moves them.
+[sharding.md](sharding.md) and [replication.md](replication.md) are the pages
+for that.
 
 Three stores per index, in one process, all covered by the same snapshot:
 
@@ -142,23 +161,85 @@ lockfile rather than making that a habit.
 
 ### Configuration
 
-Every flag has a matching `KAUS_*` environment variable. The flag wins.
+Every flag has a matching `KAUS_*` environment variable. The flag wins. The
+authoritative list is `crates/kaus-server/src/config.rs`, and `kausd --help`
+prints it; what follows is all of it, grouped, with what each one costs.
+
+#### The basics
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
 | `--data-dir` | `KAUS_DATA_DIR` | `./data` (image: `/var/lib/kaus`) | — |
 | `--addr` | `KAUS_ADDR` | `0.0.0.0:8080` | — |
-| `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | lower = fresher reads, more CPU and segment churn |
-| `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown |
-| `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
-| `--writer-threads` | `KAUS_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core |
-| `--writer-heap-mb` | `KAUS_WRITER_HEAP_MB` | `0` (= 128 MB) | the indexing buffer, divided across the indexing threads. Too small for the thread count is raised, not refused |
-| `--write-streams` | `KAUS_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data. See [docs/throughput.md](throughput.md) |
 | `--log-format` | `KAUS_LOG_FORMAT` | `text` (image: `json`) | — |
-| `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter |
-| `--seed` | `KAUS_SEED` | unset | a JSON corpus loaded at boot |
-| `--search-timeout-ms` | `KAUS_SEARCH_TIMEOUT_MS` | `5000` | deadline for a search that sets no `timeout_ms` |
+| `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter. It can also be changed at runtime through `PUT /v1/_logging` |
+| `--engine` | `KAUS_ENGINE` | `tantivy` | `mem` is the in-memory reference implementation: same HTTP surface, naive matcher, no Tantivy. It exists so the contract can be tested against two implementations and is not a deployment option |
 | `--shutdown-grace-ms` | `KAUS_SHUTDOWN_GRACE_MS` | `0` | keep serving this long after SIGTERM so the load balancer sees `/readyz` go red first |
+
+#### Freshness, durability and indexing
+
+| Flag | Env | Default | What it costs you |
+|---|---|---|---|
+| `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | lower = fresher reads, more CPU and segment churn |
+| `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown — and disabling them also means the WAL is never released, because the log is retired at the last published snapshot's offset |
+| `--snapshot-retain` | `KAUS_SNAPSHOT_RETAIN` | `3` | snapshots kept per index locally. Older ones are pruned after each new one. It does **not** prune backups in a repository |
+| `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
+| `--wal-segment-bytes` | `KAUS_WAL_SEGMENT_BYTES` | built-in | where the log rolls to a new segment. A checkpoint retires whole closed segments and never the active one, so this is also the floor on how much log an index holds however often it snapshots |
+| `--writer-threads` | `KAUS_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core. On a sharded index this is the budget for the whole index, divided between its shards |
+| `--writer-heap-mb` | `KAUS_WRITER_HEAP_MB` | `0` (= 128 MB) | the indexing buffer, divided across the indexing threads. Too small for the thread count is raised, not refused |
+| `--write-streams` | `KAUS_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data, and it is not available with `--kafka-brokers`, because a replicated index has one log. See [docs/throughput.md](throughput.md) |
+| `--search-threads` | `KAUS_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets the box's throughput come from answering many at once; higher cuts one query's latency at the expense of cores other queries would have used. `0` = one per core |
+| `--search-timeout-ms` | `KAUS_SEARCH_TIMEOUT_MS` | `5000` | deadline for a search that sets no `timeout_ms` |
+| `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key that search cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors — and two nodes serving one index reject each other's |
+
+#### More than one node
+
+| Flag | Env | Default | What it costs you |
+|---|---|---|---|
+| `--node-id` | `KAUS_NODE_ID` | the hostname | this node's name. It says which shards of a distributed index this node holds — the ones whose entry in `shard_nodes` is this string — and breaks the tie between two nodes promoted at the same log offset. In a StatefulSet the hostname is the pod name, which differs between replicas and survives a restart, so the default is usually right; set it deliberately if it is not unique |
+| `--peer` | `KAUS_PEERS` | none | `--peer b=http://10.0.0.2:9200`, repeatable. Every node a distributed index names must be here, and that is checked when the index opens rather than at the first request that needs it: a placement pointing at a node nobody configured is a deployment mistake, and finding it at boot is cheaper than finding it in traffic |
+| `--kafka-brokers` | `KAUS_KAFKA_BROKERS` | unset | puts the write log on a shared broker instead of this machine's disk. Unset is standalone: durable, but not replicable this way, because a second node would have no way to see this one's writes |
+| `--kafka-topic-prefix` | `KAUS_KAFKA_TOPIC_PREFIX` | `kaus` | the topic for an index is `{prefix}.{index}`. Each must exist with **exactly one partition**: records in different partitions have no order relative to each other, and replicas would diverge without reporting anything |
+| `--follower` | `KAUS_FOLLOWER` | `false` | serve reads, follow the log, refuse writes. Not a degraded leader: exactly one node per index appends, however many are running. Needs `--kafka-brokers`, and saying otherwise is refused at startup |
+
+#### Who may call, and over what
+
+| Flag | Env | Default | What it costs you |
+|---|---|---|---|
+| `--auth-file` | `KAUS_AUTH_FILE` | unset | JSON file of users, API keys and roles. **Unset authenticates nobody and permits everything**, which is what a laptop wants and what no exposed port does. With it, every request needs credentials some role permits — except `/healthz` and `/readyz`, which answer either way, because a probe cannot present any and a 401 there takes the pod down. Build one with `kausd hash-password` and `kausd generate-api-key` |
+| `--anonymous-role` | `KAUS_ANONYMOUS_ROLES` | none | give unauthenticated requests this role, repeatable. The usual use is a read-only role for a dashboard that cannot hold a secret. Needs `--auth-file`: without one every request is already permitted everything, and naming a role here would read as a restriction and impose none |
+| `--tls-cert` | `KAUS_TLS_CERT` | unset | PEM certificate chain to serve HTTPS with. Needs `--tls-key` |
+| `--tls-key` | `KAUS_TLS_KEY` | unset | PEM private key, PKCS#8, PKCS#1 or SEC1. Both files are read and validated at startup, so a wrong path or a key that does not match the certificate stops the server rather than failing every connection later |
+
+#### What one request may cost
+
+| Flag | Env | Default | What it costs you |
+|---|---|---|---|
+| `--rate-limit-rps` | `KAUS_RATE_LIMIT_RPS` | `0` | requests a second per caller. **`0` is off**, and is the default, because the right number depends entirely on the deployment and one that guessed wrong would turn a working cluster into one returning 429 after an upgrade. A caller is the authenticated user or API key, not the address — behind a load balancer every request arrives from one address. With no credentials file there are no identities and the address is used |
+| `--rate-limit-burst` | `KAUS_RATE_LIMIT_BURST` | one second's worth | how many requests a caller may make at once after being idle |
+| `--max-search-size` | `KAUS_MAX_SEARCH_SIZE` | `10000` | hits one search may return, and how far `from` may skip. Deep paging collects the whole prefix to throw it away; a cursor does not |
+| `--max-clauses` | `KAUS_MAX_CLAUSES` | `1024` | leaf clauses in one query. Lucene stops at the same number |
+| `--max-agg-buckets` | `KAUS_MAX_AGG_BUCKETS` | `65536` | buckets one set of aggregations may produce. Elasticsearch's number |
+| `--no-cost-limits` | `KAUS_NO_COST_LIMITS` | `false` | turn off **every** per-request cost limit, including the ones with no flag of their own — nesting depth, `terms` values, inner hits, pattern length, sort keys. For a single-tenant deployment that would rather have the query than the ceiling. The limits exist because the alternative to refusing an enormous request is an out-of-memory kill that takes every other request on the node with it |
+
+The three flags above cover the limits worth moving from the command line.
+The rest are in `crates/kaus-core/src/limits.rs`, with the reasoning for where
+each one sits.
+
+#### Demo and dashboard
+
+| Flag | Env | Default | What it costs you |
+|---|---|---|---|
+| `--seed` | `KAUS_SEED` | unset | a JSON corpus loaded at boot, so `docker run` gives a working demo |
+| `--seed-index` | `KAUS_SEED_INDEX` | unset | which index a bare-array seed file loads into. Not needed for a seed file that declares its own schemas, nor when exactly one index exists |
+| `--dashboard` | `KAUS_DASHBOARD` | `true` | serve the web dashboard at `/`. The API is unaffected either way: it stays under `/v1`, `/healthz`, `/readyz`, `/metrics` |
+| `--dashboard-dir` | `KAUS_DASHBOARD_DIR` | `./dashboard` | where its static assets are. A missing directory is not fatal: the server explains itself at `/` and keeps serving the API |
+
+`kausd` also has two subcommands that do not start a server:
+`kausd hash-password` and `kausd generate-api-key`, for building a credentials
+file. Both read the password from standard input rather than an argument,
+because an argument is visible in `ps` to every user on the machine and lands
+in the shell history.
 
 ---
 
@@ -254,7 +335,7 @@ paths are the data PVC and a `tmp` emptyDir.
 
 | Value | Default | Think about |
 |---|---|---|
-| `replicaCount` | `1` | leave it at 1 for v0.1 |
+| `replicaCount` | `1` | more than one is only correct with a shared log (`replication.enabled` and `replication.brokers`) or an index whose `shard_nodes` place its shards deliberately. Several independent copies each taking their own writes will diverge |
 | `persistence.size` | `20Gi` | index + doc store + counters + WAL + a snapshot being written. Not just the raw documents |
 | `persistence.storageClass` | cluster default | every read is served from this volume; use something fast |
 | `config.commitIntervalMs` | `1000` | your read-freshness target |
@@ -283,7 +364,7 @@ kubectl -n search get kausclusters
 | Config drift | corrected on the next `helm upgrade` | corrected continuously, by server-side apply |
 | Status | `kubectl get sts` | `kubectl get kauscluster`, with phase and conditions |
 | Many instances | one release each | one CR each, one controller |
-| Maturity | ships every object the chart needs | no leader election, no metrics, no webhook — see its README |
+| Maturity | ships every object the chart needs | no webhook or CEL validation, and no model of shards or placement — see its README |
 
 They are not meant to be combined on the same instance. Pick one.
 
@@ -301,9 +382,10 @@ How long that takes is `snapshotIntervalS` plus write rate. If restarts are
 slow, the answer is to snapshot more often — there is then less log to replay.
 
 If the PVC itself is lost (node-local storage, a deleted volume), the replica
-starts empty and **in v0.1 there is nothing to recover from**, because there is
-no shared log and no object-storage snapshot. That is the single biggest reason
-`replicas: 1` on a local disk is not a production posture, and why
+starts empty. What it can be rebuilt from is a backup in a repository, or a
+shared log it can replay, or a volume snapshot — and if none of those is set up,
+nothing. That is the single biggest reason `replicas: 1` on a local disk with
+no repository is not a production posture, and why
 [backup](#backup-and-restore) matters now rather than later.
 
 ### You scale out
@@ -313,8 +395,9 @@ with its own PVC. It restores and replays and then starts serving. Nothing
 moves off the existing replicas, nothing is rebalanced, no handover happens.
 Expect minutes.
 
-In v0.1, with no shared log, the new replica only ever sees writes sent to it
-directly — which is why multi-replica is not usable yet.
+A new replica only sees writes that reach it. With `--kafka-brokers` it
+replays the shared log and catches up on its own; without one, it sees only
+what is sent to it directly, and several such replicas diverge.
 
 ### You scale in
 
@@ -329,9 +412,12 @@ Bump `image.tag` (Helm) or `spec.version` (operator). The StatefulSet rolls
 pods one at a time, newest ordinal first; each one drains, writes a final
 snapshot, restarts on the new image, restores, replays and rejoins.
 
-With one replica, that is a full outage for the length of one restart. There is
-no way around it in v0.1: the second copy you would roll through does not
-exist. Plan the window.
+With one replica, that is a full outage for the length of one restart, and the
+only way around it is a second copy to roll through: replicas behind a shared
+log, or a shard placement where another node holds a copy. With a shared log,
+pod 0 leads and is replaced last, so writes fail for the length of that one
+restart — nothing promotes a follower in the meantime. Plan the window either
+way.
 
 Check the release notes for a snapshot format change before upgrading. A new
 binary that cannot read the old snapshot will replay the whole log instead, if
@@ -348,10 +434,56 @@ effect until some unrelated restart.
 
 ## Backup and restore
 
-In v0.1, snapshots are written to the **local data directory**. There is no
-upload to object storage. So "backup" means backing up the volume.
+There are two things called a snapshot here and it is worth keeping them apart.
+A **snapshot** is kausd's own periodic checkpoint, written into the local data
+directory, and it is what a restart replays from. A **backup** is a copy of one
+pushed into a registered repository, which may be a filesystem or an S3 bucket,
+and it is what survives the volume.
 
-### Volume snapshots (the practical option)
+### Repositories, backups and restores
+
+```sh
+# Register a repository once. S3 credentials come from the environment
+# (AWS_ACCESS_KEY_ID and friends); the API refuses them in the body, because
+# GET /v1/_snapshot hands the registry's contents to anyone who may read it.
+curl -XPUT localhost:8080/v1/_snapshot/backups \
+  -H 'content-type: application/json' \
+  -d '{"type":"s3","settings":{"bucket":"my-bucket","base_path":"kaus"}}'
+
+# Back every index up under a name.
+curl -XPUT localhost:8080/v1/_snapshot/backups/nightly-2026-12-14
+
+# What is in there.
+curl -s localhost:8080/v1/_snapshot/backups/nightly-2026-12-14
+
+# Restore, optionally naming indices.
+curl -XPOST localhost:8080/v1/_snapshot/backups/nightly-2026-12-14/_restore \
+  -H 'content-type: application/json' -d '{"indices":["posts"]}'
+```
+
+Both the backup and the restore span the cluster from that one call. A node can
+only back up the shards it holds, so the node you ask passes the request to
+every peer, one hop, and a node asked by a peer handles its own shards and
+stops. A backup that could not reach a node fails the whole call: a backup
+quietly missing a shard is discovered when it is restored, which is the worst
+moment to discover it.
+
+Three things to know before you plan around this:
+
+- **A restore will not restore over an index that already exists.** It refuses
+  and says so. Replacing the files an index is serving from means quiescing it,
+  swapping them and reopening it, and getting that wrong costs data rather than
+  uptime; creating an index is a problem every boot has already solved. So
+  rolling an index back is two steps — restore under another name and move the
+  alias, or delete the index and restore — and you can see the state at each
+  point.
+- **There is no `kausctl restore`.** Restoring is the HTTP call above.
+- **Nothing prunes a repository.** `--snapshot-retain` bounds the local
+  snapshots inside the data directory and nothing else. Expire old backups with
+  whatever expires objects in your bucket, or delete them with
+  `DELETE /v1/_snapshot/{repo}/{name}`.
+
+### Volume snapshots (still worth having)
 
 Use your CSI driver's `VolumeSnapshot`, or whatever your cloud provider offers
 for the underlying disk:
@@ -384,7 +516,10 @@ This needs `tar` inside the image. The shipped runtime image has it (it is
 Debian-slim); a distroless variant would not, and `kubectl cp` would not work
 there either.
 
-### Restoring
+### Restoring a volume
+
+This is the path for getting a machine back, as opposed to getting an index
+back — for that, use the restore call above.
 
 1. Scale to zero: `kubectl -n search scale statefulset kaus --replicas=0`.
 2. Restore the PVC from the snapshot, or create a new PVC from it and name it
@@ -450,13 +585,20 @@ replica is not serving.
 
 ## Before this is genuinely production-ready
 
-- The shared ordered log (Kafka/Redpanda), so more than one replica is useful.
-  Until then, a single replica is a single point of failure with a restart-time
-  RTO and a snapshot-interval RPO.
-- Snapshots to object storage, so a replica can be rebuilt without the original
-  volume and backups are not a volume-snapshot workaround.
-- Authentication, authorisation and TLS on the HTTP API.
-- A documented, tested restore drill, run on a schedule.
+- More than one copy of anything you cannot lose: a shared ordered log
+  (`--kafka-brokers`), or an index whose `shard_nodes` give each shard a second
+  node. A single replica on a single volume is a single point of failure with a
+  restart-time RTO and a snapshot-interval RPO.
+- A plan for the node that does not come back. Reads fail over on their own;
+  writes to the shards it led are refused until someone changes the placement,
+  and nobody is woken up by that unless you wire an alert to it.
+- Authentication and TLS actually switched on — `--auth-file`, `--tls-cert`,
+  `--tls-key`. They exist; unset, the port is open to anything that can reach
+  it.
+- A rate limit and the cost limits left on. `--rate-limit-rps` defaults to off,
+  and `--no-cost-limits` is an easy flag to copy from a laptop configuration.
+- A registered repository, backups on a schedule, and a documented, tested
+  restore drill. A backup you have never restored is a hypothesis.
 - Load testing against your real corpus to size `persistence.size`,
   `resources`, `commitIntervalMs` and `snapshotIntervalS` — the defaults here
   are reasonable starting points, not measurements.

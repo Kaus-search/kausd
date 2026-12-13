@@ -214,9 +214,17 @@ pub struct KausClusterSpec {
 
     /// Index schemas that should exist on this cluster.
     ///
-    /// v0.1: the operator renders these into the ConfigMap at
-    /// `indices/<name>.json` and nothing more. It does **not** call the kausd
-    /// HTTP API to create or migrate indices — see `operator/README.md`.
+    /// The operator renders these into the ConfigMap at `indices/<name>.json`
+    /// *and* applies them to every serving replica with
+    /// `PUT /v1/indices/{name}`. An index that is declared and absent is
+    /// created; one that already exists with the same schema is left alone.
+    ///
+    /// It will not change an index that exists with a *different* schema:
+    /// kausd refuses that with a 409, because the schema describes documents
+    /// that are already written, and the operator will not delete and
+    /// recreate the index to force the change. The conflict appears as an
+    /// `IndicesReconciled=False` condition and stays there until a human
+    /// resolves it. See `operator/README.md`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub indices: Vec<IndexSpec>,
 
@@ -494,7 +502,7 @@ pub struct KausClusterStatus {
     pub phase: Option<String>,
 
     /// Standard-shaped conditions: `Available`, `Progressing`,
-    /// `ReplicationSupported`.
+    /// `ReplicationConfigured`, `IndicesReconciled`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conditions: Vec<KausCondition>,
 
@@ -504,9 +512,16 @@ pub struct KausClusterStatus {
 
     /// Last snapshot the operator knows about, RFC3339.
     ///
-    /// v0.1: never populated. kausd does not yet report snapshot progress in a
-    /// form the operator can read; the field exists so that adding it later is
-    /// not a breaking API change.
+    /// Read the name literally. kausd takes its own periodic snapshots on
+    /// `config.snapshotIntervalS` and tells nobody; there is no endpoint that
+    /// reports the newest one. The only snapshots the operator hears about
+    /// are the ones it asks for itself, which it does immediately before a
+    /// change that will roll the pods, so that each restarting replica has
+    /// less log to replay.
+    ///
+    /// So a healthy cluster snapshotting every five minutes can show a
+    /// `lastSnapshot` from whenever it was last upgraded. This is not a
+    /// freshness alarm and alerting on its age will page you about nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_snapshot: Option<String>,
 }

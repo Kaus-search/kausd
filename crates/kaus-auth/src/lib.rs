@@ -79,6 +79,21 @@ pub enum AuthError {
     Busy,
 }
 
+impl AuthError {
+    /// A short, stable word for the log and for the metric's label. Not
+    /// shown to the caller: [`Display`](std::fmt::Display) is deliberately
+    /// vaguer, because telling "no such user" from "wrong password" apart
+    /// is how an attacker learns which names are worth attacking. An
+    /// operator reading their own logs is not that attacker.
+    pub fn reason(&self) -> &'static str {
+        match self {
+            AuthError::Unauthenticated(why) => why,
+            AuthError::Forbidden { .. } => "forbidden",
+            AuthError::Busy => "busy",
+        }
+    }
+}
+
 impl std::fmt::Display for AuthError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -190,6 +205,33 @@ impl Authenticator {
     /// rather than ignored: a client sending `Bearer` is trying to
     /// authenticate, and treating it as anonymous would be the wrong answer
     /// in whichever direction turned out to matter.
+    /// The name a request claimed, without checking it.
+    ///
+    /// Only for the log line written when authentication fails. An operator
+    /// looking at a burst of 401s needs to know which account is being
+    /// guessed at, and after the failure there is no identity to ask.
+    ///
+    /// Returns the username for basic auth and the scheme for anything
+    /// else. Never the secret: an API key that failed is still a secret,
+    /// and one mistyped into the wrong field would otherwise be written to
+    /// a log file in the clear.
+    pub fn attempted(header: Option<&str>) -> String {
+        let Some(header) = header.map(str::trim).filter(|h| !h.is_empty()) else {
+            return "<none>".to_string();
+        };
+        let (scheme, rest) = header.split_once(' ').unwrap_or((header, ""));
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return scheme.to_lowercase();
+        }
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .ok()
+            .and_then(|raw| String::from_utf8(raw).ok())
+            .and_then(|pair| pair.split_once(':').map(|(user, _)| user.to_string()))
+            .unwrap_or_else(|| "<unreadable>".to_string())
+    }
+
     pub fn authenticate(&self, header: Option<&str>) -> Result<Identity, AuthError> {
         let Some(creds) = &self.creds else {
             return Ok(Identity::Anonymous { roles: Vec::new() });
@@ -619,5 +661,77 @@ mod tests {
         let no_user = a.authenticate(Some(&basic("ghost", "x"))).unwrap_err();
         let bad_pw = a.authenticate(Some(&basic("admin", "x"))).unwrap_err();
         assert_eq!(no_user.to_string(), bad_pw.to_string());
+    }
+}
+
+#[cfg(test)]
+mod attempted_tests {
+    use super::*;
+
+    fn basic(user: &str, password: &str) -> String {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        format!("Basic {encoded}")
+    }
+
+    #[test]
+    fn the_username_is_what_gets_logged() {
+        let header = basic("alice", "hunter2");
+        assert_eq!(Authenticator::attempted(Some(&header)), "alice");
+    }
+
+    #[test]
+    fn the_password_is_never_in_what_gets_logged() {
+        // The whole point of this function. A password that reached a log
+        // file would be worse than the failed login it was recording.
+        let header = basic("alice", "hunter2");
+        let logged = Authenticator::attempted(Some(&header));
+        assert!(!logged.contains("hunter2"), "{logged}");
+        let raw = header.split_once(' ').unwrap().1;
+        assert!(
+            !logged.contains(raw),
+            "the encoded pair is the password too"
+        );
+    }
+
+    #[test]
+    fn an_api_key_is_reported_by_scheme_and_not_by_value() {
+        // A key that failed is still a secret, and one mistyped into the
+        // wrong field is somebody's real key.
+        let logged = Authenticator::attempted(Some("ApiKey kaus_live_abcdef123456"));
+        assert_eq!(logged, "apikey");
+        assert!(!logged.contains("abcdef"), "{logged}");
+    }
+
+    #[test]
+    fn no_credentials_is_said_rather_than_left_blank() {
+        assert_eq!(Authenticator::attempted(None), "<none>");
+        assert_eq!(Authenticator::attempted(Some("   ")), "<none>");
+    }
+
+    #[test]
+    fn rubbish_does_not_panic_and_does_not_echo_itself() {
+        for header in ["Basic !!!!not-base64", "Basic", "Bearer x", "::::"] {
+            let logged = Authenticator::attempted(Some(header));
+            assert!(!logged.is_empty(), "{header}");
+            // Nothing after the scheme is ever repeated back, whatever it
+            // was: a caller must not be able to write a chosen string into
+            // the operator's log by sending it as a credential.
+            if let Some((_, rest)) = header.split_once(' ') {
+                if !rest.is_empty() {
+                    assert!(!logged.contains(rest), "{header} -> {logged}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_is_short_and_stable_where_the_message_is_vague() {
+        // The caller is told nothing useful; the operator is told what
+        // happened. Both from the same error.
+        let e = AuthError::Unauthenticated("no credentials");
+        assert_eq!(e.reason(), "no credentials");
+        assert_eq!(e.to_string(), "missing or invalid credentials");
+        assert_eq!(AuthError::Busy.reason(), "busy");
     }
 }

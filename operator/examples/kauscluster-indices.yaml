@@ -1,11 +1,14 @@
 # A KausCluster that declares index schemas.
 #
-# v0.1 caveat: the operator renders these into the cluster's ConfigMap and
-# mounts them at /etc/kaus/indices/<name>.json. It does NOT call
-# `PUT /v1/indices/{index}` to create them — you still have to do that yourself
-# (`kausctl` or curl). The field exists so the declaration lives next to the
-# cluster it belongs to; making the operator reconcile it is listed as not-done
-# in operator/README.md.
+# The operator renders these into the cluster's ConfigMap, mounts them at
+# /etc/kaus/indices/<name>.json, and sends `PUT /v1/indices/{index}` to every
+# replica that is serving. An index that is declared and absent is created;
+# one that already exists with this exact schema is left alone.
+#
+# Editing a schema below after the index exists does NOT migrate it. kausd
+# answers 409 — the schema describes documents already written — and the
+# operator reports that as an IndicesReconciled=False condition rather than
+# deleting and recreating the index. See operator/README.md, "Indices".
 apiVersion: kaus.sh/v1alpha1
 kind: KausCluster
 metadata:

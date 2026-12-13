@@ -7,7 +7,7 @@ pub use es::envelope as es_envelope;
 mod indices;
 mod internal;
 mod queries;
-mod read;
+pub(crate) mod read;
 mod repositories;
 mod write;
 

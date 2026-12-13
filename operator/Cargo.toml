@@ -33,8 +33,27 @@ serde_json = "1"
 # costs nothing extra; serde_yaml is unmaintained and avoided on purpose.
 serde-saphyr = "2.2"
 
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1", features = [
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
 futures = "0.3"
+
+# hyper, not reqwest. All four of these are already in the dependency graph
+# under `kube`, so naming them here adds a line to this file and nothing to
+# the build; reqwest would drag in a second TLS stack and a second connection
+# pool to make two kinds of request we already have the pieces for. What we
+# need is plain HTTP/1 to a pod IP on the cluster network (kausd) and a plain
+# HTTP/1 listener (our own /healthz and /metrics), and that is exactly what
+# hyper is.
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

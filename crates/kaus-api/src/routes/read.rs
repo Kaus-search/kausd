@@ -191,20 +191,51 @@ pub struct SearchParams {
 
 impl SearchParams {
     fn scatter(&self) -> ApiResult<Scatter> {
-        let global_idf = match self.search_type.as_deref() {
-            None | Some("dfs_query_then_fetch") => true,
-            Some("query_then_fetch") => false,
-            Some(other) => {
-                return Err(ApiError::bad_request(format!(
-                    "search_type {other:?} is not one Kaus knows. It is either                      `dfs_query_then_fetch`, which collects the term statistics of                      every node so the scores can be compared, or `query_then_fetch`,                      which skips that round trip and lets each node score against                      what it holds."
-                )))
-            }
-        };
-        Ok(Scatter {
-            global_idf,
-            allow_partial: self.allow_partial_search_results.unwrap_or(false),
-        })
+        scatter_from(
+            self.search_type.as_deref(),
+            self.allow_partial_search_results
+                .map(|b| if b { "true" } else { "false" }),
+        )
     }
+}
+
+/// The two scatter options, from however they were written down.
+///
+/// Shared with the Elasticsearch-compatible route, which reads its query
+/// string into a map of strings rather than a typed struct. One function so
+/// the two surfaces cannot drift into disagreeing about what the default
+/// is, which is the kind of difference nobody finds until the scores do not
+/// match.
+pub(crate) fn scatter_from(
+    search_type: Option<&str>,
+    allow_partial: Option<&str>,
+) -> ApiResult<Scatter> {
+    let global_idf = match search_type {
+        None | Some("dfs_query_then_fetch") => true,
+        Some("query_then_fetch") => false,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "search_type {other:?} is not one Kaus knows. It is either \
+                 `dfs_query_then_fetch`, which collects the term statistics of \
+                 every node so the scores can be compared, or `query_then_fetch`, \
+                 which skips that round trip and lets each node score against \
+                 what it holds."
+            )))
+        }
+    };
+    let allow_partial = match allow_partial {
+        None | Some("false") => false,
+        Some("true") | Some("") => true,
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "allow_partial_search_results must be true or false, not {other:?}"
+            )))
+        }
+    };
+    Ok(Scatter {
+        global_idf,
+        allow_partial,
+    })
 }
 
 /// How a search that spans nodes should behave.

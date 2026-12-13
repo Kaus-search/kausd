@@ -6,8 +6,10 @@
 #
 #     docker build -t ghcr.io/kaus-search/kaus-operator:0.1.0 operator/
 #
-# Distroless here, unlike the kausd image: the operator serves no HTTP, so
-# there is no HEALTHCHECK that needs curl, and nothing else needs a shell.
+# Distroless here, unlike the kausd image. The operator does serve HTTP now
+# (/healthz, /readyz and /metrics on :9090), but a distroless image has no
+# curl or wget to write a HEALTHCHECK with, and the probes that matter are
+# Kubernetes' own in deploy/deployment.yaml. Nothing here needs a shell.
 
 FROM rust:1.100-bookworm AS builder
 
@@ -48,7 +50,11 @@ COPY --from=builder /kausclusters.kaus.sh.yaml /crds/kausclusters.kaus.sh.yaml
 
 ENV KAUS_OPERATOR_LOG_FORMAT=json \
     KAUS_OPERATOR_LOG_LEVEL=info \
+    KAUS_OPERATOR_PROBE_ADDR=0.0.0.0:9090 \
     RUST_BACKTRACE=1
+
+# /healthz, /readyz and /metrics. Documentation only; nothing reads EXPOSE.
+EXPOSE 9090
 
 # 65532:65532 — the `nonroot` user baked into the distroless tag.
 USER 65532:65532

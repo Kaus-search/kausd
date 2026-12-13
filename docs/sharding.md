@@ -128,14 +128,18 @@ before the coordinator has merged anything.
 And global IDF needs its own round trip. Term statistics must be gathered from
 every shard before scoring can start, which is a second fan-out — exactly what
 OpenSearch calls `dfs_query_then_fetch`, and exactly why it is not OpenSearch's
-default. So the choice is:
+default. The choice was between:
 
 - **Keep global IDF.** Scores stay identical to the unsharded engine and to
-  what Kaus documents today. Pay two round trips per query and the throughput
-  penalty in the table.
+  what Kaus documents elsewhere. Pay two round trips per query and the
+  throughput penalty in the table.
 - **Drop to per-shard IDF.** One round trip, and Kaus's scoring becomes what a
   sharded engine's scoring is: dependent on where documents happen to live.
-  The README's claim that IDF is global stops being true.
+  The claim that IDF is global stops being true.
+
+It was settled by making it the caller's, with the safe one as the default:
+global IDF unless the request asks for the other. See
+[Choosing what a scattered search costs](#choosing-what-a-scattered-search-costs).
 
 ## What this means against OpenSearch
 
@@ -148,7 +152,7 @@ Sharding across machines changes each of those, and not in Kaus's favour:
 | Query latency | no coordinator, no network | coordinator plus one or two round trips, like OpenSearch |
 | Query throughput | all of the machine serves the query | every query costs every shard; 0.53x–1.09x depending on shard count |
 | Memory | one process, one copy | per-node overhead multiplied by node count; the fixed ~1 GB floor is paid N times |
-| Scoring | global IDF, exactly | global IDF at two round trips, or per-shard IDF like everyone else |
+| Scoring | global IDF, exactly | global IDF at two round trips by default, or per-shard IDF like everyone else with `search_type=query_then_fetch` |
 | Exact cardinality | exact | not mergeable; pay memory proportional to cardinality or give up the guarantee ([ADR 0002](adr/0002-sharding-feasibility.md)) |
 | Operations | one binary | membership, rebalancing, partial failure, a query path that must answer when a shard is down |
 
@@ -283,21 +287,85 @@ than passing it on. If two nodes somehow read different placements -- one with
 a stale schema -- the request fails saying exactly that, instead of going
 round between them until something times out.
 
-What still has no answer is a request that needs *every* shard, because there
-is no one node to send it to and answering from the shards that happen to be
-local would be a partial answer reported as a whole one: a count short by the
-other nodes' documents, a search missing their hits, a get reporting a
-document absent when it is only elsewhere. Those refuse:
+A search that names no routing key is answered too. The node it arrives at
+becomes the coordinator: it works out which nodes hold which shards, asks each
+for the shards it holds, and merges what comes back. The scores are comparable
+because every node is handed the same collection statistics to score against
+— see below — and the paging is applied once over the merged list rather than
+once per node.
+
+What still refuses is the work that needs every shard and cannot be put back
+together from each shard's finished results. Answering those from the shards
+that happen to be local would be a partial answer reported as a whole one: a
+count short by the other nodes' documents, a get reporting a document absent
+when it is only elsewhere.
 
 | | on an index spread across nodes |
 |---|---|
 | routed search | answered, here or by the node that holds the shard |
+| **unrouted search** | **answered: scattered to every node and merged, with global IDF by default** |
 | routed write, bulk | answered; a bulk is split by node and each share sent once |
-| unrouted search | refused: it would be some nodes' hits reported as the index's |
+| aggregations, collapse, an explicit sort, cursors | refused unless routed, scattered or not |
 | count, index statistics | refused: a smaller number is not a partial number |
 | get by id, with a routing field | refused: "not found" and "not here" are different answers |
 | delete by query, id-only writes | refused: no single node can apply them |
 | an index naming no nodes | unchanged, in every respect |
+
+The four on the aggregations row refuse for one reason, and it is not that
+nobody got to them. None can be merged correctly from what each shard returns:
+an average has lost its count, terms buckets have lost the tail each shard
+trimmed, a collapse can return one group twice, a cursor describes a position
+in one reader. Each could be made to return a plausible number instead, and a
+plausible wrong number is the worst outcome available here, because nothing
+downstream can tell it is wrong. All four work on a routed search, and the
+error says so.
+
+One thing to know before relying on any of this: **scattering is on the native
+route only.** `POST /v1/indices/{index}/_search` scatters. The
+Elasticsearch-compatible `GET|POST /{index}/_search` goes straight to the
+engine on the node it reached, so an unrouted search there still refuses when
+that node does not hold every shard, and neither parameter below is read on
+it.
+
+### Choosing what a scattered search costs
+
+| Query parameter | Default | What it decides |
+|---|---|---|
+| `search_type` | `dfs_query_then_fetch` | The default makes a statistics round trip first: every node reports the document frequencies of the query's terms, those are summed, and the second trip hands every node the same totals to score against. `query_then_fetch` skips it and lets each node score against what it holds. Any other value is a 400 that explains both. |
+| `allow_partial_search_results` | `false` | Whether to answer at all when a node does not reply and no other copy of its shards answers either. |
+
+`dfs_query_then_fetch` is the default because the alternative is wrong in a way
+that is hard to see. A node holding a sixteenth of the corpus computes `idf`
+from a sixteenth of the occurrences, so its scores are on a different scale
+from another node's; merge them and a term that is common overall but rare on
+one node drags that node's documents to the top of every page. The shape of
+that error depends on how documents happened to land, which is why the same
+query over the same data can come back in a different order after a reindex.
+Elasticsearch accepts this by default and describes the result as usually close
+enough, which it usually is and sometimes is not. The price of not accepting it
+is one extra round trip, and `query_then_fetch` is how to decline to pay it.
+
+Not every term can be collected in that first trip. A `fuzzy`, `regexp`,
+`prefix` or `wildcard` query does not know its terms until it walks each
+segment's dictionary, so there is nothing to ask for and those terms fall back
+to each node's own statistics — which is what Elasticsearch does for every
+term.
+
+`allow_partial_search_results` is the one place Kaus deliberately departs from
+Elasticsearch's default rather than copying it. Elasticsearch defaults it to
+true: a search that lost a shard returns 200, the reachable shards' hits, and a
+count of failed shards somewhere in the body, which almost nothing reads. A
+search missing a shard's documents is not a slower search, it is a different
+answer, and the caller cannot tell. So Kaus refuses by default, and the error
+names the shards that could not be read and says how to ask for the incomplete
+answer instead. Ask for it and the response comes back marked
+`timed_out: true`, because the one thing worse than a partial answer is a
+partial answer that looks complete.
+
+A node that does not answer is not immediately a lost shard. If another node
+holds a copy of that shard the coordinator tries it, and only a shard with no
+copy left reaches either behaviour above — see
+[replication.md](replication.md).
 
 Two things about a bulk that crosses nodes are worth saying plainly. Each
 node's share is its own run and so its own atomic unit, which means such a
@@ -306,11 +374,13 @@ and there is no cross-node rollback. And a node that cannot be reached fails
 its own operations and nobody else's, rather than failing the whole request
 and discarding work the other nodes have already made durable.
 
-So what works today is **routed distribution**: an index with a routing key
-that nearly every request carries scales across machines, and adding machines
-adds capacity and throughput together. That is the mode this document argues
-is the one worth having. Scatter-gather across nodes is the remaining piece,
-and it is the one that forces the global-IDF decision above.
+So what works today is **routed distribution**, with scatter-gather as the
+fallback rather than the plan: an index with a routing key that nearly every
+request carries scales across machines, and adding machines adds capacity and
+throughput together. That is the mode this document argues is the one worth
+having. A search without a key is now answered rather than refused, but it
+still costs every node a search and the coordinator a merge, which is the
+arithmetic at the top of this page. Building it did not make it cheap.
 
 ## What has not been measured
 

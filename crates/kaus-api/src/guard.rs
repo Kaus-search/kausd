@@ -91,7 +91,23 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
                 false,
             )
         }
-        Err(e) => return refuse(KausError::Unauthenticated(e.to_string()), true),
+        Err(e) => {
+            // The one security event worth a line of its own. A burst of
+            // these is somebody guessing, and until now it left nothing
+            // behind but an HTTP status counter with no name and no
+            // address on it. Warn rather than info: an operator who has
+            // turned logging down to warnings still wants this.
+            tracing::warn!(
+                attempted = %kaus_auth::Authenticator::attempted(header_value.as_deref()),
+                reason = e.reason(),
+                peer = %peer_key(&request),
+                %method,
+                %path,
+                "authentication failed"
+            );
+            metrics::counter!("kaus_auth_failures_total", "reason" => e.reason()).increment(1);
+            return refuse(KausError::Unauthenticated(e.to_string()), true);
+        }
     };
 
     // Keyed by who is calling rather than where from, because behind a load
@@ -104,6 +120,7 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
     };
     if !limiter.allow(&key) {
         tracing::debug!(caller = %key, "rate limited");
+        metrics::counter!("kaus_rate_limited_total").increment(1);
         return refuse(too_many(&key), false);
     }
 
@@ -112,6 +129,7 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
         // permissions, and the operator wants to see who was refused what
         // without turning on debug logging.
         tracing::info!(who = who.name(), %method, %path, "refused");
+        metrics::counter!("kaus_auth_failures_total", "reason" => "forbidden").increment(1);
         let AuthError::Forbidden { .. } = &e else {
             return refuse(KausError::Unauthenticated(e.to_string()), true);
         };

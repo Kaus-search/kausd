@@ -118,9 +118,23 @@ Credentials come from the environment, the way every other AWS client reads them
 The API refuses `access_key`/`secret_key` in the repository body rather than
 storing them.
 
-**Restoring is offline** in v0.1: copy a backup into the index's snapshot directory
-and start the server. An online `_restore` would have to quiesce the index, swap its
-files and reopen it, and getting that wrong costs data rather than uptime.
+**Restoring is an HTTP call** against a running node:
+
+```bash
+curl -XPOST localhost:8080/v1/_snapshot/backups/nightly/_restore \
+  -d '{"indices":["posts"]}'
+```
+
+One call restores across the cluster -- the node you ask passes it to the nodes
+the backup's own placement names. There is no `kausctl restore`; the call above is
+the whole interface.
+
+It will not restore **over** an index that already exists, and says so. Swapping the
+files an index is serving from means quiescing it, swapping them and reopening it,
+and getting that wrong costs data rather than uptime; creating an index is a problem
+every boot has already solved. So rolling an index back is two steps -- restore under
+another name and move the alias, or delete the index and restore -- and you can see
+the state at each point.
 
 Backing up the volume also works -- a crash-consistent snapshot is fine, because the
 data directory is exactly what kausd recovers from after an unclean stop, and
@@ -130,13 +144,16 @@ recovery is the normal boot path rather than an exceptional one.
 
 ### Is it production-ready?
 
-No. v0.1, one author, no production users, and **no authentication of any kind** --
-every endpoint, index deletion included, is open to anything that can reach the port.
+No. One author, no production users, and **everything is permitted until you
+configure otherwise** -- an unconfigured kausd authenticates nobody, so every
+endpoint, index deletion included, is open to anything that can reach the port. It
+says so loudly at startup, which is the only reason that default is defensible.
 
-What is solid: the engine passes 852 tests, a differential suite against a real
-OpenSearch on 60 query shapes, and an end-to-end script against a real server. What
-is absent is everything around it -- auth, TLS, automatic failover, a mapping-update
-API, and anyone else's production experience.
+What is solid: the engine passes 1,083 tests, a differential suite against a
+real OpenSearch on 60 query shapes, and an end-to-end script against a real server.
+Authentication, authorization, TLS, per-request cost limits and a rate limit all
+exist now. What is absent is automatic failover, rebalancing, schema propagation,
+security finer than a whole index, and anyone else's production experience.
 
 ---
 

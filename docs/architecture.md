@@ -163,11 +163,16 @@ request waits for the slowest shard rather than the sum of them. A delete is
 scattered — the id does not say which shard holds it — and succeeds if any shard
 had the document.
 
-This is where sharding costs something. Every shard has its own log, so a
-request split sixteen ways ends in sixteen fsyncs, and on one device those
-serialise inside the device however they are issued. The measurements are in
-[comparison.md](comparison.md); the short version is that routed sharding buys
-queries and costs most of the write throughput.
+This is where sharding costs something, though less than this page once said.
+The shards of an index share one write-ahead log per write stream, so a request
+is one append run and one flush however many shards it touched, and the
+`--writer-threads` budget is divided between the shards rather than handed to
+each of them. What is left is commit amplification: sixteen independent indices
+each fresh within a second is sixteen Tantivy commits a second against one, and
+the fixed cost of a commit does not shrink because the shard holds a sixteenth
+of the documents. It is paid in disk rather than CPU, and it is the honest
+price of local sharding. [sharding.md](sharding.md) has the measurements and
+the two mistakes that preceded them.
 
 ### What is still one shard
 
@@ -176,6 +181,31 @@ live one, and on a sharded index that directory holds every shard. Doing it
 properly means rebuilding each shard and swapping them together, with a
 half-finished swap recoverable on boot. Until then it refuses, and says so.
 
-Sharding across machines is not this. Every replica still holds a full copy
-([ADR 0001](adr/0001-single-machine-full-copy.md)), so adding nodes adds no
-room. That is 1.0.
+### Across machines
+
+The same shards can live on different nodes. An index's `shard_nodes` names the
+node holding each one, each node is started with `--node-id` and a `--peer
+id=url` for every other, and a node opens only the shards named for it. A
+request carrying a routing key may arrive anywhere: one that routes elsewhere
+is forwarded to the node that holds the shard, one hop and never two, and the
+answer comes back unchanged.
+
+A search with no routing key makes the node it reached the coordinator. It asks
+every node for the shards that node holds and merges the answers, and it makes
+two round trips rather than one so that the term statistics can be summed
+across the cluster first — the same `Bm25StatisticsProvider` substitution as
+above, one network hop further out. `search_type=query_then_fetch` declines the
+first trip. A shard whose node does not answer is tried on another copy, and a
+shard with no copy left makes the search fail rather than silently return
+fewer documents; `allow_partial_search_results=true` asks for the incomplete
+answer instead, marked `timed_out`.
+
+A shard can name several nodes, the first leading it and the rest holding
+copies that a write reaches before the client is answered. Nothing promotes a
+copy when the leader goes: that needs agreement among a majority of nodes, and
+there is no component here that provides one. Reads fail over, writes to that
+shard wait for an operator. [sharding.md](sharding.md) and
+[replication.md](replication.md) go through both.
+
+What is still missing is everything that would make this a cluster rather than
+a placement: rebalancing, promotion, and a schema that propagates. That is 1.0.
