@@ -783,6 +783,8 @@ fn from_schema_takes_the_counters_section() {
         fields: vec![],
         counters: vec![def("likes", CounterType::I64, Some(0.0))],
         commit_interval_ms: 1000,
+        shards: 1,
+        routing_field: None,
     };
     let s = MemCounterStore::from_schema(&schema).unwrap();
     assert_eq!(s.defs().len(), 1);

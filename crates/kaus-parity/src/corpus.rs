@@ -607,6 +607,12 @@ pub fn kaus_schema(index: &str) -> IndexSchema {
             },
         ],
         commit_interval_ms: 1000,
+        // The parity corpus is deliberately unsharded: OpenSearch is configured
+        // with one shard for the same reason (see the settings below), so that
+        // both engines compute IDF over one collection and the scores are
+        // comparable at all.
+        shards: 1,
+        routing_field: None,
     }
 }
 

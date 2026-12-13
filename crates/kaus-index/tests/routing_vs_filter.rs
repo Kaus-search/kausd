@@ -70,6 +70,8 @@ fn schema() -> IndexSchema {
         ],
         counters: Vec::new(),
         commit_interval_ms: 1_000,
+        shards: 1,
+        routing_field: None,
     }
 }
 

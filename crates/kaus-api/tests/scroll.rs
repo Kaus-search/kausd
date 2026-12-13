@@ -45,6 +45,8 @@ impl Fixture {
                 fields: vec![keyword("id"), keyword("grp")],
                 counters: Vec::new(),
                 commit_interval_ms: 10,
+                shards: 1,
+                routing_field: None,
             })
             .expect("create index");
         Fixture { engine, _dir: dir }

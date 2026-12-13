@@ -40,6 +40,8 @@ fn engine(role: Role) -> (TantivyEngine, tempfile::TempDir) {
             fields: vec![keyword("id")],
             counters: Vec::new(),
             commit_interval_ms: 10,
+            shards: 1,
+            routing_field: None,
         })
         .expect("create index");
     (engine, dir)
@@ -174,6 +176,8 @@ fn a_single_writer_keeps_its_writes_across_a_restart() {
                 fields: vec![keyword("id")],
                 counters: Vec::new(),
                 commit_interval_ms: 10,
+                shards: 1,
+                routing_field: None,
             })
             .expect("create index");
         assert!(

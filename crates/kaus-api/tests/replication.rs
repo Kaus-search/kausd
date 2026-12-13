@@ -67,6 +67,8 @@ fn schema() -> IndexSchema {
         fields: vec![keyword("id")],
         counters: Vec::new(),
         commit_interval_ms: 10,
+        shards: 1,
+        routing_field: None,
     }
 }
 

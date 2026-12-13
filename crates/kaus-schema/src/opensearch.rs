@@ -100,6 +100,8 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
 
     fields.sort_by(|a, b| a.name.cmp(&b.name));
 
+    let (shards, routing_field) = routing_from_settings(body);
+
     Ok(Translation {
         schema: IndexSchema {
             name: name.to_string(),
@@ -107,10 +109,48 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
             commit_interval_ms: 1000,
             fields,
             counters: Vec::<CounterDef>::new(),
+            shards,
+            routing_field,
         },
         unsupported,
         approximations,
     })
+}
+
+/// `number_of_shards` out of an OpenSearch create-index body, and the field a
+/// `_routing` path names if one is set.
+///
+/// A mapping arrives with the settings that were used to create the index, and
+/// the shard count there is a real decision someone made about their data, not
+/// a detail to drop on the floor. Both the flat (`index.number_of_shards`) and
+/// nested (`index: { number_of_shards }`) spellings are accepted, because
+/// OpenSearch accepts both and a mapping exported from a live index uses the
+/// nested one.
+///
+/// `number_of_replicas` is deliberately not read: a Kaus replica is a whole
+/// copy of the index, configured by how many nodes follow the log, so the
+/// number in an OpenSearch mapping would not mean the same thing.
+fn routing_from_settings(body: &Value) -> (usize, Option<String>) {
+    let settings = body.get("settings");
+    let shards = settings
+        .and_then(|s| {
+            s.get("index.number_of_shards")
+                .or_else(|| s.get("index").and_then(|i| i.get("number_of_shards")))
+        })
+        // OpenSearch writes this as a string at least as often as a number.
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|t| t.parse::<u64>().ok()))
+        })
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(1);
+
+    // `_routing: { required: true }` says every document must carry a routing
+    // value, but not which field holds it -- in OpenSearch the value travels in
+    // the query string, not the document. Kaus reads it from a field, so there
+    // is nothing here to map and routing falls back to the id.
+    (shards, None)
 }
 
 fn locate_mappings(body: &Value) -> Result<&serde_json::Map<String, Value>, String> {

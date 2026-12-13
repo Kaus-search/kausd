@@ -70,6 +70,8 @@ impl Fixture {
                 fields: vec![keyword("id"), text("title")],
                 counters: Vec::new(),
                 commit_interval_ms: 10,
+                shards: 1,
+                routing_field: None,
             })
             .expect("create index");
         Fixture { engine, _dir: dir }
@@ -295,6 +297,8 @@ fn the_added_field_survives_a_restart() {
                 fields: vec![keyword("id"), text("title")],
                 counters: Vec::new(),
                 commit_interval_ms: 10,
+                shards: 1,
+                routing_field: None,
             })
             .expect("create");
         engine.add_fields("t", vec![keyword("tag")]).expect("add");

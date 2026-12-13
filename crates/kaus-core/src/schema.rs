@@ -96,6 +96,29 @@ pub struct IndexSchema {
     /// Commit cadence in milliseconds. Readers see writes after the next commit.
     #[serde(default = "default_commit_ms")]
     pub commit_interval_ms: u64,
+    /// How many shards this index is split into. One, the default, is the
+    /// unsharded engine exactly as it was: one Tantivy index, one set of write
+    /// streams, one directory, byte for byte.
+    ///
+    /// Above one, the index becomes N independent Tantivy indices under one
+    /// name, and a document's shard is decided by hashing its routing key. This
+    /// is part of the on-disk layout, not a tuning knob: changing it means
+    /// reindexing, because it decides where every document lives. Opening an
+    /// index under a different shard count is refused rather than guessed at.
+    #[serde(default = "default_shards")]
+    pub shards: usize,
+    /// The field whose value decides a document's shard. `None` -- the default
+    /// -- routes on the document id, which is what makes a get-by-id able to go
+    /// straight to one shard without being told where to look.
+    ///
+    /// Naming a field instead groups documents that share its value onto one
+    /// shard, which is the whole point: a query that carries the same value
+    /// reaches one shard rather than all of them. The cost is that the id alone
+    /// no longer says where a document is, so a get-by-id without a routing
+    /// value has to ask every shard -- the same trade OpenSearch's `_routing`
+    /// makes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_field: Option<String>,
 }
 
 fn default_id_field() -> String {
@@ -104,12 +127,155 @@ fn default_id_field() -> String {
 fn default_commit_ms() -> u64 {
     1000
 }
+fn default_shards() -> usize {
+    1
+}
 
 impl IndexSchema {
+    /// Whether this index is split at all. One shard is not a degenerate
+    /// sharded index; it is the unsharded path, and nothing routes or merges.
+    #[must_use]
+    pub fn is_sharded(&self) -> bool {
+        self.shards > 1
+    }
+
+    /// Which field a document's shard is read from: the routing field if one
+    /// was named, otherwise the id field.
+    #[must_use]
+    pub fn routing_key_field(&self) -> &str {
+        self.routing_field.as_deref().unwrap_or(&self.id_field)
+    }
+
+    /// The shard a routing key belongs to.
+    ///
+    /// Deliberately a stable hash written out here rather than `DefaultHasher`:
+    /// this decides where a document lives on disk, so it has to give the same
+    /// answer in every process and every release. `DefaultHasher`'s output is
+    /// explicitly not guaranteed across versions, and a change to it would
+    /// silently send a document's updates to a different shard from the one
+    /// holding it.
+    #[must_use]
+    pub fn shard_of(&self, routing_key: &str) -> usize {
+        if self.shards <= 1 {
+            return 0;
+        }
+        // FNV-1a, 64-bit. Small, stable, and specified by something other than
+        // the standard library's discretion.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in routing_key.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        (hash % self.shards as u64) as usize
+    }
+
     pub fn field(&self, name: &str) -> Option<&FieldDef> {
         self.fields.iter().find(|f| f.name == name)
     }
     pub fn counter(&self, name: &str) -> Option<&CounterDef> {
         self.counters.iter().find(|c| c.name == name)
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
+        IndexSchema {
+            name: "t".into(),
+            id_field: "id".into(),
+            fields: Vec::new(),
+            counters: Vec::new(),
+            commit_interval_ms: 1000,
+            shards,
+            routing_field: routing_field.map(ToString::to_string),
+        }
+    }
+
+    #[test]
+    fn one_shard_is_not_a_sharded_index() {
+        let s = schema(1, None);
+        assert!(!s.is_sharded());
+        // Everything lands on shard 0, whatever the key, with no hashing.
+        for k in ["a", "b", "zzzzz", ""] {
+            assert_eq!(s.shard_of(k), 0);
+        }
+    }
+
+    #[test]
+    fn a_shard_is_always_in_range() {
+        for shards in [2usize, 3, 4, 7, 16, 64] {
+            let s = schema(shards, None);
+            assert!(s.is_sharded());
+            for i in 0..2_000 {
+                let got = s.shard_of(&format!("doc-{i}"));
+                assert!(got < shards, "{got} out of range for {shards} shards");
+            }
+        }
+    }
+
+    /// The hash decides which shard holds a document, so it is part of the
+    /// on-disk format. If it ever changes, every existing index silently starts
+    /// looking for its documents in the wrong place: updates would land beside
+    /// the originals rather than replacing them, and a get-by-id would miss.
+    ///
+    /// These values are therefore frozen. A failure here is not a test to
+    /// update -- it means the change under test would corrupt every sharded
+    /// index in existence, and needs a migration rather than a new golden file.
+    #[test]
+    fn the_hash_never_changes() {
+        let s = schema(16, None);
+        for (key, expected) in [
+            ("doc-0", 8usize),
+            ("doc-1", 11),
+            ("doc-2", 14),
+            ("user-42", 11),
+            ("", 5),
+            ("a", 12),
+        ] {
+            assert_eq!(
+                s.shard_of(key),
+                expected,
+                "shard_of({key:?}) moved: every sharded index on disk expects {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn keys_spread_across_shards() {
+        let shards = 8;
+        let s = schema(shards, None);
+        let mut counts = vec![0usize; shards];
+        for i in 0..8_000 {
+            counts[s.shard_of(&format!("doc-{i}"))] += 1;
+        }
+        // Not a statistical test, just a check that the hash is not degenerate:
+        // a constant or low-order-bits hash would pile everything up.
+        let (min, max) = (
+            *counts.iter().min().expect("shards"),
+            *counts.iter().max().expect("shards"),
+        );
+        assert!(
+            min > 800 && max < 1_200,
+            "8000 keys over {shards} shards spread {min}..{max}, which is not a spread"
+        );
+    }
+
+    #[test]
+    fn routing_falls_back_to_the_id_field() {
+        assert_eq!(schema(4, None).routing_key_field(), "id");
+        assert_eq!(schema(4, Some("tenant")).routing_key_field(), "tenant");
+    }
+
+    /// Two documents sharing a routing value must land together -- that is the
+    /// entire purpose of naming a routing field.
+    #[test]
+    fn one_routing_value_means_one_shard() {
+        let s = schema(16, Some("tenant"));
+        let first = s.shard_of("acme");
+        for _ in 0..100 {
+            assert_eq!(s.shard_of("acme"), first);
+        }
     }
 }
