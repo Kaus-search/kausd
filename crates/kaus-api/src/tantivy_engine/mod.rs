@@ -371,8 +371,13 @@ impl IndexCtx {
     /// Commit if the schema's cadence has elapsed, and release log the newest
     /// snapshot has made disposable.
     fn tick(&self) -> Result<()> {
-        for stream in &self.streams {
-            if stream.writer.maybe_commit()? {
+        // One commit for the index, not one per stream: a commit covers the
+        // whole index whichever writer runs it, so letting each stream keep
+        // its own cadence multiplies the segment churn and the merging by the
+        // number of streams for an identical result.
+        let writers: Vec<_> = self.streams.iter().map(|s| s.writer.clone()).collect();
+        if Writer::maybe_commit_group(&writers)? {
+            for stream in &self.streams {
                 if let Some(release) = &stream.release {
                     let mut source = release.lock().expect("release lock");
                     stream.writer.release_log(&mut *source)?;
@@ -523,10 +528,12 @@ impl TantivyEngine {
                     tracing::error!(index = %ctx.name, error = %e, "final snapshot failed");
                 }
             }
+            // One commit covers every stream, as above.
+            let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
+            if let Err(e) = Writer::commit_group_now(&writers) {
+                tracing::error!(index = %ctx.name, error = %e, "final commit failed");
+            }
             for stream in &ctx.streams {
-                if let Err(e) = stream.writer.commit_now() {
-                    tracing::error!(index = %ctx.name, error = %e, "final commit failed");
-                }
                 if let Err(e) = stream.log.sync() {
                     tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
                 }
@@ -649,27 +656,86 @@ impl TantivyEngine {
         }
     }
 
-    /// Operations that touch documents across streams: every stream is held
-    /// still and the records go to the first one, so the run is ordered
-    /// against everything else the index is doing.
+    /// A run containing an operation that touches documents in more than one
+    /// stream. Every stream is held still for the whole run, so the operations
+    /// apply in exactly the order they were sent.
+    ///
+    /// The record for such an operation is appended to *every* stream's log,
+    /// not just one. Recovery replays the streams one after another rather
+    /// than interleaved, so an operation whose effect depends on what other
+    /// streams hold has to appear in each of their histories at the point it
+    /// happened. Put a `delete_by_query` in one log only and a restart would
+    /// run it before the other streams had replayed the documents it was
+    /// meant to delete, and those documents would come back. Applying it once
+    /// per stream costs a repeat of an already rare operation; getting it
+    /// wrong costs deleted documents returning from the dead.
     fn apply_across_all_streams(
         &self,
         ctx: &Arc<IndexCtx>,
         leadership: &Leadership,
         ops: Vec<WriteOp>,
     ) -> Vec<Result<WriteAck>> {
-        let mut out: Vec<Result<WriteAck>> = (0..ops.len())
-            .map(|_| Err(KausError::Internal("not applied".into())))
-            .collect();
-        // The others first, then the first one inside `apply_run`. Every
-        // caller that holds more than one lock does it in this order, and no
-        // other caller holds more than one at a time, so there is no cycle.
-        let _held: Vec<_> = ctx.streams[1..]
+        let _guards: Vec<_> = ctx
+            .streams
             .iter()
             .map(|s| s.write_lock.lock().expect("write lock"))
             .collect();
-        let run: Vec<(usize, WriteOp)> = ops.into_iter().enumerate().collect();
-        self.apply_run(ctx, &ctx.streams[0], leadership, run, &mut out);
+        let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.log.batch()).collect();
+        let mut out: Vec<Result<WriteAck>> = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            match ctx.stream_for(&op) {
+                // Routed by id, exactly as it would be on its own: order is
+                // already guaranteed by the locks held across the whole run.
+                Some(i) => {
+                    let ack =
+                        stamp_and_apply(ctx, &ctx.streams[i], leadership, &mut batches[i], op);
+                    out.push(ack);
+                }
+                None => {
+                    let mut first: Option<Result<WriteAck>> = None;
+                    let mut failure: Option<KausError> = None;
+                    for (i, stream) in ctx.streams.iter().enumerate() {
+                        let ack =
+                            stamp_and_apply(ctx, stream, leadership, &mut batches[i], op.clone());
+                        match ack {
+                            Ok(ack) => {
+                                if first.is_none() {
+                                    first = Some(Ok(ack));
+                                }
+                            }
+                            // One stream refusing means the operation is in
+                            // some histories and not others, which is worse
+                            // than it having failed outright. Say it failed.
+                            Err(e) => failure = Some(e),
+                        }
+                    }
+                    out.push(match failure {
+                        Some(e) => Err(e),
+                        None => first.unwrap_or_else(|| {
+                            Err(KausError::Internal("an index has no write streams".into()))
+                        }),
+                    });
+                }
+            }
+        }
+
+        let mut flush_error = None;
+        for batch in batches {
+            if let Err(e) = batch.finish() {
+                flush_error = Some(e.to_string());
+            }
+        }
+        if let Some(reason) = flush_error {
+            for slot in out.iter_mut() {
+                if slot.is_ok() {
+                    *slot = Err(KausError::Internal(format!(
+                        "the write log could not be flushed, so this operation is not \
+                         durable even though it was applied in memory: {reason}"
+                    )));
+                }
+            }
+        }
         out
     }
 
@@ -1534,10 +1600,11 @@ impl Engine for TantivyEngine {
 
     fn refresh(&self, index: &str) -> Result<()> {
         let ctx = self.ctx(index)?;
-        for stream in &ctx.streams {
-            stream.writer.commit_now()?;
-        }
-        Ok(())
+        // One commit, every stream's visibility point moved: a caller that
+        // asked for a refresh expects all of them to have moved, but the index
+        // only needs committing once to do it.
+        let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
+        Writer::commit_group_now(&writers)
     }
 
     fn wait_for_offset(&self, index: &str, offset: LogOffset, timeout_ms: u64) -> Result<()> {

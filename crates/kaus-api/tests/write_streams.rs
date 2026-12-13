@@ -329,3 +329,56 @@ fn several_streams_write_at_the_same_time() {
         );
     }
 }
+
+#[test]
+fn documents_deleted_by_query_do_not_come_back_after_a_restart() {
+    // Recovery replays the streams one after another, not interleaved. A
+    // delete_by_query recorded in one stream only would therefore run before
+    // the other streams had replayed the documents it was meant to delete,
+    // and they would be back when the index came up. The record has to be in
+    // every stream's history.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let engine = TantivyEngine::open(opts(dir.path(), 8)).expect("open");
+        engine.create_index(schema()).expect("create");
+
+        // Write the doomed documents first, across every stream.
+        let doomed: Vec<WriteOp> = (0..200).map(|i| doc(&format!("d{i:04}"), "drop")).collect();
+        for result in engine.apply_batch("t", doomed) {
+            result.expect("write");
+        }
+        engine.refresh("t").expect("refresh");
+
+        engine
+            .apply(
+                "t",
+                WriteOp::DeleteByQuery {
+                    query: Query::Term {
+                        field: "state".into(),
+                        value: Value::Str("drop".into()),
+                    },
+                },
+            )
+            .expect("delete by query");
+
+        // And some after it, which must survive.
+        let keep: Vec<WriteOp> = (200..260)
+            .map(|i| doc(&format!("d{i:04}"), "keep"))
+            .collect();
+        for result in engine.apply_batch("t", keep) {
+            result.expect("write");
+        }
+        assert_eq!(
+            all_ids(&engine),
+            names(260)[200..].to_vec(),
+            "before restart"
+        );
+    }
+
+    let engine = TantivyEngine::open(opts(dir.path(), 8)).expect("reopen");
+    assert_eq!(
+        all_ids(&engine),
+        names(260)[200..].to_vec(),
+        "a restart brought deleted documents back"
+    );
+}
