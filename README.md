@@ -322,6 +322,10 @@ scores are not — if you tier results by absolute score, that logic needs re-tu
   ([ADR 0001](docs/adr/0001-single-machine-full-copy.md)). This is the single
   biggest thing Kaus does not do, and it is why "your data fits one machine"
   is the first line of the section above.
+  [ADR 0002](docs/adr/0002-sharding-feasibility.md) works out what building it
+  would take: scoring survives sharding and there is a test proving it,
+  aggregation merging exists upstream, and exact cardinality is the one
+  guarantee that would have to be paid for or given up.
 - **Authentication, authorization, TLS, rate limiting.** None of it. There is no
   concept of a user or a role, and an expensive-but-valid query is bounded only by
   its deadline.
