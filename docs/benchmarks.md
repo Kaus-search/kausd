@@ -946,3 +946,73 @@ reports it with the same confidence as a real one.** Both discarded runs here
 were wrong in the same direction, and in both cases the error was invisible in
 the output and only showed up when the run was repeated and the result moved.
 Repeating a benchmark is not a formality.
+
+---
+
+## 11. The third measurement that had to be thrown out: a cache, not an aggregation
+
+Sections 8 and 10 record runs discarded for a busy machine and a warm JVM. This
+one is larger than both, and it had been wrong in every run the harness had ever
+produced.
+
+OpenSearch caches the response to a `size: 0` aggregation request and replays it
+until the index changes. A benchmark sends the same query two hundred times over
+an index that never changes. So OpenSearch computed one of them and looked the
+rest up, and the harness recorded the lookups as aggregation latency.
+
+OpenSearch's own counters, after a single parity run over ten aggregation shapes:
+
+```
+request_cache: { hit_count: 250, miss_count: 10 }
+```
+
+Ten misses. Ten shapes. One real computation each, and two hundred and fifty
+replays timed as though they were work.
+
+### The number that should have been questioned
+
+At ten million documents, OpenSearch answered every aggregation shape in about
+1.6 ms — `terms`, `range`, `stats`, `cardinality`, all of them, and the same
+1.6 ms it took at fifty thousand. Aggregating ten million values in 1.6 ms is
+billions of values a second. It was not aggregating. A latency that does not
+move when the corpus grows two hundred fold is not a fast implementation, it is
+a cache, and it should have been read that way the moment it appeared.
+
+### What it was hiding
+
+Kaus has no request cache and computes every request. So the comparison was one
+engine working against another engine remembering, and it had been reported as
+though both were working. With the cache off, at fifty thousand documents:
+
+| | computing |
+|---|---|
+| OpenSearch, `terms` aggregation | 2 ms |
+| Kaus, same aggregation | 0.1 ms |
+
+Kaus computes the answer faster than OpenSearch returns a stored one.
+
+### What changed
+
+The cache is off by default now, because the suite exists to compare engines,
+and `--opensearch-request-cache` turns it on for the other question, which is
+also real: what a user sees when a dashboard re-sends a query and nothing has
+been indexed since. Which one ran is written into the JSON and printed in the
+report's own settings table, because an aggregation latency cannot be
+interpreted without it.
+
+### Three in one session
+
+All three discarded runs — the busy machine, the warm container, the request
+cache — were wrong in the same direction, and none was visible in its own
+output. Each was found the same way: a number moved when it should not have, or
+failed to move when it should have. The busy machine showed up when the run was
+repeated. The warm JVM showed up when four runs in a row drifted one way. The
+cache showed up when a latency refused to grow with a corpus two hundred times
+larger.
+
+That is the only reliable detector here. **A benchmark number is not evidence
+until something about it has been predicted and checked** — that it should
+double when the corpus doubles, that it should not change when only the machine
+is quieter, that it should be the same on the second run as the first. A number
+that merely looks plausible, and flatters whoever produced it, will survive
+indefinitely.
