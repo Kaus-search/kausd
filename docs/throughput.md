@@ -272,6 +272,26 @@ hashing its id, which is exactly the routing a shard needs. What is not there
 is the read side -- fan-out and merge, global IDF, cursors and scrolls spanning
 shards, and a snapshot per shard.
 
+## In a container
+
+The figures above come from the binary on the host. The same build in the
+published image, sixteen write streams, one container, two million documents:
+
+```
+loading                74,303 docs/s   landed 2,000,000/2,000,000, failed 0
+                       1.09 GiB resident, 125% CPU
+queries                match_all 6ms   term 2ms   match 7ms   bool+range 10ms
+                       terms aggregation 0ms
+elasticsearch endpoint _search total 2,000,000; scroll id issued and walked
+restart                2,000,000 documents, same as before
+on disk                3,528 MB
+```
+
+The restart is the one worth keeping. It stops the container and starts it
+again with no snapshot taken, so every one of the sixteen logs replays in full,
+which is the path on which trusting the document store about what the index
+holds would double every document. Two million in, two million out.
+
 ## Running it yourself
 
 The concurrency probe, which needs no server:
