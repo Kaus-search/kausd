@@ -230,10 +230,19 @@ and the two are moving together.
 
 ## Where the ceiling actually is
 
-After all of it, one index with sixteen write streams runs at about 68,000
-docs/s on 3.5 of 64 cores. Sixteen *separate* indices, same machine, same
-corpus, same code, sustain **268,380 docs/s on 18.5 cores over 20,000,000
-documents and 74.5 seconds**.
+Both of these are twenty million documents on the same machine, loaded the same
+way, by the same build. Not two-second bursts: long enough that merging is in
+the number.
+
+| | docs/s | cores | wall clock |
+|---|---:|---:|---:|
+| one index, one write stream (where this started) | 34,205 | 1.7 | — |
+| one index, sixteen write streams | **75,212** | 3.9 | 265.9s |
+| sixteen separate indices | **268,380** | 18.5 | 74.5s |
+
+The middle row is 2.2x the first, and every lock between them has been taken
+apart to get it. The third row is 3.6x the middle one, and nothing was taken
+apart at all -- it is the same code, run against more indices.
 
 That is the answer, and it is an architectural one rather than a bug: **a
 Tantivy index is the unit of write parallelism.** Everything above it can be
@@ -244,11 +253,10 @@ hypotheses were each discovering in turn.
 
 Two things follow.
 
-The first is for anyone reading this to decide whether the engine is fast
-enough. 268,380 docs/s is a billion documents in **62 minutes**, measured over
-a run long enough to include merging rather than a few seconds of buffered
-writes. The hardware and the language are not the limit; the number of indices
-is.
+The first is for anyone deciding whether the engine is fast enough. 268,380
+docs/s is a billion documents in **62 minutes**. One index at 75,212 is the
+same billion in three and a half hours. The hardware and the language are not
+what separates those two figures; the number of indices is.
 
 The second is the shape of the work left. To get one logical index to that
 figure it has to become several physical ones, with term statistics summed
