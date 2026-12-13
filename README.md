@@ -167,8 +167,8 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 |---|---|---|
 | **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
-| **Query latency** | parity at the median; wider tail under load | the baseline |
-| **Indexing** | 26k docs/s | 31k docs/s |
+| **Query latency** | ahead at the median, behind at the tail | the baseline |
+| **Indexing** | 59k docs/s at matched durability | 31k docs/s |
 | **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** | a fixed heap, 1.5 GB as shipped, independent of corpus |
 | **Ranking** | compiled expressions over fast fields and live counters | Painless scripts |
 | **API** | its own, plus the Elasticsearch API on the same port | the Elasticsearch API |
@@ -189,25 +189,34 @@ Measured against OpenSearch 2.17.1 on the same machine and the same 50,000-docum
 corpus, by a harness that brings both engines up itself and refuses to report a
 comparison it could not run.
 
-| | |
-|---|---|
-| Kaus faster at p50 | **45 of 60 shapes** |
-| Kaus faster at p95 | **47 of 60 shapes** |
-| Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
-| Indexing | 25,844 docs/s against 31,314 — **1.21x slower** |
-| Counter bump | **0.06 ms p50, 13,354 ops/s** vs 0.40 ms and 2,247 ops/s |
+| | Kaus | OpenSearch |
+|---|---|---|
+| **Indexing, same durability** | **59,355 docs/s** | 31,183 — Kaus **1.90x** |
+| Indexing, each at its default | 72k–75k docs/s | 28k–33k, but doing more durable work |
+| Queries faster at p50 | **38–44 of 60 shapes** | the rest |
+| Queries faster at p95 | 24–31 of 60 shapes | **the rest — OpenSearch is ahead here** |
+| On disk, index against index | 22.4 MiB | **17.0 MiB** |
+| Counter bump | **0.06 ms p50, 13,354 ops/s** | 0.40 ms, 2,247 ops/s |
+| Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact | |
 
-Indexing is the one headline number OpenSearch still wins, and it used to win it by
-1.87x. Two changes closed most of that: a bulk request stopped crossing a thread
-boundary once per document, and Tantivy's indexing threads were capped at two.
-Tantivy defaults to one per core and **each seals a segment of its own at every
-commit**, so eight cores meant a commit scattered across nine segments and every
-later query paying the per-segment overhead -- which is also why capping them moved
-query latency as much as it moved indexing. Measured: 13,977 to 25,844 docs/s, and
-p95 wins against OpenSearch from 20 of 60 to 47 of 60.
+**The indexing row is the one to read carefully.** OpenSearch fsyncs its translog
+per bulk request by default; Kaus's default fsyncs on the commit tick instead, so
+the second row is not like-for-like and flatters Kaus. The first row is: Kaus run
+with `--wal-sync always`, which after [this change](docs/benchmarks.md) means one
+fsync per bulk request, exactly what OpenSearch does. It wins that comparison by
+1.90x. Until a request stopped flushing the log once per *document*, matching
+OpenSearch's durability was not even affordable.
 
-Where Kaus still loses, [docs/benchmarks.md](docs/benchmarks.md) says so by name
-rather than averaging it away.
+**Kaus is behind at the tail and on disk, and those are not rounding errors.**
+Kaus's p95 is 1.37x its own p50 where OpenSearch's is 1.16x: it wins the median
+and gives some of it back on the slow 5%, worst on `agg_terms_multivalued` and
+`agg_range`. On disk, comparing inverted index to inverted index — both durability
+logs excluded, since OpenSearch's `_stats` size leaves its translog out — Kaus
+writes 22.4 MiB where OpenSearch writes 17.0.
+
+[docs/benchmarks.md](docs/benchmarks.md) names every shape Kaus loses rather than
+averaging them away, and records how these were measured — including the run that
+had to be thrown out.
 
 ---
 

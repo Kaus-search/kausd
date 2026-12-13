@@ -777,20 +777,92 @@ rather than letting it pass as a query regression:
 `segments 9 (other: 3) <-- NOT COMPARABLE`. Capping the threads is what fixed the
 segment count, and it is why query latency improved rather than regressed.
 
-Against OpenSearch, same machine, same corpus, before and after:
+**That "after" run was thrown away.** It is recorded here because the mistake is
+worth more than the numbers were. It reported 25,844 docs/s against OpenSearch's
+31,314, and Kaus ahead on 47 of 60 shapes at p95 -- and it was measured while a
+full `cargo build --all`, `clippy --all-targets` and `cargo test --all` ran on the
+same eight cores. Both engines were competing with a Rust rebuild. The figures were
+published to the README before anyone noticed.
 
-| | before | after |
-|---|---|---|
-| Indexing | 13,977 docs/s vs 26,140 (**1.87x slower**) | 25,844 vs 31,314 (**1.21x slower**) |
-| Kaus faster at p50 | 31 of 60 | **45 of 60** |
-| Kaus faster at p95 | 20 of 60 | **47 of 60** |
+They did not fail in the direction you would expect. Contention *flattered* Kaus at
+the tail: OpenSearch, a JVM with far more threads in flight, lost more to the noise
+than a single-process engine did, so Kaus's p95 looked better than it is. A clean
+re-run put it at 24 to 26 of 60, not 47. The indexing figure was wrong the other
+way, understating Kaus by nearly three times.
 
-OpenSearch's own number moved too -- 26,140 to 31,314 -- because the machine was
-quieter for the second run. That is exactly why only the within-run comparison is
-quoted as a result: both columns were measured against each other at the same time.
+The lesson is cheap to state and was expensive to learn: an interleaved A/B
+(`kaus-bench`, which alternates two binaries request by request) survives a noisy
+machine, because load lands on both sides. A cross-engine comparison does not
+survive it in any predictable direction. Nothing from a busy machine is quoted
+below.
 
 **Still open.** Indexing is 1.21x behind, not ahead, and Kaus writes 66 MiB where
 OpenSearch writes 17 MiB -- 40 MiB of that is the write-ahead log, about 800 bytes
 per document for sources averaging under 500. Every document is written twice by
 design, which is what makes replication and recovery work, but the WAL encoding has
 not been looked at once.
+
+
+---
+
+## 9. Where Kaus stands against OpenSearch, measured on an idle machine
+
+Three full runs of the suite, 2026-12-13, nothing else on the box. 50,000
+documents, OpenSearch 2.17.1 at 1 shard and 0 replicas, 20 warm-up requests and
+200 timed repetitions per case per engine, the two engines alternating request by
+request.
+
+### Indexing: Kaus wins, and the durability setting is the whole argument
+
+| | Kaus | OpenSearch | |
+|---|---:|---:|---|
+| Each at its own default | 72,118 / 75,352 | 28,193 / 32,639 | Kaus 2.3–2.6x |
+| **Kaus set to match OpenSearch** | **59,355** | **31,183** | **Kaus 1.90x** |
+
+OpenSearch's translog durability defaults to `request`: an fsync per bulk request.
+Kaus's `--wal-sync interval` default fsyncs on the commit tick instead, so the
+first row has the two engines doing different amounts of durable work and should
+not be quoted as a result. The second row is the honest one -- Kaus run with
+`--wal-sync always`, which since §8's change means one fsync per bulk *request*,
+the same unit OpenSearch uses. Kaus wins it by 1.90x.
+
+That comparison could not have been run at all before §8. With a flush per
+document, `always` meant an fsync per document.
+
+### Queries: Kaus wins the median, OpenSearch wins the tail
+
+| | Kaus ahead |
+|---|---|
+| p50 | 38, 43 and 44 of 60 across the three runs |
+| p95 | 24, 26 and 31 of 60 |
+
+Kaus's p95 is a median of **1.37x** its own p50, against OpenSearch's **1.16x**;
+worst case 3.70x against 2.69x. Kaus is quicker on a typical request and gives
+some of it back on the slow one in twenty. The spread, not the median, is what
+costs it those shapes.
+
+The worst of them are aggregations, by ratio of p50:
+
+| shape | Kaus p50 | OpenSearch p50 | |
+|---|---:|---:|---|
+| `agg_terms_multivalued` | 1.121 ms | 0.310 ms | 3.6x |
+| `agg_cardinality` | 0.842 | 0.275 | 3.1x |
+| `agg_range` | 0.744 | 0.298 | 2.5x |
+
+It is not per-request overhead: Kaus's fastest case answers in 0.104 ms where
+OpenSearch's fastest needs 0.275, and `agg_with_query` -- the same aggregation
+with a query narrowing the document set -- is *faster* on Kaus, 0.179 against
+0.284. The cost is per document in the aggregation scan, and it shows up only when
+the scan covers the whole corpus.
+
+### Disk: OpenSearch wins
+
+| | Kaus | OpenSearch |
+|---|---:|---:|
+| Everything the engine wrote | 59.1 MiB | 17.0 MiB |
+| **Inverted index only** | **22.4 MiB** | **17.0 MiB** |
+
+Only the second row compares like with like. The first counts Kaus's snapshots
+(28 MiB) and its write-ahead log, while OpenSearch's figure comes from `_stats`,
+which leaves its translog out. Even so Kaus is 1.32x larger on the comparable
+measure, and that is a real gap, not an artefact.
