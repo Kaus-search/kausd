@@ -217,8 +217,16 @@ pub trait Engine: Send + Sync + 'static {
     /// is full, unmounted or misconfigured costs a backup and never the ability
     /// to restart.
     ///
+    /// `scratch` is a local directory a remote repository may stage in before
+    /// uploading. A filesystem repository ignores it and stages in place.
+    ///
     /// Returns the index names backed up.
-    fn backup_to(&self, _dest_root: &std::path::Path, _name: &str) -> Result<Vec<String>> {
+    fn backup_to(
+        &self,
+        _repo: &kaus_snapshot::repository::Repository,
+        _name: &str,
+        _scratch: &std::path::Path,
+    ) -> Result<Vec<String>> {
         Err(kaus_core::KausError::BadRequest(
             "this engine does not support backups".into(),
         ))

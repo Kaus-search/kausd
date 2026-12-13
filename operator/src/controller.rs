@@ -229,16 +229,27 @@ fn build_status(cluster: &KausCluster, sts: Option<&StatefulSet>) -> KausCluster
         ),
     ];
 
-    // Be blunt about the v0.1 limitation rather than letting someone discover it
-    // from diverging search results.
-    if desired > 1 {
+    // Be blunt rather than letting someone discover it from diverging search
+    // results, which is a thing you find out about weeks later from a user
+    // reporting that search "sometimes" misses a document.
+    if let Some(problem) = cluster.spec.replication.problem(desired) {
         conditions.push(condition(
-            "ReplicationSupported",
+            "ReplicationConfigured",
             "False",
-            "SharedLogNotImplemented",
-            "kausd v0.1 only implements the single-node local WAL path; \
-             replicas do not share an ordered write log and will diverge. \
-             Run replicas: 1 until the Kafka-sourced mode ships.",
+            "InvalidReplicationSpec",
+            &problem,
+            &now,
+            cluster.metadata.generation,
+        ));
+    } else if cluster.spec.replication.enabled {
+        conditions.push(condition(
+            "ReplicationConfigured",
+            "True",
+            "SharedLog",
+            "Replicas share one Kafka partition per index. Replica 0 leads and \
+             accepts writes; the rest follow it and refuse them. A rolling \
+             update replaces replica 0 last, and writes fail for the length of \
+             that one restart: nothing promotes a follower in the meantime.",
             &now,
             cluster.metadata.generation,
         ));
@@ -346,17 +357,58 @@ mod tests {
     }
 
     #[test]
-    fn multi_replica_gets_a_warning_condition() {
+    fn several_replicas_without_replication_are_refused() {
+        // The misconfiguration that costs the most to discover: each replica
+        // opens its own private log, they diverge on the first write, and
+        // nothing in their data says so. You find out weeks later from a user
+        // reporting that search "sometimes" misses a document.
         let s = build_status(&cluster(3), Some(&sts_with(3, 3)));
-        assert!(s
+        let c = s
             .conditions
             .iter()
-            .any(|c| c.type_ == "ReplicationSupported" && c.status == "False"));
+            .find(|c| c.type_ == "ReplicationConfigured")
+            .expect("a condition saying why this cannot work");
+        assert_eq!(c.status, "False");
+        assert!(c.message.contains("diverge"), "{}", c.message);
 
         let single = build_status(&cluster(1), Some(&sts_with(1, 1)));
         assert!(!single
             .conditions
             .iter()
-            .any(|c| c.type_ == "ReplicationSupported"));
+            .any(|c| c.type_ == "ReplicationConfigured"));
+    }
+
+    #[test]
+    fn replication_on_reports_what_a_rollout_will_do() {
+        let mut c = cluster(3);
+        c.spec.replication.enabled = true;
+        c.spec.replication.brokers = vec!["redpanda:9092".into()];
+        c.spec.replication.topic_prefix = "kaus".into();
+
+        let s = build_status(&c, Some(&sts_with(3, 3)));
+        let cond = s
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "ReplicationConfigured")
+            .expect("a condition");
+        assert_eq!(cond.status, "True");
+        // The window is real and nothing closes it yet. Saying so in the
+        // condition beats having someone infer otherwise from the word
+        // "replication" and find out during a deploy.
+        assert!(cond.message.contains("writes fail"), "{}", cond.message);
+    }
+
+    #[test]
+    fn replication_without_brokers_is_refused() {
+        let mut c = cluster(3);
+        c.spec.replication.enabled = true;
+        let s = build_status(&c, Some(&sts_with(3, 3)));
+        let cond = s
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "ReplicationConfigured")
+            .expect("a condition");
+        assert_eq!(cond.status, "False");
+        assert!(cond.message.contains("brokers"), "{}", cond.message);
     }
 }

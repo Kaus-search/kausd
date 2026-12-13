@@ -169,6 +169,37 @@ spec:
                   1 does not converge.
                 format: int32
                 type: integer
+              replication:
+                default:
+                  enabled: false
+                  topicPrefix: kaus
+                description: |-
+                  Replication: several nodes serving one index over one shared log.
+
+                  Off means exactly one node. With it off, `replicas` above 1 gives you
+                  that many independent processes, each with its own private write log,
+                  each fed by whatever writes it personally received. They do not
+                  converge, and nothing in their data says so.
+                properties:
+                  brokers:
+                    description: Kafka or Redpanda brokers, as `host:port`. Required when enabled.
+                    items:
+                      type: string
+                    type: array
+                  enabled:
+                    default: false
+                    description: Whether replicas share a write log. Off by default.
+                    type: boolean
+                  topicPrefix:
+                    default: kaus
+                    description: |-
+                      One topic per index, named `<prefix>.<index>`.
+
+                      Must match across the nodes serving the same data, and must not match
+                      another cluster's: two clusters sharing a prefix would read each
+                      other's writes and each think the other's documents were its own.
+                    type: string
+                type: object
               resources:
                 description: Container resource requests and limits, passed through verbatim.
                 nullable: true

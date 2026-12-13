@@ -1,4 +1,6 @@
-/target
+# Cargo build output, in any crate or nested workspace. Anchored at the root
+# this missed operator/target, and 6,892 build artifacts reached a public repo.
+target/
 **/*.rs.bk
 /data
 *.snapshot

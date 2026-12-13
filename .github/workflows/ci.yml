@@ -576,6 +576,95 @@ jobs:
             exit 1
           }
 
+  # -------------------------------------------------------------------------
+  # The object-storage backend against a real S3 server.
+  #
+  # `memory://` and `file://` cover its logic but not the thing most likely to
+  # be wrong: whether it authenticates. `object_store::parse_url` builds its S3
+  # client with `AmazonS3Builder::new()`, which reads nothing from the
+  # environment -- so a backend that passed every in-process test ignored every
+  # AWS variable and could not have reached a bucket. Both fakes are in-process
+  # and neither has credentials, which is exactly why neither could find it.
+  # -------------------------------------------------------------------------
+  s3-round-trip:
+    name: snapshots against a real S3 server
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # `adobe/s3mock`, after MinIO and LocalStack both became unobtainable:
+    # `bitnami/minio` was retired, `quay.io/minio/minio:latest` answers 401,
+    # `dl.min.io` answers 410, and `localstack/localstack:latest` now refuses
+    # to start without a licence token. This one is Apache-2.0 and asks for
+    # nothing.
+    #
+    # Which server it is does not matter to what is being tested. What matters
+    # is that it is a real one, reached over HTTP at an address that comes
+    # from the environment -- because the bug this job exists to catch is a
+    # client built with `AmazonS3Builder::new()`, which reads neither the
+    # credentials nor the endpoint and so would try to reach AWS itself. No
+    # in-process fake can fail that way, which is exactly why neither
+    # `memory://` nor `file://` found it.
+    env:
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT: http://127.0.0.1:9090
+      AWS_ALLOW_HTTP: "true"
+      AWS_REGION: us-east-1
+      KAUS_S3_TEST_URL: s3://kaus-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: start an S3 server
+        run: |
+          set -euo pipefail
+          # s3mock creates its buckets on start, so there is no second tool to
+          # install just to make one.
+          docker run -d --name s3 -p 9090:9090 \
+            -e initialBuckets=kaus-test \
+            -e retainFilesOnExit=false \
+            adobe/s3mock:latest
+
+          # ListBuckets at the root, which is a plain 200. A GET on a bucket
+          # path is not: the first attempt here probed `/kaus-test`, `curl -f`
+          # turned that perfectly correct answer into a failure, and the job
+          # declared the server dead while printing logs that said it had been
+          # up for two minutes.
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9090/ > /dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          if ! curl -fsS http://127.0.0.1:9090/ > /dev/null 2>&1; then
+            echo "::error::the S3 server never came up"
+            docker logs s3 2>&1 | tail -40
+            exit 1
+          fi
+          # Create it, rather than trusting `initialBuckets`, which this
+          # image did not act on: the probe passed and the first call came
+          # back NoSuchBucket. One explicit command is cheaper than knowing
+          # which spelling of that setting a given tag honours.
+          aws --endpoint-url http://127.0.0.1:9090 s3 mb s3://kaus-test || true
+          aws --endpoint-url http://127.0.0.1:9090 s3 ls s3://kaus-test
+
+      - name: round trip
+        run: |
+          set -euo pipefail
+          cargo test -p kaus-snapshot --test s3_round_trip -- --nocapture \
+            2>&1 | tee /tmp/s3.log
+
+          # A skipped test passes, and this job exists precisely to not be
+          # skipped. If the configuration is wrong, fail loudly rather than
+          # report a green tick for three tests that returned immediately.
+          if grep -q "KAUS_S3_TEST_URL not set" /tmp/s3.log; then
+            echo "::error::the S3 tests skipped themselves; KAUS_S3_TEST_URL did not reach them"
+            exit 1
+          fi
+          grep -q "3 passed" /tmp/s3.log || {
+            echo "::error::expected three S3 tests to run"
+            exit 1
+          }
+
   advisories:
     name: cargo-deny (advisories, bans, licences, sources)
     runs-on: ubuntu-latest
