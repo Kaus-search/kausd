@@ -1408,6 +1408,8 @@ name = "kaus-api"
 version = "0.2.0"
 dependencies = [
  "axum",
+ "bytes",
+ "futures",
  "kaus-analysis",
  "kaus-collect",
  "kaus-core",
@@ -1423,6 +1425,7 @@ dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "proptest",
+ "reqwest 0.12.28",
  "rskafka",
  "serde",
  "serde_json",

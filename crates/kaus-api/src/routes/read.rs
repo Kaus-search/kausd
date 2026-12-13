@@ -5,7 +5,7 @@ use crate::engine::{AnalyzeRequest, AnalyzeResponse, ExplainRequest, ExplainResp
 use crate::error::{ApiError, ApiResult};
 use crate::obs;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use kaus_core::query::Query as KQuery;
 use kaus_core::search::{SearchRequest, SearchResponse};
@@ -46,6 +46,57 @@ pub(crate) async fn run_search(
     state: &AppState,
     req: SearchRequest,
 ) -> ApiResult<Json<SearchResponse>> {
+    run_search_from(state, req, None).await
+}
+
+/// [`run_search`], knowing whether another node sent this request here.
+///
+/// A search routed to a shard on another node is sent to that node and its
+/// answer returned unchanged. `forwarded_by` is the node that sent it, when
+/// one did: such a request is answered here or refused here, never passed on
+/// again, so two nodes reading different placements fail visibly rather than
+/// bouncing a request between them.
+pub(crate) async fn run_search_from(
+    state: &AppState,
+    req: SearchRequest,
+    forwarded_by: Option<String>,
+) -> ApiResult<Json<SearchResponse>> {
+    if let Some(url) = state
+        .engine
+        .route_to_peer(&req.index, req.routing.as_deref())?
+    {
+        if let Some(sender) = &forwarded_by {
+            return Err(crate::error::ApiError::from(KausError::Internal(format!(
+                "node `{sender}` forwarded a search for index `{}` here, and this node \
+                 would forward it on again. The two are reading different placements \
+                 for the index; one of them has a stale schema.",
+                req.index
+            ))));
+        }
+        let body = serde_json::to_vec(&req).map_err(|e| {
+            crate::error::ApiError::from(KausError::Internal(format!(
+                "a search request that was parsed could not be re-encoded to forward: {e}"
+            )))
+        })?;
+        let path = format!("/v1/indices/{}/_search", req.index);
+        let (status, bytes) = state
+            .peers
+            .forward(&url, &path, None, body.into(), "application/json")
+            .await
+            .map_err(|e| crate::error::ApiError::from(KausError::Internal(e)))?;
+        if !status.is_success() {
+            return Err(crate::error::ApiError::from_peer(status, &bytes));
+        }
+        let response: SearchResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            crate::error::ApiError::from(KausError::Internal(format!(
+                "the node at {url} answered this search with something that is not a \
+                 search response: {e}"
+            )))
+        })?;
+        obs::record_search(&req.index, response.took_ms, response.timed_out);
+        return Ok(Json(response));
+    }
+
     let index = req.index.clone();
     let (ms, budget) = search_deadline(state, req.timeout_ms);
     let deadline = Instant::now() + budget;
@@ -71,10 +122,35 @@ pub(crate) async fn run_search(
 pub async fn search(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    Query(params): Query<SearchParams>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<SearchResponse>> {
-    let req = request_from(&index, &body)?;
-    run_search(&state, req).await
+    let mut req = request_from(&index, &body)?;
+    // `?routing=` as well as a `routing` in the body, because that is where
+    // OpenSearch puts it and because a routing key in the URL is what lets a
+    // proxy or a client library set one without rewriting the query.
+    match (&req.routing, params.routing) {
+        (_, None) => {}
+        (None, Some(key)) => req.routing = Some(key),
+        (Some(body_key), Some(query_key)) if *body_key == query_key => {}
+        (Some(body_key), Some(query_key)) => {
+            return Err(ApiError::bad_request(format!(
+                "the request body routes on {body_key:?} and the URL on {query_key:?}. \
+                 They decide which shard answers, so a search cannot carry both."
+            )))
+        }
+    }
+    let from = crate::forward::Peers::already_forwarded(&headers);
+    run_search_from(&state, req, from).await
+}
+
+/// Query parameters the native search route accepts.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchParams {
+    /// Which shard to ask. See `IndexSchema::routing_field`.
+    #[serde(default)]
+    pub routing: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -12,6 +12,7 @@ use axum::Json;
 use kaus_core::KausError;
 use kaus_core::{CounterOp, DocId, Document, UpdateOp, WriteOp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 fn op_name(op: &WriteOp) -> &'static str {
@@ -164,7 +165,7 @@ pub async fn delete_doc(
     Ok(write_response(&index, Some(id), ack, "deleted", "deleted"))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BulkItem {
     pub item: usize,
     pub op: String,
@@ -179,7 +180,7 @@ pub struct BulkItem {
     pub error: Option<crate::error::ErrorDetail>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct BulkResponse {
     pub took_ms: u64,
     /// True when any item failed. The rest still applied.
@@ -194,12 +195,22 @@ pub async fn bulk(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Query(params): Query<WriteParams>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
     let started = Instant::now();
     let text = std::str::from_utf8(&body)
         .map_err(|e| ApiError::bad_request(format!("bulk body is not utf-8: {e}")))?;
+
+    // An index with shards on other nodes takes a different path: its
+    // operations have to be sorted by the node that can apply them. The
+    // ordinary path below is left exactly as it is, because it is the one
+    // almost every request takes and it is tuned for that.
+    if state.engine.is_distributed(&index) {
+        let from = crate::forward::Peers::already_forwarded(&headers);
+        return bulk_across_nodes(&state, &index, text, refresh, started, from).await;
+    }
 
     // The whole request runs in one blocking hop, and its operations reach the
     // engine as one run.
@@ -346,4 +357,296 @@ pub async fn refresh(
         index,
         refreshed: true,
     }))
+}
+
+/// A bulk request against an index whose shards are on more than one node.
+///
+/// Each operation is placed by the same rule every node uses, the ones for
+/// this node are applied here as one run, and the rest are sent on to the
+/// node that owns them -- one request per node, not one per document, so a
+/// batch split three ways costs three round trips rather than a thousand.
+/// The reply is assembled in the caller's order, so a client cannot tell
+/// from it which documents went where, only that each was written.
+///
+/// Each node's group is its own run and so its own atomic unit. That is a
+/// real difference from a single-node bulk and the honest thing to say about
+/// it is that a bulk spanning nodes can half-succeed: the items carry which
+/// ones did, as they always have, but there is no cross-node rollback and
+/// nothing here pretends otherwise.
+async fn bulk_across_nodes(
+    state: &AppState,
+    index: &str,
+    text: &str,
+    refresh: Refresh,
+    started: Instant,
+    forwarded_by: Option<String>,
+) -> ApiResult<Response> {
+    /// One line of the request, in its original position.
+    enum Entry {
+        /// Parsed and placed: the line's text, for sending on unchanged.
+        Op {
+            name: String,
+            id: Option<String>,
+            line: String,
+            op: WriteOp,
+        },
+        /// Did not parse, or cannot be placed at all.
+        Refused { name: String, error: ErrorBody },
+    }
+
+    let mut entries: Vec<Entry> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<WriteOp>(line) {
+            Ok(op) => {
+                obs::record_write(index, op_name(&op));
+                entries.push(Entry::Op {
+                    name: op_name(&op).to_string(),
+                    id: op_id(&op),
+                    line: line.to_string(),
+                    op,
+                });
+            }
+            Err(e) => entries.push(Entry::Refused {
+                name: "unknown".into(),
+                error: ApiError::bad_request(format!("line {}: {e}", n + 1)).body(),
+            }),
+        }
+    }
+    if entries.is_empty() {
+        return Err(ApiError::bad_request("bulk body had no operations"));
+    }
+
+    // Sort the operations by the node that will apply them. `None` is this
+    // one; an error means the operation cannot be placed anywhere and is
+    // reported against that item rather than failing the request.
+    let mut here: Vec<(usize, WriteOp)> = Vec::new();
+    let mut away: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    let mut refused: BTreeMap<usize, ErrorBody> = BTreeMap::new();
+    for (slot, entry) in entries.iter().enumerate() {
+        let Entry::Op { line, op, .. } = entry else {
+            continue;
+        };
+        match state.engine.route_op_to_peer(index, op) {
+            Ok(None) => here.push((slot, op.clone())),
+            Ok(Some(url)) => away.entry(url).or_default().push((slot, line.clone())),
+            Err(e) => {
+                refused.insert(slot, ApiError::from(e).body());
+            }
+        }
+    }
+
+    // A forwarded request is answered where it lands. If this node would send
+    // part of it on again, the two nodes are reading different placements and
+    // that is worth saying rather than working around.
+    if let (Some(sender), false) = (&forwarded_by, away.is_empty()) {
+        return Err(ApiError::from(KausError::Internal(format!(
+            "node `{sender}` forwarded a bulk request for index `{index}` here, and \
+             this node would forward part of it on again. The two are reading \
+             different placements for the index; one of them has a stale schema."
+        ))));
+    }
+
+    // This node's share, as one run.
+    let mut acks: BTreeMap<usize, Result<WriteAck, KausError>> = BTreeMap::new();
+    if !here.is_empty() {
+        let engine = state.engine.clone();
+        let idx = index.to_string();
+        let (slots, ops): (Vec<usize>, Vec<WriteOp>) = here.into_iter().unzip();
+        let results = blocking(move || Ok(engine.apply_batch(&idx, ops))).await?;
+        for (slot, result) in slots.into_iter().zip(results) {
+            acks.insert(slot, result);
+        }
+    }
+
+    // Everyone else's, one request each, all in flight together: a batch
+    // split three ways should cost one round trip, not three in a row.
+    let sends = away.into_iter().map(|(url, group)| {
+        let peers = state.peers.clone();
+        let index = index.to_string();
+        async move {
+            let body: String = group
+                .iter()
+                .map(|(_, line)| format!("{line}\n"))
+                .collect::<Vec<_>>()
+                .concat();
+            let path = format!("/v1/indices/{index}/_bulk");
+            let sent = peers
+                .forward(
+                    &url,
+                    &path,
+                    None,
+                    body.into_bytes().into(),
+                    "application/x-ndjson",
+                )
+                .await;
+            (url, group, sent)
+        }
+    });
+    let answered = futures::future::join_all(sends).await;
+
+    let mut from_peers: BTreeMap<usize, BulkItem> = BTreeMap::new();
+    for (_url, group, sent) in answered {
+        // A node that could not be reached fails its own operations and
+        // nobody else's. Failing the whole request would throw away the work
+        // the other nodes did and have already made durable.
+        let failed = |message: String| ApiError::from(KausError::Internal(message)).body().error;
+        let (status, bytes) = match sent {
+            Ok(answer) => answer,
+            Err(e) => {
+                for (slot, _) in &group {
+                    from_peers.insert(
+                        *slot,
+                        BulkItem {
+                            item: 0,
+                            op: "unknown".into(),
+                            status: 503,
+                            id: None,
+                            offset: None,
+                            version: None,
+                            error: Some(failed(e.clone())),
+                        },
+                    );
+                }
+                continue;
+            }
+        };
+        let parsed: Option<BulkResponse> = if status.is_success() {
+            serde_json::from_slice(&bytes).ok()
+        } else {
+            None
+        };
+        match parsed {
+            // The peer answers in the order it was sent, so its items line up
+            // with this group's slots one for one.
+            Some(response) if response.items.len() == group.len() => {
+                for ((slot, _), item) in group.iter().zip(response.items) {
+                    from_peers.insert(*slot, item);
+                }
+            }
+            _ => {
+                let detail = ApiError::from_peer(status, &bytes);
+                for (slot, _) in &group {
+                    from_peers.insert(
+                        *slot,
+                        BulkItem {
+                            item: 0,
+                            op: "unknown".into(),
+                            status: detail.status().as_u16(),
+                            id: None,
+                            offset: None,
+                            version: None,
+                            error: Some(ErrorBody::of(&detail.0).error),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Back into the caller's order.
+    let mut items: Vec<BulkItem> = Vec::with_capacity(entries.len());
+    let mut errors = false;
+    let mut last_offset: Option<u64> = None;
+    for (slot, entry) in entries.into_iter().enumerate() {
+        let item = items.len();
+        let mut push = |mut bi: BulkItem| {
+            bi.item = item;
+            if bi.error.is_some() {
+                errors = true;
+            }
+            if let Some(offset) = bi.offset {
+                last_offset = Some(offset);
+            }
+            items.push(bi);
+        };
+        match entry {
+            Entry::Refused { name, error } => push(BulkItem {
+                item,
+                op: name,
+                status: 400,
+                id: None,
+                offset: None,
+                version: None,
+                error: Some(error.error),
+            }),
+            Entry::Op { name, id, .. } => {
+                if let Some(error) = refused.remove(&slot) {
+                    push(BulkItem {
+                        item,
+                        op: name,
+                        status: 400,
+                        id,
+                        offset: None,
+                        version: None,
+                        error: Some(error.error),
+                    });
+                } else if let Some(mut from_peer) = from_peers.remove(&slot) {
+                    // Keep this node's view of what the operation was: the
+                    // peer reports the same thing, but the names and ids here
+                    // came from the caller's own line.
+                    from_peer.op = name;
+                    if from_peer.id.is_none() {
+                        from_peer.id = id;
+                    }
+                    push(from_peer);
+                } else {
+                    match acks.remove(&slot) {
+                        Some(Ok(ack)) => push(BulkItem {
+                            item,
+                            op: name,
+                            status: if ack.created { 201 } else { 200 },
+                            id,
+                            offset: Some(ack.offset),
+                            version: ack.version,
+                            error: None,
+                        }),
+                        Some(Err(e)) => {
+                            let e = ApiError::from(e);
+                            push(BulkItem {
+                                item,
+                                op: name,
+                                status: e.status().as_u16(),
+                                id,
+                                offset: None,
+                                version: None,
+                                error: Some(ErrorBody::of(&e.0).error),
+                            });
+                        }
+                        None => push(BulkItem {
+                            item,
+                            op: name,
+                            status: 500,
+                            id,
+                            offset: None,
+                            version: None,
+                            error: Some(
+                                ApiError::from(KausError::Internal(
+                                    "this operation was never routed to a node".into(),
+                                ))
+                                .body()
+                                .error,
+                            ),
+                        }),
+                    }
+                }
+            }
+        }
+    }
+
+    // Only this node's own writes can be waited for here; a peer settled its
+    // own before answering.
+    if let Some(offset) = last_offset {
+        settle(state, index, offset, refresh).await?;
+    }
+
+    Ok(Json(BulkResponse {
+        took_ms: started.elapsed().as_millis() as u64,
+        errors,
+        items,
+    })
+    .into_response())
 }

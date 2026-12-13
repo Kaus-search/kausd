@@ -1000,6 +1000,17 @@ impl TantivyEngine {
         }
     }
 
+    /// The address of the node holding a shard.
+    fn peer_url(&self, index: &str, shards: &Shards, shard: usize) -> Result<String> {
+        let node = shards.owner(shard).node;
+        self.opts.peers.get(&node).cloned().ok_or_else(|| {
+            KausError::Internal(format!(
+                "index `{index}` places shard {shard} on node `{node}`, which has no \
+                 address. This should have been caught when the index opened."
+            ))
+        })
+    }
+
     /// One append run over a shared log, for operations bound for several
     /// shards of one index.
     ///
@@ -2674,6 +2685,68 @@ impl Engine for TantivyEngine {
 
     fn scroll_clear_all(&self) -> Result<usize> {
         Ok(self.scrolls.clear_all())
+    }
+
+    fn node_id(&self) -> String {
+        self.opts.node_id.clone()
+    }
+
+    fn is_distributed(&self, index: &str) -> bool {
+        self.shards(index)
+            .map(|s| !s.whole_index_is_here())
+            .unwrap_or(false)
+    }
+
+    fn route_op_to_peer(&self, index: &str, op: &WriteOp) -> Result<Option<String>> {
+        let shards = self.shards(index)?;
+        if shards.whole_index_is_here() {
+            return Ok(None);
+        }
+        match shards.route_write(op)? {
+            ShardsFor::One(shard) => {
+                if shards.at(shard).is_ok() {
+                    return Ok(None);
+                }
+                self.peer_url(index, &shards, shard).map(Some)
+            }
+            // It has to reach every shard, and they are not all here. There
+            // is no one node to send it to: forwarding it anywhere would
+            // apply it to that node's shards and silently miss the rest.
+            ShardsFor::Every => Err(KausError::BadRequest(format!(
+                "this operation on index `{index}` cannot be placed on one shard, and \
+                 the index's shards are on more than one node. Give it a routing key, \
+                 or send it to each node. Writes that span nodes are not built yet."
+            ))),
+        }
+    }
+
+    fn route_to_peer(&self, index: &str, routing: Option<&str>) -> Result<Option<String>> {
+        let shards = self.shards(index)?;
+        if shards.whole_index_is_here() {
+            return Ok(None);
+        }
+        // Only a request that names one shard has one node. Without a routing
+        // key the answer needs every shard, and the engine's own refusal says
+        // that better than a forward to a node that would refuse identically.
+        let Some(key) = routing else {
+            return Ok(None);
+        };
+        let shard = shards.schema.shard_of(key);
+        if shards.at(shard).is_ok() {
+            return Ok(None);
+        }
+        let node = shards.owner(shard).node;
+        self.opts
+            .peers
+            .get(&node)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                KausError::Internal(format!(
+                    "index `{index}` places shard {shard} on node `{node}`, which has no \
+                 address. This should have been caught when the index opened."
+                ))
+            })
     }
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {

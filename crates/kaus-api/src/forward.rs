@@ -1,0 +1,99 @@
+//! Sending a request to the node that can answer it.
+//!
+//! A distributed index places each shard on a node. A request that routes to
+//! a shard this node does not hold cannot be answered here, and the useful
+//! thing to do with it is not to refuse but to ask the node that holds it.
+//!
+//! This lives at the HTTP layer rather than in the engine, and deliberately.
+//! The engine is synchronous and knows about indexes and shards; it has no
+//! business holding a connection pool. What it does know is *where* a shard
+//! is, and that is all it has to say -- `Engine::route_to_peer` returns a
+//! node's base URL and this module does the rest.
+//!
+//! One hop, never two. A forwarded request carries a header saying so, and a
+//! node that receives one will not forward it again: if the placement two
+//! nodes are reading has somehow diverged, the request fails with an error
+//! that says which nodes disagreed, rather than going round between them
+//! until something times out.
+
+use axum::http::{HeaderMap, StatusCode};
+use bytes::Bytes;
+use std::time::Duration;
+
+/// Marks a request that has already been forwarded once.
+pub const FORWARDED_BY: &str = "x-kaus-forwarded-by";
+
+/// A client for talking to the other nodes.
+#[derive(Clone)]
+pub struct Peers {
+    http: reqwest::Client,
+    /// This node's name, for the loop-guard header and its error.
+    node_id: String,
+}
+
+impl Peers {
+    #[must_use]
+    pub fn new(node_id: String, request_timeout: Duration) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(request_timeout)
+            // A node talks to a handful of peers over and over, so the pool
+            // matters more than it would for scattered traffic: without kept
+            // connections every forwarded request pays a TCP handshake, which
+            // on a query that takes under a millisecond is most of its cost.
+            .pool_max_idle_per_host(32)
+            .build()
+            .expect("an HTTP client with no TLS roots to load cannot fail to build");
+        Peers { http, node_id }
+    }
+
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
+    /// Whether this request has already been forwarded by another node.
+    #[must_use]
+    pub fn already_forwarded(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(FORWARDED_BY)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+    }
+
+    /// Send a request on to the node that holds the shard, and return its
+    /// answer unchanged.
+    ///
+    /// The peer's status and body are passed through as they are, including
+    /// its errors: the caller asked this cluster a question, and the answer
+    /// is the answer whichever node produced it. Only a failure to reach the
+    /// peer at all becomes an error of this node's own, because that is the
+    /// one thing the peer cannot tell anybody about.
+    pub async fn forward(
+        &self,
+        base_url: &str,
+        path: &str,
+        query: Option<&str>,
+        body: Bytes,
+        content_type: &str,
+    ) -> Result<(StatusCode, Bytes), String> {
+        let url = match query {
+            Some(q) if !q.is_empty() => format!("{base_url}{path}?{q}"),
+            _ => format!("{base_url}{path}"),
+        };
+        let sent = self
+            .http
+            .post(&url)
+            .header("content-type", content_type)
+            .header(FORWARDED_BY, &self.node_id)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| format!("could not reach the node holding this shard at {url}: {e}"))?;
+        let status = sent.status();
+        let bytes = sent
+            .bytes()
+            .await
+            .map_err(|e| format!("the node at {url} answered but the body did not arrive: {e}"))?;
+        Ok((status, bytes))
+    }
+}

@@ -308,14 +308,17 @@ thing everywhere. It buys query throughput, not capacity: 2.5x OpenSearch's
 queries at a fifth of its memory, indexing within 6% of it, and 32% below
 unsharded Kaus at writing — [docs/comparison.md](docs/comparison.md) has the
 numbers and [docs/sharding.md](docs/sharding.md) the reasoning.
-**Shard placement across machines** — an index can name the node holding each
-shard (`shard_nodes`), and each node is started with `--node-id` and `--peer
-id=url`. A node opens only the shards named for it, and a request for a shard
-it does not hold is refused naming the node that does, rather than answered
-from the shards that happen to be local. Forwarding between nodes is not built
-yet, so a client that routes its own requests works across machines today and
-one that does not, does not — [docs/sharding.md](docs/sharding.md) has the
-table of what answers and what refuses.
+**Sharding across machines** — an index can name the node holding each shard
+(`shard_nodes`), and each node is started with `--node-id` and `--peer
+id=url`. A node opens only the shards named for it, and a request carrying a
+routing key can go to any node: one that routes elsewhere is forwarded to the
+node that holds the shard and its answer returned unchanged, with a bulk
+request split by node and each share sent once. Work that needs *every* shard
+— an unrouted search, a count, a delete by query — is refused rather than
+answered from the shards that happen to be local, because a partial answer
+reported as a whole one is worse than no answer. Scatter-gather across nodes
+is the remaining piece — [docs/sharding.md](docs/sharding.md) has the table of
+what answers and what refuses.
 **Write streams** — one index can have several logs and writers, chosen by
 hashing the document id, so writes to different documents stop queueing behind
 each other. Still one index on one machine: see

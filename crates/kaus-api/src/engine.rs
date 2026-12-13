@@ -213,6 +213,40 @@ pub trait Engine: Send + Sync + 'static {
 
     fn count(&self, index: &str, query: &Query) -> Result<usize>;
 
+    /// The base URL of the node holding the shard a request routes to, or
+    /// `None` when this node holds it and can answer.
+    ///
+    /// This is how an engine that knows nothing about the network tells the
+    /// HTTP layer, which does, where to send a request it cannot answer. An
+    /// engine with no notion of placement says `None` to everything, which is
+    /// the right answer for one: every shard it has is its own.
+    ///
+    /// `routing` is the request's routing key. Without one there is usually
+    /// no single shard and so no single node, and this says `None` -- the
+    /// request then fails in the engine with an error explaining that it
+    /// needed every shard, which is more useful than forwarding it somewhere
+    /// that would say the same thing.
+    fn route_to_peer(&self, _index: &str, _routing: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Whether this index has shards on other nodes.
+    ///
+    /// Lets a caller keep one path for the ordinary case and reach for the
+    /// splitting-and-forwarding one only when there is something to split.
+    fn is_distributed(&self, _index: &str) -> bool {
+        false
+    }
+
+    /// The node that should apply one write, or `None` for this one.
+    ///
+    /// An error means the write cannot be placed at all -- it names no shard,
+    /// or it names several and they are not all here -- and is the answer to
+    /// give for that operation.
+    fn route_op_to_peer(&self, _index: &str, _op: &kaus_core::WriteOp) -> Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Open a scroll: a walk over a whole result set that keeps seeing the
     /// index as it was when the walk began. Returns the first page and the id
     /// the caller passes back to [`Engine::scroll_next`].
@@ -300,6 +334,12 @@ pub trait Engine: Send + Sync + 'static {
     }
 
     /// The data directory, so routes can find the repository registry.
+    /// What this node calls itself. Used to mark a forwarded request so it
+    /// is never forwarded twice, and to say which node refused something.
+    fn node_id(&self) -> String {
+        "kaus".to_string()
+    }
+
     fn data_dir(&self) -> Option<&std::path::Path> {
         None
     }

@@ -59,6 +59,29 @@ impl ApiError {
         ApiError(KausError::BadRequest(msg.into()))
     }
 
+    /// The error another node gave, carried back to the caller.
+    ///
+    /// The caller asked this cluster a question and the answer is the
+    /// answer, whichever node produced it, so the peer's message is passed
+    /// through word for word and its status is preserved by picking the
+    /// variant that carries the same one. Wrapping it in an internal error
+    /// instead would turn the peer's "no such index" into this node's
+    /// "something went wrong", which is strictly less true.
+    pub fn from_peer(status: StatusCode, body: &[u8]) -> Self {
+        let message = serde_json::from_slice::<ErrorBody>(body)
+            .map(|b| b.error.message)
+            .unwrap_or_else(|_| String::from_utf8_lossy(body).trim().to_string());
+        ApiError(match status.as_u16() {
+            404 => KausError::IndexNotFound(message),
+            409 => KausError::AlreadyExists(message),
+            400 => KausError::BadRequest(message),
+            // `Timeout` carries a number of milliseconds and not a message,
+            // so a peer's timeout keeps its wording as an internal error
+            // rather than losing it to a made-up duration.
+            _ => KausError::Internal(message),
+        })
+    }
+
     pub fn status(&self) -> StatusCode {
         StatusCode::from_u16(self.0.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }

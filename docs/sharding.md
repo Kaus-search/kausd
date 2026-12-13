@@ -270,35 +270,47 @@ directories are never created on it, so it never holds or writes data another
 node owns. A request routed to a shard it holds is served exactly as it was
 before any of this existed, at the same cost.
 
-**Forwarding between nodes is not built yet.** Until it is, a request for a
-shard on another node is refused, and the refusal names the node to ask:
+A request can go to any node. One that routes to a shard this node does not
+hold is sent on to the node that does, and its answer comes back unchanged --
+so a client does not need to know the placement, only a routing key. A bulk
+request is sorted by node and each node's share sent in one request, all of
+them in flight together, so a batch split three ways costs one round trip
+rather than three.
 
-```
-shard 2 of index `posts` is held by node `b`, not by this one.
-Send this request to that node; forwarding between nodes is not built yet
-```
+Forwarding is one hop, never two. A forwarded request carries a header saying
+which node sent it, and a node that receives one answers or refuses it rather
+than passing it on. If two nodes somehow read different placements -- one with
+a stale schema -- the request fails saying exactly that, instead of going
+round between them until something times out.
 
-That is a deliberate half-step rather than an oversight. The alternative --
-answering from the shards that happen to be local -- gives a count short by
-the other nodes' documents, a search missing their hits, and a get that
-reports a document as absent when it is merely elsewhere. Every one of those
-looks like a correct answer. So anything that cannot be placed on a shard
-this node holds refuses instead:
+What still has no answer is a request that needs *every* shard, because there
+is no one node to send it to and answering from the shards that happen to be
+local would be a partial answer reported as a whole one: a count short by the
+other nodes' documents, a search missing their hits, a get reporting a
+document absent when it is only elsewhere. Those refuse:
 
-| | on a distributed index |
+| | on an index spread across nodes |
 |---|---|
-| routed search, routed write | served, if the shard is here; refused naming the node if not |
-| unrouted search | refused: it would be this node's hits reported as the index's |
+| routed search | answered, here or by the node that holds the shard |
+| routed write, bulk | answered; a bulk is split by node and each share sent once |
+| unrouted search | refused: it would be some nodes' hits reported as the index's |
 | count, index statistics | refused: a smaller number is not a partial number |
 | get by id, with a routing field | refused: "not found" and "not here" are different answers |
-| delete by query, id-only writes | refused: they must reach shards this node cannot write to |
+| delete by query, id-only writes | refused: no single node can apply them |
 | an index naming no nodes | unchanged, in every respect |
 
-What this buys today is the hard half: the placement rule, agreed by every
-node, with each node holding exactly its share and saying plainly what it
-cannot answer. What it does not buy yet is a client that can send one request
-anywhere and have it answered. A client that routes its own requests -- which
-is to say, one that knows its tenants -- already works across machines.
+Two things about a bulk that crosses nodes are worth saying plainly. Each
+node's share is its own run and so its own atomic unit, which means such a
+request can half-succeed; the items say which parts did, as they always have,
+and there is no cross-node rollback. And a node that cannot be reached fails
+its own operations and nobody else's, rather than failing the whole request
+and discarding work the other nodes have already made durable.
+
+So what works today is **routed distribution**: an index with a routing key
+that nearly every request carries scales across machines, and adding machines
+adds capacity and throughput together. That is the mode this document argues
+is the one worth having. Scatter-gather across nodes is the remaining piece,
+and it is the one that forces the global-IDF decision above.
 
 ## What has not been measured
 

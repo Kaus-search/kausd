@@ -29,6 +29,8 @@ use tower_http::trace::TraceLayer;
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<dyn Engine>,
+    /// For sending a request on to the node that holds its shard.
+    pub peers: Arc<crate::forward::Peers>,
     pub queries: Arc<NamedQueries>,
     /// Index aliases, which only the Elasticsearch-compatible routes use.
     pub aliases: Arc<crate::es_aliases::Aliases>,
@@ -42,8 +44,13 @@ pub struct AppState {
 impl AppState {
     pub fn new(engine: Arc<dyn Engine>) -> Self {
         let aliases = Arc::new(crate::es_aliases::Aliases::load(engine.data_dir()));
+        let node_id = engine.node_id();
         AppState {
             engine,
+            peers: Arc::new(crate::forward::Peers::new(
+                node_id,
+                std::time::Duration::from_secs(30),
+            )),
             queries: Arc::new(NamedQueries::new()),
             aliases,
             metrics: obs::install(),
