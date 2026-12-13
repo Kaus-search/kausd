@@ -312,6 +312,46 @@ impl PartialOrd for AggKey {
     }
 }
 
+/// Every term ordinal in a whole range of documents, without a rank per document.
+///
+/// [`for_each_ord`] asks the column index where each document's values begin, and
+/// for an optional or multi-valued column that question is a rank query — a search
+/// through the index — once per document. Over a whole segment that is the dominant
+/// cost of a terms aggregation, and what it computes is a row range that was
+/// contiguous all along: the rows belonging to documents `a..b` are exactly the rows
+/// from `rank(a)` to `rank(b)`. Two ranks for the range, then a straight walk over
+/// the values, with no index lookup per document at all.
+///
+/// **Only correct when every document in the range is wanted.** The row range says
+/// nothing about which document a row came from, so a caller that wanted a subset
+/// would count rows belonging to documents it meant to skip. The caller must have
+/// established both halves of that: the query matches every document, and the
+/// segment has no deletes. Returns `false`, having counted nothing, if the slot
+/// holds no string column — the caller falls back to the per-document path.
+pub fn for_each_ord_in_range(
+    ff: &SegmentFastFields,
+    slot: usize,
+    docs: std::ops::Range<u32>,
+    f: &mut impl FnMut(u64),
+) -> bool {
+    use tantivy::columnar::ColumnValues;
+    let Some(FastColumn::Str(c)) = ff.column(slot) else {
+        return false;
+    };
+    let col = c.ords();
+    for row in col.index.docid_range_to_rowids(docs) {
+        f(col.values.get_val(row));
+    }
+    true
+}
+
+/// Whether `slot` holds a string column in this segment, which is what
+/// [`for_each_ord_in_range`] needs. Lets a caller decide it can scan before it
+/// starts counting, rather than discovering it cannot halfway through.
+pub fn has_str_column(ff: &SegmentFastFields, slot: usize) -> bool {
+    matches!(ff.column(slot), Some(FastColumn::Str(_)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

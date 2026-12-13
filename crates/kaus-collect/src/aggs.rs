@@ -240,6 +240,70 @@ impl AggsPlan {
         Ok(SegAggs { nodes })
     }
 
+    /// Whether this plan can count a whole segment without walking it.
+    ///
+    /// Only an ordinal terms count can: it reads one column and adds one to a
+    /// slot, so the rows can be taken in column order and nothing cares which
+    /// document each came from. Every other aggregation either needs the
+    /// document (a filter's predicate, a script's position) or reads a column
+    /// the scan does not know how to walk, so the presence of one sends the
+    /// whole segment down the per-document path rather than splitting the work
+    /// in two and reading the columns twice.
+    fn scannable(&self) -> bool {
+        !self.specs.is_empty()
+            && self
+                .specs
+                .iter()
+                .all(|(_, spec)| matches!(spec, AggSpec::Terms { .. }))
+    }
+
+    /// Count every document of a segment straight from the columns.
+    ///
+    /// The per-document path asks the column index where each document's values
+    /// start, which for an optional or multi-valued column is a rank query once
+    /// per document and, over a whole segment, the bulk of a terms aggregation's
+    /// time. When the whole segment is wanted, those row ranges are one
+    /// contiguous run, and the counting is a walk over the values with no index
+    /// lookup in it at all.
+    ///
+    /// **The caller must have established that every document in `0..max_doc` is
+    /// wanted** -- the query matches everything, and the segment has no deletes.
+    /// A row does not say which document it belongs to, so a caller that wanted
+    /// a subset would count rows it meant to skip. Returns `false` having counted
+    /// nothing if any slot is not a string column, leaving the caller to walk.
+    fn scan_all(&self, state: &mut SegAggs, max_doc: u32, ff: &SegmentFastFields) -> bool {
+        // Decide before counting anything. Giving up halfway would leave the
+        // nodes already scanned holding counts, and the caller's fallback would
+        // then walk the same documents again and count them twice -- a wrong
+        // answer rather than a slow one.
+        let eligible = state
+            .nodes
+            .iter()
+            .zip(self.specs.iter())
+            .all(|(node, (_, spec))| match (node, spec) {
+                (SegAgg::Terms(TermCounts::Ords(_)), AggSpec::Terms { slot, .. }) => {
+                    fields::has_str_column(ff, *slot)
+                }
+                _ => false,
+            });
+        if !eligible {
+            return false;
+        }
+        for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
+            let (SegAgg::Terms(TermCounts::Ords(by_ord)), AggSpec::Terms { slot, .. }) =
+                (node, spec)
+            else {
+                unreachable!("checked above")
+            };
+            fields::for_each_ord_in_range(ff, *slot, 0..max_doc, &mut |ord| {
+                if let Some(c) = by_ord.get_mut(ord as usize) {
+                    *c += 1;
+                }
+            });
+        }
+        true
+    }
+
     fn collect(&self, state: &mut SegAggs, doc: u32, ff: &SegmentFastFields, eval: &SegmentEval) {
         for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
             match (node, spec) {
@@ -634,6 +698,12 @@ pub struct AggsCollector {
     plan: Arc<AggsPlan>,
     env: Arc<EvalEnv>,
     deadline: Arc<Deadline>,
+    /// Whether the query this collector runs under matches every document.
+    ///
+    /// Set by the caller that compiled the query, because only it knows. It is
+    /// half of what lets a segment be counted straight from its columns; the
+    /// other half, that the segment has no deletes, is checked per segment.
+    matches_every_doc: bool,
 }
 
 impl AggsCollector {
@@ -642,7 +712,19 @@ impl AggsCollector {
             plan,
             env,
             deadline,
+            matches_every_doc: false,
         }
+    }
+
+    /// Declare that the query matches every document in the index.
+    ///
+    /// Wrong here means wrong answers, not slow ones: it lets a terms
+    /// aggregation count whole columns without checking which documents the
+    /// rows belong to. The default is `false`, so a caller that does not know
+    /// gets the walk.
+    pub fn matching_every_doc(mut self, yes: bool) -> Self {
+        self.matches_every_doc = yes;
+        self
     }
 
     /// Open a child against fast-field columns the caller already holds.
@@ -669,6 +751,17 @@ pub struct AggsSegmentCollector {
 }
 
 impl AggsSegmentCollector {
+    /// Count this whole segment straight from its columns, skipping the walk.
+    ///
+    /// Returns `false`, having counted nothing, if this plan cannot be answered
+    /// that way — the caller then drives the segment a document at a time as
+    /// usual. See [`AggsPlan::scan_all`] for what the caller must have
+    /// established before calling this: the query matches every document, and
+    /// the segment has no deletes.
+    pub fn scan_whole_segment(&mut self, max_doc: u32) -> bool {
+        self.plan.scannable() && self.plan.scan_all(&mut self.state, max_doc, &self.ff)
+    }
+
     pub(crate) fn open(
         plan: Arc<AggsPlan>,
         env: Arc<EvalEnv>,
@@ -738,6 +831,19 @@ impl Collector for AggsCollector {
         reader: &SegmentReader,
     ) -> tantivy::Result<<Self::Child as SegmentCollector>::Fruit> {
         let mut child = self.for_segment(ord, reader)?;
+        // A whole segment, counted from its columns rather than walked. Needs
+        // the query to match everything and the segment to have no deletes: a
+        // deleted document still has its rows in the column, and the scan has
+        // no way to leave them out.
+        if self.matches_every_doc
+            && reader.alive_bitset().is_none()
+            && self.plan.scannable()
+            && self
+                .plan
+                .scan_all(&mut child.state, reader.max_doc(), &child.ff)
+        {
+            return Ok(child.harvest());
+        }
         child.timed_out = drive_segment(&mut child, weight, reader, &self.deadline, false)?;
         Ok(child.harvest())
     }

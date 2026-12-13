@@ -46,6 +46,9 @@ pub struct SearchCollector {
     collapse: Option<CollapseCollector>,
     aggs: Option<AggsCollector>,
     deadline: Arc<Deadline>,
+    /// Whether the query matches every document. See
+    /// [`SearchCollector::matching_every_doc`].
+    matches_every_doc: bool,
 }
 
 impl SearchCollector {
@@ -56,7 +59,18 @@ impl SearchCollector {
             collapse: None,
             aggs: None,
             deadline,
+            matches_every_doc: false,
         }
+    }
+
+    /// Declare that the query matches every document in the index.
+    ///
+    /// Only the caller that compiled the query knows this, and getting it wrong
+    /// gives wrong answers rather than slow ones, so the default is `false` and
+    /// a caller that is unsure should leave it alone.
+    pub fn matching_every_doc(mut self, yes: bool) -> Self {
+        self.matches_every_doc = yes;
+        self
     }
 
     pub fn with_top_hits(mut self, top: TopHitsCollector) -> Self {
@@ -162,6 +176,33 @@ impl Collector for SearchCollector {
     ) -> tantivy::Result<SegFruit> {
         let scoring = self.requires_scoring();
         let mut child = self.for_segment(ord, reader)?;
+        // An aggregation-only request over everything -- `size: 0` with a query
+        // that matches the whole index -- never looks at a document, only at
+        // columns, so it does not need the segment walked. Deletes rule it out:
+        // a deleted document's rows are still in the column and the scan cannot
+        // tell them apart.
+        //
+        // `size: 0` still builds a top-hits collector, because the response
+        // carries the number of matches whether or not it carries any hit. That
+        // collector is the only reason the walk would be needed, and when the
+        // query matches everything and nothing is deleted the number it would
+        // have arrived at is the segment's length. So it is told, and the walk
+        // is skipped.
+        if self.matches_every_doc
+            && child.collapse.is_none()
+            && reader.alive_bitset().is_none()
+            && self.top.as_ref().is_none_or(|t| !t.wants_hits())
+        {
+            let max_doc = reader.max_doc();
+            if let Some(a) = &mut child.aggs {
+                if a.scan_whole_segment(max_doc) {
+                    if let Some(t) = &mut child.top {
+                        t.count_matches_unseen(max_doc as usize);
+                    }
+                    return Ok(child.harvest());
+                }
+            }
+        }
         if drive_segment(&mut child, weight, reader, &self.deadline, scoring)? {
             if let Some(c) = &mut child.top {
                 c.mark_timed_out();

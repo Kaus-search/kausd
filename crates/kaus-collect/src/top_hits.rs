@@ -46,6 +46,16 @@ pub struct TopHitsCollector {
 }
 
 impl TopHitsCollector {
+    /// Whether this collector needs to be shown documents.
+    ///
+    /// `size: 0` asks only how many documents matched: no hit is kept and no
+    /// sort key is ever evaluated. A caller that can work the count out another
+    /// way can then skip the walk entirely and hand the number over with
+    /// [`TopHitsSegmentCollector::count_matches_unseen`].
+    pub fn wants_hits(&self) -> bool {
+        self.size > 0
+    }
+
     pub fn new(
         sort: Arc<CompiledSort>,
         env: Arc<EvalEnv>,
@@ -130,6 +140,17 @@ impl TopHitsSegmentCollector {
             timed_out: false,
             key_buf: Vec::new(),
         }
+    }
+
+    /// Record `n` matches without being shown them.
+    ///
+    /// Only for a caller that knows how many documents matched without walking
+    /// them — a query matching every document over a segment with no deletes,
+    /// where the answer is the segment's length. Safe only when no hit is
+    /// wanted, since nothing here can keep a hit it was never shown; see
+    /// [`TopHitsCollector::wants_hits`].
+    pub fn count_matches_unseen(&mut self, n: usize) {
+        self.total += n;
     }
 }
 
