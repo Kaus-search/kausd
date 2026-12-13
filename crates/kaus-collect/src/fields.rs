@@ -312,44 +312,81 @@ impl PartialOrd for AggKey {
     }
 }
 
-/// Every term ordinal in a whole range of documents, without a rank per document.
+/// Every numeric value in a whole range of documents, without a rank per document.
 ///
-/// [`for_each_ord`] asks the column index where each document's values begin, and
-/// for an optional or multi-valued column that question is a rank query — a search
-/// through the index — once per document. Over a whole segment that is the dominant
-/// cost of a terms aggregation, and what it computes is a row range that was
-/// contiguous all along: the rows belonging to documents `a..b` are exactly the rows
-/// from `rank(a)` to `rank(b)`. Two ranks for the range, then a straight walk over
-/// the values, with no index lookup per document at all.
-///
-/// **Only correct when every document in the range is wanted.** The row range says
-/// nothing about which document a row came from, so a caller that wanted a subset
-/// would count rows belonging to documents it meant to skip. The caller must have
-/// established both halves of that: the query matches every document, and the
-/// segment has no deletes. Returns `false`, having counted nothing, if the slot
-/// holds no string column — the caller falls back to the per-document path.
-pub fn for_each_ord_in_range(
+/// The numeric counterpart of [`for_each_ord_in_range`], with the same rule: the
+/// caller must have established that every document in the range counts, because a
+/// row does not say which document it belongs to. Returns `false`, having read
+/// nothing, if the slot holds a column this cannot walk.
+pub fn for_each_num_in_range(
     ff: &SegmentFastFields,
     slot: usize,
     docs: std::ops::Range<u32>,
-    f: &mut impl FnMut(u64),
+    f: &mut impl FnMut(f64),
 ) -> bool {
     use tantivy::columnar::ColumnValues;
-    let Some(FastColumn::Str(c)) = ff.column(slot) else {
-        return false;
-    };
-    let col = c.ords();
-    for row in col.index.docid_range_to_rowids(docs) {
-        f(col.values.get_val(row));
+    macro_rules! walk {
+        ($c:expr, $conv:expr) => {{
+            let col = $c;
+            for row in col.index.docid_range_to_rowids(docs.clone()) {
+                #[allow(clippy::redundant_closure_call)]
+                f($conv(col.values.get_val(row)));
+            }
+            true
+        }};
     }
-    true
+    match ff.column(slot) {
+        Some(FastColumn::I64(c)) => walk!(c, |v: i64| v as f64),
+        Some(FastColumn::U64(c)) => walk!(c, |v: u64| v as f64),
+        Some(FastColumn::F64(c)) => walk!(c, |v: f64| v),
+        Some(FastColumn::Bool(c)) => walk!(c, |b: bool| if b { 1.0 } else { 0.0 }),
+        Some(FastColumn::Date(c)) => {
+            walk!(c, |d: tantivy::DateTime| d.into_timestamp_millis() as f64)
+        }
+        _ => false,
+    }
 }
 
-/// Whether `slot` holds a string column in this segment, which is what
-/// [`for_each_ord_in_range`] needs. Lets a caller decide it can scan before it
-/// starts counting, rather than discovering it cannot halfway through.
-pub fn has_str_column(ff: &SegmentFastFields, slot: usize) -> bool {
-    matches!(ff.column(slot), Some(FastColumn::Str(_)))
+/// How many values a whole range of documents holds, without a rank per document.
+///
+/// The number of values is the length of the row range, which two ranks give
+/// directly — there is nothing to walk at all. `None` if the slot holds no column.
+/// Same rule as [`for_each_ord_in_range`]: every document in the range must count.
+pub fn count_values_in_range(
+    ff: &SegmentFastFields,
+    slot: usize,
+    docs: std::ops::Range<u32>,
+) -> Option<u64> {
+    let rows = match ff.column(slot)? {
+        FastColumn::Str(c) => c.ords().index.docid_range_to_rowids(docs),
+        FastColumn::I64(c) => c.index.docid_range_to_rowids(docs),
+        FastColumn::U64(c) => c.index.docid_range_to_rowids(docs),
+        FastColumn::F64(c) => c.index.docid_range_to_rowids(docs),
+        FastColumn::Bool(c) => c.index.docid_range_to_rowids(docs),
+        FastColumn::Date(c) => c.index.docid_range_to_rowids(docs),
+        FastColumn::Missing => return None,
+    };
+    Some((rows.end - rows.start) as u64)
+}
+
+/// Whether `slot` holds a column [`for_each_num_in_range`] can walk.
+pub fn has_num_column(ff: &SegmentFastFields, slot: usize) -> bool {
+    matches!(
+        ff.column(slot),
+        Some(
+            FastColumn::I64(_)
+                | FastColumn::U64(_)
+                | FastColumn::F64(_)
+                | FastColumn::Bool(_)
+                | FastColumn::Date(_)
+        )
+    )
+}
+
+/// Whether `slot` holds any column at all, which is what
+/// [`count_values_in_range`] needs.
+pub fn has_any_column(ff: &SegmentFastFields, slot: usize) -> bool {
+    !matches!(ff.column(slot), None | Some(FastColumn::Missing))
 }
 
 #[cfg(test)]

@@ -136,6 +136,18 @@ enum AggSpec {
     Terms {
         slot: usize,
         size: usize,
+        /// The inverted index this field's values are also written to, when
+        /// there is one and its terms are the values themselves.
+        ///
+        /// A `terms` aggregation over every document is a list of how many
+        /// documents hold each value, and for an indexed keyword field the term
+        /// dictionary already knows: that is what a posting list's document
+        /// frequency is. Reading it costs one pass over the distinct values
+        /// rather than one over the documents, which is the difference between
+        /// an aggregation that slows down as the corpus grows and one that does
+        /// not. `None` when the field is not indexed, or is analysed, so its
+        /// terms are tokens rather than whole values.
+        dictionary: Option<tantivy::schema::Field>,
     },
     Range {
         slot: usize,
@@ -143,6 +155,9 @@ enum AggSpec {
     },
     Cardinality {
         slot: usize,
+        /// The inverted index whose distinct terms are this field's distinct
+        /// values. See [`AggSpec::Terms::dictionary`].
+        dictionary: Option<tantivy::schema::Field>,
     },
     ValueCount {
         slot: usize,
@@ -193,6 +208,7 @@ impl AggsPlan {
                 Aggregation::Terms { field, size } => AggSpec::Terms {
                     slot: env.fast_slot(field)?,
                     size: *size,
+                    dictionary: term_dictionary_field(env, field),
                 },
                 Aggregation::Range { field, ranges } => AggSpec::Range {
                     slot: env.fast_slot(field)?,
@@ -200,6 +216,7 @@ impl AggsPlan {
                 },
                 Aggregation::Cardinality { field } => AggSpec::Cardinality {
                     slot: env.fast_slot(field)?,
+                    dictionary: term_dictionary_field(env, field),
                 },
                 Aggregation::ValueCount { field } => AggSpec::ValueCount {
                     slot: env.fast_slot(field)?,
@@ -242,19 +259,139 @@ impl AggsPlan {
 
     /// Whether this plan can count a whole segment without walking it.
     ///
-    /// Only an ordinal terms count can: it reads one column and adds one to a
-    /// slot, so the rows can be taken in column order and nothing cares which
-    /// document each came from. Every other aggregation either needs the
-    /// document (a filter's predicate, a script's position) or reads a column
-    /// the scan does not know how to walk, so the presence of one sends the
-    /// whole segment down the per-document path rather than splitting the work
-    /// in two and reading the columns twice.
+    /// An aggregation that counts *values* can: `range`, `stats` and
+    /// `value_count` each read a column and fold every value in, so the values
+    /// can be taken in column order and nothing cares which document each came
+    /// from.
+    ///
+    /// A `terms` aggregation cannot, and this is worth being precise about. Its
+    /// `doc_count` counts *documents*, so a document holding the same value
+    /// twice must only count once — and a row in column order does not say
+    /// which document it belongs to, so a scan has no way to tell a repeat
+    /// within one document from the same value in the next. `terms` over
+    /// everything is answered a better way instead: see
+    /// [`AggsPlan::count_from_term_dictionary`].
+    ///
+    /// Anything else either needs the document itself (a filter's predicate, a
+    /// script's position) or reads a column this cannot walk, and its presence
+    /// sends the whole segment down the per-document path rather than splitting
+    /// the work in two and reading the columns twice.
     fn scannable(&self) -> bool {
         !self.specs.is_empty()
-            && self
-                .specs
-                .iter()
-                .all(|(_, spec)| matches!(spec, AggSpec::Terms { .. }))
+            && self.specs.iter().all(|(_, spec)| {
+                matches!(
+                    spec,
+                    AggSpec::Range { .. } | AggSpec::Stats { .. } | AggSpec::ValueCount { .. }
+                )
+            })
+    }
+
+    /// Answer a `terms` aggregation from the inverted index instead of the documents.
+    ///
+    /// A `terms` aggregation over every document asks, for each value, how many
+    /// documents hold it. For an indexed keyword field a posting list already
+    /// records exactly that, as its document frequency, so the answer is a pass
+    /// over the distinct values rather than a pass over the corpus. That is the
+    /// difference between an aggregation that slows down as the index grows and
+    /// one that does not, and at ten million documents it is the difference
+    /// between hundreds of milliseconds and single-figure ones.
+    ///
+    /// It also counts documents rather than values, which is what `doc_count`
+    /// has always meant: a document holding the same value twice falls in that
+    /// bucket once. The per-document path skips repeats to agree.
+    ///
+    /// **The caller must have established that every document counts.** A
+    /// document frequency is over the whole segment and cannot be narrowed, so
+    /// a filtered query cannot use this. Deletes rule it out too: a deleted
+    /// document is still in the posting list, and its frequency still counts it.
+    fn count_from_term_dictionary(&self, state: &mut SegAggs, reader: &SegmentReader) -> bool {
+        let eligible = state
+            .nodes
+            .iter()
+            .zip(self.specs.iter())
+            .all(|(node, (_, spec))| {
+                matches!(
+                    (node, spec),
+                    (
+                        SegAgg::Terms(_),
+                        AggSpec::Terms {
+                            dictionary: Some(_),
+                            ..
+                        }
+                    ) | (
+                        SegAgg::Cardinality(_),
+                        AggSpec::Cardinality {
+                            dictionary: Some(_),
+                            ..
+                        }
+                    )
+                )
+            });
+        if !eligible {
+            return false;
+        }
+
+        // Read every dictionary before writing any counts. A failure halfway
+        // would leave some aggregations answered and the rest empty, and the
+        // caller's fallback would then count the answered ones a second time.
+        let mut counted: Vec<TermCounts> = Vec::with_capacity(self.specs.len());
+        for (_, spec) in self.specs.iter() {
+            let (AggSpec::Terms {
+                dictionary: Some(field),
+                ..
+            }
+            | AggSpec::Cardinality {
+                dictionary: Some(field),
+                ..
+            }) = spec
+            else {
+                return false;
+            };
+            let Ok(inverted) = reader.inverted_index(*field) else {
+                return false;
+            };
+            let mut by_key: SegMap<SegKey, u64> = SegMap::default();
+            let Ok(mut terms) = inverted.terms().stream() else {
+                return false;
+            };
+            while terms.advance() {
+                let doc_freq = terms.value().doc_freq as u64;
+                if doc_freq == 0 {
+                    continue;
+                }
+                let Ok(term) = std::str::from_utf8(terms.key()) else {
+                    // A keyword field holds whatever string was indexed, and
+                    // the walk would have read it back through the same
+                    // dictionary. Anything that is not text is not a value this
+                    // can group by, so give up rather than invent a key.
+                    return false;
+                };
+                by_key.insert(
+                    SegKey::Value(fields::AggKey::Str(term.to_string())),
+                    doc_freq,
+                );
+            }
+            counted.push(TermCounts::Keys(by_key));
+        }
+
+        for (node, counts) in state.nodes.iter_mut().zip(counted) {
+            match node {
+                SegAgg::Terms(slot) => *slot = counts,
+                // `cardinality` is how many distinct values there are, and the
+                // dictionary is the list of them. The keys go in rather than a
+                // number, because two segments holding the same value must not
+                // count it twice and only the keys can say so.
+                SegAgg::Cardinality(seen) => {
+                    if let TermCounts::Keys(by_key) = counts {
+                        seen.extend(by_key.into_keys());
+                    } else {
+                        unreachable!("the dictionary pass always builds keys")
+                    }
+                }
+                _ => unreachable!("checked above"),
+            }
+        }
+        true
     }
 
     /// Count every document of a segment straight from the columns.
@@ -281,25 +418,43 @@ impl AggsPlan {
             .iter()
             .zip(self.specs.iter())
             .all(|(node, (_, spec))| match (node, spec) {
-                (SegAgg::Terms(TermCounts::Ords(_)), AggSpec::Terms { slot, .. }) => {
-                    fields::has_str_column(ff, *slot)
+                (SegAgg::Range(_), AggSpec::Range { slot, .. }) => {
+                    fields::has_num_column(ff, *slot)
+                }
+                (SegAgg::Stats(_), AggSpec::Stats { slot }) => fields::has_num_column(ff, *slot),
+                (SegAgg::ValueCount(_), AggSpec::ValueCount { slot }) => {
+                    fields::has_any_column(ff, *slot)
                 }
                 _ => false,
             });
         if !eligible {
             return false;
         }
+        let docs = 0..max_doc;
         for (node, (_, spec)) in state.nodes.iter_mut().zip(self.specs.iter()) {
-            let (SegAgg::Terms(TermCounts::Ords(by_ord)), AggSpec::Terms { slot, .. }) =
-                (node, spec)
-            else {
-                unreachable!("checked above")
-            };
-            fields::for_each_ord_in_range(ff, *slot, 0..max_doc, &mut |ord| {
-                if let Some(c) = by_ord.get_mut(ord as usize) {
-                    *c += 1;
+            match (node, spec) {
+                (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
+                    fields::for_each_num_in_range(ff, *slot, docs.clone(), &mut |v| {
+                        for (i, r) in ranges.iter().enumerate() {
+                            // Half-open [from, to), exactly as the walk does it.
+                            let above = r.from.map(|f| v >= f).unwrap_or(true);
+                            let below = r.to.map(|t| v < t).unwrap_or(true);
+                            if above && below {
+                                counts[i] += 1;
+                            }
+                        }
+                    });
                 }
-            });
+                (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
+                    fields::for_each_num_in_range(ff, *slot, docs.clone(), &mut |v| acc.push(v));
+                }
+                (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
+                    // The number of values is the length of the row range: two
+                    // ranks and a subtraction, with nothing walked at all.
+                    *n += fields::count_values_in_range(ff, *slot, docs.clone()).unwrap_or(0);
+                }
+                _ => unreachable!("checked above"),
+            }
         }
         true
     }
@@ -311,14 +466,30 @@ impl AggsPlan {
                     // Counting by ordinal is the hot path, so it does not build a
                     // `SegKey` per value only to match it apart again.
                     TermCounts::Ords(by_ord) => {
+                        // `doc_count` is a count of documents. A document that
+                        // holds the same value twice belongs to that bucket
+                        // once, so a repeat is skipped. Ordinals arrive in
+                        // order, which puts repeats next to each other and
+                        // makes remembering the last one enough.
+                        let mut last: Option<u64> = None;
                         fields::for_each_ord(ff, *slot, doc, &mut |ord| {
+                            if last == Some(ord) {
+                                return;
+                            }
+                            last = Some(ord);
                             if let Some(c) = by_ord.get_mut(ord as usize) {
                                 *c += 1;
                             }
                         });
                     }
                     TermCounts::Keys(by_key) => {
+                        // As above: one document, one count per distinct value.
+                        let mut last: Option<SegKey> = None;
                         fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
+                            if last.as_ref() == Some(&k) {
+                                return;
+                            }
+                            last = Some(k.clone());
                             *by_key.entry(k).or_insert(0) += 1;
                         });
                     }
@@ -336,7 +507,7 @@ impl AggsPlan {
                         }
                     });
                 }
-                (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot }) => {
+                (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot, .. }) => {
                     fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
                         seen.insert(k);
                     });
@@ -602,6 +773,24 @@ impl TermCounts {
 /// Dense ordinals when the column is a dictionary and small enough to index
 /// directly; the map otherwise. Decided once per segment rather than per
 /// document, so the hot loop only has a branch on which variant it holds.
+/// The inverted index a `terms` aggregation on `name` can be answered from.
+///
+/// Only a keyword field qualifies, and only an indexed one. A keyword is written
+/// to the inverted index whole, so its terms are exactly the values a `terms`
+/// aggregation groups by, and the document frequency of a term is exactly the
+/// bucket's `doc_count`. A text field is analysed into tokens, which are not the
+/// values anybody asked to group by, so it gets `None` and the walk.
+fn term_dictionary_field(env: &EvalEnv, name: &str) -> Option<tantivy::schema::Field> {
+    let def = env.schema.fields.iter().find(|f| f.name == name)?;
+    if !def.indexed {
+        return None;
+    }
+    if !matches!(def.ftype, kaus_core::schema::FieldType::Keyword { .. }) {
+        return None;
+    }
+    env.fields.field(name)
+}
+
 fn terms_counter(ff: &SegmentFastFields, slot: usize) -> TermCounts {
     match ff.column(slot) {
         Some(FastColumn::Str(c)) => {
@@ -658,7 +847,7 @@ impl AggsPlan {
                         }
                         AggFruit::Terms(out)
                     }
-                    (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot }) => {
+                    (SegAgg::Cardinality(seen), AggSpec::Cardinality { slot, .. }) => {
                         AggFruit::Cardinality(
                             seen.into_iter()
                                 .filter_map(|k| k.resolve(ff, *slot))
@@ -758,8 +947,20 @@ impl AggsSegmentCollector {
     /// usual. See [`AggsPlan::scan_all`] for what the caller must have
     /// established before calling this: the query matches every document, and
     /// the segment has no deletes.
-    pub fn scan_whole_segment(&mut self, max_doc: u32) -> bool {
-        self.plan.scannable() && self.plan.scan_all(&mut self.state, max_doc, &self.ff)
+    pub fn scan_whole_segment(&mut self, reader: &SegmentReader) -> bool {
+        // The inverted index first: a `terms` aggregation is already recorded
+        // there as document frequencies, which is a pass over the distinct
+        // values rather than over the corpus.
+        if self
+            .plan
+            .count_from_term_dictionary(&mut self.state, reader)
+        {
+            return true;
+        }
+        self.plan.scannable()
+            && self
+                .plan
+                .scan_all(&mut self.state, reader.max_doc(), &self.ff)
     }
 
     pub(crate) fn open(

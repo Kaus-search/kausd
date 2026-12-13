@@ -1706,6 +1706,56 @@ mod whole_segment_scan {
     }
 
     #[test]
+    fn a_repeated_value_counts_its_document_once() {
+        // `doc_count` counts documents. A document holding the same value twice
+        // belongs to that bucket once, which is what OpenSearch returns for the
+        // same data and what Kaus used to get wrong -- it counted values, so a
+        // document with ["x", "x"] added two. The generated parity corpus never
+        // repeats a tag inside one document, which is why the suite agreed with
+        // OpenSearch while this was broken.
+        //
+        // Both paths are checked, because they arrive at the number in
+        // completely different ways: the walk skips the repeat, the dictionary
+        // reads a document frequency that never saw it.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![
+                        Value::Str("x".into()),
+                        Value::Str("x".into()),
+                        Value::Str("y".into()),
+                    ]),
+                )],
+            ),
+            testfix::doc(
+                "b",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+        ]);
+
+        let (every_doc, walked) = scan_and_walk(&f, "tags");
+        assert_eq!(every_doc, walked, "the two paths must agree");
+
+        let buckets = walked["by"]["buckets"].as_array().unwrap().clone();
+        let count = |k: &str| {
+            buckets
+                .iter()
+                .find(|b| b["key"] == json!(k))
+                .map(|b| b["doc_count"].clone())
+                .unwrap_or(json!(null))
+        };
+        assert_eq!(
+            count("x"),
+            json!(2),
+            "two documents hold x, not three values"
+        );
+        assert_eq!(count("y"), json!(1));
+    }
+
+    #[test]
     fn a_deleted_document_is_not_counted_by_the_scan() {
         // The guard that matters most. A deleted document still has its rows
         // sitting in the column, and the scan walks rows, not documents -- it

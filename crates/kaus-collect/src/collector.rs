@@ -195,7 +195,7 @@ impl Collector for SearchCollector {
         {
             let max_doc = reader.max_doc();
             if let Some(a) = &mut child.aggs {
-                if a.scan_whole_segment(max_doc) {
+                if a.scan_whole_segment(reader) {
                     if let Some(t) = &mut child.top {
                         t.count_matches_unseen(max_doc as usize);
                     }
