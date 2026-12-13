@@ -12,6 +12,7 @@ pub mod limits;
 pub mod query;
 pub mod schema;
 pub mod search;
+pub mod stats;
 pub mod store;
 pub mod value;
 

@@ -209,7 +209,8 @@ pub async fn bulk(
     // almost every request takes and it is tuned for that.
     if state.engine.is_distributed(&index) {
         let from = crate::forward::Peers::already_forwarded(&headers);
-        return bulk_across_nodes(&state, &index, text, refresh, started, from).await;
+        let auth = crate::forward::Peers::authorization(&headers);
+        return bulk_across_nodes(&state, &index, text, refresh, started, from, auth).await;
     }
 
     // The whole request runs in one blocking hop, and its operations reach the
@@ -380,6 +381,9 @@ async fn bulk_across_nodes(
     refresh: Refresh,
     started: Instant,
     forwarded_by: Option<String>,
+    // The caller's credentials, sent on so each peer authorizes the same
+    // identity this node did rather than trusting this node.
+    authorization: Option<String>,
 ) -> ApiResult<Response> {
     /// One line of the request, in its original position.
     enum Entry {
@@ -467,6 +471,7 @@ async fn bulk_across_nodes(
     let sends = away.into_iter().map(|(url, group)| {
         let peers = state.peers.clone();
         let index = index.to_string();
+        let authorization = authorization.clone();
         async move {
             let body: String = group
                 .iter()
@@ -481,6 +486,7 @@ async fn bulk_across_nodes(
                     None,
                     body.into_bytes().into(),
                     "application/x-ndjson",
+                    authorization.as_deref(),
                 )
                 .await;
             (url, group, sent)

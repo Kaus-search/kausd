@@ -10,6 +10,14 @@
 //! is, and that is all it has to say -- `Engine::route_to_peer` returns a
 //! node's base URL and this module does the rest.
 //!
+//! A forwarded request carries the caller's own `Authorization` header. The
+//! peer then authenticates and authorizes exactly the identity that made the
+//! request, against its own copy of the credentials file, so going through a
+//! coordinator can never grant more than going to the node directly. The
+//! alternative -- a shared node credential -- would mean every node trusting
+//! every other node's idea of who was asking, and one compromised node
+//! reading every index.
+//!
 //! One hop, never two. A forwarded request carries a header saying so, and a
 //! node that receives one will not forward it again: if the placement two
 //! nodes are reading has somehow diverged, the request fails with an error
@@ -51,6 +59,16 @@ impl Peers {
         &self.node_id
     }
 
+    /// The caller's `Authorization` header, to send on with a forwarded
+    /// request so the peer sees the same identity this node did.
+    #[must_use]
+    pub fn authorization(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string)
+    }
+
     /// Whether this request has already been forwarded by another node.
     #[must_use]
     pub fn already_forwarded(headers: &HeaderMap) -> Option<String> {
@@ -75,17 +93,22 @@ impl Peers {
         query: Option<&str>,
         body: Bytes,
         content_type: &str,
+        authorization: Option<&str>,
     ) -> Result<(StatusCode, Bytes), String> {
         let url = match query {
             Some(q) if !q.is_empty() => format!("{base_url}{path}?{q}"),
             _ => format!("{base_url}{path}"),
         };
-        let sent = self
+        let mut sending = self
             .http
             .post(&url)
             .header("content-type", content_type)
             .header(FORWARDED_BY, &self.node_id)
-            .body(body)
+            .body(body);
+        if let Some(auth) = authorization {
+            sending = sending.header(axum::http::header::AUTHORIZATION, auth);
+        }
+        let sent = sending
             .send()
             .await
             .map_err(|e| format!("could not reach the node holding this shard at {url}: {e}"))?;

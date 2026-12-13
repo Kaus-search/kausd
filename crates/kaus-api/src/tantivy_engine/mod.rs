@@ -35,7 +35,6 @@
 //! and threads both through query compilation and collection, so a response can
 //! never be assembled from two different views of the index.
 
-mod collect;
 pub mod follower;
 mod scroll;
 mod sink;
@@ -48,6 +47,7 @@ use kaus_collect::{CursorKey, SearchCtx};
 use kaus_core::event::Checkpoint;
 use kaus_core::query::Query;
 use kaus_core::search::{Hit, SearchRequest, SearchResponse};
+use kaus_core::stats::ClusterStats;
 use kaus_core::store::{CounterStore, CounterView, DocStore};
 use kaus_core::{
     DocId, Epoch, FieldType, IndexSchema, KausError, LogOffset, Result, Value, WriteEvent, WriteOp,
@@ -1899,6 +1899,33 @@ impl TantivyEngine {
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         shards.require_whole_index("a search without a routing key")?;
+        let mut out = self.search_local_partial(shards, req, None, deadline)?;
+        // Every shard is here, so the partial answer is the whole answer and
+        // the paging can be applied now.
+        out.hits = out.hits.into_iter().skip(req.from).take(req.size).collect();
+        Ok(out)
+    }
+
+    /// Search the shards of this index that are on this node, and return the
+    /// best `from + size` of them without applying `from`.
+    ///
+    /// Partial on purpose. When the index spans nodes the coordinator merges
+    /// these answers and does the paging once, over all of them; skipping
+    /// `from` here would skip a different `from` on every node. When the
+    /// whole index is here, [`Self::search_scattered`] does the skip itself.
+    ///
+    /// `stats` are the cluster's summed collection statistics. With them,
+    /// every node scores against the same numbers and the scores can be
+    /// compared; without them each node scores against what it holds, which
+    /// is Elasticsearch's `query_then_fetch` and is wrong in the way
+    /// described in [`kaus_core::stats`].
+    fn search_local_partial(
+        &self,
+        shards: &Arc<Shards>,
+        req: &SearchRequest,
+        stats: Option<&ClusterStats>,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
         let unsupported = |what: &str| -> KausError {
             KausError::BadRequest(format!(
                 "{what} needs a single shard: pass `routing` so index `{}` can answer from \
@@ -1923,10 +1950,16 @@ impl TantivyEngine {
 
         let started = Instant::now();
         let readers: Vec<_> = shards.all().iter().map(|ctx| ctx.index.reader()).collect();
-        let stats: Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync> =
-            Arc::new(SummedStats {
-                searchers: readers.iter().map(|r| r.searcher().clone()).collect(),
-            });
+        let local = SummedStats {
+            searchers: readers.iter().map(|r| r.searcher().clone()).collect(),
+        };
+        let stats: Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync> = match stats {
+            None => Arc::new(local),
+            Some(supplied) => Arc::new(ServedStats {
+                supplied: supplied.clone(),
+                local,
+            }),
+        };
 
         // Every shard must offer its best `from + size`, because the global
         // top `size` after `from` could all come from one of them.
@@ -1955,7 +1988,7 @@ impl TantivyEngine {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        let hits = hits.into_iter().skip(req.from).take(req.size).collect();
+        hits.truncate(want);
 
         Ok(SearchResponse {
             took_ms: started.elapsed().as_millis() as u64,
@@ -1965,6 +1998,75 @@ impl TantivyEngine {
             aggs: BTreeMap::new(),
             cursor: None,
         })
+    }
+
+    /// The collection statistics of this node's shards, for the terms this
+    /// query names.
+    ///
+    /// Only the terms a query can name up front. A `fuzzy`, `regexp`,
+    /// `prefix` or `wildcard` query finds its terms by walking each
+    /// segment's dictionary at execution time, so there is nothing to report
+    /// here and those terms fall back to local statistics -- see
+    /// [`ServedStats`].
+    fn local_term_stats(&self, shards: &Arc<Shards>, req: &SearchRequest) -> Result<ClusterStats> {
+        use tantivy::query::Bm25StatisticsProvider as _;
+        let mut out = ClusterStats::default();
+        let here = shards.all();
+        let Some(first) = here.first() else {
+            return Ok(out);
+        };
+
+        let reader = first.index.reader();
+        let counters = first.counters.snapshot();
+        let qctx = self.query_ctx(&reader, counters, &req.params, now_ms());
+        let compiled = kaus_query::compile(&req.query, &qctx)?;
+
+        let mut terms: Vec<tantivy::Term> = Vec::new();
+        use tantivy::query::Query as _;
+        compiled.query_terms(&mut |term, _| {
+            terms.push(term.clone());
+        });
+
+        let searchers: Vec<tantivy::Searcher> = here
+            .iter()
+            .map(|ctx| ctx.index.reader().searcher().clone())
+            .collect();
+
+        for searcher in &searchers {
+            out.total_docs = out.total_docs.saturating_add(
+                searcher
+                    .total_num_docs()
+                    .map_err(|e| KausError::Internal(format!("counting documents: {e}")))?,
+            );
+        }
+
+        let mut fields: Vec<tantivy::schema::Field> = terms.iter().map(|t| t.field()).collect();
+        fields.sort_by_key(|f| f.field_id());
+        fields.dedup();
+        for field in fields {
+            let mut total = 0u64;
+            for searcher in &searchers {
+                total = total.saturating_add(
+                    searcher
+                        .total_num_tokens(field)
+                        .map_err(|e| KausError::Internal(format!("counting tokens: {e}")))?,
+                );
+            }
+            out.field_tokens.insert(field.field_id(), total);
+        }
+
+        for term in &terms {
+            let mut freq = 0u64;
+            for searcher in &searchers {
+                freq = freq.saturating_add(
+                    searcher
+                        .doc_freq(term)
+                        .map_err(|e| KausError::Internal(format!("reading doc_freq: {e}")))?,
+                );
+            }
+            out.doc_freq.insert(term_key(term), freq);
+        }
+        Ok(out)
     }
 
     fn search_on(
@@ -2009,7 +2111,18 @@ impl TantivyEngine {
         }
         sctx.now_ms = now;
 
-        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
+        // `search_with` rather than `search`: a `filter` aggregation's query
+        // is compiled through `kaus-query`, which `kaus-collect` cannot reach.
+        // Everything else -- collectors, ordering, collapse, deadlines,
+        // cursors, and the supplied collection statistics -- is its own.
+        let make_filter = |q: &kaus_core::Query, _env: &kaus_collect::EvalEnv| {
+            let compiled = kaus_query::compile(q, &qctx)?;
+            Ok(Arc::new(kaus_collect::TantivyQueryPredicate::new(Arc::from(
+                compiled,
+            ))) as Arc<dyn kaus_collect::PredicateFactory>)
+        };
+        let mut response =
+            kaus_collect::search_with(&sctx, &req, compiled.as_ref(), Some(&make_filter))?;
         // `kaus-collect` does not fetch `_source`: the document store is
         // immediately consistent and the index is not, so it is filled here.
         self.fill_source(ctx, &mut response.hits, &req.source)?;
@@ -2691,6 +2804,37 @@ impl Engine for TantivyEngine {
         self.opts.node_id.clone()
     }
 
+    fn local_term_stats(&self, index: &str, req: &SearchRequest) -> Result<ClusterStats> {
+        let shards = self.shards(index)?;
+        TantivyEngine::local_term_stats(self, &shards, req)
+    }
+
+    fn search_local(
+        &self,
+        req: &SearchRequest,
+        stats: Option<&ClusterStats>,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        let shards = self.shards(&req.index)?;
+        self.search_local_partial(&shards, req, stats, deadline)
+    }
+
+    fn peers_holding(&self, index: &str) -> Result<Vec<String>> {
+        let shards = self.shards(index)?;
+        let mut urls = Vec::new();
+        for shard in 0..shards.parts.len() {
+            // A shard this node holds needs no peer.
+            if shards.at(shard).is_ok() {
+                continue;
+            }
+            let url = self.peer_url(index, &shards, shard)?;
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        Ok(urls)
+    }
+
     fn is_distributed(&self, index: &str) -> bool {
         self.shards(index)
             .map(|s| !s.whole_index_is_here())
@@ -3014,6 +3158,63 @@ impl tantivy::query::Bm25StatisticsProvider for SummedStats {
         self.searchers
             .iter()
             .try_fold(0u64, |acc, s| s.doc_freq(term).map(|n| acc + n))
+    }
+}
+
+/// How a term is named between nodes: its field and its value bytes, base64
+/// so they survive JSON.
+///
+/// Field and value are kept separate rather than using the whole serialized
+/// term, which tantivy deprecated for exactly the reason that would have
+/// bitten here: its layout is internal and free to change between versions,
+/// and a key that changed shape would silently stop matching, which looks
+/// like statistics that are merely absent rather than a bug.
+fn term_key(term: &tantivy::Term) -> String {
+    use base64::Engine as _;
+    format!(
+        "{}:{}",
+        term.field().field_id(),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(term.serialized_value_bytes())
+    )
+}
+
+/// Statistics the coordinator collected, with this node's own as a fallback.
+///
+/// The fallback is not a nicety. A `fuzzy` or `regexp` query does not know
+/// its terms until it reads a segment's dictionary, so the coordinator could
+/// not have asked for them and they are absent from `supplied`. Answering 0
+/// for an absent term would tell BM25 the term appears in no document at
+/// all, which is the rarest a term can be: those terms would dominate every
+/// score. Falling back to what this node holds gives them Elasticsearch's
+/// per-shard answer, which is the honest worst case and the one Kaus is
+/// already better than everywhere a term can be named up front.
+struct ServedStats {
+    supplied: ClusterStats,
+    local: SummedStats,
+}
+
+impl tantivy::query::Bm25StatisticsProvider for ServedStats {
+    fn total_num_tokens(&self, field: tantivy::schema::Field) -> tantivy::Result<u64> {
+        match self.supplied.field_tokens.get(&field.field_id()) {
+            Some(n) => Ok(*n),
+            None => self.local.total_num_tokens(field),
+        }
+    }
+
+    fn total_num_docs(&self) -> tantivy::Result<u64> {
+        // Always supplied, and always the whole cluster: the coordinator
+        // counts every node whatever the query was.
+        if self.supplied.total_docs > 0 {
+            return Ok(self.supplied.total_docs);
+        }
+        self.local.total_num_docs()
+    }
+
+    fn doc_freq(&self, term: &tantivy::Term) -> tantivy::Result<u64> {
+        match self.supplied.doc_freq.get(&term_key(term)) {
+            Some(n) => Ok(*n),
+            None => self.local.doc_freq(term),
+        }
     }
 }
 

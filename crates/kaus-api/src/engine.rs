@@ -238,6 +238,47 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
+    /// The collection statistics of this node's shards of `index`, for the
+    /// terms in `req`.
+    ///
+    /// The first half of a scatter-gather. The coordinator sums what every
+    /// node reports and hands the total back in [`Engine::search_local`], so
+    /// that each node scores against the whole cluster's numbers rather than
+    /// its own slice -- see [`kaus_core::stats`] for why that matters and
+    /// what it costs.
+    fn local_term_stats(
+        &self,
+        _index: &str,
+        _req: &kaus_core::SearchRequest,
+    ) -> Result<kaus_core::stats::ClusterStats> {
+        Ok(kaus_core::stats::ClusterStats::default())
+    }
+
+    /// Search only the shards of this index that are on this node, scoring
+    /// against `stats` when they are given, and return the best
+    /// `from + size` hits *without* applying `from`.
+    ///
+    /// The paging is left undone because the coordinator must do it once
+    /// over the merged hits: skipping `from` on each node would skip a
+    /// different `from` on each.
+    ///
+    /// An engine with no notion of placement holds every shard it has, so
+    /// the default is an ordinary search.
+    fn search_local(
+        &self,
+        req: &kaus_core::SearchRequest,
+        _stats: Option<&kaus_core::stats::ClusterStats>,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        self.search(req, deadline)
+    }
+
+    /// The base URLs of the other nodes holding shards of this index, each
+    /// once however many shards it holds.
+    fn peers_holding(&self, _index: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// The node that should apply one write, or `None` for this one.
     ///
     /// An error means the write cannot be placed at all -- it names no shard,

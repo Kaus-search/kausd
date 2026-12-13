@@ -61,7 +61,7 @@ mod testfix;
 #[cfg(test)]
 mod tests;
 
-pub use aggs::{AggsCollector, AggsPlan};
+pub use aggs::{AggsCollector, AggsPlan, FilterCompiler};
 pub use candidate::Candidate;
 pub use collapse::{CollapseCollector, CollapsedHits, Group};
 pub use collector::{Collected, SearchCollector};
@@ -169,6 +169,30 @@ pub fn search(
     req: &SearchRequest,
     query: &dyn tantivy::query::Query,
 ) -> Result<SearchResponse> {
+    search_with(ctx, req, query, None)
+}
+
+/// [`search`], with a compiler for the queries inside `filter` aggregations.
+///
+/// This crate deliberately does not depend on `kaus-query`, so it cannot
+/// compile a text query itself; its own `filter` aggregations go through the
+/// fast-field predicate, which refuses one. A caller that *does* have a query
+/// compiler passes it here and gets `filter` aggregations over `match`,
+/// `phrase`, `fuzzy` and `prefix`.
+///
+/// This exists because the alternative was a second copy of this function in
+/// `kaus-api`, and there was one: it was written when `search` was shorter,
+/// and it did not grow the branch that scores against supplied collection
+/// statistics when `search` did. The result was that every sharded search
+/// scored each shard against its own numbers while the code that computed the
+/// summed ones looked correct and ran on every query. A parameter is cheaper
+/// than a copy.
+pub fn search_with(
+    ctx: &SearchCtx<'_>,
+    req: &SearchRequest,
+    query: &dyn tantivy::query::Query,
+    make_filter: Option<&FilterCompiler>,
+) -> Result<SearchResponse> {
     let started = Instant::now();
     let reader = ctx.reader;
     let schema = Arc::new(reader.schema().clone());
@@ -233,7 +257,10 @@ pub fn search(
     }
 
     if !req.aggs.is_empty() {
-        let plan = Arc::new(AggsPlan::compile(&req.aggs, &env)?);
+        let plan = Arc::new(match make_filter {
+            Some(make) => AggsPlan::compile_with(&req.aggs, &env, make)?,
+            None => AggsPlan::compile(&req.aggs, &env)?,
+        });
         collector = collector.with_aggs(AggsCollector::new(plan, env.clone(), deadline.clone()));
     }
 

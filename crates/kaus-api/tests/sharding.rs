@@ -481,3 +481,116 @@ fn a_recovered_sharded_index_still_takes_writes() {
         "the documents written before and after the restart should all be there"
     );
 }
+
+// ------------------------------------------------- scores across shards ---
+
+/// Write `n` documents of identical text, skewing them hard across shards.
+///
+/// The routing key is chosen so that one shard holds almost all of them and
+/// another holds one. If each shard scores against its own statistics, the
+/// lone document's term looks rare and it outranks the rest; if they score
+/// against the index's, every document scores the same because every
+/// document says the same thing.
+fn skewed(dir: &Path, shards: usize) -> TantivyEngine {
+    let engine = TantivyEngine::open(opts(dir)).expect("open");
+    engine
+        .create_index(schema(shards, Some("tenant")))
+        .expect("create");
+
+    // Find two routing keys that land on different shards.
+    let sch = schema(shards, Some("tenant"));
+    let mut by_shard: BTreeMap<usize, String> = BTreeMap::new();
+    for i in 0..200 {
+        let key = format!("t{i}");
+        by_shard.entry(sch.shard_of(&key)).or_insert(key);
+    }
+    if shards > 1 {
+        assert!(
+            by_shard.len() >= 2,
+            "needs keys on at least two shards, got {by_shard:?}"
+        );
+    }
+    let mut keys = by_shard.into_values();
+    let crowded = keys.next().unwrap();
+    // With one shard everything lands together, which is the point of the
+    // comparison: the unsharded scores are what the sharded ones must match.
+    let lonely = keys.next().unwrap_or_else(|| crowded.clone());
+
+    let mut ops = Vec::new();
+    for i in 0..9usize {
+        let tenant = if i == 0 { &lonely } else { &crowded };
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), Value::Str(format!("d{i}")));
+        fields.insert("tenant".to_string(), Value::Str(tenant.clone()));
+        fields.insert("body".to_string(), Value::Str("rare rare rare".to_string()));
+        ops.push(WriteOp::Index {
+            doc: Document {
+                id: DocId::from(format!("d{i}")),
+                fields,
+            },
+            if_version: None,
+        });
+    }
+    for r in engine.apply_batch("t", ops) {
+        r.expect("write");
+    }
+    engine.refresh("t").expect("refresh");
+    engine
+}
+
+fn scores(engine: &TantivyEngine) -> Vec<f32> {
+    let mut req: SearchRequest =
+        serde_json::from_value(serde_json::json!({"index": "t", "size": 100})).expect("request");
+    req.query = Query::Match {
+        field: "body".into(),
+        text: "rare".into(),
+        operator: Default::default(),
+        fuzziness: None,
+        boost: None,
+    };
+    engine
+        .search(&req, None)
+        .expect("search")
+        .hits
+        .into_iter()
+        .map(|h| h.score)
+        .collect()
+}
+
+#[test]
+fn every_shard_scores_against_the_whole_index() {
+    // The claim the sharded search makes: hits from different shards are
+    // merged by score, which is only meaningful if the scores were computed
+    // against the same statistics. Nine documents with identical text must
+    // score identically however they are spread.
+    let dir = tempfile::tempdir().unwrap();
+    let got = scores(&skewed(dir.path(), 4));
+    assert_eq!(got.len(), 9, "every document should match");
+
+    let spread =
+        got.iter().cloned().fold(f32::MIN, f32::max) - got.iter().cloned().fold(f32::MAX, f32::min);
+    assert!(
+        spread < 1e-5,
+        "identical documents scored differently depending on their shard: {got:?}. \
+         Each shard scored against its own statistics, so merging by score ranks \
+         by where a document landed rather than by what it says."
+    );
+}
+
+#[test]
+fn a_sharded_index_scores_like_an_unsharded_one() {
+    // And the scores are not merely equal to each other but equal to what
+    // one index would have produced: a cluster that agreed on the wrong
+    // number would pass the test above.
+    let one = tempfile::tempdir().unwrap();
+    let many = tempfile::tempdir().unwrap();
+    let unsharded = scores(&skewed(one.path(), 1));
+    let sharded = scores(&skewed(many.path(), 4));
+    assert_eq!(unsharded.len(), sharded.len());
+    for (a, b) in unsharded.iter().zip(&sharded) {
+        assert!(
+            (a - b).abs() < 1e-5,
+            "sharded scored {sharded:?} where unsharded scored {unsharded:?}"
+        );
+    }
+}

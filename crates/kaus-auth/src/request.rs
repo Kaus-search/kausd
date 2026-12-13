@@ -106,6 +106,13 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["_bulk"] => act(Action::WriteAny),
         ["_search"] | ["_search", "scroll"] | ["_search", "scroll", _] => act(Action::ReadAny),
 
+        // One node asking another during a scatter-gather. Reading an index
+        // this way is reading that index: the same permission, checked the
+        // same way, so a coordinator cannot launder a request past it.
+        ["_internal", name, "_term_stats"] | ["_internal", name, "_shard_search"] => {
+            act(Action::Read((*name).to_string()))
+        }
+
         // ------------------------------------- the `/{index}/...` ES routes
         // A first segment starting with `_` is a reserved path, and every one
         // Kaus serves is matched above. Falling through to the index arms

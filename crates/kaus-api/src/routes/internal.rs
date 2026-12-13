@@ -1,0 +1,81 @@
+//! What one node asks another during a search that spans nodes.
+//!
+//! These are not part of the public surface and nothing outside the cluster
+//! should call them, but they are authenticated and authorized exactly like
+//! every other route: the index is in the path so that the usual check
+//! applies, and a caller who may not read an index cannot read it here
+//! either. A coordinator sends the caller's own credentials on, so reaching
+//! an index through a peer grants no more than reaching it directly.
+
+use super::{blocking, search_deadline, AppState};
+use crate::error::{ApiError, ApiResult};
+use axum::extract::{Path, State};
+use axum::Json;
+use kaus_core::search::{SearchRequest, SearchResponse};
+use kaus_core::stats::ClusterStats;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// The body of a shard search: the request, and the statistics to score it
+/// against.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShardSearch {
+    pub req: SearchRequest,
+    /// Absent means score against this node's own numbers, which is what
+    /// `search_type=query_then_fetch` asks for.
+    #[serde(default)]
+    pub stats: Option<ClusterStats>,
+}
+
+/// The index in the path is what the authorization check read. If the body
+/// names a different one, the check was about the wrong index -- which is
+/// the whole of the bypass -- so the request is refused rather than
+/// reconciled.
+fn same_index(path: &str, body: &str) -> ApiResult<()> {
+    if path != body {
+        return Err(ApiError::bad_request(format!(
+            "this request is addressed to index {path:?} and its body searches \
+             {body:?}. They must be the same index."
+        )));
+    }
+    Ok(())
+}
+
+/// `POST /_internal/{index}/_term_stats`: what this node's shards know about
+/// the terms in this query.
+pub async fn term_stats(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    Json(req): Json<SearchRequest>,
+) -> ApiResult<Json<ClusterStats>> {
+    same_index(&index, &req.index)?;
+    state.limits.check(&req)?;
+    let engine = state.engine.clone();
+    let stats = blocking(move || {
+        let idx = req.index.clone();
+        engine.local_term_stats(&idx, &req)
+    })
+    .await?;
+    Ok(Json(stats))
+}
+
+/// `POST /_internal/{index}/_shard_search`: the best `from + size` hits from
+/// this node's shards, scored against the statistics the coordinator sent.
+///
+/// `from` is deliberately not applied here. The coordinator pages once over
+/// every node's hits; paging here would skip a different `from` per node.
+pub async fn shard_search(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    Json(body): Json<ShardSearch>,
+) -> ApiResult<Json<SearchResponse>> {
+    same_index(&index, &body.req.index.clone())?;
+    state.limits.check(&body.req)?;
+    let (_, budget) = search_deadline(&state, body.req.timeout_ms);
+    let deadline = Instant::now() + budget;
+    let engine = state.engine.clone();
+    let response =
+        blocking(move || engine.search_local(&body.req, body.stats.as_ref(), Some(deadline)))
+            .await?;
+    Ok(Json(response))
+}

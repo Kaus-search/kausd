@@ -4,6 +4,7 @@ mod es;
 
 pub use es::envelope as es_envelope;
 mod indices;
+mod internal;
 mod queries;
 mod read;
 mod repositories;
@@ -119,6 +120,13 @@ pub fn router(state: AppState) -> Router {
         // Reads.
         .route("/v1/indices/{index}/_search", post(read::search))
         .route("/v1/indices/{index}/_count", post(read::count))
+        // One node asking another, during a search that spans nodes. The
+        // index is in the path so the ordinary authorization check applies.
+        .route("/_internal/{index}/_term_stats", post(internal::term_stats))
+        .route(
+            "/_internal/{index}/_shard_search",
+            post(internal::shard_search),
+        )
         .route("/v1/indices/{index}/_analyze", post(read::analyze))
         .route("/v1/indices/{index}/_explain", post(read::explain))
         .route("/v1/indices/{index}/_mget", post(read::mget))
