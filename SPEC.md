@@ -90,6 +90,8 @@ PUT    /v1/q/{name}                   register a named query template
 GET    /v1/q/{name}?p=...             run it with parameters
 GET    /v1/_logging                  the log filter in force
 PUT    /v1/_logging                  change it without a restart
+GET    /v1/_cluster/role             whether this node accepts writes
+PUT    /v1/_cluster/role             promote or demote it without a restart
 GET    /healthz  /readyz  /metrics
 ```
 

@@ -219,6 +219,7 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                 } else {
                     kaus_api::tantivy_engine::Role::Leader
                 },
+                node_id: cfg.node_id(),
                 ..EngineOptions::default()
             })
             .context("opening the index directory")?;

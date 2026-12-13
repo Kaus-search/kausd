@@ -126,3 +126,16 @@ Raising replicaCount without replication.enabled is refused at template time.
 Each replica would open its own private write log and they would diverge on
 the first write, with nothing to say they had.
 {{- end }}
+
+{{ if .Values.replication.enabled -}}
+Promote or demote a node without restarting it, which is what shortens a
+rollout's write outage from one pod restart to one API call:
+
+    kubectl -n {{ .Release.Namespace }} exec {{ include "kaus.fullname" . }}-1 -- \
+      curl -sX PUT localhost:{{ .Values.config.port }}/v1/_cluster/role \
+      -H 'content-type: application/json' -d '{"role":"leader"}'
+
+The change is not persisted: a role set by hand lasts until that process
+ends, and the pod comes back as whatever its ordinal says. Nothing drives
+this automatically yet.
+{{- end }}

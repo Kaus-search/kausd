@@ -132,6 +132,18 @@ pub struct Config {
     #[arg(long, env = "KAUS_FOLLOWER", default_value_t = false)]
     pub follower: bool,
 
+    /// This node's name, used to break a tie between two nodes promoted
+    /// against the same log offset.
+    ///
+    /// Defaults to the hostname, which in a StatefulSet is the pod name and so
+    /// differs between replicas and survives a restart. Two nodes sharing one
+    /// name is not catastrophic -- it only matters when both are promoted at
+    /// the same offset -- but it removes the only thing that would separate
+    /// them, so it is worth setting deliberately if the hostname is not
+    /// unique.
+    #[arg(long, env = "KAUS_NODE_ID")]
+    pub node_id: Option<String>,
+
     /// JSON corpus to load at boot, so `docker run` gives a working demo.
     #[arg(long, env = "KAUS_SEED")]
     pub seed: Option<PathBuf>,
@@ -175,6 +187,25 @@ pub struct Config {
 impl Config {
     /// Reject a configuration that cannot mean what it says, before anything
     /// is opened.
+    /// This node's name, for the leadership tiebreak.
+    ///
+    /// The hostname when nothing was given: in a StatefulSet that is the pod
+    /// name, which differs between replicas and survives a restart. The
+    /// fallback is a constant rather than something random, because a name
+    /// that changes on every restart would make a node unable to recognise
+    /// its own previous leadership.
+    pub fn node_id(&self) -> String {
+        if let Some(id) = &self.node_id {
+            if !id.trim().is_empty() {
+                return id.clone();
+            }
+        }
+        std::env::var("HOSTNAME")
+            .ok()
+            .filter(|h| !h.trim().is_empty())
+            .unwrap_or_else(|| "kaus".to_string())
+    }
+
     pub fn check(&self) -> Result<(), String> {
         if self.follower && self.kafka_brokers.is_none() {
             return Err(
@@ -214,6 +245,7 @@ impl Config {
             kafka_brokers: None,
             kafka_topic_prefix: "kaus".to_string(),
             follower: false,
+            node_id: None,
             seed: None,
             seed_index: None,
             search_timeout_ms: 5_000,

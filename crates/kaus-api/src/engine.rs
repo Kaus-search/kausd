@@ -151,6 +151,32 @@ pub trait Engine: Send + Sync + 'static {
     /// then `kaus_ingest::Writer::apply`.
     fn apply(&self, index: &str, op: kaus_core::WriteOp) -> Result<WriteAck>;
 
+    /// Whether this node accepts writes, and under which leadership.
+    ///
+    /// Defaulted so that an engine with no notion of replication -- the
+    /// in-memory reference -- does not have to pretend to have one. It is
+    /// always the writer.
+    fn leadership(&self) -> crate::tantivy_engine::Leadership {
+        crate::tantivy_engine::Leadership {
+            role: crate::tantivy_engine::Role::Leader,
+            epoch: kaus_core::Epoch::none(),
+        }
+    }
+
+    /// Take leadership. See `TantivyEngine::promote`.
+    fn promote(&self) -> Result<crate::tantivy_engine::Leadership> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine has no shared log, so there is nothing to take leadership of".into(),
+        ))
+    }
+
+    /// Give it up. See `TantivyEngine::demote`.
+    fn demote(&self) -> Result<crate::tantivy_engine::Leadership> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine has no shared log to follow".into(),
+        ))
+    }
+
     /// Apply an event read back from the log during replay: no re-logging, no new
     /// offset. Wiring: `kaus_ingest::Writer::apply`.
     fn replay(&self, event: &WriteEvent) -> Result<()>;
