@@ -1,0 +1,11 @@
+{
+  "_case": "Type-ahead in the search box, fired on every keystroke",
+  "_why": "phrase_prefix matches a trailing partial word, so \"inverted ind\" finds \"inverted indexes\" before the user finishes typing. The field is declared search_as_you_type in the schema; without that the prefix is a full scan.",
+  "index": "posts",
+  "request": {
+    "query": { "type": "phrase_prefix", "field": "title", "text": "inverted ind" },
+    "size": 8,
+    "source": ["id", "title"],
+    "track_total_hits": false
+  }
+}

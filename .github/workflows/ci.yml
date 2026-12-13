@@ -54,6 +54,10 @@ jobs:
         run: cargo build --release --bin kausd --bin kausctl
       - name: scripts/verify.sh
         run: ./scripts/verify.sh --no-build
+      # The worked examples are documentation that makes a promise. Run them,
+      # so one that stops working fails the build rather than the reader.
+      - name: the worked examples still work
+        run: ./scripts/run-examples.sh
       - name: upload the server log on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -317,6 +321,20 @@ jobs:
           # on purpose.
           find scripts -name '*.sh' -type f -print0 \
             | xargs -0 shellcheck --severity=warning --exclude=SC2155,SC1091
+
+      - name: every worked example parses and names its case
+        run: |
+          python3 - <<'PY'
+          import glob, json
+          files = sorted(glob.glob("examples/queries/*.json"))
+          assert len(files) >= 10, "expected the ten worked examples, found %d" % len(files)
+          for f in files:
+              d = json.load(open(f))
+              assert d.get("_case"), "%s has no _case: an example without a reason is a snippet" % f
+              assert d.get("_why"), "%s has no _why" % f
+              assert d.get("request"), "%s has no request" % f
+          print("worked examples ok: %d" % len(files))
+          PY
 
       - name: example JSON parses and matches what verify.sh asserts
         run: |

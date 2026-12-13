@@ -1,0 +1,12 @@
+{
+  "_case": "One result per author, so a prolific author cannot fill the page",
+  "_why": "collapse keeps the best-scoring document per value of a fast field. inner_hits returns the runners-up alongside, which is how you render \"and 2 more from this author\" without a second query.",
+  "index": "posts",
+  "request": {
+    "query": { "type": "match", "field": "body", "text": "index" },
+    "collapse": { "field": "author_id", "inner_hits": 2 },
+    "size": 20,
+    "source": ["id", "title", "author_id"],
+    "track_total_hits": true
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "_case": "Hydrating a list of ids that came from somewhere else — a cache, a queue, another service",
+  "_why": "terms takes the whole list in one request. For ids alone the document store is faster still (GET /v1/indices/posts/docs/{id}), but a terms query lets you filter and sort the batch at the same time.",
+  "index": "posts",
+  "request": {
+    "query": { "type": "terms", "field": "id", "values": ["p1", "p2", "p3", "p17", "p42"] },
+    "size": 50,
+    "source": ["id", "title", "language"],
+    "track_total_hits": true
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "_case": "A filtered listing: published posts in one language, newest first, paged",
+  "_why": "Everything here is a filter rather than a query, so nothing is scored and the engine can skip the ranking work entirely. Sort on a fast field; sorting on one that is not fast is refused.",
+  "index": "posts",
+  "request": {
+    "query": {
+      "type": "bool",
+      "filter": [
+        { "type": "term", "field": "published", "value": true },
+        { "type": "term", "field": "language", "value": "te" },
+        { "type": "range", "field": "created_at", "gte": 1700000000000 }
+      ]
+    },
+    "size": 20,
+    "from": 0,
+    "sort": [{ "field": "created_at", "desc": true }],
+    "source": ["id", "title", "created_at"],
+    "track_total_hits": true
+  }
+}

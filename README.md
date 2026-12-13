@@ -181,6 +181,11 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 Full query-by-query comparison: **[docs/queries.md](docs/queries.md)** — 60 shapes
 with the OpenSearch equivalent beside each, generated from the suite CI runs.
 
+What it costs to run — memory, disk and CPU, measured against OpenSearch on the
+same corpus — is **[docs/sizing.md](docs/sizing.md)**. Ten worked examples of
+what people actually ask a search engine to do, each runnable and each checked
+by CI, are in **[examples/](examples/README.md)**.
+
 The indexing row above is a like-for-like comparison: both engines, same machine,
 same 50,000-document corpus. Bulk ingest at a different scale is a different
 question, and **[docs/throughput.md](docs/throughput.md)** answers it with

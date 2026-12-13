@@ -402,6 +402,23 @@ one, and you find out on the worst possible day.
 
 ---
 
+## How big a machine
+
+[sizing.md](sizing.md) measures it: memory, disk and CPU against OpenSearch on
+the same corpus, with the extrapolation rules and what they are worth.
+
+Three things from it that change how you deploy:
+
+- **Budget three to four times the index size for the data directory.** The
+  write-ahead log and the snapshot are most of a Kaus data directory, not the
+  inverted index.
+- **Writes to one index will not use a big machine.** One index tops out around
+  four cores however many `--write-streams` you give it. Buy cores for query
+  concurrency; give ingest more indices, not more hardware.
+- **Memory is roughly 550 bytes a document** and has no configured ceiling, so
+  a container memory limit is a hard stop rather than a target. Set it from a
+  measurement at your own scale.
+
 ## What to monitor
 
 `/metrics` on the main port, Prometheus text format. Enable

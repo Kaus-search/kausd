@@ -311,8 +311,22 @@ existing queries already use.
 
 ### 3. Move the documents
 
-Read from the live cluster and write through `_bulk`. Any scrolling client will
-do; what matters is what happens between reading and writing:
+```
+./scripts/migrate-from-opensearch.py \
+    --from http://localhost:9200/my-index \
+    --to   http://localhost:8080/v1/indices/my-index \
+    --schema schema.json --dry-run
+```
+
+`--dry-run` reads one batch, prints the first converted document and writes
+nothing — run that first and look at what it is about to send. Drop the flag to
+move the index; it scrolls the source, converts, writes through `_bulk`, and
+compares the counts at the end. It writes nothing to the source, and
+re-indexing a document is idempotent, so a run that stops half way is safe to
+repeat.
+
+Any scrolling client will do instead. What matters is what happens between
+reading and writing, and it is what that script does:
 
 - Send the id as `"id"` in the document body. Kaus writes it into whatever field
   the schema's `id_field` names, so a source index keyed on `sku` still works —
@@ -327,6 +341,10 @@ do; what matters is what happens between reading and writing:
 
 One line per operation. `?refresh=true` makes the batch searchable immediately;
 leave it off for a bulk load and commit at the end.
+
+Before you move anything, size the machine you are moving onto:
+[sizing.md](sizing.md) has the memory, disk and CPU measured against
+OpenSearch on the same corpus.
 
 ### 4. Check before cutting over
 

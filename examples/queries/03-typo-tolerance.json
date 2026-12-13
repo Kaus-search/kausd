@@ -1,0 +1,11 @@
+{
+  "_case": "The user misspelled it",
+  "_why": "fuzziness 1 forgives one edit, transpositions forgive a swap. Spend it on the title, not the body: fuzzy matching a long text field is expensive and matches far too much.",
+  "index": "posts",
+  "request": {
+    "query": { "type": "fuzzy", "field": "title", "value": "invrted", "fuzziness": 1, "transpositions": true },
+    "size": 20,
+    "source": ["id", "title"],
+    "track_total_hits": true
+  }
+}
