@@ -981,3 +981,71 @@ async fn a_restore_will_not_overwrite_an_index_that_is_there() {
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
 }
+
+// ---------------------------------------------------------- cluster health ---
+
+async fn get_json(base: &str, path: &str) -> (u16, Value) {
+    let r = reqwest::get(format!("{base}{path}"))
+        .await
+        .expect("request");
+    let status = r.status().as_u16();
+    (status, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn health_turns_yellow_when_a_shard_loses_a_copy() {
+    // The endpoint an operator pages on. It used to answer `green` from a
+    // constant, which on one node holding everything was true and on a
+    // cluster was a lie told to exactly the person who needs the truth.
+    let (a_url, _b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    let (status, body) = get_json(&a_url, "/_cluster/health").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "green", "both nodes are up: {body}");
+    assert_eq!(body["number_of_nodes"], 2, "{body}");
+    assert_eq!(body["active_shards"], 8, "four shards, two copies: {body}");
+    assert_eq!(body["unassigned_shards"], 0, "{body}");
+
+    let _ = b.shutdown().await;
+
+    let (status, body) = get_json(&a_url, "/_cluster/health").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["status"], "yellow",
+        "every shard still has a copy here, and one failure from now none will: {body}"
+    );
+    assert_eq!(body["number_of_nodes"], 1, "{body}");
+    assert_eq!(body["active_shards"], 4, "{body}");
+    assert_eq!(body["unassigned_shards"], 4, "{body}");
+    assert_eq!(
+        body["active_primary_shards"], 2,
+        "two shards lost the node leading them, so they take no writes: {body}"
+    );
+
+    let _ = a.shutdown().await;
+}
+
+#[tokio::test]
+async fn health_turns_red_when_a_shard_has_no_copy_left() {
+    // An unreplicated index split across two nodes: losing one loses half
+    // the shards outright, and nothing can read them.
+    let (a_url, _b_url, a, b, _da, _db) = start_pair(split()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    let (_, body) = get_json(&a_url, "/_cluster/health").await;
+    assert_eq!(
+        body["status"], "green",
+        "one copy each and both nodes up is not yellow: a shard given one copy \
+         has all of them. {body}"
+    );
+
+    let _ = b.shutdown().await;
+
+    let (_, body) = get_json(&a_url, "/_cluster/health").await;
+    assert_eq!(body["status"], "red", "{body}");
+    assert_eq!(body["active_shards"], 2, "{body}");
+    assert_eq!(body["unassigned_shards"], 2, "{body}");
+
+    let _ = a.shutdown().await;
+}

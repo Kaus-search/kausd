@@ -53,10 +53,60 @@ fn request_ctx() -> kaus_es::query::Ctx {
 /// `GET /_cluster/health` and `GET /_cluster/health/{index}`
 pub async fn cluster_health(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let engine = state.engine.clone();
-    let indices = blocking(move || engine.list_indices()).await?;
+    let census = blocking(move || engine.census()).await?;
+
+    // Which of the nodes the placements name can be reached. Asked here and
+    // now rather than remembered, because a cached answer to this question
+    // is the one thing worse than no answer: it would report a node healthy
+    // for as long as the cache lived after it went.
+    //
+    // This fans out, so it is not the endpoint a kubelet should poll --
+    // `/healthz` is, and it answers from this node alone. This one is for a
+    // person or a dashboard asking about the cluster.
+    let mut named: std::collections::BTreeSet<&str> = Default::default();
+    for index in &census {
+        for shard in &index.shards {
+            named.extend(shard.iter().map(String::as_str));
+        }
+    }
+    let me = state.peers.node_id().to_string();
+    let urls: std::collections::BTreeMap<String, String> =
+        state.engine.peer_nodes().into_iter().collect();
+
+    let probes = named.iter().filter(|node| **node != me).map(|node| {
+        let node = (*node).to_string();
+        let url = urls.get(&node).cloned();
+        let peers = state.peers.clone();
+        async move {
+            let Some(url) = url else {
+                // Named by a placement and not configured as a peer.
+                // Unreachable by definition, and worth showing as such.
+                return (node, false);
+            };
+            let ok = peers.reachable(&url).await;
+            (node, ok)
+        }
+    });
+    let mut up: std::collections::BTreeMap<String, bool> = futures::future::join_all(probes)
+        .await
+        .into_iter()
+        .collect();
+    up.insert(me, true);
+
+    let mut shards = Vec::new();
+    for index in &census {
+        for copies in &index.shards {
+            let available = copies.iter().filter(|n| up.get(*n) == Some(&true)).count();
+            shards.push(kaus_es::response::ShardHealth {
+                available,
+                missing: copies.len() - available,
+                leader_available: copies.first().is_some_and(|n| up.get(n) == Some(&true)),
+            });
+        }
+    }
+    let nodes = up.values().filter(|ok| **ok).count();
     Ok(Json(kaus_es::response::cluster_health(
-        "kaus",
-        indices.len(),
+        "kaus", nodes, &shards,
     )))
 }
 

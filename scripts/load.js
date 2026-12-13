@@ -7,6 +7,7 @@
 // real parallelism, which keeps the bottleneck where it belongs.
 import http from 'k6/http';
 import { check } from 'k6';
+import encoding from 'k6/encoding';
 
 const WORDS = ['alpha','beta','gamma','delta','signal','vector','matrix','kernel',
   'buffer','stream','index','query','engine','record','column','segment',
@@ -17,6 +18,12 @@ const TENANTS = 16;
 const BASE    = __ENV.BASE;
 const ROUTED  = __ENV.ROUTED === '1';   // send ?routing= and drop the filter
 const VUS     = parseInt(__ENV.VUS || '40', 10);
+// Credentials, when the engine under test wants them. Both engines are
+// asked the same way: HTTP basic over whatever transport the base URL
+// names, so the cost measured is the cost the engine actually charges for
+// checking them.
+const USER    = __ENV.USER || '';
+const PASS    = __ENV.PASS || '';
 
 export const options = {
   vus: VUS,
@@ -25,6 +32,9 @@ export const options = {
   // engine-specific tuning lives here.
   discardResponseBodies: false,
   summaryTrendStats: ['avg', 'p(50)', 'p(95)', 'p(99)'],
+  // Both hardened engines serve HTTPS with a certificate they made
+  // themselves. Verifying it would measure the test's trust store.
+  insecureSkipTLSVerify: true,
 };
 
 export default function () {
@@ -46,8 +56,13 @@ export default function () {
     bool.filter = [{ term: { tenant: tenant } }];
   }
 
+  const params = { headers: { 'Content-Type': 'application/json' } };
+  if (USER) {
+    params.headers['Authorization'] =
+      'Basic ' + encoding.b64encode(`${USER}:${PASS}`);
+  }
   const res = http.post(url, JSON.stringify({ size: 20, query: { bool: bool } }),
-    { headers: { 'Content-Type': 'application/json' } });
+    params);
   check(res, { 'ok': (r) => r.status === 200 });
 }
 

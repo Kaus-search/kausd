@@ -3164,6 +3164,26 @@ impl Engine for TantivyEngine {
         Ok(next.unwrap_or(0))
     }
 
+    fn census(&self) -> Result<Vec<crate::engine::IndexCensus>> {
+        let mut out = Vec::new();
+        for index in self.list_indices()? {
+            let Some(schema) = self.schemas.try_get(&index) else {
+                continue;
+            };
+            let n = schema.shards.max(1);
+            let shards = (0..n)
+                .map(|i| match schema.shard_nodes.as_ref() {
+                    // No placement means this node alone, which is the
+                    // single-machine engine: one copy, here, always up.
+                    None => vec![self.opts.node_id.clone()],
+                    Some(nodes) => nodes.copies(i).to_vec(),
+                })
+                .collect();
+            out.push(crate::engine::IndexCensus { index, shards });
+        }
+        Ok(out)
+    }
+
     fn peer_nodes(&self) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = self
             .opts

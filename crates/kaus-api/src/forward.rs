@@ -107,6 +107,20 @@ impl Peers {
         .await
     }
 
+    /// Whether a peer answers its liveness probe.
+    ///
+    /// `/healthz` rather than anything that touches an index: the question
+    /// is whether the node is there, and a node too loaded to answer a
+    /// search is still a node whose shards are not lost.
+    pub async fn reachable(&self, base_url: &str) -> bool {
+        self.http
+            .get(format!("{base_url}/healthz"))
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+    }
+
     /// The same, as a PUT. A handful of endpoints are PUTs, and a peer's
     /// router matches on the method as much as on the path.
     pub async fn put(

@@ -163,24 +163,133 @@ pub fn root(cluster_name: &str, version: &str) -> Value {
 }
 
 /// `GET /_cluster/health`.
-pub fn cluster_health(cluster_name: &str, indices: usize) -> Value {
+/// One shard's copies, and whether the node holding each could be reached.
+pub struct ShardHealth {
+    /// Reachable copies, the leader counted first if it is one of them.
+    pub available: usize,
+    /// Copies whose node did not answer.
+    pub missing: usize,
+    /// Whether the node leading this shard answered. A shard whose leader is
+    /// gone can still be read and cannot be written.
+    pub leader_available: bool,
+}
+
+/// Cluster health as an operator reads it: the colour is about what one more
+/// failure would cost.
+///
+/// * **red** -- a shard has no reachable copy. Searches over this index are
+///   incomplete or refused right now.
+/// * **yellow** -- every shard can be read, but at least one has fewer
+///   copies than it was given. Either a node is down or a shard was never
+///   replicated; both mean one more failure loses data.
+/// * **green** -- every copy of every shard answered.
+///
+/// This used to be the constant `green`, with the index count standing in
+/// for the shard count. On one node holding everything that was true by
+/// definition. With shards on several nodes and copies of each it became a
+/// lie told to exactly the person who most needs the truth, since this is
+/// the endpoint an operator pages on.
+pub fn cluster_health(cluster_name: &str, nodes: usize, shards: &[ShardHealth]) -> Value {
+    let active: usize = shards.iter().map(|s| s.available).sum();
+    let unassigned: usize = shards.iter().map(|s| s.missing).sum();
+    let primaries = shards.iter().filter(|s| s.leader_available).count();
+    let unreadable = shards.iter().any(|s| s.available == 0);
+    let status = if unreadable {
+        "red"
+    } else if unassigned > 0 {
+        "yellow"
+    } else {
+        "green"
+    };
+    let total = active + unassigned;
+    let percent = if total == 0 {
+        100.0
+    } else {
+        (active as f64 / total as f64) * 100.0
+    };
     json!({
         "cluster_name": cluster_name,
-        // One node that holds every shard is green by definition: there is no
-        // unassigned replica to be yellow about.
-        "status": "green",
+        "status": status,
         "timed_out": false,
-        "number_of_nodes": 1,
-        "number_of_data_nodes": 1,
-        "active_primary_shards": indices,
-        "active_shards": indices,
+        "number_of_nodes": nodes,
+        "number_of_data_nodes": nodes,
+        "active_primary_shards": primaries,
+        "active_shards": active,
         "relocating_shards": 0,
         "initializing_shards": 0,
-        "unassigned_shards": 0,
+        "unassigned_shards": unassigned,
         "delayed_unassigned_shards": 0,
         "number_of_pending_tasks": 0,
         "number_of_in_flight_fetch": 0,
         "task_max_waiting_in_queue_millis": 0,
-        "active_shards_percent_as_number": 100.0
+        "active_shards_percent_as_number": percent
     })
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+
+    fn shard(available: usize, missing: usize, leader: bool) -> ShardHealth {
+        ShardHealth {
+            available,
+            missing,
+            leader_available: leader,
+        }
+    }
+
+    #[test]
+    fn every_copy_answering_is_green() {
+        let h = cluster_health("kaus", 2, &[shard(2, 0, true), shard(2, 0, true)]);
+        assert_eq!(h["status"], "green");
+        assert_eq!(h["active_shards"], 4);
+        assert_eq!(h["unassigned_shards"], 0);
+        assert_eq!(h["active_shards_percent_as_number"], 100.0);
+    }
+
+    #[test]
+    fn a_shard_down_to_its_last_copy_is_yellow() {
+        // Readable, and one failure from not being. This is the case the
+        // old constant `green` hid, and the one an operator most needs to
+        // see: nothing is broken yet and something must be done anyway.
+        let h = cluster_health("kaus", 1, &[shard(1, 1, true), shard(2, 0, true)]);
+        assert_eq!(h["status"], "yellow");
+        assert_eq!(h["active_shards"], 3);
+        assert_eq!(h["unassigned_shards"], 1);
+    }
+
+    #[test]
+    fn an_unreplicated_index_on_a_live_node_is_green() {
+        // One copy that answers is not yellow. Yellow means fewer copies
+        // than were asked for; an index given one copy has all of them.
+        let h = cluster_health("kaus", 1, &[shard(1, 0, true), shard(1, 0, true)]);
+        assert_eq!(h["status"], "green");
+    }
+
+    #[test]
+    fn a_shard_with_no_copy_left_is_red() {
+        let h = cluster_health("kaus", 1, &[shard(0, 2, false), shard(2, 0, true)]);
+        assert_eq!(h["status"], "red");
+        assert_eq!(h["active_shards"], 2);
+        assert_eq!(h["unassigned_shards"], 2);
+        assert_eq!(h["active_shards_percent_as_number"], 50.0);
+    }
+
+    #[test]
+    fn a_shard_that_can_be_read_and_not_written_is_counted_as_both() {
+        // The node leading it is gone, so a replica answers searches and
+        // nothing may write. `active_primary_shards` is how that shows:
+        // the shard is active, its primary is not.
+        let h = cluster_health("kaus", 1, &[shard(1, 1, false)]);
+        assert_eq!(h["status"], "yellow");
+        assert_eq!(h["active_shards"], 1);
+        assert_eq!(h["active_primary_shards"], 0);
+    }
+
+    #[test]
+    fn an_empty_cluster_is_green_rather_than_undefined() {
+        let h = cluster_health("kaus", 1, &[]);
+        assert_eq!(h["status"], "green");
+        assert_eq!(h["active_shards_percent_as_number"], 100.0);
+    }
 }

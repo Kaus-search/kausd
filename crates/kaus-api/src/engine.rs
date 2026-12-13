@@ -113,6 +113,16 @@ pub struct StoredDoc {
 ///
 /// Implementations are the single writer plus the read path; handlers never see
 /// an index, a reader or a collector.
+/// One index's shards and where their copies are meant to be.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct IndexCensus {
+    pub index: String,
+    /// One entry per shard, each naming every node holding a copy, the one
+    /// leading it first. Empty for an index that names no nodes, which is
+    /// wholly this node's.
+    pub shards: Vec<Vec<String>>,
+}
+
 pub trait Engine: Send + Sync + 'static {
     /// False until the snapshot is restored and the WAL tail replayed.
     /// `/readyz` is exactly this.
@@ -279,6 +289,15 @@ pub trait Engine: Send + Sync + 'static {
         Err(kaus_core::KausError::BadRequest(format!(
             "index `{index}` is not replicated on this node"
         )))
+    }
+
+    /// Where every shard of every index on this node is meant to live.
+    ///
+    /// What an operator needs to answer "is anything one failure from being
+    /// unreadable", which no other call can answer: a search reports what it
+    /// could not reach, but only after something has already asked for it.
+    fn census(&self) -> Result<Vec<IndexCensus>> {
+        Ok(Vec::new())
     }
 
     /// Every node this one is configured to talk to, by name and base URL.
