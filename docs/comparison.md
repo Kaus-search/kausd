@@ -23,10 +23,23 @@ memory, and pays almost nothing for authentication. It indexes about 12%
 slower at this shard count, for a reason described below that you can
 configure away if indexing is what you care about.
 
-**Change the shard count and the result changes sides.** At 4 shards Kaus
-indexes 19% *faster* than OpenSearch and queries 2% slower — the same two
-engines, the same corpus, a different trade. The shard count is the dial;
-the table above is one setting of it, not a verdict.
+**Change the shard count and the result changes sides**, and no setting of
+it wins everything:
+
+| secured, both engines | 4 shards | 8 shards | 16 shards |
+|---|---|---|---|
+| Indexing | **Kaus +19%** | OpenSearch +16% | OpenSearch +13% |
+| Queries | OpenSearch +6% | **Kaus +48%** | **Kaus +71%** |
+| p50 | OpenSearch better | **Kaus better** | **Kaus better** |
+| p95 | **Kaus better** | **Kaus better** | **Kaus better** |
+| Memory | **Kaus 6.7x less** | **Kaus 6.6x less** | **Kaus 5.7x less** |
+
+Kaus uses a fraction of the memory at every shard count and has the better
+tail at every shard count. Everything else is a trade: shard more and Kaus
+wins queries by a lot and loses indexing; shard less and it wins indexing
+and loses queries by a little. The 4-shard query figure was measured three
+times, because at 2% it looked like noise; it is not, and the later runs put
+it at 4–8%.
 
 ## A correction to what this page used to say
 
@@ -98,6 +111,21 @@ has cached, which is the number that decides what you have to pay for.
 | Kaus, open | 58,979 | 5,707 | 5.7 | 14.4 | 381 |
 | **Kaus, secured** | **58,597** | **5,546** | **6.0** | **14.7** | **359** |
 
+8 shards on both sides, routed:
+
+| | index/s | query/s | p50 ms | p95 ms | memory MB |
+|---|---:|---:|---:|---:|---:|
+| OpenSearch, open | 57,622 | 7,965 | 3.9 | 10.7 | 2,562 |
+| OpenSearch, secured | 51,172 | 5,810 | 5.2 | 17.2 | 2,678 |
+| Kaus, open | 46,412 | 9,318 | 3.6 | 7.7 | 476 |
+| **Kaus, secured** | **43,935** | **8,596** | **3.8** | **9.3** | **405** |
+
+The 4-shard configuration was run three times, because its 2% query gap was
+small enough to be noise. The two later runs give Kaus 5,728 and 5,842
+queries a second against OpenSearch's 6,220 and 6,088, so the gap is real
+and somewhat larger than the first run suggested. Run-to-run spread on this
+machine is a few per cent; treat any difference under about 5% as a tie.
+
 ## Reading it
 
 ### Sharding is a trade, and you pick the side
@@ -105,19 +133,47 @@ has cached, which is the number that decides what you have to pay for.
 Going from 4 shards to 16 moves Kaus from 5,546 to 10,475 queries a second
 and from 58,597 to 42,556 documents a second. Queries get faster because a
 routed query searches one shard, so sixteen shards means a sixteenth of the
-postings to walk. Writes get slower because each shard syncs its own
-write-ahead log, and sixteen fsyncs where there was one is sixteen times the
-fixed cost — the documents are spread over the same number of disk flushes,
-each now mostly latency. [docs/throughput.md](throughput.md) traces where
-that goes.
+postings to walk.
 
-OpenSearch barely moves on indexing between the two (48,114 and 49,219)
-because its shards share a translog flush. It gains less on queries than Kaus
-does from the extra shards, which is why the lines cross.
+Writes get slower, and **not** for the reason this page used to give. It
+said each shard syncs its own write-ahead log, sixteen fsyncs where there
+was one. That is wrong: the shards of an index on a node share a log per
+write stream, and a batch is grouped by stream, so one bulk request costs
+one fsync whatever the shard count. [docs/throughput.md](throughput.md) had
+already measured this and said "not the fsync"; this page contradicted it.
+
+The real cost is the commit. Kaus makes documents searchable by committing
+the shard's Tantivy index, and a Tantivy commit is durable — it finalises
+segments and fsyncs them. Sixteen shards at a one-second commit interval is
+sixteen durable commits a second. OpenSearch splits the two jobs: a Lucene
+*refresh* makes documents visible without an fsync, and a *flush* makes them
+durable, rarely. Its per-second per-shard cost is therefore much smaller,
+which is why its indexing is flat across shard counts (49,219 at 4, 51,172
+at 8, 48,114 at 16) and Kaus's falls.
+
+Three things were measured to establish this, two of which were wrong:
+
+- **Handing every shard's writer every event.** The shards share a log, so
+  each writer had to be walked past records that were not its own — a mutex
+  per shard per document. Fixed, by giving the event to its owner and
+  telling the rest where the log reached once per batch. Worth about 1.5%.
+- **Simultaneous fsyncs.** Every shard's committer woke on the same tick.
+  Spreading them across the interval changed throughput by nothing
+  measurable, so the change was reverted rather than kept.
+- **The commit itself.** Raising the commit interval from 1s to 60s at
+  sixteen shards recovers +21%, almost exactly the gap. This is the cause.
+
+Closing it means separating "visible" from "durable" in the index layer, as
+Lucene does. That changes what a power loss can take with it, and the test
+that would prove it safe does not exist: `crash_recovery.rs` kills the
+process with SIGKILL and proves every acknowledged write comes back out of
+the log, but SIGKILL leaves the page cache intact, so it says nothing about
+power loss. Until there is fault injection that does, the fsync stays.
 
 If your load is read-heavy, shard more. If it is write-heavy, shard less, or
-set `--wal-sync interval` and accept a bounded window of writes that an
-abrupt power loss would lose. There is no setting that wins both.
+raise `commit_interval_ms` and accept that documents take longer to become
+searchable — at sixteen shards that is worth more than any other dial. There
+is no setting that wins both.
 
 ### The tail is the clearest win
 

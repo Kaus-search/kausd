@@ -139,10 +139,14 @@ async fn exists(state: &AppState, name: &str) -> ApiResult<bool> {
 
 /// `PUT /{index}` -- create an index from an Elasticsearch mapping.
 ///
-/// The mapping is translated by `kaus_schema::opensearch`, which refuses what it
-/// cannot represent rather than dropping it. Anything it could only approximate
-/// is reported in the response under `kaus_notes`, so a caller that looks learns
-/// what changed and one that does not is still not misled about what matched.
+/// The mapping is translated by `kaus_schema::opensearch`, which does not refuse
+/// a mapping it cannot represent exactly: it takes the nearest thing it has, or
+/// leaves the field out where it has nothing, and records each one. Every such
+/// field comes back in the response under `kaus_notes`, naming the field, the
+/// type asked for and what happened instead -- so a caller that reads the
+/// response knows precisely which of its fields will not behave as it expects,
+/// and the index is created rather than the migration stopping on a field
+/// nobody searches.
 ///
 /// A body that declares no `mappings` is where an index template comes in: the
 /// caller has said which index it wants and nothing about what is in it, and a
@@ -1429,13 +1433,18 @@ pub async fn put_mapping(
     // The body is a mapping, so it is translated exactly as one -- the same
     // code, and so the same decisions about what each Elasticsearch type means,
     // that `PUT /{index}` goes through.
+    //
+    // The schema alone, for the reason the write path asks for the schema
+    // alone: adding a field needs to know the fields, not how many documents
+    // there are, and a node holding some of an index's shards cannot count
+    // the rest.
     let engine = state.engine.clone();
     let target = index.clone();
-    let info = blocking(move || engine.index_info(&target)).await?;
+    let existing = blocking(move || engine.schema_of(&target)).await?;
 
     // The id field is the one the index already has: a mapping update adds
     // fields, it does not choose a new key for documents already written.
-    let translated = kaus_schema::opensearch::translate(&index, &info.schema.id_field, &raw)
+    let translated = kaus_schema::opensearch::translate(&index, &existing.id_field, &raw)
         .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
 
     // Only the genuinely new fields are sent on. The engine refuses a field
@@ -1445,7 +1454,7 @@ pub async fn put_mapping(
         .schema
         .fields
         .into_iter()
-        .filter(|f| !info.schema.fields.iter().any(|e| e.name == f.name))
+        .filter(|f| !existing.fields.iter().any(|e| e.name == f.name))
         .collect();
 
     if !additions.is_empty() {

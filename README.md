@@ -597,11 +597,24 @@ anyone actually runs:
 | Indexing | 42,556/s | **48,114/s** | 0.88x — OpenSearch wins |
 | Cost of turning security on | −0% index, −5% query | −16% index, −11% query | |
 
-**Change the shard count and the result changes sides.** At 4 shards Kaus
-indexes 19% *faster* than OpenSearch and queries 2% slower. The shard count is
-the dial; the table above is one setting of it, not a verdict. Queries get
-faster with more shards because a routed query searches one of them; writes get
-slower because each shard commits independently.
+**Change the shard count and the result changes sides, and no setting of it
+wins everything.** Kaus uses 5.7–6.7x less memory and has the better p95 at
+every shard count measured. Beyond that it is a trade: at 4 shards it indexes
+19% faster and queries 4–8% slower; at 8 and 16 shards it queries 1.5–1.7x
+faster and indexes 13–16% slower.
+
+The indexing side has a known cause. Kaus makes documents searchable by
+committing the shard's Tantivy index, and a Tantivy commit is durable — it
+fsyncs. OpenSearch splits that in two: a refresh makes documents visible
+without an fsync, a flush makes them durable and happens rarely. So Kaus pays
+a durable commit per shard per second where OpenSearch pays a cheap one, and
+its indexing falls as shards multiply while OpenSearch's stays flat. Raising
+`commit_interval_ms` from 1s to 60s at sixteen shards recovers +21%, which is
+almost the whole gap. Closing it properly means separating visible from
+durable in the index layer, and the test that would prove that safe against
+power loss does not exist yet — see
+[docs/comparison.md](docs/comparison.md) for what was measured and what was
+ruled out.
 
 That page also records a **correction**: an earlier claim of 2.5x OpenSearch's
 query throughput came from a harness that gave Kaus 16 shards with a routing

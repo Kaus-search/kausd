@@ -1210,10 +1210,16 @@ so it is a retention operation, not a hot path.
 Being specific, because "early" on its own is useless. Each item below is a thing
 the documentation or the trait surface implies exists and which does not.
 
-### Index creation is not replicated
+### How a schema and a write each reach a second machine
 
-There are two ways a write reaches a second machine, and neither carries a
-schema. `EventSource` has a Kafka/Redpanda implementation
+Creating an index now reaches every node its placement names, through both
+the native route and the Elasticsearch-compatible `PUT /{index}`, and the
+whole call fails if one of those nodes is unreachable or refuses -- so an
+index is never half-created across a cluster. `PUT /v1/indices/{index}/_schema`
+carries a later placement change the same way, and promotion uses it.
+
+For the writes themselves there are two mechanisms. `EventSource` has a
+Kafka/Redpanda implementation
 (`crates/kaus-ingest/src/kafka.rs`), exercised in CI against a real broker, so
 replicas replaying one shared partition stay in step; and a shard's leader
 ships its writes to the nodes holding the other copies
