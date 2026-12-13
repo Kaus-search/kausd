@@ -884,3 +884,65 @@ OpenSearch does at query time, and it collects on that trade:
 Kaus is ahead on eight of the nine prefix and phrase shapes. An index without
 those options would be smaller and slower at exactly those queries, so "smaller
 on disk" and "faster at type-ahead" are the same dial, not two scores.
+
+---
+
+## 10. The second measurement that had to be thrown out: a container that was already warm
+
+Section 8 records a run discarded because the machine was busy. This one was
+discarded because the *competitor* was not in the state the run assumed, and it
+is the more instructive of the two.
+
+Four matched-durability runs were taken back to back on an idle machine. Read in
+order:
+
+| run | Kaus | OpenSearch | ratio |
+|---|---:|---:|---|
+| A | 59,355 | 31,183 | 1.90x |
+| B | 47,456 | 35,429 | 1.34x |
+| C | 45,601 | 40,496 | 1.13x |
+| D | 45,211 | 39,279 | 1.15x |
+
+Kaus is flat. OpenSearch climbs by a quarter and then stops. Nothing changed
+between runs, so something was changing inside OpenSearch — and it was: its JIT.
+
+The harness calls `docker compose up -d` before each run, which reads as "start
+the engine". It is not. **`docker compose up -d` is a no-op when the container
+is already running**, and the `kaus-parity-opensearch` container had been up for
+three hours. Every run after the first was measuring a JVM that had been
+compiling hot paths across all the runs before it. Run A — the one published —
+was the only one against a genuinely cold OpenSearch, which is why it was the
+most flattering, and it was published precisely *because* it was the most
+flattering.
+
+Two things made this hard to see. The harness restarts `kausd` every run, so
+Kaus genuinely starts cold each time and its flat line looks like a controlled
+measurement rather than half of one. And the direction of the error is the
+direction you want to believe.
+
+### What it means for every number at this size
+
+Fifty thousand documents load in about a second. A JVM takes longer than that to
+settle, so at this corpus size the indexing comparison is substantially a
+measurement of JIT warm-up state, and a single number is not a result. The
+honest statement is the range with its cause attached: 1.90x against a cold
+OpenSearch, **1.15x once it is warm**, and the warm figure is the one to quote.
+
+This is not a flaw in OpenSearch's favour or against it. It is a corpus too
+small to measure either engine. Scale fixes it on its own: at ten million
+documents a load runs for minutes and at a billion for hours, and seconds of JIT
+warm-up stop mattering at all.
+
+### What changed
+
+The protocol now states the competitor's warm-up state as part of the result,
+and the scale runs bring the container down with `down -v` between size points
+rather than trusting `up -d` to mean what it looks like it means.
+
+The general lesson is worth more than the specific bug. **A benchmark harness
+that silently reuses state is not a harness that occasionally gives a wrong
+number; it is a harness that gives whichever number you set it up to give, and
+reports it with the same confidence as a real one.** Both discarded runs here
+were wrong in the same direction, and in both cases the error was invisible in
+the output and only showed up when the run was repeated and the result moved.
+Repeating a benchmark is not a formality.
