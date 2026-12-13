@@ -132,3 +132,75 @@ fn a_follower_leaves_the_write_lock_alone() {
         .expect("still answering after fifty refusals");
     assert_eq!(out.total, 0);
 }
+
+// --- Epochs that outlive the process that took them -------------------
+//
+// An epoch is not persisted. The events stamped with it are. That asymmetry
+// is the trap: a node that comes back unclaimed, replays its own
+// higher-epoch events and then writes under no epoch at all will fence every
+// one of those writes -- accepting them, answering 201, and discarding them.
+// Silent, and indistinguishable from the index simply not working.
+
+#[test]
+fn a_single_writer_cannot_be_promoted() {
+    // It is already the only writer, so there is nothing to take. Allowing it
+    // lost data: see the test below for the shape of the loss.
+    let (engine, _dir) = engine(Role::Leader);
+    let err = engine.promote().unwrap_err();
+    let msg = format!("{err}");
+    assert!(msg.contains("only writer"), "{msg}");
+    // The error has to point at the fix, not just refuse.
+    assert!(msg.contains("--kafka-brokers"), "{msg}");
+}
+
+#[test]
+fn a_single_writer_keeps_its_writes_across_a_restart() {
+    // The regression this guards. Before promotion was refused on a node with
+    // no shared log, this lost the second write with no error anywhere.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let opts = || EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        snapshot_interval: None,
+        node_id: "node-a".into(),
+        ..Default::default()
+    };
+
+    {
+        let engine = TantivyEngine::open(opts()).expect("open");
+        engine
+            .create_index(IndexSchema {
+                name: "t".into(),
+                id_field: "id".into(),
+                fields: vec![keyword("id")],
+                counters: Vec::new(),
+                commit_interval_ms: 10,
+            })
+            .expect("create index");
+        assert!(
+            engine.promote().is_err(),
+            "promotion should be refused here"
+        );
+        engine.apply("t", index("before")).expect("write");
+        settle(&engine);
+        assert_eq!(engine.search(&match_all(), None).expect("search").total, 1);
+    }
+
+    let engine = TantivyEngine::open(opts()).expect("reopen");
+    engine.apply("t", index("after")).expect("write");
+    settle(&engine);
+    assert_eq!(
+        engine.search(&match_all(), None).expect("search").total,
+        2,
+        "the write after the restart was accepted and discarded"
+    );
+}
+
+/// Commit follows the schema's cadence, so a test that writes and reads in
+/// the same microsecond sees nothing. Wait it out rather than assert into the
+/// gap.
+fn settle(engine: &TantivyEngine) {
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        engine.commit_tick();
+    }
+}

@@ -378,3 +378,64 @@ fn promotion_is_idempotent() {
 
     wait_for(&a, 3, "writes either side of two promotions");
 }
+
+#[test]
+fn a_leader_keeps_its_writes_across_a_restart() {
+    // The rollout path, and the realistic version of the epoch trap: the last
+    // step of every rolling update restarts the leader. If it came back
+    // unclaimed, it would replay its own higher-epoch events and then fence
+    // everything it wrote afterwards -- 201 on every write, and none of them
+    // there.
+    let Some(brokers) = brokers() else {
+        eprintln!("KAUS_KAFKA_BROKERS not set; skipping");
+        return;
+    };
+    let prefix = prefix("restart");
+    create_topic(brokers.clone(), &format!("{prefix}.t"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let opts = || EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        snapshot_interval: None,
+        kafka_brokers: Some(brokers.clone()),
+        kafka_topic_prefix: prefix.clone(),
+        node_id: "node-a".into(),
+        role: Role::Leader,
+        ..Default::default()
+    };
+
+    {
+        let leader = TantivyEngine::open(opts()).expect("open");
+        leader.create_index(schema()).expect("create index");
+        // An explicit promotion on top of the one at boot, because an operator
+        // driving a handover will do exactly this.
+        leader.promote().expect("promote");
+        leader.apply("t", index("before")).expect("write");
+        wait_for(&leader, 1, "before the restart");
+    }
+
+    let leader = TantivyEngine::open(opts()).expect("reopen");
+    leader.apply("t", index("after")).expect("write");
+    wait_for(&leader, 2, "after the restart");
+}
+
+#[test]
+fn a_leader_claims_an_epoch_without_being_asked() {
+    let Some(brokers) = brokers() else {
+        eprintln!("KAUS_KAFKA_BROKERS not set; skipping");
+        return;
+    };
+    let prefix = prefix("claim");
+    create_topic(brokers.clone(), &format!("{prefix}.t"));
+
+    let (leader, _ld) = named_node(&brokers, &prefix, Role::Leader, "a");
+    assert!(
+        leader.leadership().epoch.is_claimed(),
+        "a leader on a shared log must claim before it writes, or a restart \
+         fences everything it wrote under the epoch it has forgotten"
+    );
+
+    // A follower claims nothing: it has taken no leadership.
+    let (follower, _fd) = named_node(&brokers, &prefix, Role::Follower, "b");
+    assert!(!follower.leadership().epoch.is_claimed());
+}
