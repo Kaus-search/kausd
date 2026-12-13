@@ -571,8 +571,8 @@ jobs:
             echo "::error::the replication tests skipped themselves"
             exit 1
           fi
-          grep -q "8 passed" /tmp/repl.log || {
-            echo "::error::expected eight replication tests to run"
+          grep -q "10 passed" /tmp/repl.log || {
+            echo "::error::expected ten replication tests to run"
             exit 1
           }
 

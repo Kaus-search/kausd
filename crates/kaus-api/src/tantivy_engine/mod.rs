@@ -314,6 +314,27 @@ impl TantivyEngine {
             "recovery complete"
         );
         *engine.recovered.lock().expect("recovered lock") = recovered;
+
+        // A leader on a shared log claims a fresh epoch before it serves
+        // anything.
+        //
+        // Not cosmetic. The epoch is not persisted and the events stamped with
+        // it are, so a leader that restarted without re-claiming would come
+        // back unclaimed, replay its own higher-epoch events, and then fence
+        // every write it made afterwards -- accepting them, answering 201, and
+        // discarding them. That is the rollout path: restarting the leader is
+        // the last step of every rolling update.
+        //
+        // Claiming here also gets the ordering right for free. The new epoch
+        // is the log's end offset, which is at least as large as any epoch
+        // already in the log, so a leader that restarts while another node has
+        // been promoted in the meantime loses the tie-break or the comparison
+        // and stays fenced -- which is correct, because it is no longer the
+        // leader.
+        if engine.opts.role == Role::Leader && engine.opts.kafka_brokers.is_some() {
+            engine.promote()?;
+        }
+
         Ok(engine)
     }
 
@@ -494,6 +515,23 @@ impl TantivyEngine {
     /// a fresh epoch, which is harmless: a larger epoch from the same node
     /// fences nothing of its own that has already been applied.
     pub fn promote(&self) -> Result<Leadership> {
+        // Refused without a shared log, for the same reason demotion is: there
+        // is nobody to take leadership from.
+        //
+        // It also used to lose data. An epoch is not persisted but the events
+        // stamped with it are, so a promoted single-writer node came back from
+        // a restart unclaimed, replayed its own higher-epoch events, and then
+        // fenced every write it made afterwards -- accepting them, returning
+        // 201, and discarding them. There is a test for exactly that.
+        if self.opts.kafka_brokers.is_none() {
+            return Err(KausError::BadRequest(
+                "this node has no shared log, so there is no leadership to take: it is \
+                 already the only writer. Start it with --kafka-brokers to run it as one \
+                 of several replicas"
+                    .into(),
+            ));
+        }
+
         let mut at = 0;
         for ctx in self.all() {
             if let Some(end) = ctx.log.end_offset()? {
