@@ -145,10 +145,38 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
         ev("KAUS_SEARCH_TIMEOUT_MS", &cfg.search_timeout_ms.to_string()),
         ev("KAUS_SHUTDOWN_GRACE_MS", &cfg.shutdown_grace_ms.to_string()),
     ];
+    let repl = &cluster.spec.replication;
+    if repl.enabled {
+        vars.push(ev("KAUS_KAFKA_BROKERS", &repl.brokers.join(",")));
+        vars.push(ev("KAUS_KAFKA_TOPIC_PREFIX", &repl.topic_prefix));
+    }
     for (k, v) in &cfg.extra_env {
         vars.push(ev(k, v));
     }
     vars
+}
+
+/// The command that works out a pod's role before starting kausd.
+///
+/// A StatefulSet gives every pod the same spec, so the role cannot be set per
+/// pod from here. The ordinal is in the pod's own hostname, which is stable
+/// across restarts and rescheduling, so the pod derives its own role and
+/// derives the same one every time -- which a label patched in after the pod
+/// started would not, and which a downward-API field cannot give us, because
+/// there is no field for "the number at the end of my name".
+///
+/// Returned as a whole command rather than appended to one, so that a cluster
+/// with replication off runs the image's own entrypoint untouched.
+fn role_command() -> Vec<String> {
+    vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        // `${HOSTNAME##*-}` is the ordinal. Replica 0 leads; everything else
+        // follows and refuses writes.
+        "if [ \"${HOSTNAME##*-}\" != \"0\" ]; then export KAUS_FOLLOWER=true; fi\n\
+         exec /usr/local/bin/kausd"
+            .to_string(),
+    ]
 }
 
 fn ev(k: &str, v: &str) -> EnvVar {
@@ -276,6 +304,11 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
             ..Default::default()
         }]),
         env: Some(env(cluster)),
+        command: if spec.replication.enabled {
+            Some(role_command())
+        } else {
+            None
+        },
         resources: spec.resources.clone(),
         // Startup: the replica is restoring a snapshot and replaying the WAL.
         // This can take minutes on a large dataset, which is why it gets its own
@@ -553,6 +586,7 @@ mod tests {
                 image: "ghcr.io/kaus-search/kausd".into(),
                 version: "0.1.0".into(),
                 image_pull_policy: None,
+                replication: Default::default(),
                 storage: Default::default(),
                 resources: None,
                 config: Default::default(),
@@ -654,5 +688,107 @@ mod tests {
             schema: r#"{"fields":[]}"#.into(),
         });
         assert_ne!(before, config_hash(&config_map(&c2)));
+    }
+
+    /// Environment of the single container, as a map.
+    fn env_map(c: &KausCluster) -> BTreeMap<String, String> {
+        env(c)
+            .into_iter()
+            .map(|e| (e.name, e.value.unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn replication_off_leaves_the_entrypoint_alone() {
+        let c = cluster();
+        let sts = stateful_set(&c, "abc");
+        let container = &sts
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers[0];
+        assert!(
+            container.command.is_none(),
+            "a single-node cluster should run the image's own entrypoint"
+        );
+        let vars = env_map(&c);
+        assert!(!vars.contains_key("KAUS_KAFKA_BROKERS"));
+        assert!(!vars.contains_key("KAUS_KAFKA_TOPIC_PREFIX"));
+    }
+
+    #[test]
+    fn replication_on_passes_the_brokers_and_derives_the_role() {
+        let mut c = cluster();
+        c.spec.replication.enabled = true;
+        c.spec.replication.brokers = vec!["a:9092".into(), "b:9092".into()];
+        c.spec.replication.topic_prefix = "shop".into();
+
+        let vars = env_map(&c);
+        assert_eq!(vars["KAUS_KAFKA_BROKERS"], "a:9092,b:9092");
+        assert_eq!(vars["KAUS_KAFKA_TOPIC_PREFIX"], "shop");
+        // Not set here: it is worked out per pod from the ordinal, because a
+        // StatefulSet gives every pod the same spec.
+        assert!(!vars.contains_key("KAUS_FOLLOWER"));
+
+        let sts = stateful_set(&c, "abc");
+        let container = &sts
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers[0];
+        let cmd = container.command.as_ref().expect("a role-deriving command");
+        let script = cmd.last().unwrap();
+        assert!(script.contains("HOSTNAME##*-"), "{script}");
+        assert!(script.contains("KAUS_FOLLOWER=true"), "{script}");
+        assert!(
+            script.contains("exec "),
+            "must exec, or signals go to the shell: {script}"
+        );
+    }
+
+    #[test]
+    fn the_problem_check_catches_each_way_of_getting_it_wrong() {
+        use crate::crd::ReplicationSpec;
+        let off = ReplicationSpec::default();
+        assert!(off.problem(1).is_none());
+        assert!(off.problem(3).unwrap().contains("diverge"));
+
+        let no_brokers = ReplicationSpec {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(no_brokers.problem(3).unwrap().contains("brokers"));
+
+        let blank_brokers = ReplicationSpec {
+            enabled: true,
+            brokers: vec!["  ".into()],
+            topic_prefix: "kaus".into(),
+        };
+        assert!(blank_brokers.problem(3).unwrap().contains("brokers"));
+
+        let no_prefix = ReplicationSpec {
+            enabled: true,
+            brokers: vec!["a:9092".into()],
+            topic_prefix: "  ".into(),
+        };
+        assert!(no_prefix.problem(3).unwrap().contains("topicPrefix"));
+
+        let good = ReplicationSpec {
+            enabled: true,
+            brokers: vec!["a:9092".into()],
+            topic_prefix: "kaus".into(),
+        };
+        assert!(good.problem(3).is_none());
+        // One replica with replication on is unusual but not wrong: it is a
+        // leader with no followers yet, which is what scaling up starts from.
+        assert!(good.problem(1).is_none());
     }
 }

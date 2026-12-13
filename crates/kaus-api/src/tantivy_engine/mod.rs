@@ -1271,7 +1271,12 @@ impl Engine for TantivyEngine {
         Ok(ids.join(","))
     }
 
-    fn backup_to(&self, dest_root: &std::path::Path, name: &str) -> Result<Vec<String>> {
+    fn backup_to(
+        &self,
+        repo: &kaus_snapshot::repository::Repository,
+        name: &str,
+        scratch: &std::path::Path,
+    ) -> Result<Vec<String>> {
         use kaus_core::store::Snapshotter;
         let mut done = Vec::new();
         for ctx in self.all() {
@@ -1287,25 +1292,26 @@ impl Engine for TantivyEngine {
                     "snapshot {id} has no local path to copy from"
                 ))
             })?;
-            let into = dest_root.join(&ctx.name).join(name);
-            if into.exists() {
+            // The repository decides where this lands and how it is made
+            // visible. Locally that is a rename; on object storage it is an
+            // upload ordered so the checkpoint goes last. Neither is this
+            // function's business any more.
+            let store = repo.store_for(&ctx.name, scratch)?;
+
+            if store.list()?.iter().any(|existing| existing == name) {
                 return Err(kaus_core::KausError::AlreadyExists(format!(
                     "backup {name} of index {} already exists in this repository",
                     ctx.name
                 )));
             }
-            // Staged under a name `list` does not recognise, then renamed, so a
-            // crash mid-copy cannot leave a half-written backup that looks whole.
-            let staging = dest_root.join(&ctx.name).join(format!(".staging-{name}"));
-            if staging.exists() {
-                std::fs::remove_dir_all(&staging)?;
-            }
+
+            let staging = store.staging_dir(name)?;
             // A plain copy, not the hard-linking one: a repository is meant to be
             // on different storage, where a link is impossible, and sharing an
             // inode with the live index would defeat the point even where it is not.
             kaus_ingest::fsutil::copy_dir_all(&from, &staging)?;
             kaus_ingest::fsutil::fsync_tree(&staging)?;
-            std::fs::rename(&staging, &into)?;
+            store.publish(name, &staging)?;
             done.push(ctx.name.clone());
         }
         Ok(done)

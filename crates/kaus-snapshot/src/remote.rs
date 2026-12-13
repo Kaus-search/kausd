@@ -79,8 +79,25 @@ impl RemoteSnapshotStore {
     /// where the error can still reach somebody.
     pub fn open(url: &str, scratch: impl Into<PathBuf>) -> Result<Self> {
         let parsed = url::Url::parse(url).map_err(|e| storage(&format!("bad url {url}"), e))?;
-        let (store, prefix) =
-            object_store::parse_url(&parsed).map_err(|e| storage(&format!("open {url}"), e))?;
+
+        // `parse_url` builds an S3 client with `AmazonS3Builder::new()`, which
+        // reads nothing from the environment. Used as-is it would ignore
+        // AWS_ACCESS_KEY_ID, AWS_REGION, AWS_ENDPOINT and the rest, so every
+        // real bucket would fail to authenticate -- and it would fail at the
+        // first backup, long after the repository was registered and believed
+        // to be working. `from_env` is the whole difference between a backup
+        // target and the appearance of one.
+        let (store, prefix): (Box<dyn ObjectStore>, ObjPath) = if parsed.scheme() == "s3" {
+            let prefix = ObjPath::parse(parsed.path())
+                .map_err(|e| storage(&format!("bad path in {url}"), e))?;
+            let built = object_store::aws::AmazonS3Builder::from_env()
+                .with_url(url)
+                .build()
+                .map_err(|e| storage(&format!("open {url}"), e))?;
+            (Box::new(built), prefix)
+        } else {
+            object_store::parse_url(&parsed).map_err(|e| storage(&format!("open {url}"), e))?
+        };
         let scratch = scratch.into();
         std::fs::create_dir_all(&scratch)?;
         // One worker is right: this does a handful of concurrent uploads from
@@ -115,6 +132,33 @@ impl RemoteSnapshotStore {
             }
         })
         .map_err(|e| storage(&format!("cannot list {}", self.url), e))
+    }
+
+    /// The immediate child "directories" of this prefix.
+    ///
+    /// A repository holds `<index>/<snapshot>/...`, so this is how the indices
+    /// in one are found. Object storage has no directories, only keys that
+    /// share a prefix, so this asks for a delimited listing and takes the
+    /// common prefixes -- the one listing operation that does not walk every
+    /// object under the bucket, which on a repository holding many snapshots
+    /// is the difference between one request and thousands.
+    pub fn child_prefixes(&self) -> Result<Vec<String>> {
+        let store = Arc::clone(&self.store);
+        let prefix = self.prefix.clone();
+        let res = self
+            .wait(async move { store.list_with_delimiter(Some(&prefix)).await })
+            .map_err(|e| storage(&format!("cannot list {}", self.url), e))?;
+
+        let mut out: Vec<String> = res
+            .common_prefixes
+            .iter()
+            .filter_map(|p| p.parts().next_back().map(|part| part.as_ref().to_string()))
+            // A staging directory is not an index.
+            .filter(|name| !name.starts_with(STAGING_PREFIX))
+            .collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 
     /// Run a future on the owned runtime, from any thread.
