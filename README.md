@@ -31,7 +31,7 @@ security. [What is not built yet](#what-is-not-built-yet) is the specific list.
 
 ## Contents
 
-- [Try it](#try-it) · [What it does that the others don't](#what-it-does-that-the-others-dont)
+- [Install](#install) · [Try it](#try-it) · [What it does that the others don't](#what-it-does-that-the-others-dont)
 - [Is Kaus for you?](#is-kaus-for-you)
 - [What is built](#what-is-built) · [What is not built yet](#what-is-not-built-yet)
 - [Kaus and OpenSearch, measured](#kaus-and-opensearch-measured)
@@ -39,6 +39,35 @@ security. [What is not built yet](#what-is-not-built-yet) is the specific list.
 - [Documentation](#documentation) · [Build](#build)
 
 ---
+
+## Install
+
+**Docker** — nothing to build:
+
+```bash
+docker run -p 8080:8080 ghcr.io/kaus-search/kausd:latest
+```
+
+**Binary** — one executable, no runtime to provision. Pick your platform from
+the [latest release](https://github.com/Kaus-search/kausd/releases/latest):
+
+```bash
+tar xzf kaus-*.tar.gz
+./kaus-*/kausd --data-dir ./data          # kausd on :8080
+```
+
+**The whole demo**, with a corpus already loaded and the dashboard:
+
+```bash
+git clone https://github.com/Kaus-search/kausd && cd kausd
+docker compose up
+```
+
+**From source** needs a recent stable Rust: `cargo build --release -p kaus-server`.
+
+> An unconfigured `kausd` has no authentication and permits everything to
+> anyone who can reach the port. That is fine on your laptop and nowhere
+> else — [Security](#security) is the three flags that change it.
 
 ## Try it
 
@@ -556,9 +585,13 @@ against the code for this list.
   hold Lucene codec files Tantivy cannot read. Move an index by translating the
   mapping and bulk-loading; see [docs/migration.md](docs/migration.md).
 - **A restore will not restore over an index that already exists.**
-- **A snapshot repository's `retain` is accepted and never enforced.** The API
-  takes it, nothing reads it, and backups in a repository grow without bound.
-  `--snapshot-retain` bounds only the *local* snapshots.
+- **Nothing prunes a snapshot repository.** Backups in a repository grow until
+  something outside kausd removes them: a bucket lifecycle rule, or
+  `DELETE /v1/_snapshot/{repo}/{name}`. `retain` on a repository is *refused*
+  rather than recorded — backups there are named by hand, so there is no
+  reliable order to count down, and each node prunes its own shards with no
+  agreement about which backup is oldest. `--snapshot-retain` bounds only the
+  *local* snapshots, where the ids are generated and one node owns them.
 - **An index larger than memory is untested.** The largest measured run is
   2,000,000 documents at about 1,094 MB. The doc store keeps an in-heap entry
   per document, so resident memory scales with document count regardless of

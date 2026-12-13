@@ -207,6 +207,24 @@ pub async fn start(cfg: Config) -> Result<Running> {
                 .await
                 .with_context(|| format!("binding {}", cfg.addr))?;
             let addr = listener.local_addr()?;
+            // Nagle's algorithm off, for the reason set out where the
+            // peer client sets the same thing: it delays a small write
+            // waiting for a larger one that, for a search response, never
+            // comes. Like that one it is unmeasurable from here -- over
+            // loopback there is no delayed acknowledgement to wait on --
+            // and it is set because the clients that matter are not on
+            // this machine.
+            //
+            // `tap_io` rather than a wrapper type, because the only thing
+            // wanted here is one call on each accepted socket.
+            let listener = {
+                use axum::serve::ListenerExt;
+                listener.tap_io(|stream| {
+                    if let Err(e) = stream.set_nodelay(true) {
+                        tracing::warn!(error = %e, "could not disable Nagle on an accepted connection");
+                    }
+                })
+            };
             // `into_make_service_with_connect_info` rather than the plain
             // service: without it the peer address never reaches a handler,
             // and an unauthenticated caller has nothing to be rate limited
@@ -244,13 +262,25 @@ pub async fn start(cfg: Config) -> Result<Running> {
                 shutdown.graceful_shutdown(Some(grace));
             });
             let server = tokio::spawn(async move {
-                axum_server::from_tcp_rustls(
-                    listener,
-                    axum_server::tls_rustls::RustlsConfig::from_config(config),
-                )
-                .handle(handle)
-                .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .await
+                axum_server::from_tcp(listener)
+                    // The same Nagle setting the plain listener gets, and
+                    // it matters more here, not less: a TLS handshake is
+                    // several small round trips, every one of them a
+                    // candidate for the delay.
+                    //
+                    // `from_tcp_rustls` would build this acceptor itself,
+                    // over the default inner acceptor, which does not set
+                    // it. Spelling the acceptor out is the only way to put
+                    // `NoDelayAcceptor` underneath the TLS one.
+                    .acceptor(
+                        axum_server::tls_rustls::RustlsAcceptor::new(
+                            axum_server::tls_rustls::RustlsConfig::from_config(config),
+                        )
+                        .acceptor(axum_server::accept::NoDelayAcceptor::new()),
+                    )
+                    .handle(handle)
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .await
             });
             (addr, server)
         }

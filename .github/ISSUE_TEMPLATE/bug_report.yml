@@ -1,0 +1,40 @@
+name: Bug report
+description: Something behaves differently from what the documentation says
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If this is a security problem, please do not open an issue — see
+        [SECURITY.md](../blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected instead
+      description: If the documentation told you to expect something else, link the line. Documentation that lies is a bug in itself.
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce it
+      description: The schema, the request and the response. A failing `curl` is worth more than a paragraph.
+      render: shell
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: "`kausd --version`, or the image tag"
+    validations: { required: true }
+  - type: dropdown
+    id: how
+    attributes:
+      label: How are you running it?
+      options: ["Binary", "Docker", "docker compose", "Helm chart", "Operator", "From source"]
+    validations: { required: true }
+  - type: textarea
+    id: config
+    attributes:
+      label: Flags and configuration
+      description: Especially shard count, `--wal-sync`, and whether authentication is on. Please remove anything secret.
+      render: shell

@@ -49,6 +49,20 @@ impl Peers {
             // connections every forwarded request pays a TCP handshake, which
             // on a query that takes under a millisecond is most of its cost.
             .pool_max_idle_per_host(32)
+            // Nagle's algorithm holds a small write back, waiting to see
+            // whether more follows so it can send one segment instead of
+            // two. Paired with the receiver's delayed acknowledgement that
+            // is a standoff which resolves on a timer, and the timer is
+            // tens of milliseconds against a search answered in about
+            // three. A forwarded request is small and complete, so there
+            // is never more to come and the wait buys nothing.
+            //
+            // Not measured here, and it cannot be: over loopback the
+            // kernel acknowledges immediately, so the stall this prevents
+            // does not occur on one machine and a benchmark run on one
+            // shows no difference either way. It shows up between real
+            // machines, which is the only place a request is forwarded.
+            .tcp_nodelay(true)
             .build()
             .expect("an HTTP client with no TLS roots to load cannot fail to build");
         Peers { http, node_id }

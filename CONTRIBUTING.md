@@ -2,6 +2,42 @@
 
 Issues and pull requests are welcome.
 
+## Where to start
+
+If you want to help and do not have something specific in mind, the issues
+labelled [`good first issue`](https://github.com/Kaus-search/kausd/labels/good%20first%20issue)
+are the ones with a known shape: each says what the problem is, where the
+code lives, and how you would know you had fixed it. The ones labelled
+[`help wanted`](https://github.com/Kaus-search/kausd/labels/help%20wanted)
+are larger and less decided.
+
+Three kinds of contribution are worth more here than their size suggests:
+
+- **Telling us a measurement is wrong.** The performance claims in
+  [docs/comparison.md](docs/comparison.md) are from one machine. If you run
+  `scripts/compare-hardened.py` and get a materially different answer, that
+  is a valuable issue even with no patch attached. A published number that
+  nobody can reproduce is worse than no number.
+- **Telling us the documentation lies.** This repository has more prose than
+  most, and prose rots faster than code. A pull request that deletes a
+  sentence which stopped being true is a good pull request.
+- **Using it and saying what broke.** There are no production users yet. The
+  first few bug reports from real workloads are worth more than any feature.
+
+## A note on how this code is written
+
+The comments here explain *why*, not *what* — the trade that was made, what
+was rejected, and what breaks if you change it back. If you add a comment
+that restates the line below it, a reviewer will ask you to delete it. If
+you change behaviour a comment justifies, change the comment in the same
+commit.
+
+Tests follow one rule worth stating: **break your fix on purpose and watch
+the test fail.** A test that passes whether or not the code is right is
+worse than no test, because it stops anyone else from looking. Several tests
+in this repository exist in their current form only because the first
+version of them passed against deliberately broken code.
+
 ## The gate
 
 Every change must pass these three, and CI runs them on every push:

@@ -1,0 +1,26 @@
+name: Feature request
+description: Something Kaus should be able to do and cannot
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [What is not built yet](../blob/main/README.md#what-is-not-built-yet)
+        lists the gaps that are already known. Saying your use case is still
+        useful even when the gap is listed — it is how the list gets ordered.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: The problem, not the solution. What does your application need that it cannot get today?
+    validations: { required: true }
+  - type: textarea
+    id: today
+    attributes:
+      label: What do you do instead today?
+      description: A workaround that is merely annoying is a different priority from one that does not exist.
+  - type: input
+    id: elsewhere
+    attributes:
+      label: Does another engine do this?
+      description: If Elasticsearch, OpenSearch, Quickwit or Meilisearch has it, naming it saves a lot of guessing about the shape you expect.

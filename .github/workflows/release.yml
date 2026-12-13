@@ -1,0 +1,212 @@
+# Cutting a release.
+#
+# Triggered by pushing a tag like `v0.2.0`. Everything here is reproducible
+# from that tag alone: the binaries, the container images and the notes all
+# come from the commit the tag points at, so a release can always be rebuilt
+# by re-running this workflow on the same tag.
+#
+# Nothing is published until every build has succeeded. A release where the
+# Linux binary exists and the macOS one does not is worse than no release:
+# people find the gap one at a time, days apart, and each of them has to work
+# out whether it is meant to be missing.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # Lets a failed release be re-run without moving the tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The existing tag to build, e.g. v0.2.0"
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  # ---------------------------------------------------------------------
+  # The tag must agree with what the code says its version is. A release
+  # whose binary reports a different version than the tag it was cut from
+  # makes every later bug report ambiguous.
+  # ---------------------------------------------------------------------
+  check-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - id: v
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          cargo_version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::tag $tag says $version, Cargo.toml says $cargo_version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------
+  # One binary per platform people actually run this on. Each is a single
+  # static-ish executable: no installer, no runtime to provision, download
+  # and run.
+  # ---------------------------------------------------------------------
+  binaries:
+    needs: check-version
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-13
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: build kausd and kausctl
+        run: cargo build --release --locked --target ${{ matrix.target }} -p kaus-server -p kaus-cli
+
+      # Run what we are about to ship, on the machine that built it. A
+      # binary that cannot print its own version is not one to publish.
+      - name: it runs
+        run: ./target/${{ matrix.target }}/release/kausd --version
+
+      - name: package
+        run: |
+          set -euo pipefail
+          name="kaus-${{ needs.check-version.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/kausd "dist/$name/"
+          cp target/${{ matrix.target }}/release/kausctl "dist/$name/"
+          cp README.md LICENSE CHANGELOG.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          # A checksum per file, so they can be concatenated into one list
+          # without anyone having to re-derive them.
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------
+  # Images, to the registry that comes with the repository: no second
+  # account to create, no credentials to rotate, and the image inherits the
+  # repository's own visibility.
+  # ---------------------------------------------------------------------
+  images:
+    needs: check-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: kausd
+            context: .
+          - image: kaus-operator
+            context: operator
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ needs.check-version.outputs.version }}
+          cache-from: type=gha,scope=release-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}
+
+  # ---------------------------------------------------------------------
+  # Only once everything above is green.
+  # ---------------------------------------------------------------------
+  publish:
+    needs: [check-version, binaries, images]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: one checksum file
+        run: cat dist/*.sha256 > dist/SHA256SUMS && rm -f dist/*.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: Kaus ${{ needs.check-version.outputs.version }}
+          body: |
+            ## Install
+
+            **Docker**
+
+            ```bash
+            docker run -p 8080:8080 ghcr.io/${{ github.repository_owner }}/kausd:${{ needs.check-version.outputs.version }}
+            ```
+
+            **Binary** — pick your platform below, then:
+
+            ```bash
+            tar xzf kaus-*.tar.gz && ./kaus-*/kausd --data-dir ./data
+            ```
+
+            Verify what you downloaded against `SHA256SUMS`.
+
+            ## What is in this version
+
+            See [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${{ github.event.inputs.tag || github.ref_name }}/CHANGELOG.md).
+
+            **Read [the README](https://github.com/${{ github.repository }}#readme) before running this anywhere real**: authentication, authorization and TLS all exist and are off unless configured.
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
