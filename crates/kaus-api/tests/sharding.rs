@@ -412,3 +412,71 @@ fn explain_finds_a_document_on_any_shard() {
         "a document on no shard is not found"
     );
 }
+
+/// Every shard recovers from the one log they share.
+///
+/// The shards of an index append to a single write-ahead log, so a record in
+/// it names one shard and is nothing to the other fifteen. On restart each
+/// shard reads the whole log and has to take only its own records from it. If
+/// it took another shard's, documents would land on a shard no routed query
+/// will look at; if it refused to skip them, it would stop at the first one.
+#[test]
+fn every_shard_recovers_from_the_shared_log() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let before = {
+        let engine = loaded(dir.path(), 8, Some("tenant"), 300);
+        let ids = search(&engine, Query::MatchAll, None);
+        assert_eq!(ids.len(), 300, "all 300 should be there before the restart");
+        // No explicit shutdown and no snapshot: recovery is from the log.
+        ids
+    };
+
+    let engine = TantivyEngine::open(opts(dir.path())).expect("reopen");
+    engine.refresh("t").expect("refresh");
+    assert_eq!(
+        search(&engine, Query::MatchAll, None),
+        before,
+        "every document should come back, on the shard that held it"
+    );
+
+    // Routing still finds each tenant where it was, which is what would break
+    // if a record had been replayed onto the wrong shard.
+    for tenant in ["t0", "t1", "t2", "t3"] {
+        let routed = search(&engine, Query::MatchAll, Some(tenant));
+        assert!(
+            !routed.is_empty(),
+            "tenant {tenant} should still be reachable by routing"
+        );
+        for id in &routed {
+            let n: usize = id[1..].parse().expect("id");
+            assert_eq!(
+                format!("t{}", n % 4),
+                tenant,
+                "{id} came back on the shard for {tenant}, which is not its own"
+            );
+        }
+    }
+}
+
+/// Writing carries on after a restart.
+///
+/// Each shard's writer fences on the shared log's offsets, so a restart has to
+/// leave all of them agreeing on where the log has got to. If one came back
+/// behind, the next write routed to it would be refused as a gap.
+#[test]
+fn a_recovered_sharded_index_still_takes_writes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    drop(loaded(dir.path(), 8, Some("tenant"), 120));
+
+    let engine = TantivyEngine::open(opts(dir.path())).expect("reopen");
+    // Enough of them to reach every shard, so no shard's fence goes untested.
+    for r in engine.apply_batch("t", (120..240).map(doc).collect()) {
+        r.expect("a write after recovery should be accepted");
+    }
+    engine.refresh("t").expect("refresh");
+    assert_eq!(
+        search(&engine, Query::MatchAll, None).len(),
+        240,
+        "the documents written before and after the restart should all be there"
+    );
+}

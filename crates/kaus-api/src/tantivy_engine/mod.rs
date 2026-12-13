@@ -215,9 +215,15 @@ fn remove_dir_if_present(dir: &std::path::Path) -> Result<()> {
 /// An index may have several. They are independent of each other -- separate
 /// logs, separate offsets, separate gates -- but they all feed one Tantivy
 /// index and one document store, so nothing on the read side knows they exist.
-struct Stream {
+/// One write-ahead log, and the lock that orders appends to it.
+///
+/// There is one of these per write stream per *index*, and every shard of
+/// that index shares it. A shard used to own its log, which meant a bulk
+/// request split sixteen ways ended in sixteen fsyncs where an unsharded
+/// index paid one, and cost about four fifths of the write throughput. The
+/// shards' writers stay separate; only the log is shared.
+struct SharedLog {
     log: WriteLog,
-    writer: Arc<Writer>,
     /// Held only to release WAL segments once a snapshot has been published.
     ///
     /// `None` when the log is on a broker: retention is the broker's business
@@ -226,9 +232,20 @@ struct Stream {
     release: Option<Mutex<WalSource>>,
     /// SPEC non-negotiable 4, read per stream: one writer per stream.
     /// `Writer::apply` refuses an out-of-order offset, so appending and
-    /// applying are one critical section rather than two.
+    /// applying are one critical section rather than two. With shards sharing
+    /// the log this also orders them against each other, which is what makes
+    /// one offset sequence meaningful across all of them.
     write_lock: Mutex<()>,
     source_name: String,
+}
+
+struct Stream {
+    /// Shared with every other shard of this index.
+    shared: Arc<SharedLog>,
+    /// This shard's own. A record belonging to another shard advances this
+    /// writer's fence without being applied, which is what `Writer` already
+    /// does for an event naming another index.
+    writer: Arc<Writer>,
 }
 
 struct IndexCtx {
@@ -367,23 +384,20 @@ impl IndexCtx {
         }
     }
 
-    /// Commit if the schema's cadence has elapsed, and release log the newest
-    /// snapshot has made disposable.
-    fn tick(&self) -> Result<()> {
+    /// Commit if the schema's cadence has elapsed. Says whether it did.
+    fn tick(&self) -> Result<bool> {
         // One commit for the index, not one per stream: a commit covers the
         // whole index whichever writer runs it, so letting each stream keep
         // its own cadence multiplies the segment churn and the merging by the
         // number of streams for an identical result.
         let writers: Vec<_> = self.streams.iter().map(|s| s.writer.clone()).collect();
-        if Writer::maybe_commit_group(&writers)? {
-            for stream in &self.streams {
-                if let Some(release) = &stream.release {
-                    let mut source = release.lock().expect("release lock");
-                    stream.writer.release_log(&mut *source)?;
-                }
-            }
-        }
-        Ok(())
+        let committed = Writer::maybe_commit_group(&writers)?;
+        // Releasing is the caller's, not this shard's. The log belongs to the
+        // whole index, so what this shard has snapshotted past says nothing
+        // about what a sibling still needs; `release_shared_logs` takes the
+        // minimum over all of them. An unsharded index is the same code with
+        // one shard in the minimum.
+        Ok(committed)
     }
 }
 
@@ -638,18 +652,55 @@ impl TantivyEngine {
     /// Commit every index whose cadence has elapsed, and release the log each
     /// one's newest snapshot covers. The server's commit timer calls this.
     pub fn commit_tick(&self) {
-        for ctx in self.all() {
-            if let Err(e) = ctx.tick() {
-                tracing::warn!(index = %ctx.name, error = %e, "commit tick failed");
+        // By index rather than by shard, because the release at the end has to
+        // see every shard of an index at once.
+        let indices: Vec<Arc<Shards>> = self
+            .indices
+            .read()
+            .expect("indices lock")
+            .values()
+            .cloned()
+            .collect();
+        for shards in indices {
+            let mut committed = false;
+            for ctx in shards.all() {
+                match ctx.tick() {
+                    Ok(did) => committed |= did,
+                    Err(e) => {
+                        tracing::warn!(index = %ctx.name, error = %e, "commit tick failed")
+                    }
+                }
+            }
+            if !committed {
+                continue;
+            }
+            let logs: Vec<Arc<SharedLog>> = shards.all()[0]
+                .streams
+                .iter()
+                .map(|s| s.shared.clone())
+                .collect();
+            if let Err(e) = release_shared_logs(&logs, &shards) {
+                tracing::warn!(index = %shards.schema.name, error = %e, "releasing the log failed");
             }
         }
     }
 
     /// Flush every WAL to the OS and, under `SyncPolicy::Interval`, to the disk.
     pub fn sync_logs(&self) {
-        for ctx in self.all() {
+        // Once per log. Every shard of an index names the same ones, and
+        // syncing a file sixteen times because sixteen shards share it is
+        // fifteen syscalls for nothing.
+        let indices: Vec<Arc<Shards>> = self
+            .indices
+            .read()
+            .expect("indices lock")
+            .values()
+            .cloned()
+            .collect();
+        for shards in indices {
+            let ctx = &shards.all()[0];
             for stream in &ctx.streams {
-                if let Err(e) = stream.log.sync() {
+                if let Err(e) = stream.shared.log.sync() {
                     tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
                 }
             }
@@ -673,7 +724,7 @@ impl TantivyEngine {
                 tracing::error!(index = %ctx.name, error = %e, "final commit failed");
             }
             for stream in &ctx.streams {
-                if let Err(e) = stream.log.sync() {
+                if let Err(e) = stream.shared.log.sync() {
                     tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
                 }
             }
@@ -763,9 +814,15 @@ impl TantivyEngine {
                     .remove(0)
             }
         };
-        let guard = stream.write_lock.lock().expect("write lock");
-        let mut batch = stream.log.batch();
-        let out = stamp_and_apply(ctx, stream, &leadership, &mut batch, op);
+        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let mut batch = stream.shared.log.batch();
+        let out = stamp_and_apply(
+            ctx,
+            std::slice::from_ref(&stream.writer),
+            &leadership,
+            &mut batch,
+            op,
+        );
         let flushed = batch.finish();
         drop(guard);
         flushed?;
@@ -785,11 +842,17 @@ impl TantivyEngine {
         run: Vec<(usize, WriteOp)>,
         out: &mut [Result<WriteAck>],
     ) {
-        let guard = stream.write_lock.lock().expect("write lock");
-        let mut batch = stream.log.batch();
+        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let mut batch = stream.shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
         for (at, op) in run {
-            out[at] = stamp_and_apply(ctx, stream, leadership, &mut batch, op);
+            out[at] = stamp_and_apply(
+                ctx,
+                std::slice::from_ref(&stream.writer),
+                leadership,
+                &mut batch,
+                op,
+            );
             applied.push(at);
         }
         let flushed = batch.finish();
@@ -808,6 +871,62 @@ impl TantivyEngine {
                         "the write log could not be flushed, so this operation is not \
                          durable even though it was applied in memory: {reason}"
                     )));
+                }
+            }
+        }
+    }
+
+    /// One append run over a shared log, for operations bound for several
+    /// shards of one index.
+    ///
+    /// The lock and the batch belong to the log, which every shard of the
+    /// index shares, so this is one critical section and one flush no matter
+    /// how many shards the run touches. Each record is shown to every shard's
+    /// writer: the one whose index it names applies it, and the rest advance
+    /// their fence past it, which is what keeps them able to accept the next
+    /// record addressed to them.
+    fn apply_sharded_run(
+        &self,
+        shards: &Shards,
+        leadership: &Leadership,
+        stream: usize,
+        run: Vec<(usize, usize, WriteOp)>,
+        out: &mut [Option<Result<WriteAck>>],
+    ) {
+        let parts = shards.all();
+        // Every writer on this log, in shard order.
+        let writers: Vec<Arc<Writer>> = parts
+            .iter()
+            .map(|p| p.streams[stream].writer.clone())
+            .collect();
+        let shared = parts[0].streams[stream].shared.clone();
+
+        let guard = shared.write_lock.lock().expect("write lock");
+        let mut batch = shared.log.batch();
+        let mut applied: Vec<usize> = Vec::with_capacity(run.len());
+        for (slot, shard, op) in run {
+            out[slot] = Some(stamp_and_apply(
+                &parts[shard],
+                &writers,
+                leadership,
+                &mut batch,
+                op,
+            ));
+            applied.push(slot);
+        }
+        let flushed = batch.finish();
+        drop(guard);
+
+        // As for an unsharded run: if the push to the OS failed, nothing in
+        // the run can be acknowledged, however much of it applied in memory.
+        if let Err(e) = flushed {
+            let reason = e.to_string();
+            for slot in applied {
+                if matches!(out[slot], Some(Ok(_))) {
+                    out[slot] = Some(Err(KausError::Internal(format!(
+                        "the write log could not be flushed, so this operation is not \
+                         durable even though it was applied in memory: {reason}"
+                    ))));
                 }
             }
         }
@@ -835,9 +954,9 @@ impl TantivyEngine {
         let _guards: Vec<_> = ctx
             .streams
             .iter()
-            .map(|s| s.write_lock.lock().expect("write lock"))
+            .map(|s| s.shared.write_lock.lock().expect("write lock"))
             .collect();
-        let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.log.batch()).collect();
+        let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.shared.log.batch()).collect();
         let mut out: Vec<Result<WriteAck>> = Vec::with_capacity(ops.len());
 
         for op in ops {
@@ -845,16 +964,26 @@ impl TantivyEngine {
                 // Routed by id, exactly as it would be on its own: order is
                 // already guaranteed by the locks held across the whole run.
                 Some(i) => {
-                    let ack =
-                        stamp_and_apply(ctx, &ctx.streams[i], leadership, &mut batches[i], op);
+                    let ack = stamp_and_apply(
+                        ctx,
+                        std::slice::from_ref(&ctx.streams[i].writer),
+                        leadership,
+                        &mut batches[i],
+                        op,
+                    );
                     out.push(ack);
                 }
                 None => {
                     let mut first: Option<Result<WriteAck>> = None;
                     let mut failure: Option<KausError> = None;
                     for (i, stream) in ctx.streams.iter().enumerate() {
-                        let ack =
-                            stamp_and_apply(ctx, stream, leadership, &mut batches[i], op.clone());
+                        let ack = stamp_and_apply(
+                            ctx,
+                            std::slice::from_ref(&stream.writer),
+                            leadership,
+                            &mut batches[i],
+                            op.clone(),
+                        );
                         match ack {
                             Ok(ack) => {
                                 if first.is_none() {
@@ -912,19 +1041,64 @@ impl TantivyEngine {
     /// simple: a success anywhere is the answer, and only if no shard had the
     /// document is it genuinely not found. Returning the first shard's reply
     /// would report "not found" for most successful deletes.
+    /// An operation for every shard: a delete by query, or one named by an id
+    /// whose shard the routing field cannot name.
+    ///
+    /// One run on the shared log, like any other: a record per shard, every
+    /// writer seeing all of them and applying the one that names it. Done as
+    /// a separate run per shard, each would advance the shared offset past
+    /// the others and the next write to any of them would be refused as a gap.
+    ///
+    /// A delete reaches shards that do not hold the document, so `DocNotFound`
+    /// from some of them is the normal case and only means something when it
+    /// comes from all.
     fn apply_to_every(&self, shards: &Arc<Shards>, op: &WriteOp) -> Result<WriteAck> {
+        let leadership = self.leadership.read().expect("leadership lock").clone();
+        if leadership.role == Role::Follower {
+            return Err(follower_refusal());
+        }
+        let parts = shards.all();
+        let streams = parts[0].streams.len();
+
         let mut missing: Option<KausError> = None;
         let mut applied: Option<WriteAck> = None;
-        for part in shards.all() {
-            match self.apply_to(part, op.clone()) {
-                Ok(ack) => applied = Some(ack),
-                Err(KausError::DocNotFound(id)) => {
-                    missing.get_or_insert(KausError::DocNotFound(id));
+        let mut failure: Option<KausError> = None;
+
+        // Every stream, because an operation that can match anything can match
+        // documents written through any of them.
+        for stream in 0..streams {
+            let writers: Vec<Arc<Writer>> = parts
+                .iter()
+                .map(|p| p.streams[stream].writer.clone())
+                .collect();
+            let shared = parts[0].streams[stream].shared.clone();
+            let guard = shared.write_lock.lock().expect("write lock");
+            let mut batch = shared.log.batch();
+            for part in parts {
+                match stamp_and_apply(part, &writers, &leadership, &mut batch, op.clone()) {
+                    Ok(ack) => applied = Some(ack),
+                    Err(KausError::DocNotFound(id)) => {
+                        missing.get_or_insert(KausError::DocNotFound(id));
+                    }
+                    // Anything else is a real failure. Reporting success
+                    // because another shard was fine would hide it.
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
                 }
-                // Anything else is a real failure. Reporting success because
-                // another shard was fine would hide it.
-                Err(e) => return Err(e),
             }
+            let flushed = batch.finish();
+            drop(guard);
+            if let Err(e) = flushed {
+                return Err(KausError::Internal(format!(
+                    "the write log could not be flushed, so this operation is not durable \
+                     even though it was applied in memory: {e}"
+                )));
+            }
+        }
+
+        if let Some(e) = failure {
+            return Err(e);
         }
         applied.map_or_else(
             || Err(missing.unwrap_or_else(|| KausError::Internal("index has no shards".into()))),
@@ -978,6 +1152,42 @@ impl TantivyEngine {
     }
 }
 
+/// Let the shared logs drop records every shard of the index has applied.
+///
+/// A shard used to do this for itself, which was safe only while the log was
+/// its own. Shared, the log holds records for all of them, and a shard that
+/// has snapshotted past offset 900 says nothing about a sibling still at 400.
+/// So the release point is the minimum across shards: the one offset past
+/// which no shard needs anything.
+fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
+    for (i, shared) in logs.iter().enumerate() {
+        let Some(release) = &shared.release else {
+            continue;
+        };
+        let mut source = release.lock().expect("release lock");
+        // Every shard's writer, so the minimum is over all of them. A shard
+        // whose stream is missing would make this unsound, so take the whole
+        // set or none.
+        let writers: Vec<_> = shards
+            .parts
+            .iter()
+            .filter_map(|p| p.streams.get(i).map(|s| s.writer.clone()))
+            .collect();
+        if writers.len() != shards.parts.len() {
+            continue;
+        }
+        let min = writers.iter().map(|w| w.durable_next()).min().unwrap_or(0);
+        // One step of conservatism, as `Writer::release_log` takes for a log
+        // of its own: the source keeps the record at the offset it is told, so
+        // an off-by-one anywhere costs one extra record rather than recovery.
+        if min > 0 {
+            use kaus_ingest::source::EventSource as _;
+            source.commit_offset(min - 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// What a follower says to a write. See [`TantivyEngine::apply_to`].
 fn follower_refusal() -> KausError {
     KausError::BadRequest(
@@ -994,9 +1204,18 @@ fn follower_refusal() -> KausError {
 /// run: the writer refuses an offset that is not exactly the next one, so two
 /// threads interleaving an append with an apply would look like a gap in the
 /// log.
+/// Append one operation and apply it.
+///
+/// `writers` is every writer that shares the log this batch is appending to:
+/// one for an unsharded index, and one per shard for a sharded one. They all
+/// have to see the record, because each keeps a fence against the log's
+/// offsets and refuses a gap. A writer whose index the event does not name
+/// advances its fence and applies nothing -- the same path `Writer` already
+/// takes for an event belonging to another index -- so the owner applies and
+/// the rest merely keep up.
 fn stamp_and_apply(
     ctx: &Arc<IndexCtx>,
-    stream: &Stream,
+    writers: &[Arc<Writer>],
     leadership: &Leadership,
     batch: &mut kaus_ingest::write_log::LogBatch<'_>,
     op: WriteOp,
@@ -1034,7 +1253,9 @@ fn stamp_and_apply(
         };
 
         let offset = batch.append(&mut event)?;
-        stream.writer.apply(&event)?;
+        for writer in writers {
+            writer.apply(&event)?;
+        }
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
@@ -1089,7 +1310,7 @@ impl TantivyEngine {
         let mut at = 0;
         for ctx in self.all() {
             for stream in &ctx.streams {
-                if let Some(end) = stream.log.end_offset()? {
+                if let Some(end) = stream.shared.log.end_offset()? {
                     at = at.max(end);
                 }
             }
@@ -1157,8 +1378,8 @@ impl TantivyEngine {
                     .map(|stream| {
                         follower::Follower::start(
                             ctx.name.clone(),
-                            stream.source_name.clone(),
-                            stream.log.clone(),
+                            stream.shared.source_name.clone(),
+                            stream.shared.log.clone(),
                             Arc::clone(&stream.writer),
                             stream.writer.next_offset(),
                         )
@@ -1194,6 +1415,10 @@ impl TantivyEngine {
         // measured over 200,000 documents. At least one each, so a shard
         // count above the budget still writes.
         let threads_each = (self.opts.writer_threads / n).max(1);
+        // One set of logs for the whole index. Every shard appends to these,
+        // so a request that touches several of them is one append run and one
+        // fsync, as it is for an unsharded index.
+        let logs = self.open_shared_logs(&name, &base)?;
 
         let mut parts = Vec::with_capacity(n);
         for i in 0..n {
@@ -1208,12 +1433,74 @@ impl TantivyEngine {
                 schema.clone(),
                 recovered,
                 threads_each,
+                &logs,
             )?);
         }
-        Ok(Arc::new(Shards {
+        let shards = Arc::new(Shards {
             schema: Arc::new(schema),
             parts,
-        }))
+        });
+        // Now that every shard has replayed, the shared logs can drop what all
+        // of them are past. Doing this per shard, as an unshared log allowed,
+        // would drop records a slower shard still needs.
+        release_shared_logs(&logs, &shards)?;
+        Ok(shards)
+    }
+
+    /// The logs an index's shards share: one per write stream.
+    ///
+    /// They live in the index's own directory, not a shard's, because they do
+    /// not belong to a shard. An unsharded index therefore keeps exactly the
+    /// layout it had before shards existed.
+    fn open_shared_logs(&self, name: &str, base: &Path) -> Result<Vec<Arc<SharedLog>>> {
+        let streams_wanted = self.opts.write_streams.max(1);
+        if streams_wanted > 1 && self.opts.kafka_brokers.is_some() {
+            return Err(KausError::BadRequest(
+                "a replicated index has one log, so it has one write stream. Run with \
+                 --write-streams 1, or without --kafka-brokers"
+                    .into(),
+            ));
+        }
+        check_stream_layout(base, streams_wanted)?;
+        let source_key = if self.opts.kafka_brokers.is_some() {
+            KAFKA_SOURCE
+        } else {
+            WAL_SOURCE
+        };
+
+        let mut logs = Vec::with_capacity(streams_wanted);
+        for i in 0..streams_wanted {
+            let source_name = stream_source_name(source_key, streams_wanted, i);
+            let (log, release) = match &self.opts.kafka_brokers {
+                None => {
+                    let wal = Arc::new(Wal::open(
+                        stream_wal_dir(base, streams_wanted, i),
+                        WalConfig {
+                            sync: self.opts.wal_sync,
+                            segment_max_bytes: self.opts.wal_segment_bytes,
+                        },
+                    )?);
+                    let release = WalSource::new(&source_name, wal.clone());
+                    (WriteLog::Local(wal), Some(Mutex::new(release)))
+                }
+                Some(brokers) => {
+                    let topic = format!("{}.{}", self.opts.kafka_topic_prefix, name);
+                    let kafka = KafkaSource::connect(&source_name, brokers.clone(), &topic)?;
+                    tracing::info!(index = %name, %topic, "write log is a Kafka partition");
+                    // Nothing to release: retention is the broker's, and dropping
+                    // records because *this* node has applied them would be wrong
+                    // while another replica is still behind.
+                    (WriteLog::Remote(Arc::new(Mutex::new(kafka))), None)
+                }
+            };
+            logs.push(Arc::new(SharedLog {
+                log,
+                release,
+                write_lock: Mutex::new(()),
+                source_name,
+            }));
+        }
+        Ok(logs)
     }
 
     /// Open one physical index: one Tantivy index, its stores, streams and
@@ -1230,6 +1517,7 @@ impl TantivyEngine {
         schema: IndexSchema,
         recovered: &mut Recovered,
         writer_threads: usize,
+        logs: &[Arc<SharedLog>],
     ) -> Result<Arc<IndexCtx>> {
         std::fs::create_dir_all(&dir)?;
         let live = LiveDirs::under(&dir);
@@ -1248,11 +1536,6 @@ impl TantivyEngine {
         if checkpoint.is_some() {
             recovered.snapshots_restored += 1;
         }
-        let source_key = if self.opts.kafka_brokers.is_some() {
-            KAFKA_SOURCE
-        } else {
-            WAL_SOURCE
-        };
         // (2) Then the three stores, from whatever is now on disk.
         let counters = Arc::new(if has_files(&live.counters) {
             MemCounterStore::restore(&live.counters)?
@@ -1296,47 +1579,19 @@ impl TantivyEngine {
         // stream must not resume at another stream's offset. A name a node
         // does not recognise means "no checkpoint", which replays from the
         // start -- slow, and correct.
-        let streams_wanted = self.opts.write_streams.max(1);
-        if streams_wanted > 1 && self.opts.kafka_brokers.is_some() {
-            return Err(KausError::BadRequest(
-                "a replicated index has one log, so it has one write stream. Run with \
-                 --write-streams 1, or without --kafka-brokers"
-                    .into(),
-            ));
-        }
-        check_stream_layout(&dir, streams_wanted)?;
+        let streams_wanted = logs.len();
 
         let mut streams: Vec<Stream> = Vec::with_capacity(streams_wanted);
         let mut gates = Vec::with_capacity(streams_wanted);
         let mut replay_nexts = Vec::with_capacity(streams_wanted);
         let mut replayed = 0usize;
 
-        for i in 0..streams_wanted {
-            let source_name = stream_source_name(source_key, streams_wanted, i);
+        for shared_log in logs.iter() {
+            let source_name = shared_log.source_name.clone();
             let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), &source_name);
 
-            let (log, release) = match &self.opts.kafka_brokers {
-                None => {
-                    let wal = Arc::new(Wal::open(
-                        stream_wal_dir(&dir, streams_wanted, i),
-                        WalConfig {
-                            sync: self.opts.wal_sync,
-                            segment_max_bytes: self.opts.wal_segment_bytes,
-                        },
-                    )?);
-                    let release = WalSource::new(&source_name, wal.clone());
-                    (WriteLog::Local(wal), Some(Mutex::new(release)))
-                }
-                Some(brokers) => {
-                    let topic = format!("{}.{}", self.opts.kafka_topic_prefix, name);
-                    let kafka = KafkaSource::connect(&source_name, brokers.clone(), &topic)?;
-                    tracing::info!(index = %name, %topic, "write log is a Kafka partition");
-                    // Nothing to release: retention is the broker's, and dropping
-                    // records because *this* node has applied them would be wrong
-                    // while another replica is still behind.
-                    (WriteLog::Remote(Arc::new(Mutex::new(kafka))), None)
-                }
-            };
+            let shared = shared_log.clone();
+            let log = &shared.log;
 
             let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
             let writer = Arc::new(Writer::new(
@@ -1372,20 +1627,15 @@ impl TantivyEngine {
             // From here the store and the index move together, so a write can
             // trust the store's verdict on whether the index holds a document.
             sink.done_replaying();
-            if let Some(release) = &release {
-                let mut source = release.lock().expect("release lock");
-                writer.release_log(&mut *source)?;
-            }
+            // Releasing the log is deliberately *not* done here any more.
+            // The log is shared, so a segment this shard has snapshotted past
+            // may still hold records another shard has not. Only the index as
+            // a whole knows the minimum, so `release_shared_logs` does it once
+            // every shard is open.
 
             gates.push(writer.gate());
             replay_nexts.push(replay_next);
-            streams.push(Stream {
-                log,
-                writer,
-                release,
-                write_lock: Mutex::new(()),
-                source_name,
-            });
+            streams.push(Stream { shared, writer });
         }
 
         recovered.replayed += replayed;
@@ -1420,8 +1670,8 @@ impl TantivyEngine {
                 .map(|(stream, from)| {
                     follower::Follower::start(
                         name.clone(),
-                        stream.source_name.clone(),
-                        stream.log.clone(),
+                        stream.shared.source_name.clone(),
+                        stream.shared.log.clone(),
                         stream.writer.clone(),
                         from,
                     )
@@ -1811,6 +2061,7 @@ impl Engine for TantivyEngine {
             // The rebuild is the only writer for its lifetime and this path
             // refuses a sharded index, so it gets the whole budget.
             self.opts.writer_threads,
+            &self.open_shared_logs(&staging_name, &staging_dir)?,
         )?;
 
         // Replay every document into the new index. Failing here costs only the
@@ -1951,6 +2202,17 @@ impl Engine for TantivyEngine {
 
     fn apply(&self, index: &str, op: WriteOp) -> Result<WriteAck> {
         let shards = self.shards(index)?;
+        if shards.is_sharded() {
+            // One operation is a batch of one, and it has to take the same
+            // path: the shards share a log, so a write applied to one shard
+            // alone would advance the shared offset past every other shard's
+            // fence, and the next write to any of them would be refused as a
+            // gap in the log. There is one write path for a sharded index.
+            return self
+                .apply_batch(index, vec![op])
+                .pop()
+                .unwrap_or_else(|| Err(KausError::Internal("write was never routed".into())));
+        }
         match shards.route_write(&op)? {
             ShardsFor::One(i) => self.apply_to(&shards.all()[i], op),
             ShardsFor::Every => self.apply_to_every(&shards, &op),
@@ -1974,62 +2236,52 @@ impl Engine for TantivyEngine {
             return self.apply_many_to(&shards.all()[0], ops);
         }
 
-        // Sharded: sort the batch into per-shard batches so each shard still
-        // gets one batched write rather than one call per document, then put
-        // the answers back in the caller's order. A bulk request is the hot
-        // path and losing its batching to sharding would cost more than
-        // sharding gains.
-        let n = shards.all().len();
-        let mut buckets: Vec<Vec<(usize, WriteOp)>> = vec![Vec::new(); n];
+        // Sharded: one append run for the whole request, not one per shard.
+        //
+        // The shards share their log, so the run is grouped by *stream* and
+        // not by shard: every operation in a stream's group goes into one
+        // batch and the batch is flushed once, however many shards it touched.
+        // That is the whole point of sharing the log. Grouped by shard instead,
+        // a sixteen-shard index paid sixteen fsyncs where an unsharded one
+        // paid one, and gave up about four fifths of its write throughput for
+        // it -- 11,697 documents a second against 58,348, measured over
+        // 200,000 of them with a sync on every write.
+        let parts = shards.all();
+        let streams = parts[0].streams.len();
         let mut results: Vec<Option<Result<WriteAck>>> = (0..ops.len()).map(|_| None).collect();
 
+        // (slot, shard, op) per stream, each group keeping its arrival order.
+        let mut groups: Vec<Vec<(usize, usize, WriteOp)>> = vec![Vec::new(); streams];
+        let mut spanning: Vec<(usize, WriteOp)> = Vec::new();
         for (slot, op) in ops.into_iter().enumerate() {
             match shards.route_write(&op) {
-                Ok(ShardsFor::One(i)) => buckets[i].push((slot, op)),
-                // Rare, and not worth a second batching path: apply it on its
-                // own across every shard.
-                Ok(ShardsFor::Every) => results[slot] = Some(self.apply_to_every(&shards, &op)),
+                Ok(ShardsFor::One(shard)) => match parts[shard].stream_for(&op) {
+                    Some(stream) => groups[stream].push((slot, shard, op)),
+                    // Touches every stream: rare, and done on its own below
+                    // rather than given a second batching path.
+                    None => spanning.push((slot, op)),
+                },
+                Ok(ShardsFor::Every) => spanning.push((slot, op)),
                 Err(e) => results[slot] = Some(Err(e)),
             }
         }
-        // Each shard's batch runs on its own thread rather than in turn.
-        //
-        // This is not about spreading CPU. Every shard is a complete index
-        // with its own write-ahead log, so a batch that touches N shards ends
-        // in N fsyncs -- and done in sequence those fsyncs add up, which costs
-        // a sharded index about two thirds of its write throughput at matched
-        // durability. They are independent files, so issued together they
-        // overlap and the request waits for the slowest rather than the sum.
-        //
-        // The shards are disjoint by construction -- a document is in exactly
-        // one -- so nothing here needs coordinating beyond putting the answers
-        // back in the caller's order.
-        let work: Vec<(usize, Vec<usize>, Vec<WriteOp>)> = buckets
-            .into_iter()
-            .enumerate()
-            .filter(|(_, b)| !b.is_empty())
-            .map(|(i, bucket)| {
-                let (slots, batch): (Vec<usize>, Vec<WriteOp>) = bucket.into_iter().unzip();
-                (i, slots, batch)
-            })
-            .collect();
-        let done: Vec<(Vec<usize>, Vec<Result<WriteAck>>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = work
+
+        let leadership = self.leadership.read().expect("leadership lock").clone();
+        if leadership.role == Role::Follower {
+            return results
                 .into_iter()
-                .map(|(i, slots, batch)| {
-                    let shards = &shards;
-                    scope.spawn(move || (slots, self.apply_many_to(&shards.all()[i], batch)))
-                })
+                .map(|r| r.unwrap_or_else(|| Err(follower_refusal())))
                 .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("shard write thread"))
-                .collect()
-        });
-        for (slots, acks) in done {
-            for (slot, r) in slots.into_iter().zip(acks) {
-                results[slot] = Some(r);
+        }
+
+        for (stream, run) in groups.into_iter().enumerate() {
+            if run.is_empty() {
+                continue;
             }
+            self.apply_sharded_run(&shards, &leadership, stream, run, &mut results);
+        }
+        for (slot, op) in spanning {
+            results[slot] = Some(self.apply_to_every(&shards, &op));
         }
         results
             .into_iter()
@@ -2058,7 +2310,7 @@ impl Engine for TantivyEngine {
             Some(i) => &ctx.streams[i],
             None => &ctx.streams[0],
         };
-        let _guard = stream.write_lock.lock().expect("write lock");
+        let _guard = stream.shared.write_lock.lock().expect("write lock");
         stream.writer.apply(event)?;
         Ok(())
     }
@@ -2394,7 +2646,7 @@ impl Engine for TantivyEngine {
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
             // Publishing moved the durable point; retire the log it covers.
             for stream in &ctx.streams {
-                if let Some(release) = &stream.release {
+                if let Some(release) = &stream.shared.release {
                     let mut source = release.lock().expect("release lock");
                     stream.writer.release_log(&mut *source)?;
                 }
@@ -2417,7 +2669,7 @@ impl Engine for TantivyEngine {
             // whatever the last scheduled snapshot happened to catch.
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
             for stream in &ctx.streams {
-                if let Some(release) = &stream.release {
+                if let Some(release) = &stream.shared.release {
                     let mut source = release.lock().expect("release lock");
                     stream.writer.release_log(&mut *source)?;
                 }
