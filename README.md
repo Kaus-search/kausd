@@ -305,10 +305,13 @@ whole index.
 search with `?routing=` goes to the single shard that can hold its answers and
 costs what an unsharded search costs; a search without one asks every shard and
 merges, with collection statistics summed across them so scores mean the same
-thing everywhere. It buys query throughput, not capacity: 2.5x OpenSearch's
-queries at a fifth of its memory, indexing within 6% of it, and 32% below
-unsharded Kaus at writing — [docs/comparison.md](docs/comparison.md) has the
-numbers and [docs/sharding.md](docs/sharding.md) the reasoning.
+thing everywhere. It buys query throughput, not capacity, and it is a trade
+rather than a free win: at 16 shards, 1.7x OpenSearch's queries with a p95
+less than half of its, in a fifth of its memory, at 88% of its indexing
+rate. At 4 shards the sides swap -- 19% faster indexing, queries level.
+[docs/comparison.md](docs/comparison.md) has both tables and says what the
+older 2.5x figure on this page was measuring;
+[docs/sharding.md](docs/sharding.md) has the reasoning.
 **Sharding across machines** — an index can name the node holding each shard
 (`shard_nodes`), and each node is started with `--node-id` and `--peer
 id=url`. A node opens only the shards named for it, and a request carrying a

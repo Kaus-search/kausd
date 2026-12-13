@@ -320,12 +320,17 @@ plausible wrong number is the worst outcome available here, because nothing
 downstream can tell it is wrong. All four work on a routed search, and the
 error says so.
 
-One thing to know before relying on any of this: **scattering is on the native
-route only.** `POST /v1/indices/{index}/_search` scatters. The
-Elasticsearch-compatible `GET|POST /{index}/_search` goes straight to the
-engine on the node it reached, so an unrouted search there still refuses when
-that node does not hold every shard, and neither parameter below is read on
-it.
+Both surfaces scatter. `POST /v1/indices/{index}/_search` and the
+Elasticsearch-compatible `GET|POST /{index}/_search` take the same path and
+read the same two parameters below, with the same defaults.
+
+This was not true until recently: the Elasticsearch route went straight to
+the engine on the node it reached, so the same unrouted search was answered
+through `/v1` and refused through `/{index}/_search`. That made Kaus a
+drop-in replacement only for callers who knew to stop being one. The two
+now share one function for reading the parameters, so they cannot drift back
+into disagreeing about what the default is -- the kind of difference nobody
+finds until the scores do not match.
 
 ### Choosing what a scattered search costs
 

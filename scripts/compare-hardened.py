@@ -42,7 +42,14 @@ _spec.loader.exec_module(cmpver)
 DOCS, TENANTS, KAUS_FIELDS = cmpver.DOCS, cmpver.TENANTS, cmpver.KAUS_FIELDS
 corpus, cpu_of = cmpver.corpus, cmpver.cpu_of
 
-SHARDS = 4
+# Both engines get the same number, which is the whole point. 16 matches the
+# configuration the older three-way comparison used for Kaus -- and that
+# comparison gave OpenSearch one shard and no routing, so each Kaus query
+# touched a sixteenth of the corpus and each OpenSearch query touched all of
+# it. Override with KAUS_BENCH_SHARDS to see how each engine answers to the
+# shard count, which they do differently: a Kaus shard is a directory and a
+# writer, an OpenSearch shard is a Lucene index with its own threads.
+SHARDS = int(os.environ.get("KAUS_BENCH_SHARDS", "16"))
 USER, PASSWORD = "bench", "bench-password-not-a-secret"
 OS_USER, OS_PASSWORD = "admin", "Bench-OpenSearch-1!"
 
@@ -192,7 +199,7 @@ def kaus(binary, work, port, label, secured):
             proc.kill()
 
 
-def opensearch(port, label, secured):
+def opensearch(port, label, secured, shards=SHARDS, routed=True):
     name = "kaus-hardened-os"
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     env = ["-e", "discovery.type=single-node",
@@ -221,7 +228,7 @@ def opensearch(port, label, secured):
             print(logs.stdout[-3000:], logs.stderr[-3000:], file=sys.stderr)
             raise SystemExit(f"{label} never came up")
         req("PUT", f"{base}/posts", {
-            "settings": {"index": {"number_of_shards": SHARDS,
+            "settings": {"index": {"number_of_shards": shards,
                                    "number_of_replicas": 0,
                                    "refresh_interval": "1s"}},
             "mappings": {"properties": {"tenant": {"type": "keyword"},
@@ -232,8 +239,10 @@ def opensearch(port, label, secured):
         t0 = time.time()
         batch = []
         for d in corpus():
-            batch.append(json.dumps({"index": {"_id": d["id"],
-                                               "routing": d["tenant"]}}))
+            meta = {"_id": d["id"]}
+            if routed:
+                meta["routing"] = d["tenant"]
+            batch.append(json.dumps({"index": meta}))
             batch.append(json.dumps({k: v for k, v in d.items() if k != "id"}))
             if len(batch) == 4000:
                 if req("POST", f"{base}/posts/_bulk",
@@ -251,7 +260,7 @@ def opensearch(port, label, secured):
         if landed != DOCS:
             raise SystemExit(f"{label}: {landed} of {DOCS} landed")
 
-        q = k6(base, routed=True, auth=auth)
+        q = k6(base, routed=routed, auth=auth)
         out = subprocess.run(["docker", "stats", "--no-stream",
                               "--format", "{{.MemUsage}}", name],
                              capture_output=True, text=True).stdout.strip()
@@ -265,12 +274,27 @@ def opensearch(port, label, secured):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3:
         raise SystemExit(__doc__)
     binary, work = sys.argv[1], os.path.abspath(sys.argv[2])
     os.makedirs(work, exist_ok=True)
 
     rows = []
+    # `--as-published` reproduces the configuration the older three-way
+    # comparison used for OpenSearch -- one shard, no routing, searching the
+    # whole corpus with a tenant filter -- while Kaus had four shards and a
+    # routing key, so each of its queries touched a quarter of the data.
+    # That asymmetry is where the published "2.5x" came from, and this is
+    # how to see it rather than take my word for it.
+    if "--as-published" in sys.argv:
+        row = opensearch(9213, "OpenSearch, one shard, unrouted",
+                         secured=False, shards=1, routed=False)
+        print(f"  {row['label']:32} {row['index_s']:9,.0f} docs/s  "
+              f"{row['qps']:8,.0f} q/s  p50 {row['p50']:5.1f}ms", flush=True)
+        with open(os.path.join(work, "as-published.json"), "w") as f:
+            json.dump([row], f, indent=2)
+        raise SystemExit(0)
+
     for fn in (
         lambda: opensearch(9211, "OpenSearch, open", secured=False),
         lambda: opensearch(9212, "OpenSearch, secured", secured=True),

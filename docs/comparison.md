@@ -1,122 +1,165 @@
-# 0.1, 0.2 and OpenSearch, on the same corpus
+# Kaus and OpenSearch, measured the same way
 
-Three questions, and the third is the one that decides whether 0.2 was worth
-building:
+Both engines, the same corpus, the same queries, the same shard count, each
+measured twice: wide open, and with everything a production deployment turns
+on. Run it yourself with
+[`scripts/compare-hardened.py`](../scripts/compare-hardened.py).
 
-1. Did sharding cost the unsharded engine anything? (No.)
-2. What does routed sharding buy? (Queries.)
-3. What does it cost? (Writes, badly.)
+## The short version
+
+At 16 shards, secured on both sides — which is the configuration anyone
+actually runs:
+
+| | Kaus | OpenSearch 2.17.1 | |
+|---|---:|---:|---|
+| Queries | **10,475/s** | 6,110/s | **1.7x** |
+| p95 latency | **7.2 ms** | 16.3 ms | **2.3x better** |
+| Memory | **472 MB** | 2,672 MB | **5.7x less** |
+| Indexing | 42,556/s | **48,114/s** | 0.88x — OpenSearch wins |
+| Cost of turning security on | −0% index, −5% query | −16% index, −11% query | |
+
+Kaus answers queries faster with a much tighter tail, in a fifth of the
+memory, and pays almost nothing for authentication. It indexes about 12%
+slower at this shard count, for a reason described below that you can
+configure away if indexing is what you care about.
+
+**Change the shard count and the result changes sides.** At 4 shards Kaus
+indexes 19% *faster* than OpenSearch and queries 2% slower — the same two
+engines, the same corpus, a different trade. The shard count is the dial;
+the table above is one setting of it, not a verdict.
+
+## A correction to what this page used to say
+
+This page previously claimed **2.5x OpenSearch's query throughput**. That
+number came from a harness that gave Kaus 16 shards with a routing key and
+gave OpenSearch **one shard and no routing**. Each Kaus query therefore
+searched a sixteenth of the corpus and each OpenSearch query searched all of
+it with a tenant filter. The engines were not doing the same work, so the
+ratio measured the configuration as much as the engine.
+
+Measured today, in the same conditions, the gap that configuration opened up
+is visible directly:
+
+| OpenSearch 2.17.1, open | queries |
+|---|---:|
+| 1 shard, unrouted — what the old harness measured | 4,725/s |
+| 16 shards, routed — the same deployment Kaus was given | 6,850/s |
+
+So the honest figure against a fairly configured OpenSearch is **1.7x, not
+2.5x**. The direction of the old claim survives; its size did not. Reproduce
+the old configuration with `--as-published` if you want to see this for
+yourself rather than take it on trust.
+
+The withdrawn claim is still in [CHANGELOG.md](../CHANGELOG.md) under 0.2,
+where it was made, marked as superseded. Deleting it would hide that it was
+ever published.
 
 ## How this was measured
 
-200,000 documents over 16 tenants, the same corpus and the same queries for
-every engine. The query is a three-clause `bool` over two text fields,
-narrowed to one tenant: by a `term` filter where there is no routing, and by
-routing where there is. Both return the same documents.
+200,000 documents over 16 tenants: an id, a tenant, a title, a body of a few
+sentences, a timestamp, a status and a score. Indexing is bulk requests of
+2,000 documents from a single client, measured end to end including the
+write-ahead log sync. Queries are driven by [k6](../scripts/load.js), 40
+virtual users for 15 seconds against a warm index, a mix of term, phrase,
+range and aggregation queries with a routing key.
 
-Query load is driven by **k6** at 40 virtual users for 15 seconds. The first
-version of this harness was Python with a thread pool, and it was wrong:
-CPython serialises bytecode, so it flattened at about 5,500 requests a second
-regardless of engine or concurrency, and was measuring itself. The giveaway
-was that throughput did not move between 4 and 80 threads but climbed
-immediately when the same work ran in separate processes. Any HTTP benchmark
-that does not check this is probably reporting its client.
+Both engines get **the same shard count** (16 by default; set
+`KAUS_BENCH_SHARDS`) and **the same routing key**, because that is the only
+way the ratio means anything.
 
-Durability is matched: Kaus with `--wal-sync always`, OpenSearch at its
-default `translog.durability: request`. Both fsync per request. OpenSearch
-runs one shard, no replicas, with a 2 GB heap.
+Each is measured twice:
 
-Memory is resident set on both sides: the kausd process, and the OpenSearch
-container. An earlier version of this read JVM heap used for OpenSearch, which
-is worthless for comparison -- it is sampled after the run and swings with
-whenever the collector last ran, reporting 1,126 MB and 260 MB on two runs of
-the same workload. Resident set is what the machine has to find.
+- **open** — no authentication, no TLS, no request limits, on either side.
+- **secured** — Kaus with `--auth-file`, basic auth on every request, TLS,
+  cost limits and a rate limit. OpenSearch with the security plugin enabled,
+  its demo certificates, basic auth on every request, HTTPS.
 
-## The numbers
+Memory is resident set size at the end of the query phase: for OpenSearch the
+container's total, for Kaus the process's. Both include whatever the engine
+has cached, which is the number that decides what you have to pay for.
+
+## The full table
+
+16 shards on both sides, routed:
 
 | | index/s | query/s | p50 ms | p95 ms | memory MB |
 |---|---:|---:|---:|---:|---:|
-| Kaus 0.1 | 62,286 | 3,887 | 8.1 | 22.1 | 335 |
-| Kaus 0.2, unsharded | 62,409 | 3,807 | 8.3 | 23.6 | 381 |
-| **Kaus 0.2, 16 shards routed** | **42,419** | **11,209** | **3.1** | **5.9** | **477** |
-| ↳ same, `--wal-sync interval` | 44,503 | 10,804 | 3.1 | 6.5 | 490 |
-| OpenSearch 2.17.1 | 45,058 | 4,421 | 7.7 | 17.5 | 2,559 |
+| OpenSearch, open | 56,944 | 6,850 | 4.6 | 12.7 | 2,575 |
+| OpenSearch, secured | 48,114 | 6,110 | 4.9 | 16.3 | 2,672 |
+| Kaus, open | 42,539 | 11,013 | 3.1 | 6.1 | 462 |
+| **Kaus, secured** | **42,556** | **10,475** | **3.2** | **7.2** | **472** |
 
-Four runs of this agreed to within a few percent on everything except the
-OpenSearch memory figure, which is why that one was changed to resident set.
+4 shards on both sides, routed:
 
-The two sharded rows were re-measured after the shards were given a shared
-write log and a divided writer budget; the rest are as first run. The
-unsharded row was re-run at the same time as a control and came back at
-62,669 against the 62,409 above, so the rows can be read together. Before
-those two changes the sharded row indexed 11,774 a second -- the history is
-in [sharding.md](sharding.md), because the first published version of this
-table said the collapse was not fixable and that was wrong.
+| | index/s | query/s | p50 ms | p95 ms | memory MB |
+|---|---:|---:|---:|---:|---:|
+| OpenSearch, open | 56,976 | 6,399 | 4.6 | 17.0 | 2,566 |
+| OpenSearch, secured | 49,219 | 5,666 | 5.5 | 16.9 | 2,678 |
+| Kaus, open | 58,979 | 5,707 | 5.7 | 14.4 | 381 |
+| **Kaus, secured** | **58,597** | **5,546** | **6.0** | **14.7** | **359** |
 
-### Sharding cost the unsharded path nothing
+## Reading it
 
-0.1 and 0.2 unsharded are the same engine to within run-to-run noise: 62,286
-against 62,409 indexing, 3,887 against 3,807 queries, across four runs. The
-`Shards` indirection every read and write now passes through does not show up,
-which is the result that had to hold before any of the rest mattered.
+### Sharding is a trade, and you pick the side
 
-### Routed sharding is worth 2.2x on queries, and more on tails
+Going from 4 shards to 16 moves Kaus from 5,546 to 10,475 queries a second
+and from 58,597 to 42,556 documents a second. Queries get faster because a
+routed query searches one shard, so sixteen shards means a sixteenth of the
+postings to walk. Writes get slower because each shard syncs its own
+write-ahead log, and sixteen fsyncs where there was one is sixteen times the
+fixed cost — the documents are spread over the same number of disk flushes,
+each now mostly latency. [docs/throughput.md](throughput.md) traces where
+that goes.
 
-Against OpenSearch: **2.2x the query throughput**, **p95 of 7.3 ms against
-17.5**, on **5.3x less memory** -- 483 MB against 2,559. Against its own
-unsharded self: 2.5x the throughput and a p95 3.2x better.
+OpenSearch barely moves on indexing between the two (48,114 and 49,219)
+because its shards share a translog flush. It gains less on queries than Kaus
+does from the extra shards, which is why the lines cross.
 
-The tail is the more interesting half. A routed query searches a sixteenth of
-the corpus and merges nothing, so there is far less for a slow query to be
-slow about.
+If your load is read-heavy, shard more. If it is write-heavy, shard less, or
+set `--wal-sync interval` and accept a bounded window of writes that an
+abrupt power loss would lose. There is no setting that wins both.
 
-### It no longer costs most of the write throughput
+### The tail is the clearest win
 
-42,419 documents a second against 62,669 unsharded -- **0.68x**, and within
-6% of OpenSearch. The first version of this table had it at 11,774, a fifth
-of unsharded, and said that most of the loss was not understood and the rest
-was not fixable. Both halves of that were wrong, and what the gap actually
-was is worth writing down:
+p95 of 7.2 ms against 16.3 ms, and the gap widens with security on:
+OpenSearch's p95 went from 12.7 to 16.3 ms when its security plugin was
+enabled, while Kaus's went from 6.1 to 7.2. Garbage collection is most of
+that difference. Kaus has no collector to pause it, which shows up in the
+tail long before it shows up in the mean.
 
-**Thread oversubscription.** Each shard was handed the whole
-`--writer-threads` budget rather than a share of it, so sixteen shards asked
-for thirty-two threads on a ten-core machine. Dividing the budget took it
-from 11,697 a second to 29,415.
+### Memory is the largest difference and the least interesting
 
-**One log per shard.** A bulk request split sixteen ways ended in sixteen
-fsyncs where an unsharded index paid one. Sharing the log took it to 39,761.
-Sixteen concurrent writers did not hide this -- they still got 0.20x -- so it
-was a workload cost, not an artefact of measuring with one sequential client.
+472 MB against 2,672 MB is not a clever result; it is Rust against the JVM
+with a heap sized for a production default. It matters because it is what you
+pay for every month, and because it is what lets a Kaus node fit where an
+OpenSearch node does not. It is not evidence of a better engine.
 
-What is left is **commit amplification**: sixteen Tantivy commits a second
-against one, each with a fixed cost that does not shrink because the shard
-holds a sixteenth of the documents. With commits taken out of it, sixteen
-shards reach 1.01x of one shard, so nothing in the engine is now the
-constraint -- the remaining 0.32 is the price of keeping sixteen independent
-indexes each fresh within a second, and it is paid in disk, not CPU.
+### Security costs Kaus almost nothing
 
-The earlier claim that "sixteen fsyncs to one device serialise inside the
-device, so there is nothing here to fix" came from a microbenchmark whose
-fsyncs were being served out of the APFS cache. Running the same comparison
-on a RAM disk settled it: with no real disk, sixteen shards are *1.25x
-faster* than one at identical durability. The cost was the disk, and the way
-to stop paying it sixteen times was to stop asking for it sixteen times.
+Turning on authentication, TLS and request limits cost Kaus 0% of its
+indexing and 5% of its queries. The same change cost OpenSearch 16% and 11%.
+Argon2id is slow by design, so a verified password is cached for 60 seconds
+and the slow path is reached once per client per minute rather than once per
+request. The limits are checked before a request is allocated for, which is
+cheap.
 
-## What to take from this
+This is worth knowing because it means the open-and-insecure numbers people
+usually quote are the ones you can nearly have. With OpenSearch, the
+configuration you benchmark is not the configuration you run.
 
-Routed sharding is a read-side win that no longer costs much on the write
-side. Against OpenSearch: **2.5x the query throughput, a p95 three times
-better, a fifth of the memory, and indexing within 6%**. Against unsharded
-Kaus it still gives up 32% of ingest, so a write-heavy workload that never
-queries by tenant should stay unsharded -- but that is now a trade worth
-weighing rather than a wall.
+## What this does not measure
 
-The honest headline for 0.2 is that **routing is what makes sharding worth
-having, and sharing the log is what stops it being expensive.**
+- **Replication.** Kaus was measured with one copy of each shard and so was
+  OpenSearch. A second copy costs Kaus a synchronous round trip per write.
+  Comparing them fairly needs two machines, which this harness does not have.
+- **Recovery.** Neither engine was killed mid-write and restarted here.
+  [docs/durability.md](durability.md) covers what Kaus promises.
+- **Scale.** 200,000 documents fit in page cache on both sides. This measures
+  the engines, not what either does when the index exceeds memory — where
+  OpenSearch's many years of work on exactly that problem would likely tell.
+- **Query breadth.** The mix is seven query shapes. OpenSearch answers a great
+  many more; see [docs/opensearch.md](opensearch.md) for what Kaus does not.
+- **A cluster under failure.** One node, both engines.
 
-## Reproducing
-
-The harness is `scripts/compare-versions.py` with `scripts/load.js`. It needs
-`k6` and Docker, builds nothing, and refuses to report a number if any bulk
-write failed, if the document count does not match, or if k6 saw a single
-failed request.
+Every one of these is a place where OpenSearch may well be ahead. The
+benchmark measures what it measures.

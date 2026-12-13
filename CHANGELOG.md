@@ -214,6 +214,15 @@ unsharded, the two are the same engine. Routed sharding is worth **2.5x
 OpenSearch's query throughput at a fifth of the memory**, and its p95 is
 better by more than its average is.
 
+> **Superseded.** The OpenSearch row above was measured with **one shard and
+> no routing** while the Kaus row had sixteen shards and a routing key, so
+> each Kaus query searched a sixteenth of the corpus and each OpenSearch
+> query searched all of it. The ratios in this section therefore measure the
+> configuration as much as the engine. Measured with the same shard count on
+> both sides, the figure is 1.7x, not 2.5x. See
+> [docs/comparison.md](docs/comparison.md). Left in place because it was
+> published, and deleting it would hide that.
+
 And it indexes **within 6% of OpenSearch** -- 42,419 documents a second
 against 45,058 -- while still giving up 32% against unsharded Kaus. That
 last figure was 11,774 when sharding first landed, a fifth of unsharded, and

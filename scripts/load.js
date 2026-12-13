@@ -49,7 +49,9 @@ export default function () {
     { match: { title: a } },
   ];
   const bool = { should: should, minimum_should_match: 1 };
-  let url = `${BASE}/posts/_search`;
+  // `SEARCH_PATH` lets the same load run against either surface, which is
+  // how you tell an engine regression from a routing-layer one.
+  let url = `${BASE}${__ENV.SEARCH_PATH || '/posts/_search'}`;
   if (ROUTED) {
     url += `?routing=${tenant}`;          // the shard is the filter
   } else {
