@@ -133,8 +133,77 @@ pub struct IndexSchema {
     ///
     /// Like `shards`, this decides where documents live, so changing it means
     /// moving data rather than editing a field.
+    ///
+    /// Either one node per shard, or a list of copies per shard with the
+    /// preferred primary first. See [`ShardNodes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shard_nodes: Option<Vec<String>>,
+    pub shard_nodes: Option<ShardNodes>,
+}
+
+/// Where each shard lives.
+///
+/// Two shapes, because replication arrived after placement did and an index
+/// written before it must keep working unchanged. `["a", "b"]` is one node
+/// per shard with no second copy; `[["a", "b"], ["b", "a"]]` puts two copies
+/// of each shard on two nodes.
+///
+/// The order within a shard's list is not decoration. The first node is the
+/// shard's primary: the one that applies a write and hands it to the others.
+/// Every node reads the same schema, so they agree on which that is without
+/// a protocol for deciding it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ShardNodes {
+    /// One node per shard. No replication: lose the node, lose the shard.
+    Single(Vec<String>),
+    /// Every copy of each shard, the primary first.
+    Replicated(Vec<Vec<String>>),
+}
+
+impl ShardNodes {
+    /// How many shards this placement describes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            ShardNodes::Single(v) => v.len(),
+            ShardNodes::Replicated(v) => v.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every node holding a copy of this shard, the primary first. Empty if
+    /// the shard is out of range.
+    #[must_use]
+    pub fn copies(&self, shard: usize) -> &[String] {
+        match self {
+            ShardNodes::Single(v) => v.get(shard).map(std::slice::from_ref).unwrap_or(&[]),
+            ShardNodes::Replicated(v) => v.get(shard).map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
+
+    /// The node that applies writes for this shard.
+    #[must_use]
+    pub fn primary(&self, shard: usize) -> Option<&str> {
+        self.copies(shard).first().map(String::as_str)
+    }
+
+    /// The most copies any one shard has. 1 means no replication.
+    #[must_use]
+    pub fn copies_per_shard(&self) -> usize {
+        (0..self.len())
+            .map(|i| self.copies(i).len())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Every (shard, copies) pair, in shard order.
+    pub fn shards(&self) -> impl Iterator<Item = (usize, &[String])> {
+        (0..self.len()).map(move |i| (i, self.copies(i)))
+    }
 }
 
 fn default_id_field() -> String {
@@ -191,20 +260,42 @@ impl IndexSchema {
         self.shard_nodes.is_some()
     }
 
-    /// The node holding a shard, or `None` when the index names no nodes and
-    /// every shard belongs to whoever opens it.
+    /// The node that applies writes for a shard, or `None` when the index
+    /// names no nodes and every shard belongs to whoever opens it.
     #[must_use]
     pub fn node_of(&self, shard: usize) -> Option<&str> {
-        self.shard_nodes.as_ref()?.get(shard).map(String::as_str)
+        self.shard_nodes.as_ref()?.primary(shard)
+    }
+
+    /// Every node holding a copy of a shard, the primary first.
+    #[must_use]
+    pub fn copies_of(&self, shard: usize) -> &[String] {
+        match &self.shard_nodes {
+            Some(nodes) => nodes.copies(shard),
+            None => &[],
+        }
+    }
+
+    /// Whether any shard of this index has more than one copy.
+    #[must_use]
+    pub fn is_replicated(&self) -> bool {
+        self.shard_nodes
+            .as_ref()
+            .is_some_and(|n| n.copies_per_shard() > 1)
     }
 
     /// Every distinct node this index is spread over, in first-use order.
     #[must_use]
     pub fn nodes(&self) -> Vec<&str> {
         let mut seen: Vec<&str> = Vec::new();
-        for node in self.shard_nodes.iter().flatten() {
-            if !seen.contains(&node.as_str()) {
-                seen.push(node);
+        let Some(nodes) = &self.shard_nodes else {
+            return seen;
+        };
+        for (_, copies) in nodes.shards() {
+            for node in copies {
+                if !seen.contains(&node.as_str()) {
+                    seen.push(node);
+                }
             }
         }
         seen

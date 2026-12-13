@@ -32,6 +32,7 @@ pub mod mem;
 pub mod named;
 pub mod obs;
 pub mod ratelimit;
+pub mod replicate;
 pub mod routes;
 pub mod tantivy_engine;
 

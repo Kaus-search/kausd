@@ -131,7 +131,7 @@ pub struct Hit {
     pub inner_hits: Vec<Hit>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub took_ms: u64,
     pub total: usize,

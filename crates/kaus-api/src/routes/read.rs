@@ -380,6 +380,182 @@ pub async fn mget(
 
 // ----------------------------------------------------------- scatter ---
 
+/// Who answers for which shards on one attempt.
+#[derive(Debug, Default)]
+struct Plan {
+    /// Shards this node answers for itself.
+    local: Vec<usize>,
+    /// Shards each peer answers for, by base URL.
+    remote: BTreeMap<String, Vec<usize>>,
+}
+
+/// Assign every shard still outstanding to its `attempt[shard]`-th copy.
+///
+/// Returns the shards that have run out of copies, which is the only way
+/// this fails: every node holding one has been tried and none answered.
+fn plan_shards(
+    readers: &[Vec<Option<String>>],
+    attempt: &[usize],
+    done: &[bool],
+) -> Result<Plan, Vec<usize>> {
+    let mut plan = Plan::default();
+    let mut exhausted = Vec::new();
+    for (shard, candidates) in readers.iter().enumerate() {
+        if done[shard] {
+            continue;
+        }
+        match candidates.get(attempt[shard]) {
+            None => exhausted.push(shard),
+            Some(None) => plan.local.push(shard),
+            Some(Some(url)) => plan.remote.entry(url.clone()).or_default().push(shard),
+        }
+    }
+    if exhausted.is_empty() {
+        Ok(plan)
+    } else {
+        Err(exhausted)
+    }
+}
+
+/// One round of asking: every peer in the plan at once, each told exactly
+/// which shards it answers for.
+///
+/// Returns what came back and which peers did not. The local part is the
+/// caller's, because it does not go over a socket and the two phases do
+/// different things with it.
+async fn ask_peers(
+    state: &AppState,
+    plan: &Plan,
+    path: &str,
+    body: &serde_json::Value,
+    authorization: Option<&str>,
+) -> (Vec<(String, axum::body::Bytes)>, Vec<(String, String)>) {
+    let sends = plan.remote.iter().map(|(url, shards)| {
+        let peers = state.peers.clone();
+        let (url, path) = (url.clone(), path.to_string());
+        let auth = authorization.map(ToString::to_string);
+        let mut body = body.clone();
+        body["shards"] = serde_json::json!(shards);
+        async move {
+            let bytes = match serde_json::to_vec(&body) {
+                Ok(b) => axum::body::Bytes::from(b),
+                Err(e) => return (url, Err(format!("could not encode the request: {e}"))),
+            };
+            let sent = peers
+                .forward(
+                    &url,
+                    &path,
+                    None,
+                    bytes,
+                    "application/json",
+                    auth.as_deref(),
+                )
+                .await;
+            let answer = match sent {
+                Err(e) => Err(e),
+                Ok((status, bytes)) if status.is_success() => Ok(bytes),
+                Ok((status, bytes)) => Err(format!(
+                    "answered {status}: {}",
+                    String::from_utf8_lossy(&bytes)
+                )),
+            };
+            (url, answer)
+        }
+    });
+
+    let mut got = Vec::new();
+    let mut failed = Vec::new();
+    for (url, answer) in futures::future::join_all(sends).await {
+        match answer {
+            Ok(bytes) => got.push((url, bytes)),
+            Err(e) => failed.push((url, e)),
+        }
+    }
+    (got, failed)
+}
+
+/// Ask every shard's holder, moving a shard on to its next copy when the
+/// node holding the one tried could not be reached.
+///
+/// `run_local` is called with the shards this node answers for in a round,
+/// which may be none and may be more than once: a shard whose remote copy
+/// failed can fail over to a copy on this node. Every shard is answered
+/// exactly once in total, so nothing is counted twice however many nodes
+/// had to be tried.
+async fn gather<L, F, T>(
+    state: &AppState,
+    readers: &[Vec<Option<String>>],
+    path: &str,
+    body: &serde_json::Value,
+    authorization: Option<&str>,
+    allow_partial: bool,
+    mut run_local: L,
+) -> ApiResult<(Vec<T>, Vec<axum::body::Bytes>, Vec<usize>)>
+where
+    L: FnMut(Vec<usize>) -> F,
+    F: std::future::Future<Output = ApiResult<T>>,
+{
+    let mut attempt = vec![0usize; readers.len()];
+    let mut done = vec![false; readers.len()];
+    let mut mine: Vec<T> = Vec::new();
+    let mut from_peers: Vec<axum::body::Bytes> = Vec::new();
+
+    // Bounded by the deepest list of copies: every round either finishes or
+    // moves at least one shard on to a copy it has not tried.
+    let rounds = readers.iter().map(Vec::len).max().unwrap_or(1).max(1);
+
+    for _ in 0..=rounds {
+        if done.iter().all(|d| *d) {
+            return Ok((mine, from_peers, Vec::new()));
+        }
+        let plan = match plan_shards(readers, &attempt, &done) {
+            Ok(plan) => plan,
+            Err(lost) => {
+                if !allow_partial {
+                    return Err(no_copy_left(&lost));
+                }
+                return Ok((mine, from_peers, lost));
+            }
+        };
+
+        // This node is either reachable or the request would not be here, so
+        // what it answers for is answered.
+        if !plan.local.is_empty() {
+            mine.push(run_local(plan.local.clone()).await?);
+            for shard in &plan.local {
+                done[*shard] = true;
+            }
+        }
+
+        let (got, failed) = ask_peers(state, &plan, path, body, authorization).await;
+        for (url, bytes) in got {
+            from_peers.push(bytes);
+            for shard in plan.remote.get(&url).into_iter().flatten() {
+                done[*shard] = true;
+            }
+        }
+        for (url, why) in &failed {
+            tracing::warn!(
+                peer = %url,
+                error = %why,
+                "a node did not answer; trying the next copy of its shards"
+            );
+            for shard in plan.remote.get(url).into_iter().flatten() {
+                attempt[*shard] += 1;
+            }
+        }
+    }
+
+    // Every shard was either answered or found to have no copies left, and
+    // both are returned above. Reaching here would mean the round bound was
+    // computed from a different list than the one being walked.
+    Err(ApiError::from(KausError::Internal(
+        "this search kept failing over between copies without settling, which the \
+         number of copies should have made impossible"
+            .to_string(),
+    )))
+}
+
 /// Run one search across every node holding a shard of the index.
 ///
 /// Two round trips by default. The first asks each node for the document
@@ -395,126 +571,107 @@ async fn scatter(
     opts: Scatter,
 ) -> ApiResult<SearchResponse> {
     let started = Instant::now();
-    let peers = state.engine.peers_holding(&req.index)?;
+    let readers = state.engine.shard_readers(&req.index)?;
     let (_, budget) = search_deadline(state, req.timeout_ms);
     let deadline = Instant::now() + budget;
 
     // Phase one: the statistics, if the caller wants comparable scores.
-    let stats = if opts.global_idf {
-        let engine = state.engine.clone();
-        let mine = {
-            let req = req.clone();
-            let index = req.index.clone();
-            blocking(move || engine.local_term_stats(&index, &req)).await?
-        };
+    let (stats, mut missing) = if opts.global_idf {
+        let body = serde_json::json!({ "req": req });
         let path = format!("/_internal/{}/_term_stats", req.index);
-        let body = encode(req)?;
-        let answers = ask_each(state, &peers, &path, body, authorization).await;
-
-        let mut total = mine;
-        for (url, answer) in answers {
-            match answer {
-                Ok(bytes) => {
-                    let part: kaus_core::stats::ClusterStats = decode(&url, &bytes)?;
-                    total.merge(&part);
-                }
-                Err(e) => {
-                    if !opts.allow_partial {
-                        return Err(unreachable_node(&url, &e));
-                    }
-                    // Statistics short by a node are worse than no collected
-                    // statistics at all: they are the wrong numbers rather
-                    // than merely local ones, and nothing downstream could
-                    // tell. Drop the lot and let every node score against
-                    // its own, which is at least a thing with a name.
-                    tracing::warn!(
-                        peer = %url,
-                        error = %e,
-                        "could not collect term statistics; scoring each node against its own"
-                    );
-                    return scatter_phase_two(
-                        state,
-                        req,
-                        None,
-                        &peers,
-                        deadline,
-                        started,
-                        authorization,
-                        opts,
-                    )
-                    .await;
-                }
-            }
-        }
-        Some(total)
-    } else {
-        None
-    };
-
-    scatter_phase_two(
-        state,
-        req,
-        stats.as_ref(),
-        &peers,
-        deadline,
-        started,
-        authorization,
-        opts,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn scatter_phase_two(
-    state: &AppState,
-    req: &SearchRequest,
-    stats: Option<&kaus_core::stats::ClusterStats>,
-    peers: &[String],
-    deadline: Instant,
-    started: Instant,
-    authorization: Option<&str>,
-    opts: Scatter,
-) -> ApiResult<SearchResponse> {
-    let body = encode(&crate::routes::internal::ShardSearch {
-        req: req.clone(),
-        stats: stats.cloned(),
-    })?;
-    let path = format!("/_internal/{}/_shard_search", req.index);
-
-    // This node's own shards and every peer's, all in flight together.
-    let mine = {
         let engine = state.engine.clone();
-        let req = req.clone();
-        let stats = stats.cloned();
-        blocking(move || engine.search_local(&req, stats.as_ref(), Some(deadline)))
-    };
-    let theirs = ask_each(state, peers, &path, body, authorization);
-    let (mine, theirs) = tokio::join!(mine, theirs);
-
-    let mut response = mine?;
-    let mut partial = Vec::new();
-    for (url, answer) in theirs {
-        match answer {
-            Ok(bytes) => {
-                let part: SearchResponse = decode(&url, &bytes)?;
-                response.total += part.total;
-                response.timed_out |= part.timed_out;
-                response.hits.extend(part.hits);
-            }
-            Err(e) => {
-                if !opts.allow_partial {
-                    return Err(unreachable_node(&url, &e));
+        let (mine, theirs, lost) = gather(
+            state,
+            &readers,
+            &path,
+            &body,
+            authorization,
+            opts.allow_partial,
+            |shards| {
+                let engine = engine.clone();
+                let req = req.clone();
+                async move {
+                    if shards.is_empty() {
+                        return Ok(kaus_core::stats::ClusterStats::default());
+                    }
+                    let index = req.index.clone();
+                    blocking(move || engine.local_term_stats(&index, &req, Some(&shards))).await
                 }
-                partial.push(url);
+            },
+        )
+        .await?;
+
+        let mut total = kaus_core::stats::ClusterStats::default();
+        for part in &mine {
+            total.merge(part);
+        }
+        for bytes in &theirs {
+            total.merge(&decode::<kaus_core::stats::ClusterStats>("a peer", bytes)?);
+        }
+        (Some(total), lost)
+    } else {
+        (None, Vec::new())
+    };
+
+    // Phase two: the hits, scored against those statistics.
+    //
+    // Planned again from scratch rather than reusing phase one's assignment.
+    // A node that answered the first call can still be gone by the second,
+    // and a shard whose first copy has just failed should be asked of its
+    // next one rather than counted as lost.
+    let body = serde_json::json!({ "req": req, "stats": stats });
+    let path = format!("/_internal/{}/_shard_search", req.index);
+    let engine = state.engine.clone();
+    let stats_for_local = stats.clone();
+    let (mine, theirs, lost) = gather(
+        state,
+        &readers,
+        &path,
+        &body,
+        authorization,
+        opts.allow_partial,
+        |shards| {
+            let engine = engine.clone();
+            let req = req.clone();
+            let stats = stats_for_local.clone();
+            async move {
+                if shards.is_empty() {
+                    return Ok(SearchResponse::default());
+                }
+                blocking(move || {
+                    engine.search_local(&req, stats.as_ref(), Some(&shards), Some(deadline))
+                })
+                .await
             }
+        },
+    )
+    .await?;
+    for shard in lost {
+        if !missing.contains(&shard) {
+            missing.push(shard);
         }
     }
-    if !partial.is_empty() {
+
+    let mut response = SearchResponse::default();
+    for part in mine {
+        response.total += part.total;
+        response.timed_out |= part.timed_out;
+        response.hits.extend(part.hits);
+    }
+    for bytes in &theirs {
+        let part: SearchResponse = decode("a peer", bytes)?;
+        response.total += part.total;
+        response.timed_out |= part.timed_out;
+        response.hits.extend(part.hits);
+    }
+
+    if !missing.is_empty() {
+        missing.sort_unstable();
         tracing::warn!(
-            nodes = ?partial,
-            "answering a search without these nodes because allow_partial_search_results was set"
+            shards = ?missing,
+            "answering a search without these shards because allow_partial_search_results was set"
         );
-        // The caller asked for this, and the one thing worse than a partial
+        // The caller asked for this. The one thing worse than a partial
         // answer is a partial answer that looks complete.
         response.timed_out = true;
     }
@@ -539,62 +696,25 @@ async fn scatter_phase_two(
     Ok(response)
 }
 
-/// Send the same body to every peer at once, and label each answer with the
-/// node it came from.
-async fn ask_each(
-    state: &AppState,
-    peers: &[String],
-    path: &str,
-    body: Vec<u8>,
-    authorization: Option<&str>,
-) -> Vec<(String, Result<axum::body::Bytes, String>)> {
-    let sends = peers.iter().map(|url| {
-        let peers = state.peers.clone();
-        let (url, path) = (url.clone(), path.to_string());
-        let body = axum::body::Bytes::from(body.clone());
-        let auth = authorization.map(ToString::to_string);
-        async move {
-            let sent = peers
-                .forward(&url, &path, None, body, "application/json", auth.as_deref())
-                .await;
-            let answer = match sent {
-                Err(e) => Err(e),
-                Ok((status, bytes)) if status.is_success() => Ok(bytes),
-                Ok((status, bytes)) => Err(format!(
-                    "answered {status}: {}",
-                    String::from_utf8_lossy(&bytes)
-                )),
-            };
-            (url, answer)
-        }
-    });
-    futures::future::join_all(sends).await
-}
-
-fn encode<T: serde::Serialize>(value: &T) -> ApiResult<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|e| {
-        ApiError::from(KausError::Internal(format!(
-            "a request that was parsed could not be re-encoded to send to a peer: {e}"
-        )))
-    })
-}
-
-fn decode<T: serde::de::DeserializeOwned>(url: &str, bytes: &[u8]) -> ApiResult<T> {
+fn decode<T: serde::de::DeserializeOwned>(who: &str, bytes: &[u8]) -> ApiResult<T> {
     serde_json::from_slice(bytes).map_err(|e| {
         ApiError::from(KausError::Internal(format!(
-            "the node at {url} answered with something this node could not read: {e}"
+            "{who} answered with something this node could not read: {e}"
         )))
     })
 }
 
 /// Refusing is the default, and the error says how to choose otherwise.
 ///
-/// Elasticsearch would have returned 200 here with the reachable nodes'
+/// Elasticsearch would have returned 200 here with the reachable shards'
 /// hits and a count of failed shards somewhere in the response body, which
-/// almost nothing reads. A search missing a node's documents is not a slower
-/// search, it is a different answer, and the caller cannot tell.
-fn unreachable_node(url: &str, why: &str) -> ApiError {
+/// almost nothing reads. A search missing a shard's documents is not a
+/// slower search, it is a different answer, and the caller cannot tell.
+fn no_copy_left(shards: &[usize]) -> ApiError {
     ApiError::from(KausError::Internal(format!(
-        "this search needs every node holding a shard of the index, and {url} could          not be reached: {why}. The answer would have been missing that node's          documents without saying so. Pass `allow_partial_search_results=true` to          accept an incomplete answer, which is then marked `timed_out`."
+        "shard(s) {shards:?} of this index could not be read: every node holding a \
+         copy was tried and none answered. The result would have been missing those \
+         documents without saying so. Pass `allow_partial_search_results=true` to \
+         accept an incomplete answer, which is then marked `timed_out`."
     )))
 }

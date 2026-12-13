@@ -134,22 +134,67 @@ fn validate_placement(schema: &IndexSchema) -> Result<()> {
     };
     if nodes.len() != schema.shards {
         return Err(schema_err(format!(
-            "shard_nodes names {} node(s) for {} shard(s): it must name exactly one \
-             per shard, in shard order",
+            "shard_nodes describes {} shard(s) and the index has {}: it must name \
+             every shard, in shard order",
             nodes.len(),
             schema.shards
         )));
     }
-    for (i, node) in nodes.iter().enumerate() {
-        if node.trim().is_empty() {
+    for (i, copies) in nodes.shards() {
+        if copies.is_empty() {
             return Err(schema_err(format!(
-                "shard_nodes[{i}] is empty: every shard must name the node that holds it"
+                "shard_nodes[{i}] names no node: every shard must name at least the \
+                 node that holds it"
             )));
         }
-        if node != node.trim() {
+        for node in copies {
+            if node.trim().is_empty() {
+                return Err(schema_err(format!(
+                    "shard_nodes[{i}] has an empty node id: every shard must name the \
+                     node that holds it"
+                )));
+            }
+            if node != node.trim() {
+                return Err(schema_err(format!(
+                    "shard_nodes[{i}] names {node:?}, which has surrounding whitespace: \
+                     node ids are compared exactly, so this would never match a \
+                     node's --node-id"
+                )));
+            }
+        }
+        // Two copies on one node is not a second copy. It would look like
+        // replication in the schema, cost twice the disk, and be lost in one
+        // piece when that machine goes -- which is the one thing a replica
+        // exists to prevent.
+        let mut seen: Vec<&str> = Vec::new();
+        for node in copies {
+            if seen.contains(&node.as_str()) {
+                return Err(schema_err(format!(
+                    "shard_nodes[{i}] names {node:?} twice. Two copies of a shard on \
+                     one node are lost together, so this is the cost of replication \
+                     without the protection."
+                )));
+            }
+            seen.push(node);
+        }
+    }
+
+    // A replicated index whose shards have different numbers of copies is
+    // almost always a typo, and the shard with fewer is the one that will be
+    // lost. Saying so beats discovering it during the outage.
+    let counts: Vec<usize> = nodes.shards().map(|(_, c)| c.len()).collect();
+    if let (Some(fewest), Some(most)) = (counts.iter().min(), counts.iter().max()) {
+        if fewest != most {
+            let thin: Vec<usize> = counts
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| *c == fewest)
+                .map(|(i, _)| i)
+                .collect();
             return Err(schema_err(format!(
-                "shard_nodes[{i}] is {node:?}, which has surrounding whitespace: node ids \
-                 are compared exactly, so this would never match a node's --node-id"
+                "shard_nodes gives some shards {most} copies and shard(s) {thin:?} only \
+                 {fewest}. The index would survive a lost node everywhere except there, \
+                 which is not a property worth having by accident."
             )));
         }
     }

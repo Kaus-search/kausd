@@ -230,6 +230,57 @@ pub trait Engine: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The base URLs of nodes holding replicas of shards this node is
+    /// primary for.
+    ///
+    /// These are the nodes a write has to reach before it is acknowledged,
+    /// which is the whole of what makes a replica worth having.
+    fn replication_peers(&self, _index: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// The names of this node's own write streams for an index.
+    fn log_streams(&self, _index: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Up to `max` events from this node's log for an index, from `from`.
+    ///
+    /// This is how a replica is both fed and caught up: there is one path,
+    /// so the code that recovers a replica that missed a write is the same
+    /// code that sends it the next one, and cannot rot separately.
+    fn log_batch(
+        &self,
+        _index: &str,
+        _stream: &str,
+        _from: kaus_core::LogOffset,
+        _max: usize,
+    ) -> Result<Vec<kaus_core::WriteEvent>> {
+        Ok(Vec::new())
+    }
+
+    /// Apply another node's events to the replicas of its shards held here,
+    /// and say which offset is wanted next.
+    ///
+    /// The returned offset is the answer to "what should you send me", and
+    /// it is authoritative: the sender's idea of where a replica is up to is
+    /// only ever a guess, and this is how the guess is corrected. An event
+    /// already applied is dropped by the writer's own fence; a gap is
+    /// refused rather than skipped, and the offset returned is what closes
+    /// it.
+    fn apply_replicated(
+        &self,
+        index: &str,
+        _from_node: &str,
+        _stream: &str,
+        _events: &[kaus_core::WriteEvent],
+        _refresh: bool,
+    ) -> Result<kaus_core::LogOffset> {
+        Err(kaus_core::KausError::BadRequest(format!(
+            "index `{index}` is not replicated on this node"
+        )))
+    }
+
     /// Whether this index has shards on other nodes.
     ///
     /// Lets a caller keep one path for the ordinary case and reach for the
@@ -246,10 +297,15 @@ pub trait Engine: Send + Sync + 'static {
     /// that each node scores against the whole cluster's numbers rather than
     /// its own slice -- see [`kaus_core::stats`] for why that matters and
     /// what it costs.
+    /// `only` restricts the answer to those shard numbers; `None` means
+    /// every shard this node holds. A replicated index must say which,
+    /// because two nodes holding copies of the same shard would otherwise
+    /// each report it and the sum would count those documents twice.
     fn local_term_stats(
         &self,
         _index: &str,
         _req: &kaus_core::SearchRequest,
+        _only: Option<&[usize]>,
     ) -> Result<kaus_core::stats::ClusterStats> {
         Ok(kaus_core::stats::ClusterStats::default())
     }
@@ -264,18 +320,25 @@ pub trait Engine: Send + Sync + 'static {
     ///
     /// An engine with no notion of placement holds every shard it has, so
     /// the default is an ordinary search.
+    /// `only` restricts the search to those shard numbers; `None` means
+    /// every shard this node holds.
     fn search_local(
         &self,
         req: &kaus_core::SearchRequest,
         _stats: Option<&kaus_core::stats::ClusterStats>,
+        _only: Option<&[usize]>,
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         self.search(req, deadline)
     }
 
-    /// The base URLs of the other nodes holding shards of this index, each
-    /// once however many shards it holds.
-    fn peers_holding(&self, _index: &str) -> Result<Vec<String>> {
+    /// Where each shard of this index can be read from, in preference
+    /// order: `None` is this node, `Some(url)` a peer.
+    ///
+    /// Element `i` is shard `i`'s candidates. More than one means the shard
+    /// is replicated and a search can go on when the first is unreachable.
+    /// An empty list for a shard means nobody this node knows of holds it.
+    fn shard_readers(&self, _index: &str) -> Result<Vec<Vec<Option<String>>>> {
         Ok(Vec::new())
     }
 

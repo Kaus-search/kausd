@@ -630,3 +630,214 @@ async fn a_search_across_nodes_carries_the_callers_credentials() {
     let _ = a.shutdown().await;
     let _ = b.shutdown().await;
 }
+
+// ----------------------------------------------------- replicated shards ---
+
+/// Two nodes, four shards, two copies of each: a and b each hold every
+/// shard, one as primary and one as replica.
+fn mirrored() -> Value {
+    json!([["a", "b"], ["a", "b"], ["b", "a"], ["b", "a"]])
+}
+
+async fn start_pair(
+    placement: Value,
+) -> (
+    String,
+    String,
+    kaus_server::Running,
+    kaus_server::Running,
+    tempfile::TempDir,
+    tempfile::TempDir,
+) {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let (port_a, port_b) = (free_port(), free_port());
+    let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
+    let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
+    let a = kaus_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
+        .await
+        .expect("node a starts");
+    let b = kaus_server::start(node(dir_b.path(), "b", &addr_b, vec![format!("a={a_url}")]))
+        .await
+        .expect("node b starts");
+    let schema = json!({
+        "fields": [
+            {"name": "id", "type": "keyword", "fast": true},
+            {"name": "tenant", "type": "keyword", "fast": true},
+            {"name": "title", "type": "text"}
+        ],
+        "shards": 4,
+        "routing_field": "tenant",
+        "shard_nodes": placement,
+    });
+    for (base, who) in [(&a_url, "a"), (&b_url, "b")] {
+        let (status, body) = put(base, "/v1/indices/posts", schema.clone()).await;
+        assert_eq!(
+            status, 201,
+            "creating the replicated index on {who}: {body}"
+        );
+    }
+    (a_url, b_url, a, b, dir_a, dir_b)
+}
+
+async fn write_tenants(base: &str, tenants: &[String], title: &str) {
+    let lines: Vec<Value> = tenants
+        .iter()
+        .map(|t| json!({"op": "index", "doc": {"id": t, "tenant": t, "title": title}}))
+        .collect();
+    let (status, body) = bulk(base, "posts", &lines).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["errors"], false, "{body}");
+}
+
+fn all_tenants() -> Vec<String> {
+    (0..8).map(|i| format!("t{i}")).collect()
+}
+
+#[tokio::test]
+async fn a_write_reaches_every_copy_before_it_is_answered() {
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    // Written through a, which is primary for two shards and replica for
+    // the other two: the request is split and both halves are replicated.
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    for (who, base) in [("a", &a_url), ("b", &b_url)] {
+        let (status, body) = post(
+            base,
+            "/v1/indices/posts/_search",
+            json!({"query": {"type": "match_all"}, "size": 20}),
+        )
+        .await;
+        assert_eq!(status, 200, "asking {who}: {body}");
+        assert_eq!(body["total"], 8, "node {who}: {body}");
+    }
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+#[tokio::test]
+async fn losing_a_node_does_not_lose_the_index() {
+    // The whole claim of replication: every shard has a second copy, so one
+    // node can go and every document is still there.
+    let (a_url, _b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "a post about rust").await;
+
+    let _ = b.shutdown().await;
+
+    // a is primary for two shards and holds replicas of the other two. It
+    // can answer for all four without b, and without being asked to accept
+    // a partial answer.
+    let (status, body) = post(
+        &a_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 20}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a holds a copy of every shard and should have needed nothing from b: {body}"
+    );
+    assert_eq!(
+        body["total"], 8,
+        "the replicas did not have the documents: {body}"
+    );
+    assert_eq!(
+        body["timed_out"], false,
+        "nothing was missing, so nothing should be marked missing: {body}"
+    );
+
+    let _ = a.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_replica_that_missed_writes_is_caught_up_by_the_next_one() {
+    // The catch-up path, which is the same path as the steady state: the
+    // primary sends from where the replica says it is, not from where the
+    // primary thinks it should be.
+    let (a_url, b_url, a, b, _da, db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "the first batch").await;
+
+    // b goes away. Only the shards a leads can still be written -- with no
+    // primary there is no one allowed to write to the others, which is the
+    // cost of not promoting automatically.
+    let _ = b.shutdown().await;
+    let while_away: Vec<String> = (100..108)
+        .map(|i| format!("t{i}"))
+        .filter(|t| primary_of_tenant(t) == "a")
+        .collect();
+    assert!(!while_away.is_empty(), "need tenants a leads");
+    write_tenants(&a_url, &while_away, "written while b was away").await;
+
+    // b comes back on the same data directory and the same address.
+    let addr_b = b_url.trim_start_matches("http://").to_string();
+    let b = kaus_server::start(node(db.path(), "b", &addr_b, vec![format!("a={a_url}")]))
+        .await
+        .expect("node b restarts");
+
+    // One more write to a shard a leads is enough: the push asks b where it
+    // is and sends everything since, not just the newest event.
+    let nudge: Vec<String> = (200..208)
+        .map(|i| format!("t{i}"))
+        .filter(|t| primary_of_tenant(t) == "a")
+        .take(1)
+        .collect();
+    write_tenants(&a_url, &nudge, "the write that catches b up").await;
+
+    let expected = 8 + while_away.len() + nudge.len();
+
+    // Now a can go, and b alone must still have everything.
+    let _ = a.shutdown().await;
+    let (status, body) = post(
+        &b_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 50}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["total"], expected,
+        "b was not caught up: it is missing what was written while it was down. {body}"
+    );
+    let _ = b.shutdown().await;
+}
+
+/// Which node leads the shard a tenant routes to, under `mirrored()`.
+fn primary_of_tenant(tenant: &str) -> &'static str {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in tenant.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    match (hash % 4) as usize {
+        0 | 1 => "a",
+        _ => "b",
+    }
+}
+
+#[tokio::test]
+async fn a_replica_does_not_apply_a_write_of_its_own() {
+    // A write sent to the node that holds the replica must be applied by the
+    // primary, not locally. If both applied it, each would have a document
+    // the other did not, and the next thing the primary replicated would
+    // overwrite the replica's -- a write acknowledged and then lost.
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+
+    // Send everything to b, including the tenants whose primary is a.
+    write_tenants(&b_url, &all_tenants(), "written through b").await;
+
+    // Then stop b entirely. If b had applied a's shards locally instead of
+    // forwarding, those documents would exist only on b and vanish here.
+    let _ = b.shutdown().await;
+    let (status, body) = post(
+        &a_url,
+        "/v1/indices/posts/_search",
+        json!({"query": {"type": "match_all"}, "size": 20}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["total"], 8,
+        "documents written through the replica did not reach the primary: {body}"
+    );
+    let _ = a.shutdown().await;
+}

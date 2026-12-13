@@ -13,7 +13,7 @@
 use kaus_api::engine::Engine;
 use kaus_api::{EngineOptions, TantivyEngine};
 use kaus_core::doc::Document;
-use kaus_core::schema::{FieldDef, FieldType, IndexSchema};
+use kaus_core::schema::{FieldDef, FieldType, IndexSchema, ShardNodes};
 use kaus_core::{DocId, Query, SearchRequest, Value, WriteOp};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -54,7 +54,12 @@ fn split_schema(me: &str, other: &str) -> IndexSchema {
         commit_interval_ms: 10,
         shards: 4,
         routing_field: Some("tenant".into()),
-        shard_nodes: Some(vec![me.into(), me.into(), other.into(), other.into()]),
+        shard_nodes: Some(ShardNodes::Single(vec![
+            me.into(),
+            me.into(),
+            other.into(),
+            other.into(),
+        ])),
     }
 }
 
@@ -285,13 +290,13 @@ fn a_placement_that_does_not_cover_every_shard_is_refused() {
     let engine =
         TantivyEngine::open(opts(dir.path(), "a", &[("b", "http://127.0.0.1:1")])).expect("open");
     let mut schema = split_schema("a", "b");
-    schema.shard_nodes = Some(vec!["a".into(), "b".into()]); // two names, four shards
+    schema.shard_nodes = Some(ShardNodes::Single(vec!["a".into(), "b".into()])); // two names, four shards
     let err = engine
         .create_index(schema)
         .expect_err("a placement must name one node per shard")
         .to_string();
     assert!(
-        err.contains("exactly one per shard"),
+        err.contains("must name every shard"),
         "the refusal should explain, got: {err}"
     );
 }

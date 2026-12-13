@@ -273,6 +273,15 @@ struct IndexCtx {
     scheduler: Mutex<Option<SnapshotScheduler>>,
 }
 
+impl IndexCtx {
+    /// Whether this shard is a copy of one another node leads.
+    fn follows_peer(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|s| s.writer.source_name().starts_with(PEER_SOURCE_PREFIX))
+    }
+}
+
 /// The WAL directory for one stream.
 ///
 /// A single-stream index keeps the historical `wal/`, so an index written
@@ -287,6 +296,9 @@ fn stream_wal_dir(dir: &Path, streams: usize, i: usize) -> PathBuf {
 }
 
 /// The checkpoint key for one stream's log, for the same reason.
+/// Marks a checkpoint key as another node's log rather than this one's.
+const PEER_SOURCE_PREFIX: &str = "peer:";
+
 fn stream_source_name(base: &str, streams: usize, i: usize) -> String {
     if streams == 1 {
         base.to_string()
@@ -439,9 +451,9 @@ struct Shards {
     /// node's, because that numbering is what the routing hash produces and
     /// what every node has to agree on.
     parts: Vec<Option<Arc<IndexCtx>>>,
-    /// Where each shard lives, by node id, when the index names nodes at all.
-    /// Empty for an index that does not.
-    owners: Vec<String>,
+    /// Where each shard lives: every copy, primary first, when the index
+    /// names nodes at all. Empty for an index that does not.
+    owners: Vec<Vec<String>>,
 }
 
 /// A shard that is not on this node.
@@ -476,10 +488,46 @@ impl Shards {
         self.parts.iter().flatten().cloned().collect()
     }
 
-    /// Whether this node holds every shard of the index, which is the only
-    /// case in which a scatter over `all()` is a scatter over the index.
+    /// The shards this node leads: the ones whose writes are recorded in
+    /// this node's own log.
+    ///
+    /// Everything to do with the local log is over these and not over
+    /// [`Self::all`]. A replica shard is held here and searched here, but
+    /// its history lives in another node's log, so it must neither be
+    /// written to locally nor have its fence advanced by local records --
+    /// its offsets count a different sequence, and mixing the two would
+    /// make the primary's next push land as a duplicate or a gap depending
+    /// on which log had got further.
+    fn led(&self) -> Vec<Arc<IndexCtx>> {
+        self.parts
+            .iter()
+            .flatten()
+            .filter(|ctx| !ctx.follows_peer())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether this node holds a copy of every shard of the index, which is
+    /// the only case in which a scatter over `all()` is a scatter over the
+    /// index.
     fn whole_index_is_here(&self) -> bool {
         self.parts.iter().all(Option::is_some)
+    }
+
+    /// Whether this node is the primary for every shard.
+    ///
+    /// Not the same question as [`Self::whole_index_is_here`], and the
+    /// difference is the whole of replication. A node mirroring another
+    /// holds a copy of every shard and can answer a read from all of them,
+    /// but it may only write to the ones it leads -- and it should not read
+    /// from a replica while the primary is up, because the replica is a
+    /// moment behind. Both paths ask this, not that.
+    fn primary_for_whole_index(&self, node_id: &str) -> bool {
+        (0..self.parts.len()).all(|shard| match self.primary_of(shard) {
+            // An index that names no nodes is wholly this node's.
+            None => true,
+            Some(primary) => primary == node_id,
+        })
     }
 
     /// Refuse work that has to see every shard when some are on other nodes.
@@ -518,9 +566,39 @@ impl Shards {
             node: self
                 .owners
                 .get(shard)
+                .and_then(|copies| copies.first())
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
         }
+    }
+
+    /// The shards this node should work on: the ones named, or all of its
+    /// own when none are.
+    ///
+    /// A shard named here that this node does not hold is an error rather
+    /// than a shard skipped. The caller asked for it by number because it
+    /// decided this node would answer for it; answering without it would be
+    /// a result short by a shard that looked complete.
+    fn chosen(&self, only: Option<&[usize]>) -> Result<Vec<Arc<IndexCtx>>> {
+        let Some(only) = only else {
+            return Ok(self.all());
+        };
+        let mut out = Vec::with_capacity(only.len());
+        for shard in only {
+            out.push(Arc::clone(self.at(*shard)?));
+        }
+        Ok(out)
+    }
+
+    /// The node that applies writes for a shard.
+    fn primary_of(&self, shard: usize) -> Option<&str> {
+        self.copies(shard).first().map(String::as_str)
+    }
+
+    /// Every node holding a copy of a shard, the primary first. Empty for
+    /// an index that names no nodes.
+    fn copies(&self, shard: usize) -> &[String] {
+        self.owners.get(shard).map(Vec::as_slice).unwrap_or(&[])
     }
 
     /// One shard by its index-wide number, if this node holds it.
@@ -927,6 +1005,14 @@ impl TantivyEngine {
             return Err(follower_refusal());
         }
 
+        if ctx.follows_peer() {
+            return Err(KausError::BadRequest(format!(
+                "shard `{}` is a copy of one another node leads; writes to it must \
+                 go to that node, which replicates them here. Applying it locally \
+                 would give the two copies different histories.",
+                ctx.name
+            )));
+        }
         let stream = match ctx.stream_for(&op) {
             Some(i) => &ctx.streams[i],
             // Touches documents in every stream, so it has to be ordered
@@ -1028,10 +1114,12 @@ impl TantivyEngine {
         run: Vec<(usize, Arc<IndexCtx>, WriteOp)>,
         out: &mut [Option<Result<WriteAck>>],
     ) {
-        let here = shards.all();
-        // Every writer on this log: the shards this node holds, which are
+        let here = shards.led();
+        // Every writer on this log: the shards this node leads, which are
         // exactly the ones sharing it. A shard on another node has its own
-        // log over there and nothing to do with this one's offsets.
+        // log over there and nothing to do with this one's offsets, and so
+        // does a copy of one held here -- its writer counts the offsets of
+        // the log it follows.
         let writers: Vec<Arc<Writer>> = here
             .iter()
             .map(|p| p.streams[stream].writer.clone())
@@ -1191,8 +1279,15 @@ impl TantivyEngine {
         if leadership.role == Role::Follower {
             return Err(follower_refusal());
         }
-        let parts = shards.all();
-        let streams = parts[0].streams.len();
+        let parts = shards.led();
+        let Some(first) = parts.first() else {
+            return Err(KausError::BadRequest(
+                "this node leads no shard of this index, so it cannot apply an \
+                 operation that spans every shard. Send it to a node that leads one."
+                    .to_string(),
+            ));
+        };
+        let streams = first.streams.len();
 
         let mut missing: Option<KausError> = None;
         let mut applied: Option<WriteAck> = None;
@@ -1205,7 +1300,7 @@ impl TantivyEngine {
                 .iter()
                 .map(|p| p.streams[stream].writer.clone())
                 .collect();
-            let shared = parts[0].streams[stream].shared.clone();
+            let shared = first.streams[stream].shared.clone();
             let guard = shared.write_lock.lock().expect("write lock");
             let mut batch = shared.log.batch();
             for part in &parts {
@@ -1299,10 +1394,12 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
             continue;
         };
         let mut source = release.lock().expect("release lock");
-        // Every shard's writer, so the minimum is over all of them. A shard
-        // whose stream is missing would make this unsound, so take the whole
-        // set or none.
-        let here = shards.all();
+        // Every led shard's writer, so the minimum is over all of them. A
+        // shard whose stream is missing would make this unsound, so take the
+        // whole set or none. A replica's writer is left out on purpose: it
+        // tracks another node's log, so it sits at an offset in a different
+        // sequence and would pin this log forever.
+        let here = shards.led();
         let writers: Vec<_> = here
             .iter()
             .filter_map(|p| p.streams.get(i).map(|s| s.writer.clone()))
@@ -1551,10 +1648,16 @@ impl TantivyEngine {
         let threads_each = (self.opts.writer_threads / n).max(1);
         // Which of these shards are this node's. An index that names no nodes
         // is wholly this node's, which is the single-machine engine.
+        //
+        // A copy is a copy: a node opens a shard it is a replica of exactly
+        // as it opens one it is primary for. The difference between the two
+        // is who may apply a write, not who holds the data -- a replica that
+        // did not open its shard could not serve a read from it, which is
+        // half of what a replica is for.
         let mine: Vec<bool> = (0..n)
-            .map(|i| match schema.node_of(i) {
+            .map(|i| match schema.shard_nodes.as_ref() {
                 None => true,
-                Some(node) => node == self.opts.node_id,
+                Some(nodes) => nodes.copies(i).contains(&self.opts.node_id),
             })
             .collect();
         if !mine.iter().any(|m| *m) {
@@ -1600,6 +1703,15 @@ impl TantivyEngine {
             } else {
                 base.join(format!("shard-{i}"))
             };
+            // Whose writes this shard follows, when they are not its own.
+            // A replica's events come from the node that is primary for the
+            // shard, over the wire, and never from this node's log.
+            let replicates_from = schema
+                .shard_nodes
+                .as_ref()
+                .and_then(|nodes| nodes.primary(i))
+                .filter(|primary| *primary != self.opts.node_id)
+                .map(ToString::to_string);
             parts.push(Some(self.open_one(
                 shard_name(&name, i, n),
                 dir,
@@ -1607,10 +1719,15 @@ impl TantivyEngine {
                 recovered,
                 threads_each,
                 &logs,
+                replicates_from.as_deref(),
             )?));
         }
         let shards = Arc::new(Shards {
-            owners: schema.shard_nodes.clone().unwrap_or_default(),
+            owners: schema
+                .shard_nodes
+                .as_ref()
+                .map(|n| n.shards().map(|(_, c)| c.to_vec()).collect())
+                .unwrap_or_default(),
             schema: Arc::new(schema),
             parts,
         });
@@ -1684,6 +1801,11 @@ impl TantivyEngine {
     /// what travels in a `WriteEvent` and what a follower replays, so each
     /// shard needs its own. `schema.name` stays the logical name throughout,
     /// because that is what the API and the schema registry talk about.
+    // Eight, because opening a shard needs the whole of its identity: its
+    // name, where it lives, which of the index's shards it is, and which
+    // node it follows. Bundling them into a struct would move the same
+    // fields behind one more name without making any of them optional.
+    #[allow(clippy::too_many_arguments)]
     fn open_one(
         &self,
         name: String,
@@ -1692,6 +1814,10 @@ impl TantivyEngine {
         recovered: &mut Recovered,
         writer_threads: usize,
         logs: &[Arc<SharedLog>],
+        // The node whose log this shard follows, when this node holds a
+        // replica of it rather than the primary. `None` means this shard's
+        // writes are its own.
+        replicates_from: Option<&str>,
     ) -> Result<Arc<IndexCtx>> {
         std::fs::create_dir_all(&dir)?;
         let live = LiveDirs::under(&dir);
@@ -1761,7 +1887,20 @@ impl TantivyEngine {
         let mut replayed = 0usize;
 
         for shared_log in logs.iter() {
-            let source_name = shared_log.source_name.clone();
+            // A replica's source is named for the node it follows, and this
+            // is not cosmetic. The shards of an index share one log and each
+            // shard's writer advances its fence over every record in it,
+            // applying only its own. If a replica's writer resumed against
+            // *this* node's log, the records of the shards this node is
+            // primary for would advance that fence -- to offsets in a
+            // different log's numbering -- and the primary's next push would
+            // land as a duplicate or a gap depending on which log had got
+            // further. Two names, two offset sequences, no overlap.
+            let local_name = shared_log.source_name.clone();
+            let source_name = match replicates_from {
+                None => local_name,
+                Some(primary) => format!("{PEER_SOURCE_PREFIX}{primary}:{local_name}"),
+            };
             let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), &source_name);
 
             let shared = shared_log.clone();
@@ -1786,12 +1925,18 @@ impl TantivyEngine {
             // already covers, so those two numbers differ exactly when a replay
             // overlaps a checkpoint -- which is every replay -- and using the
             // applied count would re-read the same records forever.
+            //
+            // A replica has nothing to replay: its events are in the
+            // primary's log, not this one. It resumes at the checkpoint and
+            // waits to be pushed the rest.
             let mut replay_next = resume_from;
-            loop {
-                let batch = log.read_from(&source_name, replay_next, 1024)?;
-                let Some(last) = batch.last() else { break };
-                replay_next = last.offset + 1;
-                replayed += writer.apply_batch(&batch)?;
+            if replicates_from.is_none() {
+                loop {
+                    let batch = log.read_from(&source_name, replay_next, 1024)?;
+                    let Some(last) = batch.last() else { break };
+                    replay_next = last.offset + 1;
+                    replayed += writer.apply_batch(&batch)?;
+                }
             }
             // Applying is not the same as being searchable: the writer holds its
             // commit until the cadence says otherwise. Without this the replayed
@@ -1799,8 +1944,27 @@ impl TantivyEngine {
             // like losing it.
             writer.commit_now()?;
             // From here the store and the index move together, so a write can
-            // trust the store's verdict on whether the index holds a document.
-            sink.done_replaying();
+            // trust the store's verdict on whether the index holds a
+            // document.
+            //
+            // A replica never gets here. Its index is on disk and its
+            // document store is empty, and it has no log of its own to
+            // replay to reconcile the two -- so the only thing that tells it
+            // which documents it already holds is the index itself. It
+            // therefore stays in the idempotent mode a primary uses while
+            // replaying: every applied document is deleted by id before it
+            // is added, so an event the primary sends twice leaves one copy
+            // rather than two.
+            //
+            // The primary does re-send. Its idea of where a replica is up to
+            // is a guess corrected by the replica's ack, and after a restart
+            // the replica honestly answers "offset 0" until a snapshot gives
+            // it a checkpoint -- so the whole log comes back over events it
+            // already has. Paying a delete per replicated write is what
+            // makes that safe instead of doubling the index.
+            if replicates_from.is_none() {
+                sink.done_replaying();
+            }
             // Releasing the log is deliberately *not* done here any more.
             // The log is shared, so a segment this shard has snapshotted past
             // may still hold records another shard has not. Only the index as
@@ -1899,7 +2063,7 @@ impl TantivyEngine {
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         shards.require_whole_index("a search without a routing key")?;
-        let mut out = self.search_local_partial(shards, req, None, deadline)?;
+        let mut out = self.search_local_partial(shards, req, None, None, deadline)?;
         // Every shard is here, so the partial answer is the whole answer and
         // the paging can be applied now.
         out.hits = out.hits.into_iter().skip(req.from).take(req.size).collect();
@@ -1924,6 +2088,7 @@ impl TantivyEngine {
         shards: &Arc<Shards>,
         req: &SearchRequest,
         stats: Option<&ClusterStats>,
+        only: Option<&[usize]>,
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         let unsupported = |what: &str| -> KausError {
@@ -1949,7 +2114,8 @@ impl TantivyEngine {
         }
 
         let started = Instant::now();
-        let readers: Vec<_> = shards.all().iter().map(|ctx| ctx.index.reader()).collect();
+        let chosen = shards.chosen(only)?;
+        let readers: Vec<_> = chosen.iter().map(|ctx| ctx.index.reader()).collect();
         let local = SummedStats {
             searchers: readers.iter().map(|r| r.searcher().clone()).collect(),
         };
@@ -1971,7 +2137,7 @@ impl TantivyEngine {
         let mut hits: Vec<Hit> = Vec::new();
         let mut total = 0usize;
         let mut timed_out = false;
-        for (ctx, reader) in shards.all().iter().zip(&readers) {
+        for (ctx, reader) in chosen.iter().zip(&readers) {
             let got =
                 self.search_on_with(ctx, reader, &per_shard, deadline, Some(Arc::clone(&stats)))?;
             total += got.total;
@@ -2008,10 +2174,15 @@ impl TantivyEngine {
     /// segment's dictionary at execution time, so there is nothing to report
     /// here and those terms fall back to local statistics -- see
     /// [`ServedStats`].
-    fn local_term_stats(&self, shards: &Arc<Shards>, req: &SearchRequest) -> Result<ClusterStats> {
+    fn local_term_stats(
+        &self,
+        shards: &Arc<Shards>,
+        req: &SearchRequest,
+        only: Option<&[usize]>,
+    ) -> Result<ClusterStats> {
         use tantivy::query::Bm25StatisticsProvider as _;
         let mut out = ClusterStats::default();
-        let here = shards.all();
+        let here = shards.chosen(only)?;
         let Some(first) = here.first() else {
             return Ok(out);
         };
@@ -2350,6 +2521,9 @@ impl Engine for TantivyEngine {
             // refuses a sharded index, so it gets the whole budget.
             self.opts.writer_threads,
             &self.open_shared_logs(&staging_name, &staging_dir)?,
+            // A rebuild writes from this node's own replay, whatever the
+            // live index's placement says.
+            None,
         )?;
 
         // Replay every document into the new index. Failing here costs only the
@@ -2804,51 +2978,213 @@ impl Engine for TantivyEngine {
         self.opts.node_id.clone()
     }
 
-    fn local_term_stats(&self, index: &str, req: &SearchRequest) -> Result<ClusterStats> {
+    fn local_term_stats(
+        &self,
+        index: &str,
+        req: &SearchRequest,
+        only: Option<&[usize]>,
+    ) -> Result<ClusterStats> {
         let shards = self.shards(index)?;
-        TantivyEngine::local_term_stats(self, &shards, req)
+        TantivyEngine::local_term_stats(self, &shards, req, only)
     }
 
     fn search_local(
         &self,
         req: &SearchRequest,
         stats: Option<&ClusterStats>,
+        only: Option<&[usize]>,
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         let shards = self.shards(&req.index)?;
-        self.search_local_partial(&shards, req, stats, deadline)
+        self.search_local_partial(&shards, req, stats, only, deadline)
     }
 
-    fn peers_holding(&self, index: &str) -> Result<Vec<String>> {
+    fn shard_readers(&self, index: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let shards = self.shards(index)?;
+        let mut out = Vec::with_capacity(shards.parts.len());
+        for shard in 0..shards.parts.len() {
+            let copies = shards.copies(shard);
+            let mut candidates: Vec<Option<String>> = Vec::new();
+
+            // The primary first, even when a replica of the shard is on this
+            // very node and answering locally would save the round trip.
+            //
+            // Replication here is asynchronous in the only sense that
+            // matters: the primary acknowledges a write once it holds it
+            // durably, and a replica has it a moment later. Reading the
+            // replica by preference would make "write then read" return the
+            // state before the write for no reason the caller could see.
+            // Elasticsearch round-robins across every copy and has exactly
+            // that behaviour as its normal case; here it is the failover
+            // case, which is the difference between a surprise and a
+            // trade-off.
+            // An index that names no nodes has no copies listed and is
+            // wholly this node's.
+            if copies.is_empty() {
+                if shards.at(shard).is_ok() {
+                    candidates.push(None);
+                }
+                out.push(candidates);
+                continue;
+            }
+            // The primary, then the replicas in the order the placement
+            // gives, so every node fails over the same way and a shard is
+            // not asked of two different replicas by two coordinators.
+            for node in copies {
+                if *node == self.opts.node_id {
+                    candidates.push(None);
+                } else if let Some(url) = self.opts.peers.get(node) {
+                    candidates.push(Some(url.clone()));
+                } else {
+                    // Checked when the index opened, so this is a placement
+                    // that changed underneath a running node rather than a
+                    // misconfiguration. The shard simply has one fewer place
+                    // to be read from.
+                    tracing::warn!(
+                        index,
+                        shard,
+                        node,
+                        "a copy of this shard is on a node with no address"
+                    );
+                }
+            }
+            out.push(candidates);
+        }
+        Ok(out)
+    }
+
+    fn replication_peers(&self, index: &str) -> Result<Vec<String>> {
         let shards = self.shards(index)?;
         let mut urls = Vec::new();
         for shard in 0..shards.parts.len() {
-            // A shard this node holds needs no peer.
-            if shards.at(shard).is_ok() {
+            // Only the primary ships a shard's writes; a replica has none of
+            // its own to ship.
+            if shards.primary_of(shard) != Some(self.opts.node_id.as_str()) {
                 continue;
             }
-            let url = self.peer_url(index, &shards, shard)?;
-            if !urls.contains(&url) {
-                urls.push(url);
+            for node in shards.copies(shard).iter().skip(1) {
+                if let Some(url) = self.opts.peers.get(node) {
+                    if !urls.contains(url) {
+                        urls.push(url.clone());
+                    }
+                }
             }
         }
         Ok(urls)
     }
 
+    fn log_streams(&self, index: &str) -> Result<Vec<String>> {
+        let shards = self.shards(index)?;
+        let Some(ctx) = shards.all().into_iter().next() else {
+            return Ok(Vec::new());
+        };
+        Ok(ctx
+            .streams
+            .iter()
+            .map(|s| s.shared.source_name.clone())
+            .collect())
+    }
+
+    fn log_batch(
+        &self,
+        index: &str,
+        stream: &str,
+        from: kaus_core::LogOffset,
+        max: usize,
+    ) -> Result<Vec<kaus_core::WriteEvent>> {
+        let shards = self.shards(index)?;
+        for ctx in shards.all() {
+            for s in &ctx.streams {
+                if s.shared.source_name == stream {
+                    return s.shared.log.read_from(stream, from, max);
+                }
+            }
+        }
+        Err(KausError::BadRequest(format!(
+            "index `{index}` has no write stream named `{stream}` on this node"
+        )))
+    }
+
+    fn apply_replicated(
+        &self,
+        index: &str,
+        from_node: &str,
+        stream: &str,
+        events: &[kaus_core::WriteEvent],
+        refresh: bool,
+    ) -> Result<kaus_core::LogOffset> {
+        let shards = self.shards(index)?;
+        let want = format!("{PEER_SOURCE_PREFIX}{from_node}:{stream}");
+
+        // Every shard here that follows that node, and only those. A shard
+        // this node is primary for must never see another node's events: its
+        // own log is the record of what it holds, and an event from
+        // elsewhere would make the two disagree.
+        let mut next: Option<kaus_core::LogOffset> = None;
+        let mut found = false;
+        for shard in 0..shards.parts.len() {
+            if shards.primary_of(shard) != Some(from_node) {
+                continue;
+            }
+            let Ok(ctx) = shards.at(shard) else { continue };
+            for s in &ctx.streams {
+                if s.writer.source_name() != want {
+                    continue;
+                }
+                found = true;
+                s.writer.apply_batch(events)?;
+                if refresh {
+                    // Applied is not searchable. A replica that held the
+                    // document but had not committed it would answer a
+                    // failover read exactly as though the write had never
+                    // reached it.
+                    s.writer.commit_now()?;
+                }
+                let here = s.writer.next_offset();
+                next = Some(match next {
+                    // The slowest shard decides what to send next: a shard
+                    // that is further along will drop the repeat on its own
+                    // fence, while one that is behind would never be sent
+                    // what it is missing.
+                    Some(lowest) => lowest.min(here),
+                    None => here,
+                });
+            }
+        }
+        if !found {
+            return Err(KausError::BadRequest(format!(
+                "this node holds no replica of index `{index}` following node \
+                 `{from_node}` on stream `{stream}`. Its placement and the sending \
+                 node's disagree; one of them has a stale schema."
+            )));
+        }
+        Ok(next.unwrap_or(0))
+    }
+
     fn is_distributed(&self, index: &str) -> bool {
         self.shards(index)
-            .map(|s| !s.whole_index_is_here())
+            .map(|s| !s.primary_for_whole_index(&self.opts.node_id))
             .unwrap_or(false)
     }
 
     fn route_op_to_peer(&self, index: &str, op: &WriteOp) -> Result<Option<String>> {
         let shards = self.shards(index)?;
-        if shards.whole_index_is_here() {
+        if shards.primary_for_whole_index(&self.opts.node_id) {
             return Ok(None);
         }
         match shards.route_write(op)? {
             ShardsFor::One(shard) => {
-                if shards.at(shard).is_ok() {
+                // Holding a copy is not the same as being allowed to write
+                // to it. A replica that applied the write itself would have
+                // a document the primary never saw, and the next thing the
+                // primary replicated would overwrite it -- a write
+                // acknowledged and then silently lost. One node applies, and
+                // the schema says which.
+                if shards.primary_of(shard) == Some(self.opts.node_id.as_str()) {
+                    return Ok(None);
+                }
+                // An index that names no nodes is wholly this node's.
+                if shards.copies(shard).is_empty() && shards.at(shard).is_ok() {
                     return Ok(None);
                 }
                 self.peer_url(index, &shards, shard).map(Some)
@@ -2866,7 +3202,7 @@ impl Engine for TantivyEngine {
 
     fn route_to_peer(&self, index: &str, routing: Option<&str>) -> Result<Option<String>> {
         let shards = self.shards(index)?;
-        if shards.whole_index_is_here() {
+        if shards.primary_for_whole_index(&self.opts.node_id) {
             return Ok(None);
         }
         // Only a request that names one shard has one node. Without a routing

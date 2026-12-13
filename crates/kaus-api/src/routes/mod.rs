@@ -127,6 +127,13 @@ pub fn router(state: AppState) -> Router {
             "/_internal/{index}/_shard_search",
             post(internal::shard_search),
         )
+        // A primary handing its writes to the nodes holding the other
+        // copies. Writing to an index is the permission it checks, because
+        // taking these events is writing to it.
+        .route(
+            "/_internal/{index}/_replicate",
+            post(crate::replicate::receive),
+        )
         .route("/v1/indices/{index}/_analyze", post(read::analyze))
         .route("/v1/indices/{index}/_explain", post(read::explain))
         .route("/v1/indices/{index}/_mget", post(read::mget))
@@ -214,6 +221,13 @@ pub fn router(state: AppState) -> Router {
         // goes on first and so sits closest to the handlers: everything it
         // refuses is still counted by `obs::track` and still traced, which is
         // how an operator sees a rise in 401s at all.
+        // Outside the handlers and inside the gate: a write is shipped to
+        // the other copies before its response leaves, and only after the
+        // caller has been shown to be allowed to make it.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::replicate::layer,
+        ))
         .layer(middleware::from_fn_with_state(
             crate::guard::Gate {
                 auth: state.auth.clone(),
@@ -230,7 +244,7 @@ pub fn router(state: AppState) -> Router {
 
 /// Run engine work off the async runtime. The engine is synchronous and may
 /// block on a lock, a commit or `wait_for_offset`.
-pub(crate) async fn blocking<T, F>(f: F) -> ApiResult<T>
+pub async fn blocking<T, F>(f: F) -> ApiResult<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,

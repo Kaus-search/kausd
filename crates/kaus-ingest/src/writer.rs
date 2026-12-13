@@ -504,6 +504,13 @@ impl Writer {
 
     /// Share this writer's gate with the snapshotter, so snapshots are taken
     /// between events rather than in the middle of one.
+    /// The checkpoint key this writer resumes against. A replica's is
+    /// named for the node it follows, so it is also how to tell one apart
+    /// from a writer consuming this node's own log.
+    pub fn source_name(&self) -> &str {
+        &self.cfg.source_name
+    }
+
     pub fn gate(&self) -> Arc<ApplyGate> {
         Arc::clone(&self.gate)
     }

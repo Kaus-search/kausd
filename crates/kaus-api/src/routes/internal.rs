@@ -25,6 +25,23 @@ pub struct ShardSearch {
     /// `search_type=query_then_fetch` asks for.
     #[serde(default)]
     pub stats: Option<ClusterStats>,
+    /// Which shards to answer for. The coordinator decides, because with
+    /// replication two nodes hold copies of the same shard and each
+    /// answering for everything it holds would count those documents twice.
+    /// Absent means every shard this node holds, which is what an
+    /// unreplicated index amounts to.
+    #[serde(default)]
+    pub shards: Option<Vec<usize>>,
+}
+
+/// The body of a term-statistics request: the query, and the shards to
+/// count. Same reason as above -- a document counted twice is a document
+/// that looks twice as common as it is, and every score moves.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TermStatsRequest {
+    pub req: SearchRequest,
+    #[serde(default)]
+    pub shards: Option<Vec<usize>>,
 }
 
 /// The index in the path is what the authorization check read. If the body
@@ -46,14 +63,14 @@ fn same_index(path: &str, body: &str) -> ApiResult<()> {
 pub async fn term_stats(
     State(state): State<AppState>,
     Path(index): Path<String>,
-    Json(req): Json<SearchRequest>,
+    Json(body): Json<TermStatsRequest>,
 ) -> ApiResult<Json<ClusterStats>> {
-    same_index(&index, &req.index)?;
-    state.limits.check(&req)?;
+    same_index(&index, &body.req.index)?;
+    state.limits.check(&body.req)?;
     let engine = state.engine.clone();
     let stats = blocking(move || {
-        let idx = req.index.clone();
-        engine.local_term_stats(&idx, &req)
+        let idx = body.req.index.clone();
+        engine.local_term_stats(&idx, &body.req, body.shards.as_deref())
     })
     .await?;
     Ok(Json(stats))
@@ -74,8 +91,14 @@ pub async fn shard_search(
     let (_, budget) = search_deadline(&state, body.req.timeout_ms);
     let deadline = Instant::now() + budget;
     let engine = state.engine.clone();
-    let response =
-        blocking(move || engine.search_local(&body.req, body.stats.as_ref(), Some(deadline)))
-            .await?;
+    let response = blocking(move || {
+        engine.search_local(
+            &body.req,
+            body.stats.as_ref(),
+            body.shards.as_deref(),
+            Some(deadline),
+        )
+    })
+    .await?;
     Ok(Json(response))
 }

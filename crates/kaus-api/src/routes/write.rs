@@ -479,11 +479,21 @@ async fn bulk_across_nodes(
                 .collect::<Vec<_>>()
                 .concat();
             let path = format!("/v1/indices/{index}/_bulk");
+            // The refresh goes with it. Without this a `refresh=true` bulk
+            // that spanned nodes was committed on the node that received it
+            // and left uncommitted on every other -- so the client was told
+            // its writes were searchable and half of them were not, with
+            // which half depending on the routing keys.
+            let query = match refresh {
+                Refresh::Now => Some("refresh=true"),
+                Refresh::WaitFor => Some("refresh=wait_for"),
+                Refresh::No => None,
+            };
             let sent = peers
                 .forward(
                     &url,
                     &path,
-                    None,
+                    query,
                     body.into_bytes().into(),
                     "application/x-ndjson",
                     authorization.as_deref(),
