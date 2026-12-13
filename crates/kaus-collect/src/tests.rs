@@ -1547,3 +1547,297 @@ fn an_exact_tie_is_broken_by_document_id_however_the_segments_fall() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Counting a whole segment from its columns.
+//
+// The scan reads a column's rows in column order and never asks which document
+// a row came from, which is why it is only allowed when every document counts.
+// These tests pin both halves: that it agrees with the walk when it is allowed,
+// and that it refuses — rather than answering wrongly — when it is not.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod whole_segment_scan {
+    use super::*;
+    use crate::aggs::{AggsCollector, AggsPlan};
+    type Value2 = std::collections::BTreeMap<String, serde_json::Value>;
+
+    fn terms_on(field: &str) -> BTreeMap<String, Aggregation> {
+        [(
+            "by".to_string(),
+            Aggregation::Terms {
+                field: field.into(),
+                size: 50,
+            },
+        )]
+        .into_iter()
+        .collect()
+    }
+
+    /// Run the aggregation twice over the same index: once declaring that the
+    /// query matches every document, which takes the scan, and once not, which
+    /// takes the per-document walk. The answers must be the same.
+    fn scan_and_walk(f: &testfix::Fixture, field: &str) -> (Value2, Value2) {
+        let reader = f.reader();
+        let env = expr_env(&reader, vec![], false);
+        let aggs = terms_on(field);
+        let plan = Arc::new(AggsPlan::compile(&aggs, &env).unwrap());
+
+        let scan = AggsCollector::new(plan.clone(), env.clone(), Arc::new(Deadline::unbounded()))
+            .matching_every_doc(true);
+        let walk = AggsCollector::new(plan, env, Arc::new(Deadline::unbounded()))
+            .matching_every_doc(false);
+
+        let s = reader
+            .searcher()
+            .search(&tantivy::query::AllQuery, &scan)
+            .unwrap()
+            .0;
+        let w = reader
+            .searcher()
+            .search(&tantivy::query::AllQuery, &walk)
+            .unwrap()
+            .0;
+        (s, w)
+    }
+
+    #[test]
+    fn a_multivalued_field_counts_the_same_either_way() {
+        // The case the scan exists for: a multi-valued column, where the walk
+        // pays an index lookup per document to find where its values start.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![Value::Str("x".into()), Value::Str("y".into())]),
+                )],
+            ),
+            testfix::doc(
+                "b",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+            testfix::doc(
+                "c",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![Value::Str("y".into()), Value::Str("z".into())]),
+                )],
+            ),
+        ]);
+        let (scan, walk) = scan_and_walk(&f, "tags");
+        assert_eq!(scan, walk);
+        assert_ne!(scan["by"]["buckets"], json!([]));
+    }
+
+    #[test]
+    fn a_single_valued_field_counts_the_same_either_way() {
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc("a", vec![("group", Value::Str("one".into()))]),
+            testfix::doc("b", vec![("group", Value::Str("two".into()))]),
+            testfix::doc("c", vec![("group", Value::Str("one".into()))]),
+        ]);
+        let (scan, walk) = scan_and_walk(&f, "group");
+        assert_eq!(scan, walk);
+    }
+
+    #[test]
+    fn several_segments_count_the_same_either_way() {
+        // Each segment is scanned on its own and the fruits merged, so more than
+        // one segment is the case where a row range that is contiguous within a
+        // segment must not be assumed contiguous across them.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![Value::Str("x".into()), Value::Str("y".into())]),
+                )],
+            ),
+            testfix::doc(
+                "b",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+        ]);
+        f.segment(vec![
+            testfix::doc(
+                "c",
+                vec![("tags", Value::Arr(vec![Value::Str("y".into())]))],
+            ),
+            testfix::doc(
+                "d",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![Value::Str("z".into()), Value::Str("x".into())]),
+                )],
+            ),
+        ]);
+        let (scan, walk) = scan_and_walk(&f, "tags");
+        assert_eq!(scan, walk);
+    }
+
+    #[test]
+    fn a_field_some_documents_do_not_have_counts_the_same_either_way() {
+        // A sparse column is the other shape with an index to search: documents
+        // without a value hold no row, so the rows and the documents are not in
+        // step and only the ranks know by how much.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+            testfix::doc("b", vec![]),
+            testfix::doc(
+                "c",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![Value::Str("y".into()), Value::Str("x".into())]),
+                )],
+            ),
+            testfix::doc("d", vec![]),
+        ]);
+        let (scan, walk) = scan_and_walk(&f, "tags");
+        assert_eq!(scan, walk);
+    }
+
+    #[test]
+    fn a_repeated_value_counts_its_document_once() {
+        // `doc_count` counts documents. A document holding the same value twice
+        // belongs to that bucket once, which is what OpenSearch returns for the
+        // same data and what Kaus used to get wrong -- it counted values, so a
+        // document with ["x", "x"] added two. The generated parity corpus never
+        // repeats a tag inside one document, which is why the suite agreed with
+        // OpenSearch while this was broken.
+        //
+        // Both paths are checked, because they arrive at the number in
+        // completely different ways: the walk skips the repeat, the dictionary
+        // reads a document frequency that never saw it.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![(
+                    "tags",
+                    Value::Arr(vec![
+                        Value::Str("x".into()),
+                        Value::Str("x".into()),
+                        Value::Str("y".into()),
+                    ]),
+                )],
+            ),
+            testfix::doc(
+                "b",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+        ]);
+
+        let (every_doc, walked) = scan_and_walk(&f, "tags");
+        assert_eq!(every_doc, walked, "the two paths must agree");
+
+        let buckets = walked["by"]["buckets"].as_array().unwrap().clone();
+        let count = |k: &str| {
+            buckets
+                .iter()
+                .find(|b| b["key"] == json!(k))
+                .map(|b| b["doc_count"].clone())
+                .unwrap_or(json!(null))
+        };
+        assert_eq!(
+            count("x"),
+            json!(2),
+            "two documents hold x, not three values"
+        );
+        assert_eq!(count("y"), json!(1));
+    }
+
+    #[test]
+    fn a_deleted_document_is_not_counted_by_the_scan() {
+        // The guard that matters most. A deleted document still has its rows
+        // sitting in the column, and the scan walks rows, not documents -- it
+        // has no way to leave them out. So a segment with deletes must fall
+        // back to the walk, which checks the alive bitset per document. If this
+        // test ever fails, the aggregation is counting deleted documents.
+        let f = testfix::Fixture::default();
+        f.segment(vec![
+            testfix::doc(
+                "a",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+            testfix::doc(
+                "b",
+                vec![("tags", Value::Arr(vec![Value::Str("x".into())]))],
+            ),
+            testfix::doc(
+                "c",
+                vec![("tags", Value::Arr(vec![Value::Str("y".into())]))],
+            ),
+        ]);
+        f.index.delete_doc(&"b".to_string()).expect("delete");
+        f.index.commit().expect("commit");
+
+        let (scan, walk) = scan_and_walk(&f, "tags");
+        assert_eq!(scan, walk, "a segment with deletes must take the walk");
+
+        // And the surviving counts are right: x once, not twice.
+        let buckets = scan["by"]["buckets"].as_array().unwrap().clone();
+        let x = buckets
+            .iter()
+            .find(|b| b["key"] == json!("x"))
+            .expect("an x bucket");
+        assert_eq!(x["doc_count"], json!(1), "the deleted document was counted");
+    }
+
+    #[test]
+    fn a_plan_that_is_not_all_terms_is_refused() {
+        // A stats aggregation reads a column the scan does not know how to walk.
+        // Mixing one in has to send the whole plan down the walk rather than
+        // counting the terms twice or not at all.
+        let f = corpus();
+        let reader = f.reader();
+        let env = expr_env(&reader, vec![], false);
+        let aggs: BTreeMap<String, Aggregation> = [
+            (
+                "by".to_string(),
+                Aggregation::Terms {
+                    field: "group".into(),
+                    size: 50,
+                },
+            ),
+            (
+                "prices".to_string(),
+                Aggregation::Stats {
+                    field: "price".into(),
+                },
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let plan = Arc::new(AggsPlan::compile(&aggs, &env).unwrap());
+
+        let claiming =
+            AggsCollector::new(plan.clone(), env.clone(), Arc::new(Deadline::unbounded()))
+                .matching_every_doc(true);
+        let walking = AggsCollector::new(plan, env, Arc::new(Deadline::unbounded()))
+            .matching_every_doc(false);
+
+        let a = reader
+            .searcher()
+            .search(&tantivy::query::AllQuery, &claiming)
+            .unwrap()
+            .0;
+        let b = reader
+            .searcher()
+            .search(&tantivy::query::AllQuery, &walking)
+            .unwrap()
+            .0;
+        // Identical, and the stats are really there -- the terms half did not
+        // get counted by a scan that then left the stats empty.
+        assert_eq!(a, b);
+        assert!(a["prices"]["count"].as_u64().unwrap() > 0);
+    }
+}

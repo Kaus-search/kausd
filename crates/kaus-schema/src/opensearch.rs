@@ -236,7 +236,7 @@ fn walk(
             }
             Some(FieldType::Keyword { lowercase: false })
         }
-        "text" | "match_only_text" => {
+        "text" | "match_only_text" | "search_as_you_type" => {
             let analyzer = spec
                 .get("analyzer")
                 .and_then(Value::as_str)
@@ -254,7 +254,11 @@ fn walk(
             }
             Some(FieldType::Text {
                 analyzer: "standard".into(),
-                search_as_you_type: false,
+                // OpenSearch's `search_as_you_type` indexes shingles and an
+                // edge-ngram field beside the text. Kaus has the same thing
+                // behind a flag, so the mapping carries straight over rather
+                // than the field being dropped.
+                search_as_you_type: ty == "search_as_you_type",
                 positions: true,
             })
         }

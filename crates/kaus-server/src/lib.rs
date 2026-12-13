@@ -212,6 +212,19 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                     0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
                     n => n,
                 },
+                writer_threads: match cfg.writer_threads {
+                    0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    n => n,
+                },
+                writer_heap_bytes: match cfg.writer_heap_mb {
+                    // Leave the engine's own default in place.
+                    0 => kaus_api::EngineOptions::default().writer_heap_bytes,
+                    mb => mb * 1024 * 1024,
+                },
+                write_streams: match cfg.write_streams {
+                    0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    n => n,
+                },
                 kafka_brokers: cfg.kafka_brokers.clone(),
                 kafka_topic_prefix: cfg.kafka_topic_prefix.clone(),
                 role: if cfg.follower {

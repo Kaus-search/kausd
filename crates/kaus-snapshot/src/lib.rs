@@ -21,7 +21,7 @@
 //! "persist with no event applied in between", and the locking is what delivers
 //! it:
 //!
-//! 1. Take [`kaus_ingest::ApplyGate`]. The single writer takes this gate around
+//! 1. Take every [`kaus_ingest::ApplyGate`]. Each writer takes its gate around
 //!    every event it applies, so holding it means the writer is *between*
 //!    events, never inside one. No partially-applied event can be captured.
 //! 2. Commit the index, then `persist` all three stores into a staging
@@ -132,8 +132,10 @@ pub struct SnapshotStores {
     pub index: Arc<dyn IndexSink>,
     pub counters: Arc<dyn CounterStore>,
     pub docs: Arc<dyn DocStore>,
-    /// From `Writer::gate()`. Holding it means the writer is between events.
-    pub gate: Arc<ApplyGate>,
+    /// From `Writer::gate()`, one per write stream. Holding them all means
+    /// every writer is between events, which is what makes the files on disk
+    /// and the offsets recorded beside them describe the same moment.
+    pub gates: Vec<Arc<ApplyGate>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -284,29 +286,44 @@ impl LocalSnapshotter {
         std::fs::create_dir_all(&counters_dir)?;
         std::fs::create_dir_all(&docs_dir)?;
 
-        // (1) The writer is now between events and stays there.
-        let gate = stores.gate.lock();
+        // (1) Every writer is now between events and stays there. The gates
+        //     are taken in the order the stores list them, and that order is
+        //     the same everywhere, so two snapshots can never deadlock against
+        //     each other.
+        let guards: Vec<_> = stores.gates.iter().map(|g| g.lock()).collect();
 
         // (2) Commit the index first: persisting uncommitted index state would
-        //     capture an index older than the offset we are about to record.
+        //     capture an index older than the offsets we are about to record.
         //     After that the three stores can be written in any order, because
-        //     nothing can change while the gate is held.
+        //     nothing can change while the gates are held.
         stores.index.commit()?;
         stores.index.persist(&index_dir)?;
         stores.counters.persist(&counters_dir)?;
         stores.docs.persist(&docs_dir)?;
 
-        // (3) The authoritative offset, read in the same critical section.
-        let mut checkpoint = gate.checkpoint();
-        // Other logs (a future second source) are carried from the caller's
-        // checkpoint as-is. A deployment with more than one source must hold
-        // every gate here, not just this one.
+        // (3) The authoritative offsets, read in the same critical section.
+        //     One per stream, each under its own source name, so a restore
+        //     resumes every stream where this snapshot left it.
+        // Built from a gate's own checkpoint rather than an empty one, so the
+        // time the stores were frozen comes along with the offsets instead of
+        // being left at zero.
+        let mut checkpoint = Checkpoint::default();
+        for guard in &guards {
+            let one = guard.checkpoint();
+            checkpoint.taken_at = checkpoint.taken_at.max(one.taken_at);
+            for (name, offset) in one.offsets {
+                checkpoint.offsets.insert(name, offset);
+            }
+        }
+        // Logs this snapshotter does not own are carried from the caller's
+        // checkpoint as-is.
+        let ours: Vec<&str> = stores.gates.iter().map(|g| g.source()).collect();
         for (name, offset) in &caller.offsets {
-            if name != stores.gate.source() {
+            if !ours.contains(&name.as_str()) {
                 checkpoint.offsets.insert(name.clone(), *offset);
             }
         }
-        drop(gate); // (4) writes resume
+        drop(guards); // (4) writes resume
 
         Ok(checkpoint)
     }
@@ -369,8 +386,10 @@ impl Snapshotter for LocalSnapshotter {
         // the publish would let the writer release WAL segments covered by a
         // snapshot that does not exist yet.
         let stores = self.stores()?;
-        if let Some(offset) = cp.offsets.get(stores.gate.source()) {
-            stores.gate.set_durable(*offset);
+        for gate in &stores.gates {
+            if let Some(offset) = cp.offsets.get(gate.source()) {
+                gate.set_durable(*offset);
+            }
         }
 
         self.taken.fetch_add(1, Ordering::Relaxed);
@@ -410,21 +429,27 @@ impl Snapshotter for LocalSnapshotter {
 
         let checkpoint = read_checkpoint(&dir)?;
 
-        // Hold the gate if there is a writer, so a restore cannot interleave
-        // with event application. At boot there is none and this is a no-op.
-        let mut gate = self.stores.as_ref().map(|s| s.gate.lock());
+        // Hold every gate if there are writers, so a restore cannot interleave
+        // with event application. At boot there are none and this is a no-op.
+        let mut guards: Vec<_> = self
+            .stores
+            .as_ref()
+            .map(|s| s.gates.iter().map(|g| g.lock()).collect())
+            .unwrap_or_default();
 
         // All three together, or the restored state is not a single instant.
         fsutil::replace_dir(&self.live.index, &dir.join("index"))?;
         fsutil::replace_dir(&self.live.counters, &dir.join("counters"))?;
         fsutil::replace_dir(&self.live.docs, &dir.join("docs"))?;
 
-        if let (Some(gate), Some(stores)) = (gate.as_mut(), self.stores.as_ref()) {
-            if let Some(offset) = checkpoint.offsets.get(stores.gate.source()) {
-                gate.restore_to(*offset);
+        if let Some(stores) = self.stores.as_ref() {
+            for (guard, gate) in guards.iter_mut().zip(stores.gates.iter()) {
+                if let Some(offset) = checkpoint.offsets.get(gate.source()) {
+                    guard.restore_to(*offset);
+                }
             }
         }
-        drop(gate);
+        drop(guards);
 
         if let Some(p) = scratch {
             let _ = std::fs::remove_dir_all(p);

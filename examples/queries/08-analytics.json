@@ -1,0 +1,18 @@
+{
+  "_case": "A reporting rollup: how much was published, by whom, over what spread of time",
+  "_why": "Three aggregation kinds in one pass over one result set. cardinality is approximate by design; value_count and stats are exact.",
+  "index": "posts",
+  "request": {
+    "query": {
+      "type": "bool",
+      "filter": [{ "type": "range", "field": "created_at", "gte": 1700000000000 }]
+    },
+    "size": 0,
+    "aggs": {
+      "distinct_authors": { "type": "cardinality",  "field": "author_id" },
+      "posts_counted":    { "type": "value_count",  "field": "id" },
+      "date_spread":      { "type": "stats",        "field": "created_at" },
+      "per_language":     { "type": "terms",        "field": "language", "size": 20 }
+    }
+  }
+}

@@ -151,6 +151,9 @@ Every flag has a matching `KAUS_*` environment variable. The flag wins.
 | `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | lower = fresher reads, more CPU and segment churn |
 | `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown |
 | `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
+| `--writer-threads` | `KAUS_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core |
+| `--writer-heap-mb` | `KAUS_WRITER_HEAP_MB` | `0` (= 128 MB) | the indexing buffer, divided across the indexing threads. Too small for the thread count is raised, not refused |
+| `--write-streams` | `KAUS_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data. See [docs/throughput.md](throughput.md) |
 | `--log-format` | `KAUS_LOG_FORMAT` | `text` (image: `json`) | — |
 | `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter |
 | `--seed` | `KAUS_SEED` | unset | a JSON corpus loaded at boot |
@@ -398,6 +401,23 @@ snapshotting has silently stopped, every restore replays more log than the last
 one, and you find out on the worst possible day.
 
 ---
+
+## How big a machine
+
+[sizing.md](sizing.md) measures it: memory, disk and CPU against OpenSearch on
+the same corpus, with the extrapolation rules and what they are worth.
+
+Three things from it that change how you deploy:
+
+- **Budget three to four times the index size for the data directory.** The
+  write-ahead log and the snapshot are most of a Kaus data directory, not the
+  inverted index.
+- **Writes to one index will not use a big machine.** One index tops out around
+  four cores however many `--write-streams` you give it. Buy cores for query
+  concurrency; give ingest more indices, not more hardware.
+- **Memory is roughly 550 bytes a document** and has no configured ceiling, so
+  a container memory limit is a hard stop rather than a target. Set it from a
+  measurement at your own scale.
 
 ## What to monitor
 

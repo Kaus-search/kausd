@@ -1,0 +1,10 @@
+{
+  "_case": "Walking the whole index for an export, a reindex or a nightly job",
+  "_why": "A signed cursor is refused once the index commits underneath it, deliberately, because the page boundaries it was issued against stop meaning anything. Scroll pins a point-in-time reader instead, so a job walking a live index is not interrupted by writes. POST this to /posts/_search?scroll=5m on the Elasticsearch-compatible endpoint, then post the returned _scroll_id back to /_search/scroll until no hits come back, and DELETE it when you are done.",
+  "index": "posts",
+  "request": {
+    "query": { "match_all": {} },
+    "size": 1000,
+    "_note": "This one is Elasticsearch-shaped on purpose: scroll lives on the compatibility endpoint, where existing clients already know how to drive it."
+  }
+}

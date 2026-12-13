@@ -151,6 +151,24 @@ pub trait Engine: Send + Sync + 'static {
     /// then `kaus_ingest::Writer::apply`.
     fn apply(&self, index: &str, op: kaus_core::WriteOp) -> Result<WriteAck>;
 
+    /// Apply a run of writes in order, returning one result per operation.
+    ///
+    /// The ops still apply one at a time, in the order given, and each sees
+    /// what the ones before it did -- an index followed by an update of the
+    /// same document behaves exactly as two separate calls. What a batch saves
+    /// is the per-operation overhead around that work: taking the index's write
+    /// lock, taking the log's lock, and pushing the log's buffer to the OS.
+    /// Those are paid once for the run instead of once per document.
+    ///
+    /// An operation that fails does not stop the ones after it; its `Err` sits
+    /// at its own position, which is what the bulk API reports per item.
+    ///
+    /// Defaulted to a loop, so an engine with no batching of its own -- the
+    /// in-memory reference -- keeps working and simply saves nothing.
+    fn apply_batch(&self, index: &str, ops: Vec<kaus_core::WriteOp>) -> Vec<Result<WriteAck>> {
+        ops.into_iter().map(|op| self.apply(index, op)).collect()
+    }
+
     /// Whether this node accepts writes, and under which leadership.
     ///
     /// Defaulted so that an engine with no notion of replication -- the
@@ -194,6 +212,55 @@ pub trait Engine: Send + Sync + 'static {
     fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse>;
 
     fn count(&self, index: &str, query: &Query) -> Result<usize>;
+
+    /// Open a scroll: a walk over a whole result set that keeps seeing the
+    /// index as it was when the walk began. Returns the first page and the id
+    /// the caller passes back to [`Engine::scroll_next`].
+    ///
+    /// This is not the same promise as a cursor. A cursor is stateless and
+    /// refuses to resume once the index has committed, because it cannot say
+    /// whether a document would be skipped or repeated. A scroll holds its
+    /// point in time, so it can keep going -- and pays for it by holding the
+    /// index files it started with.
+    ///
+    /// An engine that cannot hold a point in time refuses, rather than quietly
+    /// walking an index that is moving underneath the walk.
+    fn scroll_start(
+        &self,
+        _req: &SearchRequest,
+        _ttl_ms: u64,
+        _deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine cannot hold a point in time, so it has no scrolls. Page with \
+             `search_after` and a cursor instead"
+                .into(),
+        ))
+    }
+
+    /// The next page of an open scroll. An exhausted scroll returns no hits;
+    /// it stays open until it is cleared or expires, as OpenSearch's does.
+    fn scroll_next(
+        &self,
+        _id: &str,
+        _ttl_ms: u64,
+        _deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        Err(kaus_core::KausError::BadRequest(
+            "this engine has no scrolls".into(),
+        ))
+    }
+
+    /// Release a scroll and the index files it was holding. True if there was
+    /// one to release.
+    fn scroll_clear(&self, _id: &str) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Release every open scroll, returning how many there were.
+    fn scroll_clear_all(&self) -> Result<usize> {
+        Ok(0)
+    }
 
     /// Wiring: `kaus_analysis`'s analyzer registry.
     fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse>;

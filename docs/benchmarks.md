@@ -730,3 +730,289 @@ columns are not an interleaved A/B, which is the standard this document otherwis
 holds itself to, and the load was not controlled. What is solid is the within-run
 comparison — Kaus against OpenSearch on the same machine at the same time, twice —
 and both runs agree that Kaus's spread is the wider one.
+
+---
+
+## 8. Indexing: one thread boundary per document, and eight segment-sealers
+
+Measured 2026-12-13. Indexing was the headline number OpenSearch won by the widest
+margin -- 13,977 docs/s against 26,140, **1.87x slower** -- so it got profiled rather
+than guessed at.
+
+The profile did not show document analysis. It showed `ManagedDirectory::register_file`,
+`save_managed_paths`, `Segment::open_write` and `SegmentSerializer::for_segment/close`:
+segment creation and the file bookkeeping around it, not indexing.
+
+Two causes, found separately and measured separately.
+
+**A bulk request crossed a thread boundary once per document.** The handler looped over
+the body calling `apply().await`, and `apply` was a `spawn_blocking` of a single
+operation. A thousand-document request paid a thousand task hand-offs, a thousand WAL
+lock cycles and a thousand writer-gate acquisitions to do work that is serialised
+behind one writer regardless. `Wal::append_batch` already existed and this path never
+reached it.
+
+**Tantivy ran one indexing thread per core, and each seals its own segment at every
+commit.** On eight cores a commit could leave eight segments where one would do. This
+is the subtler of the two, because it does not look like an indexing problem: it is
+paid later, by every query, as per-segment overhead -- and it does not come back,
+because the merge policy does not consider segments in one size tier worth merging.
+Sixty seconds of waiting did not reduce nine segments to three.
+
+Attributed, on the 50,000-document corpus, interleaved against the previous binary:
+
+| | docs/s | vs baseline | segments |
+|---|---:|---|---|
+| Baseline: per-document bulk, one thread per core | ~17,000 | 1.00x | 3 |
+| Bulk batched into one blocking hop | 20,370 | 1.19x | 9 |
+| Indexing threads capped at 2 | 27,474 | 1.65x | 2 |
+| **Both** | **48,500** | **2.85x** | **2** |
+
+They compound beyond their product, which is the useful part: fewer threads stop the
+writer fighting itself, and batched submission stops it idling between documents.
+
+Note the third row against the second. Batching alone made indexing faster and left
+*nine* segments -- faster ingest outruns the merger -- and the harness flagged it
+rather than letting it pass as a query regression:
+`segments 9 (other: 3) <-- NOT COMPARABLE`. Capping the threads is what fixed the
+segment count, and it is why query latency improved rather than regressed.
+
+**That "after" run was thrown away.** It is recorded here because the mistake is
+worth more than the numbers were. It reported 25,844 docs/s against OpenSearch's
+31,314, and Kaus ahead on 47 of 60 shapes at p95 -- and it was measured while a
+full `cargo build --all`, `clippy --all-targets` and `cargo test --all` ran on the
+same eight cores. Both engines were competing with a Rust rebuild. The figures were
+published to the README before anyone noticed.
+
+They did not fail in the direction you would expect. Contention *flattered* Kaus at
+the tail: OpenSearch, a JVM with far more threads in flight, lost more to the noise
+than a single-process engine did, so Kaus's p95 looked better than it is. A clean
+re-run put it at 24 to 26 of 60, not 47. The indexing figure was wrong the other
+way, understating Kaus by nearly three times.
+
+The lesson is cheap to state and was expensive to learn: an interleaved A/B
+(`kaus-bench`, which alternates two binaries request by request) survives a noisy
+machine, because load lands on both sides. A cross-engine comparison does not
+survive it in any predictable direction. Nothing from a busy machine is quoted
+below.
+
+**Still open.** Indexing is 1.21x behind, not ahead, and Kaus writes 66 MiB where
+OpenSearch writes 17 MiB -- 40 MiB of that is the write-ahead log, about 800 bytes
+per document for sources averaging under 500. Every document is written twice by
+design, which is what makes replication and recovery work, but the WAL encoding has
+not been looked at once.
+
+
+---
+
+## 9. Where Kaus stands against OpenSearch, measured on an idle machine
+
+Three full runs of the suite, 2026-12-13, nothing else on the box. 50,000
+documents, OpenSearch 2.17.1 at 1 shard and 0 replicas, 20 warm-up requests and
+200 timed repetitions per case per engine, the two engines alternating request by
+request.
+
+### Indexing: Kaus wins, and the durability setting is the whole argument
+
+| | Kaus | OpenSearch | |
+|---|---:|---:|---|
+| Each at its own default | 72,118 / 75,352 | 28,193 / 32,639 | Kaus 2.3–2.6x |
+| **Kaus set to match OpenSearch** | **59,355** | **31,183** | **Kaus 1.90x** |
+
+OpenSearch's translog durability defaults to `request`: an fsync per bulk request.
+Kaus's `--wal-sync interval` default fsyncs on the commit tick instead, so the
+first row has the two engines doing different amounts of durable work and should
+not be quoted as a result. The second row is the honest one -- Kaus run with
+`--wal-sync always`, which since §8's change means one fsync per bulk *request*,
+the same unit OpenSearch uses. Kaus wins it by 1.90x.
+
+That comparison could not have been run at all before §8. With a flush per
+document, `always` meant an fsync per document.
+
+### Queries: Kaus wins the median, OpenSearch wins the tail
+
+| | Kaus ahead |
+|---|---|
+| p50 | 38, 43 and 44 of 60 across the three runs |
+| p95 | 24, 26 and 31 of 60 |
+
+Kaus's p95 is a median of **1.37x** its own p50, against OpenSearch's **1.16x**;
+worst case 3.70x against 2.69x. Kaus is quicker on a typical request and gives
+some of it back on the slow one in twenty. The spread, not the median, is what
+costs it those shapes.
+
+The worst of them are aggregations, by ratio of p50:
+
+| shape | Kaus p50 | OpenSearch p50 | |
+|---|---:|---:|---|
+| `agg_terms_multivalued` | 1.121 ms | 0.310 ms | 3.6x |
+| `agg_cardinality` | 0.842 | 0.275 | 3.1x |
+| `agg_range` | 0.744 | 0.298 | 2.5x |
+
+It is not per-request overhead: Kaus's fastest case answers in 0.104 ms where
+OpenSearch's fastest needs 0.275, and `agg_with_query` -- the same aggregation
+with a query narrowing the document set -- is *faster* on Kaus, 0.179 against
+0.284. The cost is per document in the aggregation scan, and it shows up only when
+the scan covers the whole corpus.
+
+### Disk: OpenSearch wins
+
+| | Kaus | OpenSearch |
+|---|---:|---:|
+| Everything the engine wrote | 59.1 MiB | 17.0 MiB |
+| **Inverted index only** | **22.4 MiB** | **17.0 MiB** |
+
+Only the second row compares like with like. The first counts Kaus's snapshots
+(28 MiB) and its write-ahead log, while OpenSearch's figure comes from `_stats`,
+which leaves its translog out. Even so Kaus is 1.32x larger on the comparable
+measure.
+
+That gap is bought, not wasted. The two engines were told about the same fields,
+but Kaus reaches two of them differently: `search_as_you_type` on `title` and
+`author_name` indexes shingles and an edge-ngram subfield, and `keyword` with
+`lowercase` on `tags` indexes a folded subfield. OpenSearch indexes neither and
+answers those queries another way -- plain `text` with `match_phrase_prefix`, and
+`case_insensitive: true` on the query. Kaus is paying disk at index time for work
+OpenSearch does at query time, and it collects on that trade:
+
+| shape | Kaus p50 | OpenSearch p50 | |
+|---|---:|---:|---|
+| `prefix_keyword` | 1.808 ms | 3.704 ms | Kaus 2.05x |
+| `prefix_keyword_case_insensitive` | 1.836 | 3.147 | Kaus 1.71x |
+| `phrase_prefix_title` | 0.983 | 1.246 | Kaus 1.27x |
+
+Kaus is ahead on eight of the nine prefix and phrase shapes. An index without
+those options would be smaller and slower at exactly those queries, so "smaller
+on disk" and "faster at type-ahead" are the same dial, not two scores.
+
+---
+
+## 10. The second measurement that had to be thrown out: a container that was already warm
+
+Section 8 records a run discarded because the machine was busy. This one was
+discarded because the *competitor* was not in the state the run assumed, and it
+is the more instructive of the two.
+
+Four matched-durability runs were taken back to back on an idle machine. Read in
+order:
+
+| run | Kaus | OpenSearch | ratio |
+|---|---:|---:|---|
+| A | 59,355 | 31,183 | 1.90x |
+| B | 47,456 | 35,429 | 1.34x |
+| C | 45,601 | 40,496 | 1.13x |
+| D | 45,211 | 39,279 | 1.15x |
+
+Kaus is flat. OpenSearch climbs by a quarter and then stops. Nothing changed
+between runs, so something was changing inside OpenSearch — and it was: its JIT.
+
+The harness calls `docker compose up -d` before each run, which reads as "start
+the engine". It is not. **`docker compose up -d` is a no-op when the container
+is already running**, and the `kaus-parity-opensearch` container had been up for
+three hours. Every run after the first was measuring a JVM that had been
+compiling hot paths across all the runs before it. Run A — the one published —
+was the only one against a genuinely cold OpenSearch, which is why it was the
+most flattering, and it was published precisely *because* it was the most
+flattering.
+
+Two things made this hard to see. The harness restarts `kausd` every run, so
+Kaus genuinely starts cold each time and its flat line looks like a controlled
+measurement rather than half of one. And the direction of the error is the
+direction you want to believe.
+
+### What it means for every number at this size
+
+Fifty thousand documents load in about a second. A JVM takes longer than that to
+settle, so at this corpus size the indexing comparison is substantially a
+measurement of JIT warm-up state, and a single number is not a result. The
+honest statement is the range with its cause attached: 1.90x against a cold
+OpenSearch, **1.15x once it is warm**, and the warm figure is the one to quote.
+
+This is not a flaw in OpenSearch's favour or against it. It is a corpus too
+small to measure either engine. Scale fixes it on its own: at ten million
+documents a load runs for minutes and at a billion for hours, and seconds of JIT
+warm-up stop mattering at all.
+
+### What changed
+
+The protocol now states the competitor's warm-up state as part of the result,
+and the scale runs bring the container down with `down -v` between size points
+rather than trusting `up -d` to mean what it looks like it means.
+
+The general lesson is worth more than the specific bug. **A benchmark harness
+that silently reuses state is not a harness that occasionally gives a wrong
+number; it is a harness that gives whichever number you set it up to give, and
+reports it with the same confidence as a real one.** Both discarded runs here
+were wrong in the same direction, and in both cases the error was invisible in
+the output and only showed up when the run was repeated and the result moved.
+Repeating a benchmark is not a formality.
+
+---
+
+## 11. The third measurement that had to be thrown out: a cache, not an aggregation
+
+Sections 8 and 10 record runs discarded for a busy machine and a warm JVM. This
+one is larger than both, and it had been wrong in every run the harness had ever
+produced.
+
+OpenSearch caches the response to a `size: 0` aggregation request and replays it
+until the index changes. A benchmark sends the same query two hundred times over
+an index that never changes. So OpenSearch computed one of them and looked the
+rest up, and the harness recorded the lookups as aggregation latency.
+
+OpenSearch's own counters, after a single parity run over ten aggregation shapes:
+
+```
+request_cache: { hit_count: 250, miss_count: 10 }
+```
+
+Ten misses. Ten shapes. One real computation each, and two hundred and fifty
+replays timed as though they were work.
+
+### The number that should have been questioned
+
+At ten million documents, OpenSearch answered every aggregation shape in about
+1.6 ms — `terms`, `range`, `stats`, `cardinality`, all of them, and the same
+1.6 ms it took at fifty thousand. Aggregating ten million values in 1.6 ms is
+billions of values a second. It was not aggregating. A latency that does not
+move when the corpus grows two hundred fold is not a fast implementation, it is
+a cache, and it should have been read that way the moment it appeared.
+
+### What it was hiding
+
+Kaus has no request cache and computes every request. So the comparison was one
+engine working against another engine remembering, and it had been reported as
+though both were working. With the cache off, at fifty thousand documents:
+
+| | computing |
+|---|---|
+| OpenSearch, `terms` aggregation | 2 ms |
+| Kaus, same aggregation | 0.1 ms |
+
+Kaus computes the answer faster than OpenSearch returns a stored one.
+
+### What changed
+
+The cache is off by default now, because the suite exists to compare engines,
+and `--opensearch-request-cache` turns it on for the other question, which is
+also real: what a user sees when a dashboard re-sends a query and nothing has
+been indexed since. Which one ran is written into the JSON and printed in the
+report's own settings table, because an aggregation latency cannot be
+interpreted without it.
+
+### Three in one session
+
+All three discarded runs — the busy machine, the warm container, the request
+cache — were wrong in the same direction, and none was visible in its own
+output. Each was found the same way: a number moved when it should not have, or
+failed to move when it should have. The busy machine showed up when the run was
+repeated. The warm JVM showed up when four runs in a row drifted one way. The
+cache showed up when a latency refused to grow with a corpus two hundred times
+larger.
+
+That is the only reliable detector here. **A benchmark number is not evidence
+until something about it has been predicted and checked** — that it should
+double when the corpus doubles, that it should not change when only the machine
+is quieter, that it should be the same on the second run as the first. A number
+that merely looks plausible, and flatters whoever produced it, will survive
+indefinitely.

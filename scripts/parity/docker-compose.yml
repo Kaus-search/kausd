@@ -19,7 +19,13 @@ services:
       # The harness creates its index with 1 shard and 0 replicas so BM25 IDF is
       # computed over one shard, as close to Kaus's global IDF as a sharded
       # engine gets. See docs/benchmarks.md.
-      - "OPENSEARCH_JAVA_OPTS=-Xms2g -Xmx2g"
+      # Heap. The default suits a laptop; a machine with room for a corpus
+      # worth measuring needs more, or the comparison is against an OpenSearch
+      # that was starved on purpose. Set KAUS_PARITY_OS_HEAP (e.g. 31g -- stay
+      # at or under 31g, past which the JVM drops compressed object pointers
+      # and the heap gets less useful, not more). Whatever is left over is page
+      # cache, which is where Lucene wants most of the machine anyway.
+      - "OPENSEARCH_JAVA_OPTS=-Xms${KAUS_PARITY_OS_HEAP:-2g} -Xmx${KAUS_PARITY_OS_HEAP:-2g}"
       - DISABLE_INSTALL_DEMO_CONFIG=true
       - DISABLE_SECURITY_PLUGIN=true
     ulimits:

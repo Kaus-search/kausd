@@ -25,7 +25,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use kaus_core::event::UpdateOp;
 use kaus_core::{DocId, Document, IndexSchema, KausError, Result};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use tantivy::collector::TopDocs;
 use tantivy::directory::MmapDirectory;
 use tantivy::query::TermQuery;
@@ -47,9 +47,40 @@ pub use fields::{FieldMap, MappedField, SubField, ValueKind};
 /// tuned per index.
 pub const DEFAULT_WRITER_HEAP_BYTES: usize = 128 * 1024 * 1024;
 
+/// The least heap Tantivy will accept for one indexing thread, with a little
+/// room above its own floor of 15 MiB so rounding cannot land underneath it.
+const MIN_WRITER_HEAP_PER_THREAD: usize = 16 * 1024 * 1024;
+
+/// Shards of the uncommitted-writes map. Enough that threads feeding one index
+/// rarely meet; small enough that clearing them all on commit is nothing.
+const PENDING_SHARDS: usize = 64;
+
+/// One shard of the uncommitted-writes map. `None` against an id marks a
+/// delete, which is not the same as the id being absent: absent means "ask the
+/// committed index", `None` means "it is gone and the index has not caught up".
+type PendingShard = Mutex<HashMap<DocId, Option<Document>>>;
+
+/// Tantivy indexing threads.
+///
+/// Tantivy defaults to one per core, and **each one seals its own segment at
+/// every commit**: on an eight-core machine a single commit could leave eight
+/// segments where one would do. Measured, feeding documents fast enough to
+/// engage them all left nine segments against three, and every query then paid
+/// the per-segment overhead -- about 10% at p95, which does not come back,
+/// because the merge policy does not consider segments in the same size tier
+/// worth merging.
+///
+/// Two is enough to overlap analysis with serialisation and few enough that
+/// commits stay tidy. The other reason to keep this small is the request path:
+/// these threads compete with it for cores, and that competition is what makes
+/// Kaus's tail latency spread under load.
+pub const DEFAULT_WRITER_THREADS: usize = 2;
+
 /// Knobs that are not part of the schema.
 pub struct IndexOptions {
     pub writer_heap_bytes: usize,
+    /// Tantivy indexing threads. See [`DEFAULT_WRITER_THREADS`].
+    pub writer_threads: usize,
     /// Analyzers to register. `None` builds the standard registry from
     /// `kaus-analysis` on top of Tantivy's built-ins.
     pub tokenizers: Option<TokenizerManager>,
@@ -74,6 +105,7 @@ impl Default for IndexOptions {
     fn default() -> Self {
         IndexOptions {
             writer_heap_bytes: DEFAULT_WRITER_HEAP_BYTES,
+            writer_threads: DEFAULT_WRITER_THREADS,
             tokenizers: None,
             background_commit: true,
             search_threads: 1,
@@ -101,14 +133,26 @@ struct Inner {
     schema: Arc<IndexSchema>,
     fields: Arc<FieldMap>,
     index: Index,
-    writer: Mutex<IndexWriter<TantivyDocument>>,
+    /// Tantivy's `add_document`, `delete_term` and `delete_query` all take
+    /// `&self`: they stamp the operation and hand it to the writer's own
+    /// threads, so several callers may use them at once. Only `commit` needs
+    /// `&mut`. A plain mutex here would serialise every write for the sake of
+    /// commit alone, which is what used to hold indexing to one core's worth
+    /// of work however many were free.
+    writer: RwLock<IndexWriter<TantivyDocument>>,
     tantivy_reader: tantivy::IndexReader,
     current: ArcSwap<ReaderInner>,
     pending: AtomicU64,
     generation: AtomicU64,
     /// Documents written since the last commit, so a read-modify-write sees its
     /// own uncommitted writes. `None` marks a delete. Cleared on commit.
-    pending_docs: Mutex<HashMap<DocId, Option<Document>>>,
+    ///
+    /// Sharded by document id, and not for the usual reason. One mutex here is
+    /// touched by every single indexed document -- and holds a clone of it --
+    /// so it serialised writing however many threads were feeding the index.
+    /// It was the last thing holding one index below what sixteen separate
+    /// indices could do, since each of those had a map of its own.
+    pending_docs: Box<[PendingShard]>,
 }
 
 struct Committer {
@@ -156,8 +200,28 @@ impl KausIndex {
         index.set_tokenizers(tokenizers.clone());
         index.set_fast_field_tokenizers(tokenizers);
 
+        // `writer_with_num_threads`, not `writer`: the latter picks one thread
+        // per core, and each thread seals a segment of its own at every commit.
+        let threads = options.writer_threads.max(1);
+        // Tantivy splits the heap evenly across its indexing threads and
+        // refuses to start if a thread's share falls under its minimum. Asking
+        // for more threads than the configured heap can feed used to fail at
+        // startup with a message about an arena, which reads as a
+        // misconfiguration rather than what it is: the heap, not the thread
+        // count, is what needs to grow. Grow it here instead of refusing.
+        let heap = options
+            .writer_heap_bytes
+            .max(threads.saturating_mul(MIN_WRITER_HEAP_PER_THREAD));
+        if heap > options.writer_heap_bytes {
+            tracing::info!(
+                threads,
+                asked_for = options.writer_heap_bytes,
+                using = heap,
+                "index writer heap raised to the minimum these threads need"
+            );
+        }
         let writer: IndexWriter<TantivyDocument> =
-            index.writer(options.writer_heap_bytes).map_err(tv)?;
+            index.writer_with_num_threads(threads, heap).map_err(tv)?;
         if options.search_threads > 1 {
             index
                 .set_multithread_executor(options.search_threads)
@@ -181,12 +245,14 @@ impl KausIndex {
             schema,
             fields,
             index,
-            writer: Mutex::new(writer),
+            writer: RwLock::new(writer),
             tantivy_reader,
             current,
             pending: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            pending_docs: Mutex::new(HashMap::new()),
+            pending_docs: (0..PENDING_SHARDS)
+                .map(|_| Mutex::new(HashMap::new()))
+                .collect(),
         });
 
         let committer = if options.background_commit && inner.schema.commit_interval_ms > 0 {
@@ -225,12 +291,36 @@ impl KausIndex {
 
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
+        self.write_doc(doc, true)
+    }
+
+    /// [`index_doc`](Self::index_doc) for a document the index is known not to
+    /// hold, so no tombstone is written for the one it would have replaced.
+    ///
+    /// Tantivy keeps deletes in a queue belonging to the index, and every
+    /// writer feeding it contends on that queue. Replacing a document that is
+    /// not there costs a trip through it for nothing: on a bulk load of new
+    /// documents across sixteen write streams, not writing the tombstone was
+    /// worth 16% -- 78,874 docs/s against 67,646.
+    ///
+    /// Be wrong about "known not to hold" and the index keeps both copies, and
+    /// no later write repairs it. The only safe caller is one that has just
+    /// learned it from a store that decides the question, which is why this
+    /// takes no `if_version`: there is no version to compare against a
+    /// document that does not exist.
+    pub fn index_doc_new(&self, doc: &Document) -> Result<()> {
+        self.write_doc(doc, false)
+    }
+
+    fn write_doc(&self, doc: &Document, replaces_existing: bool) -> Result<()> {
         let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;
-        let writer = self.inner.writer.lock();
-        writer.delete_term(self.inner.fields.id_term(&doc.id));
+        let writer = self.inner.writer.read();
+        if replaces_existing {
+            writer.delete_term(self.inner.fields.id_term(&doc.id));
+        }
         writer.add_document(td).map_err(tv)?;
         self.inner
-            .pending_docs
+            .pending_shard(&doc.id)
             .lock()
             .insert(doc.id.clone(), Some(doc.clone()));
         self.inner.pending.fetch_add(1, Ordering::Release);
@@ -263,9 +353,9 @@ impl KausIndex {
     }
 
     pub fn delete_doc(&self, id: &DocId) -> Result<()> {
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.read();
         writer.delete_term(self.inner.fields.id_term(id));
-        self.inner.pending_docs.lock().insert(id.clone(), None);
+        self.inner.pending_shard(id).lock().insert(id.clone(), None);
         self.inner.pending.fetch_add(1, Ordering::Release);
         Ok(())
     }
@@ -276,7 +366,7 @@ impl KausIndex {
     /// uncommitted-write cache: an update to a document deleted by a query
     /// earlier in the same commit window may still see the old document.
     pub fn delete_by_query(&self, query: Box<dyn tantivy::query::Query>) -> Result<()> {
-        let writer = self.inner.writer.lock();
+        let writer = self.inner.writer.read();
         writer.delete_query(query).map_err(tv)?;
         self.inner.pending.fetch_add(1, Ordering::Release);
         Ok(())
@@ -285,7 +375,7 @@ impl KausIndex {
     /// The document as the writer currently sees it: uncommitted writes first,
     /// then the committed index. This is what `update_doc` reads.
     pub fn get_document(&self, id: &DocId) -> Result<Option<Document>> {
-        if let Some(pending) = self.inner.pending_docs.lock().get(id) {
+        if let Some(pending) = self.inner.pending_shard(id).lock().get(id) {
             return Ok(pending.clone());
         }
         self.reader().get_document(id)
@@ -369,13 +459,29 @@ impl Drop for KausIndex {
 }
 
 impl Inner {
+    /// The uncommitted-writes map a document belongs to.
+    ///
+    /// FNV-1a, so the choice is the same in every process and every release.
+    /// It never leaves memory, so it would survive a weaker hash, but a map
+    /// whose shard can move is a map that loses a read-your-own-write.
+    fn pending_shard(&self, id: &DocId) -> &PendingShard {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in id.as_str().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        &self.pending_docs[(h % PENDING_SHARDS as u64) as usize]
+    }
+
     fn commit(&self) -> Result<()> {
-        // The writer lock covers the counter reset too, so a write racing with a
-        // commit is never counted as committed.
-        let mut writer = self.writer.lock();
+        // The exclusive side of the writer lock covers the counter reset too, so
+        // a write racing with a commit is never counted as committed.
+        let mut writer = self.writer.write();
         writer.commit().map_err(tv)?;
         self.pending.store(0, Ordering::Release);
-        self.pending_docs.lock().clear();
+        for shard in self.pending_docs.iter() {
+            shard.lock().clear();
+        }
         self.tantivy_reader.reload().map_err(tv)?;
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.current.store(Arc::new(ReaderInner {

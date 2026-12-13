@@ -1,0 +1,21 @@
+{
+  "_case": "A ranked feed: engagement, decayed by age, with a nudge for authors you follow",
+  "_why": "Engagement lives in counters, which are updated in place and never reindex the document. saturation() stops a runaway post dominating for ever; the exponential term halves a score about every four days. The expression is compiled, not interpreted.",
+  "index": "posts",
+  "request": {
+    "query": {
+      "type": "script_score",
+      "mode": "replace",
+      "min_score": 1e-06,
+      "query": {
+        "type": "bool",
+        "filter": [{ "type": "term", "field": "published", "value": true }]
+      },
+      "expr": "(1.0 + saturation(counter(\"likes\"), 50.0) * 2.0 + saturation(counter(\"comments\"), 10.0) * 3.0) * exp(-0.0000000020 * (now() - field(\"created_at\")))"
+    },
+    "size": 20,
+    "sort": [{ "field": "_score", "desc": true }],
+    "source": ["id", "title", "author_id", "created_at"],
+    "track_total_hits": false
+  }
+}

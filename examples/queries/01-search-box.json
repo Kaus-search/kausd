@@ -1,0 +1,19 @@
+{
+  "_case": "A search box over a content corpus",
+  "_why": "The title matters more than the body, and the author's name is worth matching too. One query, three fields, weighted.",
+  "index": "posts",
+  "request": {
+    "query": {
+      "type": "multi_match",
+      "text": "inverted index",
+      "fields": [
+        { "field": "title", "boost": 3.0 },
+        { "field": "author_name", "boost": 2.0 },
+        { "field": "body", "boost": 1.0 }
+      ]
+    },
+    "size": 20,
+    "source": ["id", "title", "author_name", "language"],
+    "track_total_hits": true
+  }
+}

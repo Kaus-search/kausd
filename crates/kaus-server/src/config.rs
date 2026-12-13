@@ -95,6 +95,53 @@ pub struct Config {
     #[arg(long, env = "KAUS_SEARCH_THREADS", default_value_t = 1)]
     pub search_threads: usize,
 
+    /// Tantivy indexing threads per index.
+    ///
+    /// Each one seals a segment of its own at every commit, so one per core --
+    /// Tantivy's default, and what this used to be -- left a commit scattered
+    /// across as many segments as the box has cores, and every later query paid
+    /// the per-segment overhead. They also compete with the request path for
+    /// those cores. Measured on eight cores, dropping to `2` indexed 1.65x
+    /// faster and left two segments where eight threads left nine.
+    ///
+    /// Raise it if indexing is your bottleneck and queries are not; `0` means
+    /// one per available core.
+    #[arg(long, env = "KAUS_WRITER_THREADS", default_value_t = 2)]
+    pub writer_threads: usize,
+
+    /// Megabytes of indexing buffer per index, divided across the indexing
+    /// threads.
+    ///
+    /// A thread seals a segment when its share fills, so this and
+    /// `--writer-threads` together decide how large a segment gets and how
+    /// much there is to merge afterwards. Tantivy refuses less than about
+    /// 15 MB a thread; a value too small for the thread count is raised to
+    /// meet it rather than failing to start, and the raise is logged.
+    ///
+    /// `0` keeps the built-in default of 128 MB.
+    #[arg(long, env = "KAUS_WRITER_HEAP_MB", default_value_t = 0)]
+    pub writer_heap_mb: usize,
+
+    /// Write streams per index.
+    ///
+    /// A stream is one write-ahead log, one writer and one apply gate. A write
+    /// goes to a stream chosen by hashing its document id, so a document keeps
+    /// all its history in one stream and its own writes stay ordered. Streams
+    /// do not wait on each other, and they all feed one index, so searching,
+    /// scoring and aggregation are unchanged.
+    ///
+    /// One stream is the historical behaviour, and is why indexing used a
+    /// single core's worth of work however many were free: every write in the
+    /// process queued for the same lock.
+    ///
+    /// The count is part of the on-disk layout -- each stream has its own WAL
+    /// directory -- so it cannot be changed on an index that already has data.
+    /// Starting with a different one is refused rather than silently reading
+    /// a document's history out of the wrong log. Not available with
+    /// `--kafka-brokers`: a replicated index has one log.
+    #[arg(long, env = "KAUS_WRITE_STREAMS", default_value_t = 1)]
+    pub write_streams: usize,
+
     /// Snapshots kept per index. Older ones are pruned after each new one.
     #[arg(long, env = "KAUS_SNAPSHOT_RETAIN", default_value_t = 3)]
     pub snapshot_retain: usize,
@@ -241,6 +288,9 @@ impl Config {
             engine: EngineKind::Tantivy,
             snapshot_retain: 3,
             search_threads: 1,
+            writer_threads: 2,
+            writer_heap_mb: 0,
+            write_streams: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             kafka_brokers: None,
             kafka_topic_prefix: "kaus".to_string(),

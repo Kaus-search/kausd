@@ -43,6 +43,15 @@ pub(crate) fn source_json(doc: &Document) -> serde_json::Value {
 pub struct EngineSink {
     inner: KausIndexSink,
     docs: Arc<MemDocStore>,
+    /// Whether this sink is still replaying a log at startup, in which case
+    /// the document store cannot be trusted to know what the index holds.
+    ///
+    /// The index's segments are on disk whether or not a snapshot was taken;
+    /// the store's records are only in the snapshot. Reopen after a hard stop
+    /// and the index is ahead of the store, so a replayed write looks new to
+    /// the store for a document the index already has -- and the index ends up
+    /// with two copies. Starts `true`, cleared once the tail is replayed.
+    replaying: std::sync::atomic::AtomicBool,
 }
 
 impl EngineSink {
@@ -54,7 +63,15 @@ impl EngineSink {
         EngineSink {
             inner: KausIndexSink::new(index, dir),
             docs,
+            replaying: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// The log's tail is replayed; from here the store and the index move
+    /// together, so the store's answer about a document is the index's too.
+    pub fn done_replaying(&self) {
+        self.replaying
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     fn index(&self) -> &Arc<KausIndex> {
@@ -91,8 +108,19 @@ impl IndexSink for EngineSink {
         // Then the document store, because it is the store that can refuse a
         // compare-and-set, and a failed one must leave the index untouched. It
         // writes exactly once, so the version reported is the version stored.
-        self.docs.put(&doc.id, source_json(doc), if_version)?;
-        self.inner.index_doc(doc, None)?;
+        let version = self.docs.put(&doc.id, source_json(doc), if_version)?;
+        // Version 1 means the store had no record of this id, so the index has
+        // nothing to replace and the tombstone a replace writes is pure cost:
+        // Tantivy keeps deletes in a queue belonging to the index that every
+        // writer feeding it contends on. The store decided this under its own
+        // lock as part of the write that just happened, so there is no second
+        // lookup and no window for the answer to go stale -- once the store
+        // and the index are in step, which is what `replaying` is about.
+        if version == 1 && !self.replaying.load(std::sync::atomic::Ordering::Acquire) {
+            self.index().index_doc_new(doc)?;
+        } else {
+            self.inner.index_doc(doc, None)?;
+        }
         Ok(())
     }
 

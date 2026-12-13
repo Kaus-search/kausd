@@ -371,6 +371,7 @@ pub async fn refresh(
 pub async fn search(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let raw: Value = if body.is_empty() {
@@ -392,8 +393,117 @@ pub async fn search(
     let deadline = req
         .timeout_ms
         .map(|ms| started + std::time::Duration::from_millis(ms));
+    // `?scroll=1m` asks for a walk over the whole result set that keeps seeing
+    // the index as it was now, rather than a single page of it.
+    if let Some(ttl) = params.get("scroll") {
+        let ttl = scroll_ttl_ms(ttl)?;
+        let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
+        let mut out = kaus_es::response::search(&name, &resp);
+        with_scroll_id(&mut out, &id);
+        return Ok(Json(out));
+    }
     let resp = blocking(move || engine.search(&req, deadline)).await?;
     Ok(Json(kaus_es::response::search(&name, &resp)))
+}
+
+/// How long a scroll is held when the caller does not say.
+const DEFAULT_SCROLL_TTL_MS: u64 = 60_000;
+
+/// The longest a scroll is held, whatever was asked for. A scroll pins the
+/// index files it started with, so an unbounded one leaks disk until restart.
+const MAX_SCROLL_TTL_MS: u64 = 24 * 3_600_000;
+
+fn scroll_ttl_ms(raw: &str) -> Result<u64, ApiError> {
+    let ms = kaus_es::search::parse_duration_ms(raw)
+        .map_err(|e| bad(format!("cannot read the scroll time {raw:?}: {e}")))?;
+    Ok(ms.clamp(1, MAX_SCROLL_TTL_MS))
+}
+
+fn with_scroll_id(out: &mut Value, id: &str) {
+    if let Some(o) = out.as_object_mut() {
+        o.insert("_scroll_id".into(), json!(id));
+    }
+}
+
+/// `POST /_search/scroll` and `GET /_search/scroll` -- the next page of a walk.
+pub async fn scroll(
+    State(state): State<AppState>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body)?
+    };
+    let id = raw
+        .get("scroll_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| params.get("scroll_id").cloned())
+        .ok_or_else(|| bad("a scroll needs a `scroll_id`, in the body or the query string"))?;
+    let ttl = match raw
+        .get("scroll")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| params.get("scroll").cloned())
+    {
+        Some(v) => scroll_ttl_ms(&v)?,
+        None => DEFAULT_SCROLL_TTL_MS,
+    };
+
+    let engine = state.engine.clone();
+    let asked = id.clone();
+    let (resp, index) = blocking(move || engine.scroll_next(&asked, ttl, None)).await?;
+    let mut out = kaus_es::response::search(&index, &resp);
+    with_scroll_id(&mut out, &id);
+    Ok(Json(out))
+}
+
+/// `DELETE /_search/scroll` and `DELETE /_search/scroll/{scroll_id}` -- let a
+/// walk go, and with it the index files it was holding.
+pub async fn clear_scroll(
+    State(state): State<AppState>,
+    path: Option<Path<String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).unwrap_or(json!({}))
+    };
+
+    // The id can arrive in the path or the body, and the body's may be one
+    // string or a list of them. `_all` clears the lot, as it does elsewhere.
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(Path(p)) = path {
+        ids.push(p);
+    }
+    match raw.get("scroll_id") {
+        Some(Value::String(one)) => ids.push(one.clone()),
+        Some(Value::Array(many)) => {
+            ids.extend(many.iter().filter_map(Value::as_str).map(str::to_string))
+        }
+        _ => {}
+    }
+
+    let engine = state.engine.clone();
+    let freed = if ids.iter().any(|i| i == "_all") {
+        blocking(move || engine.scroll_clear_all()).await?
+    } else {
+        blocking(move || {
+            let mut n = 0usize;
+            for id in &ids {
+                if engine.scroll_clear(id)? {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+        .await?
+    };
+
+    Ok(Json(json!({ "succeeded": true, "num_freed": freed })))
 }
 
 /// `POST /{index}/_count`

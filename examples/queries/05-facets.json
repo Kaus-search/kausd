@@ -1,0 +1,15 @@
+{
+  "_case": "Facets beside a result list: which tags and languages are in this result set, and how many of each",
+  "_why": "size 0 asks for counts without documents. Every aggregated field must be declared fast in the schema, which is what makes the count a column read rather than a scan.",
+  "index": "posts",
+  "request": {
+    "query": { "type": "bool", "filter": [{ "type": "term", "field": "published", "value": true }] },
+    "size": 0,
+    "aggs": {
+      "by_tag":      { "type": "terms", "field": "tags", "size": 10 },
+      "by_language": { "type": "terms", "field": "language", "size": 10 },
+      "by_age":      { "type": "range", "field": "created_at",
+                       "ranges": [{ "to": 1796400000000 }, { "from": 1796400000000 }] }
+    }
+  }
+}

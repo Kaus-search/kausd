@@ -312,6 +312,25 @@ impl Wal {
         Ok(last)
     }
 
+    /// Hold the log open for a run of appends that are flushed once, at the end.
+    ///
+    /// [`append_batch`](Self::append_batch) does the same for events that are
+    /// all known up front. This is for a caller that has to *apply* each event
+    /// before it knows the next one -- the bulk path, where a later operation
+    /// in the same request may depend on an earlier one -- and so cannot hand
+    /// over the whole slice. It keeps the ordering guarantee either way: the
+    /// lock is held for the run, so no other writer interleaves.
+    ///
+    /// The flush happens on `finish`, or on drop if the run was abandoned part
+    /// way, so records already written are never left in the process buffer.
+    /// Only `finish` reports whether that flush succeeded.
+    pub fn batch(&self) -> WalBatch<'_> {
+        WalBatch {
+            inner: self.inner.lock(),
+            finished: false,
+        }
+    }
+
     /// Force everything written so far onto the disk, whatever the policy.
     pub fn sync(&self) -> Result<()> {
         self.inner.lock().sync()
@@ -391,6 +410,41 @@ impl Drop for Wal {
         // Last chance to get acknowledged writes onto the disk on a clean exit.
         if let Err(e) = self.inner.lock().sync() {
             tracing::warn!(error = %e, "wal: final sync failed");
+        }
+    }
+}
+
+/// A run of appends under one lock, flushed once when it ends.
+///
+/// See [`Wal::batch`].
+pub struct WalBatch<'a> {
+    inner: parking_lot::MutexGuard<'a, WalInner>,
+    finished: bool,
+}
+
+impl WalBatch<'_> {
+    /// Write one event into the log, stamping it with its offset.
+    ///
+    /// Nothing is pushed to the OS until the run ends.
+    pub fn append(&mut self, event: &mut WriteEvent) -> Result<LogOffset> {
+        self.inner.write_record(event)
+    }
+
+    /// End the run: push the buffer to the OS and apply the sync policy once.
+    pub fn finish(mut self) -> Result<()> {
+        self.finished = true;
+        self.inner.after_append()
+    }
+}
+
+impl Drop for WalBatch<'_> {
+    fn drop(&mut self) {
+        // Abandoned part way -- an error on one of the appends, or a panic.
+        // Whatever was written is already in the buffer and belongs on the OS
+        // side of it; the error that ended the run is the one worth reporting,
+        // so this one is dropped.
+        if !self.finished {
+            let _ = self.inner.after_append();
         }
     }
 }

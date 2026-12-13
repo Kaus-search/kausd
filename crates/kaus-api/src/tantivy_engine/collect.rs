@@ -59,7 +59,13 @@ pub fn search(
         )?)),
     };
 
-    let mut collector = SearchCollector::new(reader.fields().clone(), deadline.clone());
+    // `match_all` is the one query shape we can say matches every document just
+    // by looking at it. That lets an aggregation-only request count whole
+    // columns instead of walking the index. Anything else -- including a bool
+    // that happens to match everything -- takes the walk, because being wrong
+    // here means wrong counts, not slow ones.
+    let mut collector = SearchCollector::new(reader.fields().clone(), deadline.clone())
+        .matching_every_doc(matches!(req.query, kaus_core::Query::MatchAll));
 
     match &req.collapse {
         Some(collapse) => {

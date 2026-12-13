@@ -167,8 +167,8 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 |---|---|---|
 | **Shape** | one process, one machine, whole dataset | distributed cluster, sharded |
 | **Counter updates** | in place, ~0.06 ms, no reindex | scripted update: read, merge, reindex |
-| **Query latency** | parity at the median; wider tail under load | the baseline |
-| **Indexing** | 17k docs/s | 33k docs/s |
+| **Query latency** | ahead at the median, behind at the tail | the baseline |
+| **Indexing** | 45k–59k docs/s at matched durability | 31k–40k docs/s |
 | **Memory** | tracks the corpus: ~270 MB fixed plus **196 B per document** | a fixed heap, 1.5 GB as shipped, independent of corpus |
 | **Ranking** | compiled expressions over fast fields and live counters | Painless scripts |
 | **API** | its own, plus the Elasticsearch API on the same port | the Elasticsearch API |
@@ -181,6 +181,17 @@ scale, and is a much larger system to adopt. If you need Vespa, use Vespa.
 Full query-by-query comparison: **[docs/queries.md](docs/queries.md)** — 60 shapes
 with the OpenSearch equivalent beside each, generated from the suite CI runs.
 
+What it costs to run — memory, disk and CPU, measured against OpenSearch on the
+same corpus — is **[docs/sizing.md](docs/sizing.md)**. Ten worked examples of
+what people actually ask a search engine to do, each runnable and each checked
+by CI, are in **[examples/](examples/README.md)**.
+
+The indexing row above is a like-for-like comparison: both engines, same machine,
+same 50,000-document corpus. Bulk ingest at a different scale is a different
+question, and **[docs/throughput.md](docs/throughput.md)** answers it with
+measurements on 20,000,000 documents — what one index does, what several do, and
+where the ceiling is.
+
 ---
 
 ## How fast it is
@@ -189,21 +200,57 @@ Measured against OpenSearch 2.17.1 on the same machine and the same 50,000-docum
 corpus, by a harness that brings both engines up itself and refuses to report a
 comparison it could not run.
 
-| | |
-|---|---|
-| Median p50 | **parity** — 1.63 ms vs 1.57 ms |
-| Kaus faster at p50 | 31 of 60 shapes |
-| Kaus faster at p95 | 20 of 60 shapes |
-| Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact |
-| Counter bump | **0.06 ms p50, 13,354 ops/s** vs 0.40 ms and 2,247 ops/s |
+| | Kaus | OpenSearch |
+|---|---|---|
+| **Indexing, same durability** | 45,000–59,000 docs/s | 31,000–40,000 — Kaus **1.15x–1.90x** |
+| Indexing, each at its default | 72k–75k docs/s | 28k–33k, but doing more durable work |
+| Queries faster at p50 | **35–44 of 60 shapes** | the rest |
+| Queries faster at p95 | 14–31 of 60 shapes | **the rest — OpenSearch is ahead here** |
+| On disk, index against index | 22.4 MiB | **17.0 MiB** |
+| Counter bump | **0.06 ms p50, 13,354 ops/s** | 0.40 ms, 2,247 ops/s |
+| Same documents returned | 21 of 21 filter-only cases, 10 of 10 aggregations exact | |
 
-**The median is parity; the tail is not.** On an idle machine Kaus is tight —
-`match_en` at p50 0.50 ms, p95 0.54, p99 0.56. Under load the same case measured p50
-0.88 and p95 2.08: Kaus's p95 reaches 3.2x its own p50, where OpenSearch's never
-exceeds 1.8x. The harness sends one request at a time, so that is background commit
-and segment-merge work competing for the same cores, not the query path. It is a
-scheduling problem, it is the next thing worth fixing, and it is written down in
-[docs/benchmarks.md](docs/benchmarks.md) rather than averaged away.
+**Those indexing figures are ranges, and the range is the honest answer.** Fifty
+thousand documents load in about a second. A second is not long enough for a JVM
+to finish compiling its hot paths, so what the number says depends mostly on how
+warm OpenSearch happened to be when the run started. Across six clean runs on an
+idle machine, OpenSearch climbed from 31,183 to 39,279 docs/s while Kaus sat
+between 45,211 and 59,355 — the same engines, the same corpus, and a ratio that
+fell from 1.90x to 1.15x purely as the JVM warmed up. **The 1.15x is the one to
+believe**, and an earlier version of this file published the 1.90x as though it
+were the result. [docs/benchmarks.md](docs/benchmarks.md) records how that
+happened.
+
+So read the ratio as "somewhere between a little faster and much faster at this
+size, and this size is too small to tell you which". A corpus large enough to
+settle it is a corpus that does not fit on the machine that was asking — which
+is its own finding, and the reason the harness now streams its corpus instead of
+holding it.
+
+The comparison itself is like-for-like. OpenSearch fsyncs its translog per bulk
+request by default; Kaus's default fsyncs on the commit tick instead, so the
+second row is not matched and flatters Kaus. The first row is matched: Kaus run
+with `--wal-sync always`, which after [this change](docs/benchmarks.md) means one
+fsync per bulk request, exactly what OpenSearch does. Until a request stopped
+flushing the log once per *document*, matching OpenSearch's durability was not
+even affordable.
+
+**Kaus is behind at the tail, and that is not a rounding error.** Kaus's p95 is
+1.37x its own p50 where OpenSearch's is 1.16x: it wins the median and gives some
+of it back on the slow 5%. The worst shapes are aggregations over the whole
+corpus — `agg_terms_multivalued` answers in 1.12 ms against OpenSearch's 0.31 —
+and the cause is known and written down: one rank query per document to map it
+onto a multi-valued column, which a full scan should not need at all.
+
+**The disk row is a trade, not a loss.** Kaus indexes shingles and edge-ngrams for
+`search_as_you_type`, and a folded subfield for case-insensitive keywords;
+OpenSearch indexes neither and does that work at query time instead. Kaus pays
+5 MiB for it and wins eight of the nine prefix and phrase shapes — `prefix_keyword`
+by 2.05x. Smaller on disk and faster at type-ahead are the same dial.
+
+[docs/benchmarks.md](docs/benchmarks.md) names every shape Kaus loses rather than
+averaging them away, and records how these were measured — including the run that
+had to be thrown out.
 
 ---
 

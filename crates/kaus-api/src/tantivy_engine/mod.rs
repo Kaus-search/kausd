@@ -37,6 +37,7 @@
 
 mod collect;
 pub mod follower;
+mod scroll;
 mod sink;
 
 use crate::engine::{
@@ -93,6 +94,22 @@ pub struct EngineOptions {
     pub wal_segment_bytes: u64,
     /// Tantivy writer heap, per index.
     pub writer_heap_bytes: usize,
+    /// Tantivy indexing threads per index. See `kaus_index::DEFAULT_WRITER_THREADS`.
+    pub writer_threads: usize,
+    /// Write streams per index.
+    ///
+    /// One stream is one log, one writer and one apply gate. A write is routed
+    /// to a stream by its document id, so a document always takes the same one
+    /// and its own history stays strictly ordered; streams run independently of
+    /// each other. They all feed a single Tantivy index, so searching, scoring
+    /// and aggregation are unaffected -- what changes is only how many writes
+    /// can be in flight at once.
+    ///
+    /// `1` is the historical behaviour, byte for byte on disk. Above that, each
+    /// stream keeps its own WAL directory, so the number cannot be changed on
+    /// an existing index without a reindex; [`TantivyEngine::open`] refuses
+    /// rather than read a layout that does not match.
+    pub write_streams: usize,
     /// How often each index snapshots. `None` disables the scheduler — which
     /// also means the WAL is never released, because `kaus-ingest` only retires
     /// log at the last *published snapshot's* offset, not at the last commit.
@@ -150,6 +167,8 @@ impl Default for EngineOptions {
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
+            writer_threads: kaus_index::DEFAULT_WRITER_THREADS,
+            write_streams: 1,
             snapshot_interval: Some(Duration::from_secs(300)),
             snapshot_retain: 3,
             cursor_secret: None,
@@ -190,6 +209,28 @@ fn remove_dir_if_present(dir: &std::path::Path) -> Result<()> {
 }
 
 /// One index and everything that writes to or reads from it.
+/// One write stream: a log, the writer that applies it, and the lock that
+/// makes appending and applying a single step.
+///
+/// An index may have several. They are independent of each other -- separate
+/// logs, separate offsets, separate gates -- but they all feed one Tantivy
+/// index and one document store, so nothing on the read side knows they exist.
+struct Stream {
+    log: WriteLog,
+    writer: Arc<Writer>,
+    /// Held only to release WAL segments once a snapshot has been published.
+    ///
+    /// `None` when the log is on a broker: retention is the broker's business
+    /// there, and dropping records because this node has applied them would be
+    /// wrong while another replica is still behind.
+    release: Option<Mutex<WalSource>>,
+    /// SPEC non-negotiable 4, read per stream: one writer per stream.
+    /// `Writer::apply` refuses an out-of-order offset, so appending and
+    /// applying are one critical section rather than two.
+    write_lock: Mutex<()>,
+    source_name: String,
+}
+
 struct IndexCtx {
     name: String,
     schema: Arc<IndexSchema>,
@@ -197,44 +238,150 @@ struct IndexCtx {
     index: Arc<KausIndex>,
     counters: Arc<MemCounterStore>,
     docs: Arc<MemDocStore>,
-    log: WriteLog,
-    writer: Arc<Writer>,
+    /// At least one. A write is routed to one of these by its document id.
+    streams: Vec<Stream>,
     snapshotter: Arc<LocalSnapshotter>,
-    /// Held only to release WAL segments once a snapshot has been published.
-    ///
-    /// `None` when the log is on a broker: retention is the broker's business
-    /// there, and dropping records because this node has applied them would be
-    /// wrong while another replica is still behind.
-    release: Option<Mutex<WalSource>>,
-    /// Present only while this node follows. Dropping it stops the thread,
-    /// which is how a promotion stops following: there is no "please stop"
-    /// flag to get out of step with the thread's actual state.
-    follower: Mutex<Option<follower::Follower>>,
-    /// SPEC non-negotiable 4: one writer per index. `Writer::apply` refuses an
-    /// out-of-order offset, so appending and applying are one critical section
-    /// rather than two.
-    write_lock: Mutex<()>,
+    /// Present only while this node follows, one per stream. Dropping them
+    /// stops the threads, which is how a promotion stops following: there is
+    /// no "please stop" flag to get out of step with the threads' actual state.
+    follower: Mutex<Vec<follower::Follower>>,
     scheduler: Mutex<Option<SnapshotScheduler>>,
 }
 
+/// The WAL directory for one stream.
+///
+/// A single-stream index keeps the historical `wal/`, so an index written
+/// before streams existed opens unchanged and one written now is readable by
+/// a build without them. Several streams each get a directory beside it.
+fn stream_wal_dir(dir: &Path, streams: usize, i: usize) -> PathBuf {
+    if streams == 1 {
+        dir.join("wal")
+    } else {
+        dir.join(format!("wal-{i}"))
+    }
+}
+
+/// The checkpoint key for one stream's log, for the same reason.
+fn stream_source_name(base: &str, streams: usize, i: usize) -> String {
+    if streams == 1 {
+        base.to_string()
+    } else {
+        format!("{base}#{i}")
+    }
+}
+
+/// Refuse an index whose logs were written with a different number of streams.
+///
+/// Which stream holds a document is decided by hashing its id against the
+/// stream count. Open the same logs under a different count and the hash sends
+/// a document to a stream that does not hold its history: part of its past
+/// replays and part does not, and the index comes up quietly wrong. There is
+/// no safe reading of that layout, so this refuses instead of guessing.
+fn check_stream_layout(dir: &Path, streams: usize) -> Result<()> {
+    // How many streams the logs on disk were written with: `wal/` means one,
+    // `wal-0..wal-n` means n+1. An index with no logs yet matches anything.
+    const LOOK_UP_TO: usize = 1024;
+    let found_single = has_files(&dir.join("wal"));
+    let highest_numbered = (0..LOOK_UP_TO)
+        .filter(|i| has_files(&dir.join(format!("wal-{i}"))))
+        .max();
+
+    let on_disk = match (found_single, highest_numbered) {
+        (false, None) => return Ok(()), // nothing written yet
+        (true, None) => 1,
+        (false, Some(highest)) => highest + 1,
+        // Both layouts present at once is not something this code can produce.
+        (true, Some(_)) => {
+            return Err(KausError::Storage(format!(
+                "{} holds both a single `wal/` and numbered `wal-N/` logs. Only one of \
+                 those can be the index's history, and there is no way to tell which, \
+                 so this will not guess",
+                dir.display()
+            )))
+        }
+    };
+
+    if on_disk == streams {
+        return Ok(());
+    }
+    Err(KausError::BadRequest(format!(
+        "this index was written with {on_disk} write stream(s) and is being opened with \
+         {streams}. Which stream holds a document is decided by hashing its id against \
+         the stream count, so under a different count part of a document's history \
+         would replay and part would not. Open it with --write-streams {on_disk}, or \
+         reindex into a new index"
+    )))
+}
+
+/// The document an operation is about, for routing. Distinct from `op_id`,
+/// which answers a different question -- whether the write has a document
+/// whose prior version matters -- and so leaves out deletes.
+fn routing_id(op: &WriteOp) -> Option<&str> {
+    match op {
+        WriteOp::Index { doc, .. } => Some(doc.id.as_str()),
+        WriteOp::Update { id, .. }
+        | WriteOp::Delete { id }
+        | WriteOp::Counters { id, .. }
+        | WriteOp::DocPut { id, .. }
+        | WriteOp::DocDelete { id } => Some(id.as_str()),
+        // Touches whatever matches, which can be in any stream.
+        WriteOp::DeleteByQuery { .. } => None,
+    }
+}
+
 impl IndexCtx {
+    /// The stream that owns a document.
+    ///
+    /// A document always routes to the same stream, so its own writes stay in
+    /// order even though streams are not ordered against each other. FNV-1a
+    /// rather than the standard hasher: the mapping has to be the same in
+    /// every process and every release, because it decides which log a
+    /// document's history is in.
+    fn stream_of(&self, id: &str) -> usize {
+        if self.streams.len() == 1 {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in id.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (h % self.streams.len() as u64) as usize
+    }
+
+    /// The stream an operation belongs to, or `None` when it touches documents
+    /// that may be spread across all of them.
+    fn stream_for(&self, op: &WriteOp) -> Option<usize> {
+        routing_id(op).map(|id| self.stream_of(id))
+    }
+
     fn stats(&self) -> IndexStats {
         IndexStats {
             num_docs: self.index.reader().num_docs(),
             num_doc_store_records: self.docs.count() as u64,
             num_counter_records: self.counters.len() as u64,
-            last_offset: self.writer.next_offset(),
-            committed_offset: self.writer.committed_next(),
+            // Across every stream: one index, so one set of numbers. The
+            // offsets are per stream, and a sum is the only honest summary
+            // of "how much log is behind this index".
+            last_offset: self.streams.iter().map(|s| s.writer.next_offset()).sum(),
+            committed_offset: self.streams.iter().map(|s| s.writer.committed_next()).sum(),
         }
     }
 
     /// Commit if the schema's cadence has elapsed, and release log the newest
     /// snapshot has made disposable.
     fn tick(&self) -> Result<()> {
-        if self.writer.maybe_commit()? {
-            if let Some(release) = &self.release {
-                let mut source = release.lock().expect("release lock");
-                self.writer.release_log(&mut *source)?;
+        // One commit for the index, not one per stream: a commit covers the
+        // whole index whichever writer runs it, so letting each stream keep
+        // its own cadence multiplies the segment churn and the merging by the
+        // number of streams for an identical result.
+        let writers: Vec<_> = self.streams.iter().map(|s| s.writer.clone()).collect();
+        if Writer::maybe_commit_group(&writers)? {
+            for stream in &self.streams {
+                if let Some(release) = &stream.release {
+                    let mut source = release.lock().expect("release lock");
+                    stream.writer.release_log(&mut *source)?;
+                }
             }
         }
         Ok(())
@@ -263,6 +410,8 @@ pub struct TantivyEngine {
     cursor_key: CursorKey,
     ready: AtomicBool,
     recovered: Mutex<Recovered>,
+    /// Scrolls open on this node. See [`scroll`].
+    scrolls: scroll::Scrolls,
 }
 
 impl TantivyEngine {
@@ -295,6 +444,7 @@ impl TantivyEngine {
             cursor_key,
             ready: AtomicBool::new(false),
             recovered: Mutex::new(Recovered::default()),
+            scrolls: scroll::Scrolls::new(),
         };
 
         let mut recovered = Recovered::default();
@@ -359,8 +509,10 @@ impl TantivyEngine {
     /// Flush every WAL to the OS and, under `SyncPolicy::Interval`, to the disk.
     pub fn sync_logs(&self) {
         for ctx in self.all() {
-            if let Err(e) = ctx.log.sync() {
-                tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
+            for stream in &ctx.streams {
+                if let Err(e) = stream.log.sync() {
+                    tracing::warn!(index = %ctx.name, error = %e, "WAL sync failed");
+                }
             }
         }
     }
@@ -376,11 +528,15 @@ impl TantivyEngine {
                     tracing::error!(index = %ctx.name, error = %e, "final snapshot failed");
                 }
             }
-            if let Err(e) = ctx.writer.commit_now() {
+            // One commit covers every stream, as above.
+            let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
+            if let Err(e) = Writer::commit_group_now(&writers) {
                 tracing::error!(index = %ctx.name, error = %e, "final commit failed");
             }
-            if let Err(e) = ctx.log.sync() {
-                tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
+            for stream in &ctx.streams {
+                if let Err(e) = stream.log.sync() {
+                    tracing::error!(index = %ctx.name, error = %e, "final WAL sync failed");
+                }
             }
         }
     }
@@ -436,14 +592,230 @@ impl TantivyEngine {
         // follower's epoch, which every applier would then fence.
         let leadership = self.leadership.read().expect("leadership lock").clone();
         if leadership.role == Role::Follower {
-            return Err(KausError::BadRequest(
-                "this node is a follower and does not accept writes. Send them to the \
-                 leader, which appends to the shared log; this node applies what it \
-                 finds there"
-                    .into(),
-            ));
+            return Err(follower_refusal());
         }
 
+        let stream = match ctx.stream_for(&op) {
+            Some(i) => &ctx.streams[i],
+            // Touches documents in every stream, so it has to be ordered
+            // against every stream. Rare enough -- retention, mostly -- that
+            // stopping the index for it is the right trade.
+            None => {
+                return self
+                    .apply_across_all_streams(ctx, &leadership, vec![op])
+                    .remove(0)
+            }
+        };
+        let guard = stream.write_lock.lock().expect("write lock");
+        let mut batch = stream.log.batch();
+        let out = stamp_and_apply(ctx, stream, &leadership, &mut batch, op);
+        let flushed = batch.finish();
+        drop(guard);
+        flushed?;
+        out
+    }
+
+    /// A run of operations on one stream, under that stream's lock.
+    ///
+    /// The results come back paired with the positions the operations had in
+    /// the caller's list, because a caller that sent one list expects one list
+    /// back in the order it sent.
+    fn apply_run(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        stream: &Stream,
+        leadership: &Leadership,
+        run: Vec<(usize, WriteOp)>,
+        out: &mut [Result<WriteAck>],
+    ) {
+        let guard = stream.write_lock.lock().expect("write lock");
+        let mut batch = stream.log.batch();
+        let mut applied: Vec<usize> = Vec::with_capacity(run.len());
+        for (at, op) in run {
+            out[at] = stamp_and_apply(ctx, stream, leadership, &mut batch, op);
+            applied.push(at);
+        }
+        let flushed = batch.finish();
+        drop(guard);
+
+        // The run's records reached the OS together or not at all. If that
+        // push failed, every operation in the run that had reported success is
+        // applied in memory but may not be in the log, so none of them can be
+        // acknowledged: the caller is told they failed, which is the one answer
+        // that does not overstate what is on disk.
+        if let Err(e) = flushed {
+            let reason = e.to_string();
+            for at in applied {
+                if out[at].is_ok() {
+                    out[at] = Err(KausError::Internal(format!(
+                        "the write log could not be flushed, so this operation is not \
+                         durable even though it was applied in memory: {reason}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// A run containing an operation that touches documents in more than one
+    /// stream. Every stream is held still for the whole run, so the operations
+    /// apply in exactly the order they were sent.
+    ///
+    /// The record for such an operation is appended to *every* stream's log,
+    /// not just one. Recovery replays the streams one after another rather
+    /// than interleaved, so an operation whose effect depends on what other
+    /// streams hold has to appear in each of their histories at the point it
+    /// happened. Put a `delete_by_query` in one log only and a restart would
+    /// run it before the other streams had replayed the documents it was
+    /// meant to delete, and those documents would come back. Applying it once
+    /// per stream costs a repeat of an already rare operation; getting it
+    /// wrong costs deleted documents returning from the dead.
+    fn apply_across_all_streams(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        leadership: &Leadership,
+        ops: Vec<WriteOp>,
+    ) -> Vec<Result<WriteAck>> {
+        let _guards: Vec<_> = ctx
+            .streams
+            .iter()
+            .map(|s| s.write_lock.lock().expect("write lock"))
+            .collect();
+        let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.log.batch()).collect();
+        let mut out: Vec<Result<WriteAck>> = Vec::with_capacity(ops.len());
+
+        for op in ops {
+            match ctx.stream_for(&op) {
+                // Routed by id, exactly as it would be on its own: order is
+                // already guaranteed by the locks held across the whole run.
+                Some(i) => {
+                    let ack =
+                        stamp_and_apply(ctx, &ctx.streams[i], leadership, &mut batches[i], op);
+                    out.push(ack);
+                }
+                None => {
+                    let mut first: Option<Result<WriteAck>> = None;
+                    let mut failure: Option<KausError> = None;
+                    for (i, stream) in ctx.streams.iter().enumerate() {
+                        let ack =
+                            stamp_and_apply(ctx, stream, leadership, &mut batches[i], op.clone());
+                        match ack {
+                            Ok(ack) => {
+                                if first.is_none() {
+                                    first = Some(Ok(ack));
+                                }
+                            }
+                            // One stream refusing means the operation is in
+                            // some histories and not others, which is worse
+                            // than it having failed outright. Say it failed.
+                            Err(e) => failure = Some(e),
+                        }
+                    }
+                    out.push(match failure {
+                        Some(e) => Err(e),
+                        None => first.unwrap_or_else(|| {
+                            Err(KausError::Internal("an index has no write streams".into()))
+                        }),
+                    });
+                }
+            }
+        }
+
+        let mut flush_error = None;
+        for batch in batches {
+            if let Err(e) = batch.finish() {
+                flush_error = Some(e.to_string());
+            }
+        }
+        if let Some(reason) = flush_error {
+            for slot in out.iter_mut() {
+                if slot.is_ok() {
+                    *slot = Err(KausError::Internal(format!(
+                        "the write log could not be flushed, so this operation is not \
+                         durable even though it was applied in memory: {reason}"
+                    )));
+                }
+            }
+        }
+        out
+    }
+
+    /// [`apply_to`](Self::apply_to) for a run of operations, under one lock.
+    ///
+    /// Each operation still applies before the next one is looked at, so a
+    /// request that indexes a document and then updates it behaves exactly as
+    /// two requests would. What the run saves is the overhead around that: the
+    /// index's write lock, the log's lock and the push of the log's buffer to
+    /// the OS are paid once instead of once per document.
+    fn apply_many_to(&self, ctx: &Arc<IndexCtx>, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
+        let leadership = self.leadership.read().expect("leadership lock").clone();
+        if leadership.role == Role::Follower {
+            return ops.iter().map(|_| Err(follower_refusal())).collect();
+        }
+
+        // An operation that touches every stream cannot be reordered against
+        // the rest of the run, so a run containing one is done the strict way.
+        if ops.iter().any(|op| ctx.stream_for(op).is_none()) {
+            return self.apply_across_all_streams(ctx, &leadership, ops);
+        }
+
+        let mut out: Vec<Result<WriteAck>> = (0..ops.len())
+            .map(|_| Err(KausError::Internal("not applied".into())))
+            .collect();
+
+        if ctx.streams.len() == 1 {
+            let run: Vec<(usize, WriteOp)> = ops.into_iter().enumerate().collect();
+            self.apply_run(ctx, &ctx.streams[0], &leadership, run, &mut out);
+            return out;
+        }
+
+        // Split the run by stream, each group keeping the order it arrived in.
+        // Two writes to one document are always in the same group, because the
+        // group is chosen by hashing the document's id, so "index it, then
+        // update it" still behaves as two requests would. Writes to different
+        // documents may now be applied in a different order than they were
+        // sent, which was never something a bulk request could rely on.
+        let mut groups: Vec<Vec<(usize, WriteOp)>> = vec![Vec::new(); ctx.streams.len()];
+        for (at, op) in ops.into_iter().enumerate() {
+            let s = ctx.stream_for(&op).expect("checked above");
+            groups[s].push((at, op));
+        }
+        // One stream's lock at a time, never two: another request's writes to
+        // another stream run alongside these instead of queueing behind them,
+        // which is the whole point of having more than one.
+        for (i, run) in groups.into_iter().enumerate() {
+            if run.is_empty() {
+                continue;
+            }
+            self.apply_run(ctx, &ctx.streams[i], &leadership, run, &mut out);
+        }
+        out
+    }
+}
+
+/// What a follower says to a write. See [`TantivyEngine::apply_to`].
+fn follower_refusal() -> KausError {
+    KausError::BadRequest(
+        "this node is a follower and does not accept writes. Send them to the \
+         leader, which appends to the shared log; this node applies what it \
+         finds there"
+            .into(),
+    )
+}
+
+/// Check one operation's preconditions, write it to the log and apply it.
+///
+/// The caller holds the index's write lock and the log's batch for the whole
+/// run: the writer refuses an offset that is not exactly the next one, so two
+/// threads interleaving an append with an apply would look like a gap in the
+/// log.
+fn stamp_and_apply(
+    ctx: &Arc<IndexCtx>,
+    stream: &Stream,
+    leadership: &Leadership,
+    batch: &mut kaus_ingest::write_log::LogBatch<'_>,
+    op: WriteOp,
+) -> Result<WriteAck> {
+    {
         let index = ctx.name.as_str();
         // Preconditions worth refusing before the event reaches the log: a
         // failed apply still advances the writer's fence, so an event that was
@@ -475,14 +847,8 @@ impl TantivyEngine {
             epoch: leadership.epoch.clone(),
         };
 
-        // Append and apply as one critical section: the writer refuses an offset
-        // that is not exactly the next one, so two threads interleaving an
-        // append with an apply would look like a gap in the log.
-        let guard = ctx.write_lock.lock().expect("write lock");
-        let offset = ctx.log.append(&mut event)?;
-        let outcome = ctx.writer.apply(&event);
-        drop(guard);
-        outcome?;
+        let offset = batch.append(&mut event)?;
+        stream.writer.apply(&event)?;
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
@@ -491,7 +857,9 @@ impl TantivyEngine {
             created: version.is_some() && !existed,
         })
     }
+}
 
+impl TantivyEngine {
     /// What this node currently is.
     pub fn leadership(&self) -> Leadership {
         self.leadership.read().expect("leadership lock").clone()
@@ -534,8 +902,10 @@ impl TantivyEngine {
 
         let mut at = 0;
         for ctx in self.all() {
-            if let Some(end) = ctx.log.end_offset()? {
-                at = at.max(end);
+            for stream in &ctx.streams {
+                if let Some(end) = stream.log.end_offset()? {
+                    at = at.max(end);
+                }
             }
         }
 
@@ -551,7 +921,7 @@ impl TantivyEngine {
         // both applying the log and appending to it would hand its own writer
         // two sources for one offset space.
         for ctx in self.all() {
-            ctx.follower.lock().expect("follower lock").take();
+            ctx.follower.lock().expect("follower lock").clear();
         }
 
         *self.leadership.write().expect("leadership lock") = next.clone();
@@ -594,14 +964,20 @@ impl TantivyEngine {
 
         for ctx in self.all() {
             let mut slot = ctx.follower.lock().expect("follower lock");
-            if slot.is_none() {
-                *slot = Some(follower::Follower::start(
-                    ctx.name.clone(),
-                    KAFKA_SOURCE,
-                    ctx.log.clone(),
-                    Arc::clone(&ctx.writer),
-                    ctx.writer.next_offset(),
-                ));
+            if slot.is_empty() {
+                *slot = ctx
+                    .streams
+                    .iter()
+                    .map(|stream| {
+                        follower::Follower::start(
+                            ctx.name.clone(),
+                            stream.source_name.clone(),
+                            stream.log.clone(),
+                            Arc::clone(&stream.writer),
+                            stream.writer.next_offset(),
+                        )
+                    })
+                    .collect();
             }
         }
 
@@ -634,8 +1010,6 @@ impl TantivyEngine {
         } else {
             WAL_SOURCE
         };
-        let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), source_key);
-
         // (2) Then the three stores, from whatever is now on disk.
         let counters = Arc::new(if has_files(&live.counters) {
             MemCounterStore::restore(&live.counters)?
@@ -658,6 +1032,7 @@ impl TantivyEngine {
             schema.clone(),
             IndexOptions {
                 writer_heap_bytes: self.opts.writer_heap_bytes,
+                writer_threads: self.opts.writer_threads,
                 tokenizers: Some(self.tokenizers.clone()),
                 // The writer owns the commit cadence: it holds the apply gate
                 // across a commit, so the committed offset describes exactly the
@@ -667,89 +1042,124 @@ impl TantivyEngine {
             },
         )?);
 
-        // (3) The log and the one writer, resuming where the snapshot left off.
-        // The log is either on this disk or on a broker. Which one decides
+        // (3) The logs and their writers, resuming where the snapshot left off.
+        // A log is either on this disk or on a broker. Which one decides
         // whether this index can be replicated at all, and nothing below here
         // needs to know which it got.
         //
-        // The source name goes into the checkpoint, so it differs between the
-        // two: a node that changed modes must not resume a Kafka offset
-        // against a WAL, or the other way round. A name it does not recognise
-        // means "no checkpoint", which replays from the start -- slow, and
-        // correct.
-        let (log, release, source_name) = match &self.opts.kafka_brokers {
-            None => {
-                let wal = Arc::new(Wal::open(
-                    dir.join("wal"),
-                    WalConfig {
-                        sync: self.opts.wal_sync,
-                        segment_max_bytes: self.opts.wal_segment_bytes,
-                    },
-                )?);
-                let release = WalSource::new(WAL_SOURCE, wal.clone());
-                (WriteLog::Local(wal), Some(Mutex::new(release)), WAL_SOURCE)
-            }
-            Some(brokers) => {
-                let topic = format!("{}.{}", self.opts.kafka_topic_prefix, name);
-                let kafka = KafkaSource::connect(KAFKA_SOURCE, brokers.clone(), &topic)?;
-                tracing::info!(index = %name, %topic, "write log is a Kafka partition");
-                // Nothing to release: retention is the broker's, and dropping
-                // records because *this* node has applied them would be wrong
-                // while another replica is still behind.
-                (
-                    WriteLog::Remote(Arc::new(Mutex::new(kafka))),
-                    None,
-                    KAFKA_SOURCE,
-                )
-            }
-        };
+        // Each source name goes into the checkpoint, so they differ between
+        // the two, and between streams: a node that changed modes must not
+        // resume a Kafka offset against a WAL, or the other way round, and a
+        // stream must not resume at another stream's offset. A name a node
+        // does not recognise means "no checkpoint", which replays from the
+        // start -- slow, and correct.
+        let streams_wanted = self.opts.write_streams.max(1);
+        if streams_wanted > 1 && self.opts.kafka_brokers.is_some() {
+            return Err(KausError::BadRequest(
+                "a replicated index has one log, so it has one write stream. Run with \
+                 --write-streams 1, or without --kafka-brokers"
+                    .into(),
+            ));
+        }
+        check_stream_layout(&dir, streams_wanted)?;
 
-        let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
-        let writer = Arc::new(Writer::new(
-            WriterConfig {
-                index_name: name.clone(),
-                source_name: source_name.into(),
-                commit_interval: Duration::from_millis(schema.commit_interval_ms),
-                resume_from,
-            },
-            sink.clone(),
-            counters.clone(),
-            docs.clone(),
-        ));
-
-        // (4) Replay the tail, from whichever log this is.
-        // The cursor advances by the log's own offsets, never by how many
-        // events were applied. `apply_batch` skips anything the snapshot
-        // already covers, so those two numbers differ exactly when a replay
-        // overlaps a checkpoint -- which is every replay -- and using the
-        // applied count would re-read the same records forever.
-        let mut replay_next = resume_from;
+        let mut streams: Vec<Stream> = Vec::with_capacity(streams_wanted);
+        let mut gates = Vec::with_capacity(streams_wanted);
+        let mut replay_nexts = Vec::with_capacity(streams_wanted);
         let mut replayed = 0usize;
-        loop {
-            let batch = log.read_from(source_name, replay_next, 1024)?;
-            let Some(last) = batch.last() else { break };
-            replay_next = last.offset + 1;
-            replayed += writer.apply_batch(&batch)?;
+
+        for i in 0..streams_wanted {
+            let source_name = stream_source_name(source_key, streams_wanted, i);
+            let resume_from = kaus_snapshot::resume_offset(checkpoint.as_ref(), &source_name);
+
+            let (log, release) = match &self.opts.kafka_brokers {
+                None => {
+                    let wal = Arc::new(Wal::open(
+                        stream_wal_dir(&dir, streams_wanted, i),
+                        WalConfig {
+                            sync: self.opts.wal_sync,
+                            segment_max_bytes: self.opts.wal_segment_bytes,
+                        },
+                    )?);
+                    let release = WalSource::new(&source_name, wal.clone());
+                    (WriteLog::Local(wal), Some(Mutex::new(release)))
+                }
+                Some(brokers) => {
+                    let topic = format!("{}.{}", self.opts.kafka_topic_prefix, name);
+                    let kafka = KafkaSource::connect(&source_name, brokers.clone(), &topic)?;
+                    tracing::info!(index = %name, %topic, "write log is a Kafka partition");
+                    // Nothing to release: retention is the broker's, and dropping
+                    // records because *this* node has applied them would be wrong
+                    // while another replica is still behind.
+                    (WriteLog::Remote(Arc::new(Mutex::new(kafka))), None)
+                }
+            };
+
+            let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
+            let writer = Arc::new(Writer::new(
+                WriterConfig {
+                    index_name: name.clone(),
+                    source_name: source_name.clone(),
+                    commit_interval: Duration::from_millis(schema.commit_interval_ms),
+                    resume_from,
+                },
+                sink.clone(),
+                counters.clone(),
+                docs.clone(),
+            ));
+
+            // (4) Replay this stream's tail.
+            // The cursor advances by the log's own offsets, never by how many
+            // events were applied. `apply_batch` skips anything the snapshot
+            // already covers, so those two numbers differ exactly when a replay
+            // overlaps a checkpoint -- which is every replay -- and using the
+            // applied count would re-read the same records forever.
+            let mut replay_next = resume_from;
+            loop {
+                let batch = log.read_from(&source_name, replay_next, 1024)?;
+                let Some(last) = batch.last() else { break };
+                replay_next = last.offset + 1;
+                replayed += writer.apply_batch(&batch)?;
+            }
+            // Applying is not the same as being searchable: the writer holds its
+            // commit until the cadence says otherwise. Without this the replayed
+            // tail is in the index and findable by nothing, which looks exactly
+            // like losing it.
+            writer.commit_now()?;
+            // From here the store and the index move together, so a write can
+            // trust the store's verdict on whether the index holds a document.
+            sink.done_replaying();
+            if let Some(release) = &release {
+                let mut source = release.lock().expect("release lock");
+                writer.release_log(&mut *source)?;
+            }
+
+            gates.push(writer.gate());
+            replay_nexts.push(replay_next);
+            streams.push(Stream {
+                log,
+                writer,
+                release,
+                write_lock: Mutex::new(()),
+                source_name,
+            });
         }
-        // Applying is not the same as being searchable: the writer holds its
-        // commit until the cadence says otherwise. Without this the replayed
-        // tail is in the index and findable by nothing, which looks exactly
-        // like losing it.
-        writer.commit_now()?;
-        if let Some(release) = &release {
-            let mut source = release.lock().expect("release lock");
-            writer.release_log(&mut *source)?;
-        }
+
         recovered.replayed += replayed;
         if replayed > 0 {
-            tracing::info!(index = %name, replayed, resume_from, "replayed log tail");
+            tracing::info!(index = %name, replayed, streams = streams_wanted, "replayed log tails");
         }
 
+        // Every stream's sink is the same index and the same stores, so any
+        // one of them describes what a snapshot must persist. The gates are
+        // all of them, because a snapshot is only consistent while every
+        // writer is held between events.
+        let snapshot_sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
         let snapshotter = Arc::new(snapshotter.with_stores(SnapshotStores {
-            index: sink,
+            index: snapshot_sink,
             counters: counters.clone(),
             docs: docs.clone(),
-            gate: writer.gate(),
+            gates,
         }));
 
         let scheduler = self
@@ -760,16 +1170,22 @@ impl TantivyEngine {
         // A follower keeps reading after the boot replay above; a leader does
         // not, because it already has every event it appended. Two paths to
         // the same state would be one path too many.
-        let follower = if self.opts.role == Role::Follower {
-            Some(follower::Follower::start(
-                name.clone(),
-                source_name,
-                log.clone(),
-                writer.clone(),
-                replay_next,
-            ))
+        let follower: Vec<follower::Follower> = if self.opts.role == Role::Follower {
+            streams
+                .iter()
+                .zip(replay_nexts)
+                .map(|(stream, from)| {
+                    follower::Follower::start(
+                        name.clone(),
+                        stream.source_name.clone(),
+                        stream.log.clone(),
+                        stream.writer.clone(),
+                        from,
+                    )
+                })
+                .collect()
         } else {
-            None
+            Vec::new()
         };
 
         Ok(Arc::new(IndexCtx {
@@ -779,18 +1195,54 @@ impl TantivyEngine {
             index,
             counters,
             docs,
-            log,
-            writer,
+            streams,
             snapshotter,
-            release,
             follower: Mutex::new(follower),
-            write_lock: Mutex::new(()),
             scheduler: Mutex::new(scheduler),
         }))
     }
 
     /// Query-compilation context for one request: one reader, one counter
     /// snapshot, the request's params and a `now_ms` fixed for the whole request.
+    /// Run one search against a reader the caller chose.
+    ///
+    /// [`Engine::search`] takes a reader for the request and drops it after.
+    /// A scroll instead keeps one reader for its whole walk, so every page sees
+    /// the documents that existed when the scroll began; that is the only
+    /// reason this is separate from `search`.
+    fn search_on(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        reader: &kaus_index::IndexReader,
+        req: &SearchRequest,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        let counters = ctx.counters.snapshot();
+        let now = now_ms();
+        let qctx = self.query_ctx(reader, counters.clone(), &req.params, now);
+        let compiled = kaus_query::compile(&req.query, &qctx)?;
+
+        // The route layer resolved `timeout_ms` (or the server default) to an
+        // instant; `kaus-collect` wants a budget, so turn it back into one.
+        let mut req = req.clone();
+        if let Some(deadline) = deadline {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            req.timeout_ms = Some(req.timeout_ms.unwrap_or(u64::MAX).min(remaining.max(1)));
+        }
+
+        let mut sctx = SearchCtx::new(reader, &self.cursor_key)
+            .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
+        sctx.now_ms = now;
+
+        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
+        // `kaus-collect` does not fetch `_source`: the document store is
+        // immediately consistent and the index is not, so it is filled here.
+        self.fill_source(ctx, &mut response.hits, &req.source)?;
+        Ok(response)
+    }
+
     fn query_ctx(
         &self,
         reader: &kaus_index::IndexReader,
@@ -1120,51 +1572,154 @@ impl Engine for TantivyEngine {
         self.apply_to(&ctx, op)
     }
 
+    fn apply_batch(&self, index: &str, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
+        let ctx = match self.ctx(index) {
+            Ok(ctx) => ctx,
+            // The index itself is the problem, so it is every operation's
+            // problem; each gets the same answer it would have got alone.
+            Err(e) => {
+                let reason = e.to_string();
+                return ops
+                    .iter()
+                    .map(|_| Err(KausError::IndexNotFound(reason.clone())))
+                    .collect();
+            }
+        };
+        self.apply_many_to(&ctx, ops)
+    }
+
     fn replay(&self, event: &WriteEvent) -> Result<()> {
         let ctx = self.ctx(&event.index)?;
-        let _guard = ctx.write_lock.lock().expect("write lock");
-        ctx.writer.apply(event)?;
+        // The same routing the write took on the way in, so the event meets
+        // the stream whose offsets it was numbered against.
+        let stream = match ctx.stream_for(&event.op) {
+            Some(i) => &ctx.streams[i],
+            None => &ctx.streams[0],
+        };
+        let _guard = stream.write_lock.lock().expect("write lock");
+        stream.writer.apply(event)?;
         Ok(())
     }
 
     fn refresh(&self, index: &str) -> Result<()> {
-        self.ctx(index)?.writer.commit_now()
+        let ctx = self.ctx(index)?;
+        // One commit, every stream's visibility point moved: a caller that
+        // asked for a refresh expects all of them to have moved, but the index
+        // only needs committing once to do it.
+        let writers: Vec<_> = ctx.streams.iter().map(|s| s.writer.clone()).collect();
+        Writer::commit_group_now(&writers)
     }
 
     fn wait_for_offset(&self, index: &str, offset: LogOffset, timeout_ms: u64) -> Result<()> {
-        self.ctx(index)?
-            .writer
-            .wait_for_offset(offset, Duration::from_millis(timeout_ms))
+        let ctx = self.ctx(index)?;
+        let budget = Duration::from_millis(timeout_ms);
+        if ctx.streams.len() == 1 {
+            return ctx.streams[0].writer.wait_for_offset(offset, budget);
+        }
+        // With several streams the offset names a position in one of them and
+        // carries nothing to say which. Waiting instead for every stream to
+        // reach what it has already accepted answers a stronger question than
+        // the caller asked, so it cannot answer it too early.
+        let deadline = Instant::now() + budget;
+        for stream in &ctx.streams {
+            let accepted = stream.writer.next_offset();
+            if accepted == 0 {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            stream.writer.wait_for_offset(accepted - 1, left)?;
+        }
+        Ok(())
     }
 
     fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse> {
         let ctx = self.ctx(&req.index)?;
         // One reader and one counter snapshot for the whole request.
         let reader = ctx.index.reader();
-        let counters = ctx.counters.snapshot();
-        let now = now_ms();
-        let qctx = self.query_ctx(&reader, counters.clone(), &req.params, now);
-        let compiled = kaus_query::compile(&req.query, &qctx)?;
+        self.search_on(&ctx, &reader, req, deadline)
+    }
 
-        // The route layer resolved `timeout_ms` (or the server default) to an
-        // instant; `kaus-collect` wants a budget, so turn it back into one.
-        let mut req = req.clone();
-        if let Some(deadline) = deadline {
-            let remaining = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis() as u64;
-            req.timeout_ms = Some(req.timeout_ms.unwrap_or(u64::MAX).min(remaining.max(1)));
+    fn scroll_start(
+        &self,
+        req: &SearchRequest,
+        ttl_ms: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        let ctx = self.ctx(&req.index)?;
+        // This reader is the scroll's point in time. It is held until the
+        // scroll is cleared or expires, so every page walks the same index.
+        let reader = ctx.index.reader();
+        let mut first = req.clone();
+        // An empty cursor means "start at the beginning and tell me where the
+        // page ended"; without it no position comes back to carry forward.
+        first.cursor = Some(String::new());
+        let resp = self.search_on(&ctx, &reader, &first, deadline)?;
+        let id = self.scrolls.open(
+            reader,
+            first,
+            resp.cursor.clone(),
+            resp.total,
+            std::time::Duration::from_millis(ttl_ms),
+        )?;
+        Ok((resp, id))
+    }
+
+    /// Also returns the index the scroll is walking, because a caller holding
+    /// only a scroll id has no other way to label the hits it gets back.
+    fn scroll_next(
+        &self,
+        id: &str,
+        ttl_ms: u64,
+        deadline: Option<Instant>,
+    ) -> Result<(SearchResponse, String)> {
+        let mut held = self.scrolls.check_out(id)?;
+        held.expires = Instant::now() + std::time::Duration::from_millis(ttl_ms);
+
+        // A walk that reached the end keeps answering, with no hits. The caller
+        // stops when a page is empty, which is how OpenSearch's scroll ends.
+        let Some(cursor) = held.cursor.clone() else {
+            let spent = SearchResponse {
+                took_ms: 0,
+                total: held.total,
+                timed_out: false,
+                hits: Vec::new(),
+                aggs: Default::default(),
+                cursor: None,
+            };
+            let index = held.req.index.clone();
+            self.scrolls.check_in(id, held);
+            return Ok((spent, index));
+        };
+
+        let ctx = self.ctx(&held.req.index)?;
+        let mut req = held.req.clone();
+        req.cursor = Some(cursor);
+        match self.search_on(&ctx, &held.reader, &req, deadline) {
+            Ok(mut page) => {
+                held.cursor = page.cursor.take();
+                // One total for the whole walk, taken at the first page: the
+                // reader has not moved, so a later page cannot honestly report
+                // a different one.
+                page.total = held.total;
+                let index = held.req.index.clone();
+                self.scrolls.check_in(id, held);
+                Ok((page, index))
+            }
+            // A failed page does not end the scroll: put it back so the caller
+            // can retry rather than lose the walk and start again.
+            Err(e) => {
+                self.scrolls.check_in(id, held);
+                Err(e)
+            }
         }
+    }
 
-        let mut sctx = SearchCtx::new(&reader, &self.cursor_key)
-            .with_counters(Arc::new(counters) as Arc<dyn CounterView>);
-        sctx.now_ms = now;
+    fn scroll_clear(&self, id: &str) -> Result<bool> {
+        Ok(self.scrolls.clear(id))
+    }
 
-        let mut response = collect::search(&sctx, &req, compiled.as_ref(), &qctx)?;
-        // `kaus-collect` does not fetch `_source`: the document store is
-        // immediately consistent and the index is not, so it is filled here.
-        self.fill_source(&ctx, &mut response.hits, &req.source)?;
-        Ok(response)
+    fn scroll_clear_all(&self) -> Result<usize> {
+        Ok(self.scrolls.clear_all())
     }
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {
@@ -1262,9 +1817,11 @@ impl Engine for TantivyEngine {
         for ctx in self.all() {
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
             // Publishing moved the durable point; retire the log it covers.
-            if let Some(release) = &ctx.release {
-                let mut source = release.lock().expect("release lock");
-                ctx.writer.release_log(&mut *source)?;
+            for stream in &ctx.streams {
+                if let Some(release) = &stream.release {
+                    let mut source = release.lock().expect("release lock");
+                    stream.writer.release_log(&mut *source)?;
+                }
             }
             ids.push(format!("{}:{}", ctx.name, id));
         }
@@ -1283,9 +1840,11 @@ impl Engine for TantivyEngine {
             // Snapshot first, so the backup carries the current state rather than
             // whatever the last scheduled snapshot happened to catch.
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
-            if let Some(release) = &ctx.release {
-                let mut source = release.lock().expect("release lock");
-                ctx.writer.release_log(&mut *source)?;
+            for stream in &ctx.streams {
+                if let Some(release) = &stream.release {
+                    let mut source = release.lock().expect("release lock");
+                    stream.writer.release_log(&mut *source)?;
+                }
             }
             let from = ctx.snapshotter.snapshot_path(&id).ok_or_else(|| {
                 kaus_core::KausError::Storage(format!(
@@ -1324,7 +1883,10 @@ impl Engine for TantivyEngine {
     fn checkpoint(&self) -> Checkpoint {
         let mut offsets = BTreeMap::new();
         for ctx in self.all() {
-            offsets.insert(ctx.name.clone(), ctx.writer.next_offset());
+            offsets.insert(
+                ctx.name.clone(),
+                ctx.streams.iter().map(|s| s.writer.next_offset()).sum(),
+            );
         }
         Checkpoint {
             offsets,

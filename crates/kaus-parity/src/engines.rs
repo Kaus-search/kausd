@@ -349,11 +349,26 @@ impl Kaus {
 
     /// Load the corpus through `_bulk`, one `{"op":"index","doc":{...}}` per
     /// line, then commit.
-    pub async fn load(&self, docs: &[Doc], batch: usize) -> Result<LoadStats> {
+    /// Load a corpus, taking it a batch at a time.
+    ///
+    /// Takes an iterator rather than a slice so the caller can hand over a
+    /// corpus it never holds: at the sizes worth measuring, the documents
+    /// would not fit in memory beside the engine being measured.
+    pub async fn load<I>(&self, docs: I, batch: usize) -> Result<LoadStats>
+    where
+        I: IntoIterator<Item = Doc>,
+    {
         let started = Instant::now();
-        for chunk in docs.chunks(batch) {
+        let mut docs = docs.into_iter();
+        let mut count: usize = 0;
+        loop {
+            let chunk: Vec<Doc> = docs.by_ref().take(batch).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            count += chunk.len();
             let mut body = String::with_capacity(chunk.len() * 400);
-            for d in chunk {
+            for d in &chunk {
                 body.push_str(&serde_json::to_string(&json!({"op": "index", "doc": d}))?);
                 body.push('\n');
             }
@@ -383,7 +398,7 @@ impl Kaus {
         let refresh_started = Instant::now();
         self.refresh().await?;
         Ok(LoadStats {
-            docs: docs.len(),
+            docs: count,
             index_ms,
             refresh_ms: refresh_started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -514,6 +529,8 @@ pub struct OpenSearch {
     base: String,
     index: String,
     compose_file: Option<PathBuf>,
+    /// See [`OpenSearch::with_request_cache`]. Off unless asked for.
+    request_cache: bool,
 }
 
 impl OpenSearch {
@@ -523,6 +540,7 @@ impl OpenSearch {
             base: base.trim_end_matches('/').to_string(),
             index: index.to_string(),
             compose_file: None,
+            request_cache: false,
         })
     }
 
@@ -548,6 +566,7 @@ impl OpenSearch {
             base: base.trim_end_matches('/').to_string(),
             index: index.to_string(),
             compose_file: Some(compose_file.to_path_buf()),
+            request_cache: false,
         })
     }
 
@@ -642,11 +661,22 @@ impl OpenSearch {
         Ok(())
     }
 
-    pub async fn load(&self, docs: &[Doc], batch: usize) -> Result<LoadStats> {
+    /// Load a corpus, taking it a batch at a time. See [`Kaus::load`].
+    pub async fn load<I>(&self, docs: I, batch: usize) -> Result<LoadStats>
+    where
+        I: IntoIterator<Item = Doc>,
+    {
         let started = Instant::now();
-        for chunk in docs.chunks(batch) {
+        let mut docs = docs.into_iter();
+        let mut count: usize = 0;
+        loop {
+            let chunk: Vec<Doc> = docs.by_ref().take(batch).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            count += chunk.len();
             let mut body = String::with_capacity(chunk.len() * 400);
-            for d in chunk {
+            for d in &chunk {
                 let id = d["id"].as_str().unwrap_or_default();
                 body.push_str(&format!("{{\"index\":{{\"_id\":\"{id}\"}}}}\n"));
                 body.push_str(&serde_json::to_string(d)?);
@@ -678,7 +708,7 @@ impl OpenSearch {
         let refresh_started = Instant::now();
         self.refresh().await?;
         Ok(LoadStats {
-            docs: docs.len(),
+            docs: count,
             index_ms,
             refresh_ms: refresh_started.elapsed().as_secs_f64() * 1000.0,
         })
@@ -699,9 +729,44 @@ impl OpenSearch {
     pub fn searcher(&self) -> Searcher {
         Searcher {
             http: self.http.clone(),
-            url: format!("{}/{}/_search", self.base, self.index),
+            url: format!(
+                "{}/{}/_search{}",
+                self.base,
+                self.index,
+                if self.request_cache {
+                    ""
+                } else {
+                    "?request_cache=false"
+                }
+            ),
             engine: Engine::OpenSearch,
         }
+    }
+
+    /// Whether OpenSearch may answer from its request cache. See
+    /// [`OpenSearch::with_request_cache`].
+    pub fn request_cache_enabled(&self) -> bool {
+        self.request_cache
+    }
+
+    /// Let OpenSearch answer repeated identical queries from its request cache.
+    ///
+    /// Off by default, and the default is the point. OpenSearch caches the
+    /// response to a `size: 0` aggregation request and replays it until the
+    /// index changes. A benchmark asks the same query hundreds of times over an
+    /// index that never changes, so with the cache on, one request in two
+    /// hundred is computed and the rest are a lookup -- the measurement stops
+    /// being about aggregating and becomes about cache retrieval, and it stops
+    /// depending on the corpus size at all. Kaus has no such cache and computes
+    /// every time, so leaving it on compares one engine working against another
+    /// engine remembering.
+    ///
+    /// Turn it on to measure the other thing, which is also real: what a user
+    /// sees when they send the same dashboard query again and nothing has been
+    /// indexed since.
+    pub fn with_request_cache(mut self, yes: bool) -> Self {
+        self.request_cache = yes;
+        self
     }
 
     pub async fn search(&self, body: &Value) -> Result<Hits> {
