@@ -14,7 +14,7 @@ minutes. For optimisation work that is the wrong loop to sit in: use `kaus-bench
 which runs the same corpus and the same query shapes against Kaus alone, and with
 `--compare-bin` against a second Kaus binary **interleaved** — both answering each
 case alternately so a noisy machine hits both. See
-[`docs/performance.md`](../../docs/performance.md).
+[`docs/benchmarks.md`](../../docs/benchmarks.md).
 | `.opensearch-data/`, `.opensearch-logs/` | Created at run time, gitignored. |
 
 ## Why the compose file looks the way it does

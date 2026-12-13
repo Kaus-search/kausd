@@ -2,7 +2,7 @@
 
 Every pair on this page is a case the parity suite runs against both engines on every change, so what is written here is what is actually executed. It is generated — edit `crates/kaus-parity/src/suite.rs`, not this file.
 
-The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes to `POST /{index}/_search`. Kaus also speaks the OpenSearch body on its compatibility routes; see [elasticsearch-compatibility.md](elasticsearch-compatibility.md).
+The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes to `POST /{index}/_search`. Kaus also speaks the OpenSearch body on its compatibility routes; see [opensearch.md](opensearch.md).
 
 60 cases across 23 shapes.
 

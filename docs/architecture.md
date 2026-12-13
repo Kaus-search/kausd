@@ -73,7 +73,7 @@ turned into text only for the page that survives; and that page is resolved colu
 column rather than row by row, so the term dictionary is streamed instead of being
 randomly seeked. Getting the second one wrong cost 118 ms on a deep page; the full
 story, including two measurements that lied, is in
-[docs/performance.md](docs/performance.md).
+[benchmarks.md](benchmarks.md).
 
 ## The write path
 

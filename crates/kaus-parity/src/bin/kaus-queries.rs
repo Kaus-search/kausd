@@ -92,7 +92,7 @@ fn main() -> Result<()> {
          generated — edit `crates/kaus-parity/src/suite.rs`, not this file.\n\n\
          The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes \
          to `POST /{index}/_search`. Kaus also speaks the OpenSearch body on its \
-         compatibility routes; see [elasticsearch-compatibility.md](elasticsearch-compatibility.md).\n\n",
+         compatibility routes; see [opensearch.md](opensearch.md).\n\n",
     );
 
     out.push_str(&format!(
