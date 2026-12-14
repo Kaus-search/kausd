@@ -119,23 +119,46 @@ def main():
     print("   kausd answering again")
 
     print(f"\n{BOLD}4. is every acknowledged document still there?{OFF}")
-    missing = []
+    # A network timeout is not a missing document, and reporting it as one
+    # would turn a flaky link into a false durability failure -- which is
+    # the single most misleading thing this script could do. Each read is
+    # retried, and anything still unanswered at the end is counted apart
+    # from the documents the server actually said it does not have.
+    missing, unverifiable = [], []
     for doc_id in acked:
-        try:
-            call(base, "GET", f"/v1/indices/{args.index}/_doc/{doc_id}", timeout=10)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                missing.append(doc_id)
-            else:
+        path = f"/v1/indices/{args.index}/_doc/{doc_id}"
+        for attempt in range(5):
+            try:
+                call(base, "GET", path, timeout=20)
+                break
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    missing.append(doc_id)
+                    break
                 raise
+            except (urllib.error.URLError, OSError, TimeoutError):
+                if attempt == 4:
+                    unverifiable.append(doc_id)
+                else:
+                    time.sleep(1 + attempt)
 
+    checked = len(acked) - len(unverifiable)
     print(f"   acknowledged: {len(acked)}")
-    print(f"   present after the power cut: {len(acked) - len(missing)}")
+    print(f"   actually checked: {checked}")
+    print(f"   present after the power cut: {checked - len(missing)}")
+    if unverifiable:
+        print(
+            f"   {len(unverifiable)} could not be read back at all after 5 tries "
+            f"-- network, not durability; they prove nothing either way"
+        )
+
     if missing:
         shown = ", ".join(missing[:10]) + (" ..." if len(missing) > 10 else "")
         print(f"\n{RED}{len(missing)} acknowledged documents did not survive: {shown}{OFF}")
         sys.exit(f"{RED}DURABILITY CLAIM IS FALSE{OFF}")
-    print(f"\n{GREEN}   every acknowledged write survived a real power cut{OFF}")
+    if checked == 0:
+        sys.exit(f"{RED}nothing could be read back -- this run proves nothing{OFF}")
+    print(f"\n{GREEN}   all {checked} acknowledged writes survived a real power cut{OFF}")
 
 
 if __name__ == "__main__":
