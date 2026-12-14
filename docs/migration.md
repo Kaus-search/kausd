@@ -264,6 +264,26 @@ nobody is searching. Put them back afterwards.
 `kausctl bulk <index> <file|->` is the other way in, if you already have
 newline-delimited JSON.
 
+**A source that wants credentials**, which is most of them. Either put them in
+the URL, or pass them separately and keep the password out of `ps`:
+
+```bash
+SRC_PASSWORD=... ./scripts/migrate-from-opensearch.py \
+    --from https://opensearch.internal:9200/my-index \
+    --to   http://localhost:8080/v1/indices/my-index \
+    --schema schema.json --src-user admin --insecure --limit 1000
+```
+
+`--insecure` skips verification of the source's certificate, which a cluster
+with its own CA will need and nothing else should use. Credentials given in
+the URL are stripped before anything is printed, so they stay out of the log.
+
+`--limit N` stops after N documents. Use it the first time: it tells you the
+schema and the conversion are right without copying a hundred million
+documents to find out, and the count check at the end is against the sample
+rather than the whole index, so a sampled run does not report a false
+mismatch.
+
 ### 4. Backfill the counters
 
 Nothing in an OpenSearch document is a Kaus counter, so this is a separate

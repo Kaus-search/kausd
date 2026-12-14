@@ -27,13 +27,53 @@ document, and writes nothing.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
+import os
+import ssl
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 TIMEOUT = 300
+
+# Credentials per host, and whether that host's certificate is to be trusted
+# blindly. Most OpenSearch clusters worth migrating off are behind
+# authentication and a certificate signed by something only they know about,
+# so a migrator that cannot speak to one is a migrator for toy clusters.
+AUTH: dict[str, str] = {}
+INSECURE: set[str] = set()
+
+
+def split_credentials(url: str) -> str:
+    """Take `user:pass@` out of a URL, remember it, return the clean URL.
+
+    Credentials stay out of every later log line and error message this way,
+    and `--from https://user:pass@host/index` keeps working as people expect
+    it to from curl.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if not parts.username:
+        return url
+    secret = f"{parts.username}:{urllib.parse.unquote(parts.password or '')}"
+    host = parts.hostname or ""
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    AUTH[host] = base64.b64encode(secret.encode()).decode()
+    return urllib.parse.urlunsplit(
+        (parts.scheme, host, parts.path, parts.query, parts.fragment)
+    )
+
+
+def _context(host: str):
+    if host in INSECURE:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    return None
 
 
 def http(method: str, url: str, body: object = None, content_type: str = "application/json"):
@@ -43,8 +83,14 @@ def http(method: str, url: str, body: object = None, content_type: str = "applic
     req = urllib.request.Request(url, data=data, method=method)
     if data is not None:
         req.add_header("content-type", content_type)
+    host = urllib.parse.urlsplit(url).netloc
+    if host in AUTH:
+        # Sent up front rather than waiting to be challenged: OpenSearch
+        # answers an unauthenticated read with 401 and no WWW-Authenticate
+        # that urllib will retry against.
+        req.add_header("authorization", f"Basic {AUTH[host]}")
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=TIMEOUT, context=_context(host)) as r:
             raw = r.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -130,11 +176,40 @@ def main() -> int:
     p.add_argument("--scroll", default="5m", help="how long the source holds the scroll open")
     p.add_argument("--dry-run", action="store_true",
                    help="read one batch, show the first converted document, write nothing")
+    p.add_argument("--src-user", help="username for the source, if it wants one")
+    p.add_argument("--src-password",
+                   help="password for the source. Prefer SRC_PASSWORD in the "
+                        "environment: an argument is visible to anyone who can "
+                        "run ps")
+    p.add_argument("--insecure", action="store_true",
+                   help="do not verify the source's TLS certificate. For a "
+                        "cluster with a private CA, and nothing else")
+    p.add_argument("--limit", type=int,
+                   help="stop after this many documents. For a first look at a "
+                        "large index without copying all of it")
     args = p.parse_args()
 
     schema, dates, twins, declared = load_schema(args.schema)
     id_field = schema.get("id_field", "id")
     src, dst = args.src.rstrip("/"), args.dst.rstrip("/")
+
+    # `user:pass@host` in either URL, or the explicit flags, or the
+    # environment. The URL form is stripped before anything is printed.
+    src, dst = split_credentials(src), split_credentials(dst)
+    password = args.src_password or os.environ.get("SRC_PASSWORD")
+    if args.src_user:
+        secret = f"{args.src_user}:{password or ''}"
+        AUTH[urllib.parse.urlsplit(src).netloc] = base64.b64encode(
+            secret.encode()
+        ).decode()
+    elif password and not AUTH:
+        raise SystemExit(
+            "a password was given with no username: pass --src-user too, or "
+            "put both in the --from URL"
+        )
+    if args.insecure:
+        INSECURE.add(urllib.parse.urlsplit(src).netloc)
+
     base = src.rsplit("/", 1)[0]
 
     print(f"source      {src}", file=sys.stderr)
@@ -143,8 +218,14 @@ def main() -> int:
     print(f"dates       {', '.join(sorted(dates)) or '(none)'}", file=sys.stderr)
     print(f"keyword twins to fill  {', '.join(sorted(twins)) or '(none)'}", file=sys.stderr)
 
-    expected = http("GET", f"{src}/_count").get("count", 0)
-    print(f"documents   {expected:,}\n", file=sys.stderr)
+    available = http("GET", f"{src}/_count").get("count", 0)
+    expected = min(args.limit, available) if args.limit else available
+    if args.limit and args.limit < available:
+        print(f"documents   {expected:,} of {available:,} (--limit)", file=sys.stderr)
+        print("            a sample, not a migration: the count check at the "
+              "end is against the sample\n", file=sys.stderr)
+    else:
+        print(f"documents   {expected:,}\n", file=sys.stderr)
 
     page = http("POST", f"{src}/_search?scroll={args.scroll}",
                 {"size": args.batch, "query": {"match_all": {}},
@@ -157,6 +238,11 @@ def main() -> int:
             hits = page.get("hits", {}).get("hits", [])
             if not hits:
                 break
+            if args.limit:
+                room = args.limit - moved
+                if room <= 0:
+                    break
+                hits = hits[:room]
 
             lines = []
             for hit in hits:
@@ -187,6 +273,8 @@ def main() -> int:
 
             moved += len(hits)
             print(f"\r  moved {moved:,} of {expected:,}", end="", file=sys.stderr, flush=True)
+            if args.limit and moved >= args.limit:
+                break
 
             page = http("POST", f"{base}/_search/scroll",
                         {"scroll": args.scroll, "scroll_id": scroll_id})
@@ -204,13 +292,20 @@ def main() -> int:
     landed = http("POST", f"{dst}/_search",
                   {"query": {"type": "match_all"}, "size": 0}).get("total", 0)
 
-    print(f"\nread    {expected:,} from the source", file=sys.stderr)
+    print(f"\nread    {expected:,} from the source"
+          f"{' (sampled)' if args.limit and args.limit < available else ''}",
+          file=sys.stderr)
     print(f"wrote   {moved:,}", file=sys.stderr)
     print(f"landed  {landed:,} in Kaus", file=sys.stderr)
     if landed != expected:
         print(f"\nMISMATCH: {expected - landed:,} documents did not arrive.", file=sys.stderr)
         print("Nothing was deleted from the source. Do not cut over.", file=sys.stderr)
         return 1
+    if args.limit and args.limit < available:
+        print(f"\nEvery document in the sample arrived. This was {expected:,} of "
+              f"{available:,}; it tells you the schema and the conversion are "
+              "right, and nothing about the whole index.", file=sys.stderr)
+        return 0
     print("\nEvery document arrived. Compare queries before cutting over: "
           "scripts/parity/run.sh asks exactly that question.", file=sys.stderr)
     return 0
