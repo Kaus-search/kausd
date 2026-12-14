@@ -101,7 +101,7 @@ pub fn load_with_client_auth(
     // a bad reason to fail.
     let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
         anyhow::anyhow!(
-            "{} holds no usable private key ({e}). Expected a PRIVATE KEY, \
+            "{} holds no private key ({e}). Expected a PRIVATE KEY, \
              RSA PRIVATE KEY or EC PRIVATE KEY block.",
             key_path.display()
         )
