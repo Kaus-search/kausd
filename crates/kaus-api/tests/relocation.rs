@@ -381,7 +381,7 @@ async fn a_query_is_served_correctly_throughout_a_move() {
     let stop = Arc::new(AtomicBool::new(false));
     let short = Arc::new(AtomicUsize::new(0));
     let asked = Arc::new(AtomicUsize::new(0));
-    let failures: Arc<std::sync::Mutex<Vec<(u16, String)>>> = Arc::default();
+    let failures: Arc<std::sync::Mutex<Vec<(u16, String, Instant)>>> = Arc::default();
 
     let reader = {
         let (url, index) = (a.url.clone(), index.clone());
@@ -399,6 +399,7 @@ async fn a_query_is_served_correctly_throughout_a_move() {
                     failures.lock().unwrap().push((
                         status,
                         body["error"]["type"].as_str().unwrap_or("?").to_string(),
+                        Instant::now(),
                     ));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -434,18 +435,34 @@ async fn a_query_is_served_correctly_throughout_a_move() {
     // is briefly gone. A 500, a timeout, or a partial result would be a
     // different and real failure, so they are not tolerated here.
     let failures = failures.lock().unwrap().clone();
-    for (status, kind) in &failures {
+    for (status, kind, _) in &failures {
         assert!(
             *status == 404 && kind == "index_not_found",
             "a search failed during the move with {status} {kind}, which is not \
              the reopen window: {failures:?}"
         );
     }
+    // How *long* the window lasts is the property worth holding to, and the
+    // one the documentation claims: under a second per node. Bounding the
+    // share of requests that fell into it instead makes the test stricter
+    // the faster the move gets -- on a quick machine the reader only gets a
+    // dozen samples in, so a 20ms window is a quarter of them and the same
+    // engine "fails". The span from first refusal to last is an upper bound
+    // on the real total, since the per-node windows sit inside it.
+    if let (Some((_, _, first)), Some((_, _, last))) = (failures.first(), failures.last()) {
+        let window = last.duration_since(*first) + Duration::from_millis(5);
+        assert!(
+            window < Duration::from_secs(1),
+            "searches were refused across {window:?}, which is past the \
+             sub-second-per-node window this design admits to; {} refusals \
+             out of {asked} searches",
+            failures.len()
+        );
+    }
     assert!(
-        failures.len() * 4 < asked,
-        "{} of {asked} searches fell into the reopen window; it should be a \
-         handful of milliseconds, not most of the move",
-        failures.len()
+        failures.len() < asked,
+        "every single search was refused, so the index was not servable at \
+         any point during the move"
     );
 
     assert_eq!(total(&b.url, &index).await, 400);
