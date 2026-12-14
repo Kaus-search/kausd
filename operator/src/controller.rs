@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use k8s_openapi::api::apps::v1::StatefulSet;
-use k8s_openapi::api::core::v1::{ConfigMap, Pod, Service, ServiceAccount};
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret, Service, ServiceAccount};
 use kube::api::{ListParams, Patch, PatchParams};
 use kube::runtime::controller::Action;
 use kube::runtime::events::{Event, EventType, Recorder, Reporter};
@@ -34,11 +34,12 @@ use kube::runtime::Controller;
 use kube::{Api, Client, Resource, ResourceExt};
 use tracing::{error, info, warn};
 
-use crate::crd::{KausCluster, KausClusterStatus, KausCondition, ShardLeadership};
-use crate::failover::{self, IndexPlacement};
-use crate::kausd::{self, LivePlacement, Node, Report};
+use crate::crd::{CaBundleRef, KausCluster, KausClusterStatus, KausCondition, ShardLeadership};
+use crate::failover;
+use crate::kausd::{self, Node, Report};
 use crate::observe::Metrics;
 use crate::resources::{self, FIELD_MANAGER};
+use crate::tls::{CaBundle, Tls};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -204,12 +205,86 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
     //    us straight back here.
     let live = sts_api.get_opt(&name).await?;
 
+    // 0b. Refuse, before anything is written, a config that cannot work.
+    //
+    //     This is a harder stop than the replication check, which is reported
+    //     in the status and otherwise left alone — a cluster misconfigured
+    //     that way still runs, and the owner may be mid-edit. A duplicated
+    //     node id is different: it is damage from the moment the second pod
+    //     starts, there is no symptom but wrong answers, and the only way to
+    //     prevent it is to not create the pod. So nothing is applied, the
+    //     reason goes in the status where `kubectl describe` shows it, and we
+    //     come straight back here on the next edit.
+    if let Some(problem) = cluster.spec.config.problem(cluster.spec.replicas) {
+        warn!(cluster = %name, problem = %problem, "refusing to apply");
+        // The snapshot id is carried forward by hand: server-side apply owns
+        // the field, so a `None` here would delete the record of the last
+        // snapshot rather than leave it alone.
+        let previous = cluster
+            .status
+            .as_ref()
+            .and_then(|s| s.last_snapshot.clone());
+        let status = build_status(&cluster, live.as_ref(), &Report::default(), previous, None);
+        let cluster_api: Api<KausCluster> = Api::namespaced(ctx.client.clone(), &ns);
+        cluster_api
+            .patch_status(
+                &name,
+                &pp,
+                &Patch::Apply(&serde_json::json!({
+                    "apiVersion": KausCluster::api_version(&()),
+                    "kind": KausCluster::kind(&()),
+                    "status": status,
+                })),
+            )
+            .await?;
+        return Ok(Action::requeue(INCOMPLETE_REQUEUE));
+    }
+
     let cm = resources::config_map(&cluster);
     let hash = resources::config_hash(&cm);
     let desired_sts = resources::stateful_set(&cluster, &hash);
 
+    // 0c. How we will talk to the pods this pass: plain HTTP, HTTPS with a
+    //     client built from `spec.tls`, or not at all because that client
+    //     could not be built. Resolved before anything that dials a pod, and
+    //     never resolved per request — one `ClientConfig` for the pass.
+    //
+    //     A failure here does not stop the Kubernetes half below. The
+    //     ConfigMap, Services and StatefulSet are what gets a broken cluster
+    //     *fixed*; refusing to write them because the operator cannot reach
+    //     the pods it has not created yet would be a deadlock.
+    let reach = tls_for(&cluster, &ns, &ctx).await;
+    if let Err(problem) = &reach {
+        warn!(
+            cluster = %name,
+            problem = %problem,
+            "the pods serve TLS but the operator cannot build a client to verify them; \
+             not talking to any replica this pass"
+        );
+        ctx.announce(
+            &cluster,
+            Event {
+                type_: EventType::Warning,
+                reason: "TlsClientUnavailable".to_string(),
+                note: Some(problem.clone()),
+                action: "Connect".to_string(),
+                secondary: None,
+            },
+        )
+        .await;
+    }
+    let tls = reach.as_ref().ok().and_then(|t| t.as_ref());
+
     // 1. A snapshot, if the pods are about to restart. See `take_snapshot`.
-    let last_snapshot = take_snapshot(&cluster, live.as_ref(), &desired_sts, &ctx).await;
+    //    Skipped entirely when the TLS client is missing: the rollout still
+    //    goes ahead, exactly as it does when the snapshot request fails.
+    let last_snapshot = match &reach {
+        Ok(_) => take_snapshot(&cluster, live.as_ref(), &desired_sts, tls, &ctx).await,
+        Err(_) => cluster
+            .status
+            .as_ref()
+            .and_then(|s| s.last_snapshot.clone()),
+    };
 
     // 2. ConfigMap first: the StatefulSet's pod template carries a hash of it,
     //    so the two must be written in this order or a pod could briefly mount
@@ -249,10 +324,25 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
         .await?;
 
     // 6. The declared indices, on every replica that is serving.
-    let report = apply_indices(&cluster, live.as_ref(), &ctx).await;
+    //
+    //    With no usable TLS client the replicas are unreachable in the most
+    //    literal sense, so that is what the report says — which puts the
+    //    reason in the `IndicesReconciled` condition next to every other
+    //    reason a schema did not land, and requeues on the shorter cadence.
+    let report = match &reach {
+        Ok(_) => apply_indices(&cluster, live.as_ref(), tls, &ctx).await,
+        Err(problem) => Report {
+            unreachable: vec![problem.clone()],
+            ..Report::default()
+        },
+    };
 
     // 7. Leadership, if the cluster has opted into the operator changing it.
-    let failover = run_failover(&cluster, &ns, &ctx).await;
+    //    A promotion is a write to a pod, so it needs the same client.
+    let failover = match &reach {
+        Ok(_) => run_failover(&cluster, &ns, tls, &ctx).await,
+        Err(_) => None,
+    };
 
     // 8. Status.
     let status = build_status(
@@ -297,138 +387,68 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
 /// Returns `None` when failover is off, which is the default and which is
 /// also how the status knows to say nothing about it at all.
 ///
-/// Everything this does is gated on being able to establish the facts. The
-/// order below is the order of increasing commitment: parse what the CRD
-/// says, ask Kubernetes who is alive, ask kausd what it is actually running,
-/// and only then decide. Any step that cannot answer stops the pass with a
-/// reason rather than letting the next step guess.
-async fn run_failover(cluster: &KausCluster, ns: &str, ctx: &Context) -> Option<failover::Report> {
+/// This function is the Kubernetes half and nothing else: the flag, the pod
+/// list, cluster DNS, the metrics and the Events. The decision and the
+/// requests that carry it out are `failover::run`, which takes all of that as
+/// arguments so it can be tested against a stub listener.
+async fn run_failover(
+    cluster: &KausCluster,
+    ns: &str,
+    tls: Option<&Arc<Tls>>,
+    ctx: &Context,
+) -> Option<failover::Report> {
     if !cluster.spec.failover.enabled {
         return None;
     }
 
-    // What the CRD says about placement. An index with no `shard_nodes` is
-    // not placed and cannot fail over; a cluster where none of them are
-    // placed costs us no requests at all.
-    let mut declared = Vec::new();
-    for index in &cluster.spec.indices {
-        match failover::declared_placement(&index.name, &index.schema) {
-            Ok(Some(placement)) => declared.push((index.name.clone(), placement)),
-            Ok(None) => {}
-            Err(why) => return Some(finish(cluster, failover::Plan::blocked(why), ctx).await),
-        }
-    }
-    if declared.is_empty() {
-        return Some(failover::Report::default());
-    }
-
-    // Who is alive. This is the Kubernetes half of the decision and the
-    // reason it is safe to make at all: the answer comes from the API
-    // server, and the operator holding the Lease is the only one acting on
-    // it.
+    // Who is alive. This is the reason any of this is safe to do at all: the
+    // answer comes from the API server, and the operator holding the Lease is
+    // the only one acting on it. Failover needs get/list/watch on pods; a 403
+    // here is the operator's RBAC being older than this feature, and it has
+    // to reach the decision as "I do not know" rather than as "nobody".
     let pods: Api<Pod> = Api::namespaced(ctx.client.clone(), ns);
     let selector = resources::selector_labels(cluster)
         .iter()
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(",");
-    let facts = match pods.list(&ListParams::default().labels(&selector)).await {
-        Ok(list) => list.items.iter().map(failover::facts).collect::<Vec<_>>(),
-        Err(e) => {
-            // Straight into the planner as `Unknown`, rather than short-
-            // circuiting here: the refusal to act on a list we did not get
-            // is part of the decision and belongs where the decision is
-            // tested. Failover needs get/list/watch on pods; a 403 here is
-            // the operator's RBAC being older than this feature.
-            let plan = failover::plan(
-                &[],
-                failover::Pods::Unknown(e.to_string()),
-                &[],
-                cluster.spec.failover.grace_period(),
-                k8s_openapi::jiff::Timestamp::now(),
-            );
-            return Some(finish(cluster, plan, ctx).await);
-        }
-    };
+    let facts = pods
+        .list(&ListParams::default().labels(&selector))
+        .await
+        .map(|list| list.items.iter().map(failover::facts).collect::<Vec<_>>())
+        .map_err(|e| e.to_string());
 
-    // What kausd is actually running, which is the thing a promotion would
-    // act on. Asked of any serving replica; they all read the same schema
-    // files, and a replica that answers is a replica whose view is current.
     let headless = resources::headless_service_name(cluster);
-    let address = |node: &str| Node::named(node, &headless, ns, resources::HTTP_PORT);
-    let serving: Vec<Node> = facts
-        .iter()
-        .filter(|p| p.ready && !p.deleting)
-        .map(|p| address(&p.name))
-        .collect();
-
-    let mut indices = Vec::with_capacity(declared.len());
-    for (name, placement) in declared {
-        let mut live = None;
-        let mut last_error = None;
-        for node in &serving {
-            match node.placement(&name).await {
-                Ok(answer) => {
-                    live = Some(answer);
-                    break;
-                }
-                Err(e) => last_error = Some(e.to_string()),
-            }
-        }
-        let Some(live) = live else {
-            return Some(
-                finish(
-                    cluster,
-                    failover::Plan::blocked(format!(
-                        "no serving replica would tell the operator where index {name}'s \
-                         shards are{}, so it cannot check the declared placement against \
-                         the running one. Nothing was promoted.",
-                        last_error
-                            .map(|e| format!(" (last error: {e})"))
-                            .unwrap_or_else(|| " (none are serving)".to_string())
-                    )),
-                    ctx,
-                )
-                .await,
-            );
-        };
-        if live == LivePlacement::Absent {
-            continue;
-        }
-        indices.push(IndexPlacement {
-            index: name,
-            declared: Some(placement),
-            live,
-        });
-    }
-
     let known = cluster
         .status
         .as_ref()
         .map(|s| s.shard_leaders.clone())
         .unwrap_or_default();
-    let plan = failover::plan(
-        &indices,
-        failover::Pods::Listed(&facts),
+
+    let report = failover::run(
+        &cluster.spec.indices,
+        facts,
         &known,
         cluster.spec.failover.grace_period(),
         k8s_openapi::jiff::Timestamp::now(),
-    );
-
-    Some(finish(cluster, plan, ctx).await)
-}
-
-/// Carry out a plan, count it, log it and emit its Events.
-async fn finish(cluster: &KausCluster, plan: failover::Plan, ctx: &Context) -> failover::Report {
-    let ns = cluster.namespace().unwrap_or_default();
-    let headless = resources::headless_service_name(cluster);
-    let report = failover::execute(
-        &plan,
-        |node| Node::named(node, &headless, &ns, resources::HTTP_PORT),
-        &now(),
+        |node| Node::named(node, &headless, ns, resources::HTTP_PORT).with_tls(tls.cloned()),
     )
     .await;
 
+    Some(announce_failover(cluster, report, ctx).await)
+}
+
+/// Count a finished pass, log it and emit its Events.
+///
+/// Split from the decision on purpose: everything here needs a `Context`, and
+/// nothing here changes what the pass did. Announcing is best effort — see
+/// `Context::announce` — and must never be the reason a promotion is reported
+/// as having failed.
+async fn announce_failover(
+    cluster: &KausCluster,
+    report: failover::Report,
+    ctx: &Context,
+) -> failover::Report {
     Metrics::incr(
         &ctx.metrics.failover_promoted_total,
         report.promoted.len() as u64,
@@ -467,13 +487,119 @@ async fn finish(cluster: &KausCluster, plan: failover::Plan, ctx: &Context) -> f
     report
 }
 
+/// How this pass can reach the pods: the TLS client to use, or the reason
+/// there is not one.
+///
+/// `Ok(None)` is the plain-HTTP cluster and is not a problem — it is the
+/// default and the majority. `Err` is a TLS cluster whose trust could not be
+/// assembled (a Secret that is not there, a bundle that is not PEM), and it
+/// stops every request to a pod for the pass. It deliberately does **not**
+/// fall back to plain HTTP or to trusting the certificate: both would turn a
+/// configuration mistake into a silent downgrade.
+type Reach = Result<Option<Arc<Tls>>, String>;
+
+/// Build the pass's TLS client from `spec.tls`.
+///
+/// Read once per reconcile rather than cached: the CA in a Secret is a thing
+/// humans rotate, the read is one GET against the watch cache, and a cached
+/// trust store is a store that goes on trusting a CA somebody revoked.
+async fn tls_for(cluster: &KausCluster, ns: &str, ctx: &Context) -> Reach {
+    // The pods decide whether there is TLS at all, and they decide it through
+    // the same `config.extraEnv` that configures kausd. `spec.tls` only says
+    // what to believe about a certificate once there is one.
+    if !resources::serves_tls(cluster) {
+        return Ok(None);
+    }
+
+    let spec = &cluster.spec.tls;
+    if let Some(problem) = spec.problem() {
+        return Err(problem);
+    }
+
+    let bundle = match (&spec.ca_secret, &spec.ca_config_map) {
+        (Some(reference), _) => Some(ca_from_secret(reference, ns, ctx).await?),
+        (_, Some(reference)) => Some(ca_from_config_map(reference, ns, ctx).await?),
+        (None, None) => None,
+    };
+
+    let tls = Tls::new(
+        bundle.as_ref().map(|(origin, pem)| CaBundle {
+            origin: origin.clone(),
+            pem,
+        }),
+        spec.insecure_skip_verify,
+        spec.server_name.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    info!(
+        cluster = %cluster.name_any(),
+        trust = tls.trust(),
+        "the pods serve TLS; the operator's client will verify against this"
+    );
+    Ok(Some(Arc::new(tls)))
+}
+
+async fn ca_from_secret(
+    reference: &CaBundleRef,
+    ns: &str,
+    ctx: &Context,
+) -> Result<(String, Vec<u8>), String> {
+    let origin = format!("Secret {ns}/{} key {}", reference.name, reference.key);
+    let api: Api<Secret> = Api::namespaced(ctx.client.clone(), ns);
+    let secret = api
+        .get(&reference.name)
+        .await
+        .map_err(|e| format!("{origin}: {e}"))?;
+    // Only `data`. `stringData` is write-only — the API server folds it into
+    // `data` on admission — so reading it would be reading a field that is
+    // never populated on the way out.
+    secret
+        .data
+        .as_ref()
+        .and_then(|d| d.get(&reference.key))
+        .map(|b| (origin.clone(), b.0.clone()))
+        .ok_or_else(|| format!("{origin}: the Secret exists but has no such key"))
+}
+
+async fn ca_from_config_map(
+    reference: &CaBundleRef,
+    ns: &str,
+    ctx: &Context,
+) -> Result<(String, Vec<u8>), String> {
+    let origin = format!("ConfigMap {ns}/{} key {}", reference.name, reference.key);
+    let api: Api<ConfigMap> = Api::namespaced(ctx.client.clone(), ns);
+    let cm = api
+        .get(&reference.name)
+        .await
+        .map_err(|e| format!("{origin}: {e}"))?;
+    // PEM is text, so `data` is where it normally is; `binaryData` is checked
+    // too because a bundle copied in with `--from-file` of a DER-ish name can
+    // land there, and "the key is right there in the YAML" is a miserable
+    // thing to argue with.
+    let from_text = cm
+        .data
+        .as_ref()
+        .and_then(|d| d.get(&reference.key))
+        .map(|s| s.as_bytes().to_vec());
+    let from_binary = cm
+        .binary_data
+        .as_ref()
+        .and_then(|d| d.get(&reference.key))
+        .map(|b| b.0.clone());
+    from_text
+        .or(from_binary)
+        .map(|bytes| (origin.clone(), bytes))
+        .ok_or_else(|| format!("{origin}: the ConfigMap exists but has no such key"))
+}
+
 /// Which pods exist right now, as addresses.
 ///
 /// `min` of what the spec asks for and what the StatefulSet says it has: on
 /// the way up, `status.replicas` lags the spec and the extra pods are not
 /// there yet; on the way down, it leads and the extra pods are on their way
 /// out. Either way the lower number is the set we can actually talk to.
-fn nodes(cluster: &KausCluster, live: Option<&StatefulSet>) -> Vec<Node> {
+fn nodes(cluster: &KausCluster, live: Option<&StatefulSet>, tls: Option<&Arc<Tls>>) -> Vec<Node> {
     let existing = live
         .and_then(|s| s.status.as_ref())
         .map(|st| st.replicas)
@@ -488,15 +614,21 @@ fn nodes(cluster: &KausCluster, live: Option<&StatefulSet>) -> Vec<Node> {
                 &cluster.namespace().unwrap_or_default(),
                 resources::HTTP_PORT,
             )
+            .with_tls(tls.cloned())
         })
         .collect()
 }
 
-async fn apply_indices(cluster: &KausCluster, live: Option<&StatefulSet>, ctx: &Context) -> Report {
+async fn apply_indices(
+    cluster: &KausCluster,
+    live: Option<&StatefulSet>,
+    tls: Option<&Arc<Tls>>,
+    ctx: &Context,
+) -> Report {
     if cluster.spec.indices.is_empty() {
         return Report::default();
     }
-    let nodes = nodes(cluster, live);
+    let nodes = nodes(cluster, live, tls);
     let report = kausd::reconcile_indices(&cluster.spec.indices, &nodes).await;
 
     Metrics::incr(&ctx.metrics.index_applied_total, report.accepted as u64);
@@ -551,6 +683,7 @@ async fn take_snapshot(
     cluster: &KausCluster,
     live: Option<&StatefulSet>,
     desired: &StatefulSet,
+    tls: Option<&Arc<Tls>>,
     ctx: &Context,
 ) -> Option<String> {
     let previous = cluster
@@ -571,7 +704,7 @@ async fn take_snapshot(
         return previous;
     }
 
-    let Some(node) = nodes(cluster, live).into_iter().next() else {
+    let Some(node) = nodes(cluster, live, tls).into_iter().next() else {
         return previous;
     };
 
@@ -714,6 +847,19 @@ fn build_status(
             cluster.metadata.generation,
         ),
     ];
+
+    // Nothing was applied if this is set; see `reconcile_once`. The condition
+    // is the only place the reason appears, so it says the whole of it.
+    if let Some(problem) = cluster.spec.config.problem(desired) {
+        conditions.push(condition(
+            "ConfigValid",
+            "False",
+            "InvalidConfigSpec",
+            &problem,
+            &now,
+            cluster.metadata.generation,
+        ));
+    }
 
     // Be blunt rather than letting someone discover it from diverging search
     // results, which is a thing you find out about weeks later from a user
@@ -1050,6 +1196,76 @@ mod tests {
         assert_eq!(s.phase.as_deref(), Some("Ready"));
     }
 
+    /// Every pod with the same node id is the misconfiguration with no
+    /// symptom: the cluster comes up, every pod claims every shard placed on
+    /// that id, and you find out from wrong search results. The operator can
+    /// prove it from the spec alone, so it does not have to guess.
+    #[test]
+    fn one_node_id_for_every_pod_is_refused_above_one_replica() {
+        let mut c = cluster(3);
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_NODE_ID".into(), "kaus".into());
+
+        let problem = c
+            .spec
+            .config
+            .problem(c.spec.replicas)
+            .expect("a spec that cannot work");
+        assert!(problem.contains("KAUS_NODE_ID"), "{problem}");
+        assert!(problem.contains("pod name"), "{problem}");
+
+        let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
+        let cond = s
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "ConfigValid")
+            .expect("the reason has to reach kubectl describe");
+        assert_eq!(cond.status, "False");
+        assert_eq!(cond.reason, "InvalidConfigSpec");
+        assert!(cond.message.contains("KAUS_NODE_ID"), "{}", cond.message);
+    }
+
+    /// One pod has nothing to duplicate. Refusing there would be the operator
+    /// overruling a configuration that demonstrably works — and scaling up is
+    /// its own edit, which the check above catches before the second pod is
+    /// created.
+    #[test]
+    fn a_single_pod_may_be_given_its_own_node_id() {
+        let mut c = cluster(1);
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_NODE_ID".into(), "kaus".into());
+        assert!(c.spec.config.problem(1).is_none());
+
+        let s = build_status(&c, Some(&sts_with(1, 1)), &Report::default(), None, None);
+        assert!(!s.conditions.iter().any(|c| c.type_ == "ConfigValid"));
+
+        // And the same spec at three replicas is refused, which is what makes
+        // the scale-up safe rather than merely late.
+        c.spec.replicas = 3;
+        assert!(c.spec.config.problem(3).is_some());
+    }
+
+    /// Only that one variable. `extraEnv` is the escape hatch for everything
+    /// this CRD does not model, and an operator that refused unfamiliar names
+    /// would be no escape hatch at all.
+    #[test]
+    fn other_extra_env_is_left_alone() {
+        let mut c = cluster(3);
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+        c.spec
+            .config
+            .extra_env
+            .insert("RUST_BACKTRACE".into(), "1".into());
+        assert!(c.spec.config.problem(3).is_none());
+    }
+
     #[test]
     fn several_replicas_without_replication_are_refused() {
         // The misconfiguration that costs the most to discover: each replica
@@ -1252,15 +1468,15 @@ mod tests {
     fn pod_addresses_follow_the_statefulset_and_never_exceed_what_exists() {
         let c = with_indices(3, &["products"]);
         // Scaling up: only the pod that exists is addressable.
-        let hosts: Vec<_> = nodes(&c, Some(&sts_with(1, 1)))
+        let hosts: Vec<_> = nodes(&c, Some(&sts_with(1, 1)), None)
             .into_iter()
             .map(|n| n.host)
             .collect();
         assert_eq!(hosts, vec!["demo-0.demo-headless.search.svc".to_string()]);
 
         // Scaling down: the spec is the ceiling, not the live count.
-        assert_eq!(nodes(&c, Some(&sts_with(9, 9))).len(), 3);
-        assert!(nodes(&c, None).is_empty());
+        assert_eq!(nodes(&c, Some(&sts_with(9, 9)), None).len(), 3);
+        assert!(nodes(&c, None, None).is_empty());
     }
 
     // ----------------------------------------------------------- failover ---

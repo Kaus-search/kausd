@@ -141,7 +141,7 @@ impl WalInner {
     fn sync(&mut self) -> Result<()> {
         self.file.flush()?;
         if self.unsynced {
-            self.file.get_ref().sync_data()?;
+            crate::fsutil::sync_file_data(self.file.get_ref())?;
             self.unsynced = false;
             self.last_sync = Instant::now();
         }
@@ -155,7 +155,7 @@ impl WalInner {
             // Seal the current segment: everything in it is final, so make it
             // durable regardless of policy before we stop writing to it.
             self.file.flush()?;
-            self.file.get_ref().sync_all()?;
+            crate::fsutil::sync_file_all(self.file.get_ref())?;
             let base = self.next_offset;
             let (file, bytes) = create_segment(&self.dir, base)?;
             self.file = file;
@@ -622,7 +622,7 @@ fn create_segment(dir: &Path, base: LogOffset) -> Result<(BufWriter<File>, u64)>
         .open(&path)?;
     f.write_all(MAGIC)?;
     f.write_all(&base.to_le_bytes())?;
-    f.sync_all()?;
+    crate::fsutil::sync_file_all(&f)?;
     let f = OpenOptions::new().append(true).open(&path)?;
     Ok((BufWriter::new(f), SEG_HEADER_LEN))
 }
@@ -686,7 +686,7 @@ fn recover(dir: &Path, segments: &mut Vec<LogOffset>) -> Result<LogOffset> {
             // that verified, and treat every later segment as unreachable.
             let f = OpenOptions::new().write(true).open(&path)?;
             f.set_len(good_len)?;
-            f.sync_all()?;
+            crate::fsutil::sync_file_all(&f)?;
             if good_len == SEG_HEADER_LEN && last_offset.is_none() && i > 0 {
                 damaged_from = Some(i);
             } else {

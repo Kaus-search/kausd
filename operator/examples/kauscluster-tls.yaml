@@ -1,0 +1,76 @@
+# A KausCluster whose pods serve HTTPS, and an operator that verifies them.
+#
+# Everything TLS is under `spec.tls`, and it is two jobs rather than one:
+#
+#   certSecret   mounts a certificate INTO the pods and points kausd at it,
+#                so the pods serve HTTPS at all.
+#   caSecret     tells the OPERATOR what to trust when it then dials them.
+#
+# They are separate because they are separate facts. The second cannot live
+# in `config.extraEnv` either way: that is a map<string,string> and cannot
+# reference the object holding the CA.
+#
+# Everything else follows automatically from `certSecret` being set: the
+# rendered peer URLs become https://, the generated probes get
+# `scheme: HTTPS`, and the operator's own client speaks TLS. One answer,
+# three consumers, no way for them to disagree. See operator/README.md, "TLS".
+#
+# This assumes cert-manager has written a Certificate to a Secret named
+# `kausd-tls` in this namespace, with the usual keys (tls.crt, tls.key,
+# ca.crt), and that its dnsNames cover the per-pod DNS names:
+#
+#   dnsNames:
+#     - "*.search-headless.search.svc"
+#
+# If yours covers a single name instead -- one certificate for the Service,
+# shared by every replica -- set spec.tls.serverName to that name rather than
+# switching verification off.
+#
+# Applying this to an existing cluster rolls the pods: `certSecret` renders
+# two more variables into the ConfigMap, which changes the hash stamped on
+# the pod template. The operator takes a snapshot first, as it does before
+# any rollout.
+apiVersion: kaus.sh/v1alpha1
+kind: KausCluster
+metadata:
+  name: search
+  namespace: search
+spec:
+  replicas: 1
+  version: "0.2.0"
+  storage:
+    size: 50Gi
+
+  tls:
+    # The server half. Mounted read-only at /etc/kaus-tls, mode 0400, and
+    # KAUS_TLS_CERT / KAUS_TLS_KEY are rendered to point at it.
+    certSecret:
+      name: kausd-tls
+      certKey: tls.crt # the default; shown for clarity
+      keyKey: tls.key # the default
+
+    # The client half. The same Secret, because cert-manager puts the issuing
+    # CA next to the key material. The operator needs `get` on Secrets in
+    # this namespace; deploy/rbac.yaml grants it. A CA certificate is public,
+    # so if yours lives in a ConfigMap use `caConfigMap` instead and you can
+    # delete that RBAC rule.
+    caSecret:
+      name: kausd-tls
+      key: ca.crt # the default
+
+    # Left unset: the operator requires the certificate to cover the address
+    # it dialled, i.e. search-0.search-headless.search.svc. Set it only if
+    # your certificate carries a different name. It is still full
+    # verification -- the chain must still reach the CA above.
+    # serverName: search.search.svc
+
+    # Deliberately absent, which means false. Setting it would accept any
+    # certificate from anything answering on the pod's address: encryption
+    # with no authentication. Try serverName above first -- a name mismatch
+    # is the usual reason people reach for this, and it does not need it.
+    # insecureSkipVerify: true
+
+  indices:
+    - name: products
+      schema: |
+        {"fields": [{"name": "id", "type": "keyword", "stored": true}]}

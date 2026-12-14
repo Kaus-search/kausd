@@ -2,7 +2,8 @@
 #
 # The scope is deliberately narrow: the operator reads KausClusters, writes
 # exactly four kinds of object, holds one Lease, reads Pods and writes Events.
-# It never reads Secrets, never writes to a Pod and never needs node-level
+# It reads Secrets for exactly one purpose — the CA bundle named by
+# `spec.tls.caSecret` — never writes to a Pod and never needs node-level
 # access. If you
 # restrict it to a single namespace with `--namespace`, swap the
 # ClusterRoleBinding below for a RoleBinding in that namespace (the CRD itself
@@ -13,6 +14,8 @@
 # network reachability, not RBAC: a NetworkPolicy in the managed namespace has
 # to allow it, and nothing here will tell you if it does not except an
 # `IndicesReconciled=False` condition saying the replicas were unreachable.
+# When those pods serve TLS, the certificate the operator will accept comes
+# from `spec.tls`; see the Secrets rule below.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -56,6 +59,26 @@ rules:
     resources: ["services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
 
+  # Secrets, read only, and for one thing: the CA bundle a KausCluster names
+  # in `spec.tls.caSecret`, so the operator can verify the certificate its
+  # pods serve. `config.extraEnv` is a map of strings and cannot reference a
+  # Secret, which is why the CRD has a field for it and why this rule exists.
+  #
+  # This is a real widening — `get` on Secrets in the managed namespaces is
+  # not nothing — so three things about it are worth saying plainly:
+  #
+  #   * it is `get` and `list`/`watch`, not any write verb. The operator
+  #     never creates, edits or deletes a Secret;
+  #   * it is only ever read when a KausCluster asks for it by name, and only
+  #     when its pods actually serve TLS;
+  #   * a cluster that keeps its CA in a ConfigMap (`spec.tls.caConfigMap`)
+  #     needs none of this — the ConfigMap grant above already covers it, and
+  #     a CA certificate is public anyway. If your KausClusters do that, you
+  #     can delete this rule.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list", "watch"]
+
   # Leader election. One Lease, named `kaus-operator`, in the operator's own
   # namespace. It is in the ClusterRole rather than a Role because the rest of
   # the operator's permissions are, and splitting it would mean two bindings
@@ -78,7 +101,7 @@ rules:
   #     recoverable from the other replicas in a single-node v0.1 deployment.
   #   - persistentvolumeclaims. The StatefulSet controller creates them from the
   #     volumeClaimTemplate; the operator has no business touching them.
-  #   - secrets and nodes.
+  #   - nodes, and any write verb on secrets.
   #   - any write verb on pods. Failover changes which kausd node leads a
   #     shard; it never deletes, evicts or patches a pod to get there.
 ---

@@ -69,6 +69,11 @@ spec:
                       Additional raw environment variables for the container. Escape hatch for
                       flags this CRD does not model yet; they are set *after* the generated
                       `KAUS_*` variables, so they win.
+
+                      Values are literals and a StatefulSet has one pod template, so every
+                      pod gets the same string. `KAUS_NODE_ID` is refused here above one
+                      replica for that reason: identical node ids make placement and
+                      leadership meaningless. Leave it unset and kausd uses the pod name.
                     type: object
                   logFormat:
                     default: json
@@ -473,6 +478,152 @@ spec:
                     description: |-
                       Volume size, e.g. `50Gi`. Must hold the index, the doc store, the
                       counter store, the WAL and one snapshot being written.
+                    type: string
+                type: object
+              tls:
+                default:
+                  insecureSkipVerify: false
+                description: |-
+                  What the *operator's own client* trusts when the pods serve HTTPS.
+
+                  This does not switch TLS on; `config.extraEnv` does, by giving kausd
+                  `KAUS_TLS_CERT` and `KAUS_TLS_KEY`. It says what the operator should
+                  believe about the certificate it then meets.
+                properties:
+                  caConfigMap:
+                    description: |-
+                      Trust the PEM CA bundle held in this ConfigMap, in the same namespace.
+
+                      The same thing for setups that keep the CA certificate — which is
+                      public — out of Secrets. Kubernetes' own
+                      `kube-root-ca.crt`-style bundles live in ConfigMaps, so this is the
+                      field to use with a cluster trust-bundle controller.
+
+                      Setting both this and `caSecret` is rejected rather than silently
+                      resolved in some order nobody can remember.
+                    nullable: true
+                    properties:
+                      key:
+                        default: ca.crt
+                        description: |-
+                          Which key in it holds the PEM. Defaults to `ca.crt`, which is what
+                          cert-manager and Kubernetes' own CA ConfigMaps use.
+                        type: string
+                      name:
+                        description: |-
+                          Object name. Same namespace as the KausCluster; there is deliberately
+                          no cross-namespace form, because that is a privilege-escalation
+                          question dressed up as a convenience.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  caSecret:
+                    description: |-
+                      Trust the PEM CA bundle held in this Secret, in the same namespace as
+                      the KausCluster.
+
+                      This is the field `config.extraEnv` cannot replace: `extraEnv` is a
+                      `map<string,string>`, so it can hold a path but not a reference to the
+                      object that supplies the bytes. A cert-manager Certificate writes its
+                      issuing CA to `ca.crt` of the Secret it manages, which is this field's
+                      default key, so the common case is three words of YAML.
+
+                      The operator needs `get` on Secrets in that namespace; `deploy/rbac.yaml`
+                      grants it. A missing Secret, or a missing key, is reported and nothing
+                      falls back to trusting more than it should.
+                    nullable: true
+                    properties:
+                      key:
+                        default: ca.crt
+                        description: |-
+                          Which key in it holds the PEM. Defaults to `ca.crt`, which is what
+                          cert-manager and Kubernetes' own CA ConfigMaps use.
+                        type: string
+                      name:
+                        description: |-
+                          Object name. Same namespace as the KausCluster; there is deliberately
+                          no cross-namespace form, because that is a privilege-escalation
+                          question dressed up as a convenience.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  certSecret:
+                    description: |-
+                      Mount this Secret into the kausd pods and point kausd at it, so the
+                      pods actually serve HTTPS.
+
+                      This is the only way to get a certificate *into* a pod through this
+                      CRD: there is no general extra-volumes field, and `config.extraEnv`
+                      can set `KAUS_TLS_CERT` to a path but cannot put a file there. A
+                      cert-manager Certificate's Secret has exactly the three keys this
+                      expects (`tls.crt`, `tls.key`, and `ca.crt` for `caSecret` above), so
+                      in the common case the same Secret is named twice and nothing else is
+                      needed.
+
+                      Setting this renders `KAUS_TLS_CERT` and `KAUS_TLS_KEY` into the
+                      cluster's ConfigMap, which changes the hash stamped on the pod
+                      template — so turning TLS on rolls the pods, with the operator's usual
+                      snapshot first. `config.extraEnv` still wins if it sets either
+                      variable itself, in which case the Secret is still mounted and the
+                      path is yours to get right.
+
+                      Rotation is the kubelet's: it refreshes the mounted files in place.
+                      Whether kausd picks a new certificate up without a restart is kausd's
+                      question, not this field's.
+                    nullable: true
+                    properties:
+                      certKey:
+                        default: tls.crt
+                        description: |-
+                          Key holding the PEM certificate chain. Defaults to `tls.crt`, the
+                          `kubernetes.io/tls` convention.
+                        type: string
+                      keyKey:
+                        default: tls.key
+                        description: Key holding the PEM private key. Defaults to `tls.key`.
+                        type: string
+                      name:
+                        description: Secret name, in the KausCluster's namespace.
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  insecureSkipVerify:
+                    default: false
+                    description: |-
+                      Accept **any** certificate from whatever answers on the pod's address:
+                      expired, self-signed, issued for a different name, or presented by
+                      something that is not kausd at all.
+
+                      This turns the connection into encryption without authentication. On a
+                      cluster network that means anything able to win a DNS race or occupy
+                      the address can read the index schemas the operator applies and can
+                      answer its snapshot and promotion requests. It is here because
+                      self-signed test clusters are real, and it is off unless you write it
+                      down.
+
+                      Before reaching for it, try `serverName`: a name mismatch is the
+                      common reason people disable verification, and `serverName` fixes that
+                      without giving up the rest.
+                    type: boolean
+                  serverName:
+                    description: |-
+                      Verify every pod's certificate against this name instead of the pod's
+                      own DNS name.
+
+                      By default the operator requires the certificate to cover the address
+                      it dialled — `{statefulset}-{ordinal}.{headless}.{namespace}.svc` —
+                      because a name that matches the address is the only thing proving the
+                      answer came from the pod we meant. A certificate issued for the
+                      Service name, or one shared unchanged by every replica, will not cover
+                      those, and this field is the supported way to say so.
+
+                      It is **not** an escape hatch: the chain must still reach a trusted
+                      CA, and the certificate must still carry this name. It only changes
+                      *which* name is required.
+                    nullable: true
                     type: string
                 type: object
               version:

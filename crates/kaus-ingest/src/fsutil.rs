@@ -18,6 +18,49 @@ use kaus_core::{KausError, Result};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Every fsync this crate issues goes through [`sync_file_data`],
+/// [`sync_file_all`] or [`fsync_dir`], and each of them bumps one of these.
+///
+/// They exist so a test can assert that a [`crate::SyncPolicy`] *calls* fsync
+/// rather than only claiming to. Be precise about what that proves: it proves
+/// the call was made. It proves nothing about whether the drive honoured it —
+/// a disk that lies about its write cache acknowledges an fsync it has not
+/// completed, and no counter in this process can see that.
+///
+/// The counters are process-global and never reset, so a test must take a
+/// delta and must serialise itself against any other test in the same binary
+/// that syncs. The cost is one relaxed increment next to a device flush, which
+/// is not measurable.
+static FSYNC_FILES: AtomicU64 = AtomicU64::new(0);
+static FSYNC_DIRS: AtomicU64 = AtomicU64::new(0);
+
+/// How many file fsyncs this process has issued. See the note on the counters.
+pub fn fsync_file_count() -> u64 {
+    FSYNC_FILES.load(Ordering::Relaxed)
+}
+
+/// How many directory fsyncs this process has issued.
+pub fn fsync_dir_count() -> u64 {
+    FSYNC_DIRS.load(Ordering::Relaxed)
+}
+
+/// `sync_data` (`fdatasync`) on a file, counted.
+///
+/// Enough for an append-only log: `fdatasync` is specified to persist the
+/// metadata needed to retrieve the data, which includes the new file length.
+/// It skips only the metadata nothing depends on, such as mtime.
+pub fn sync_file_data(f: &File) -> std::io::Result<()> {
+    FSYNC_FILES.fetch_add(1, Ordering::Relaxed);
+    f.sync_data()
+}
+
+/// `sync_all` on a file, counted.
+pub fn sync_file_all(f: &File) -> std::io::Result<()> {
+    FSYNC_FILES.fetch_add(1, Ordering::Relaxed);
+    f.sync_all()
+}
 
 /// fsync a directory so entries created or renamed inside it survive a crash.
 ///
@@ -26,6 +69,7 @@ use std::path::Path;
 /// because the alternative — refusing to snapshot at all — is worse. On the
 /// platforms Kaus targets (Linux, macOS) this does work.
 pub fn fsync_dir(dir: &Path) {
+    FSYNC_DIRS.fetch_add(1, Ordering::Relaxed);
     match File::open(dir) {
         Ok(f) => {
             if let Err(e) = f.sync_all() {
@@ -50,7 +94,7 @@ pub fn fsync_tree(root: &Path) -> Result<()> {
     }
     let meta = fs::metadata(root)?;
     if meta.is_file() {
-        File::open(root)?.sync_all()?;
+        sync_file_all(&File::open(root)?)?;
         return Ok(());
     }
     for entry in fs::read_dir(root)? {
@@ -167,7 +211,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     {
         let mut f = File::create(&tmp)?;
         f.write_all(bytes)?;
-        f.sync_all()?;
+        sync_file_all(&f)?;
     }
     fs::rename(&tmp, path)?;
     if let Some(parent) = path.parent() {

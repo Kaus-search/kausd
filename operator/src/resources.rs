@@ -14,8 +14,8 @@ use k8s_openapi::api::core::v1::{
     Affinity, ConfigMap, ConfigMapVolumeSource, Container, ContainerPort, EnvVar, HTTPGetAction,
     KeyToPath, Lifecycle, LifecycleHandler, PersistentVolumeClaim, PersistentVolumeClaimSpec,
     PodAffinityTerm, PodAntiAffinity, PodSecurityContext, PodSpec, PodTemplateSpec, Probe,
-    SeccompProfile, SecurityContext, Service, ServicePort, ServiceSpec, SleepAction,
-    TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
+    SeccompProfile, SecretVolumeSource, SecurityContext, Service, ServicePort, ServiceSpec,
+    SleepAction, TopologySpreadConstraint, Volume, VolumeMount, VolumeResourceRequirements,
     WeightedPodAffinityTerm,
 };
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
@@ -34,6 +34,17 @@ pub const DATA_DIR: &str = "/var/lib/kaus";
 
 /// Where the rendered ConfigMap lands.
 pub const CONFIG_DIR: &str = "/etc/kaus";
+
+/// Where `spec.tls.certSecret` is mounted, when there is one.
+///
+/// A sibling of [`CONFIG_DIR`] and deliberately not a subdirectory of it:
+/// nesting one volume inside another works, until the order the kubelet
+/// mounts them in stops being the order you assumed, and then it is an
+/// empty directory and a kausd that will not start.
+pub const TLS_DIR: &str = "/etc/kaus-tls";
+
+/// Volume (and volume-mount) name for that Secret.
+const TLS_VOLUME: &str = "tls";
 
 /// The one port kausd listens on: HTTP API, `/healthz`, `/readyz`, `/metrics`.
 pub const HTTP_PORT: i32 = 8080;
@@ -169,6 +180,25 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
         vars.push(ev("KAUS_PEERS", &peers(cluster)));
     }
 
+    // Serving TLS. The Secret is mounted at `TLS_DIR` by `stateful_set`;
+    // these two variables are what tell kausd to use it, and they are what
+    // `serves_tls` and the probe scheme key off.
+    //
+    // Skipped per variable when `config.extraEnv` sets it, for the same
+    // reason `KAUS_PEERS` is: two entries with one name in a container's
+    // `env` is something Kubernetes permits and nothing defines, and the
+    // person who wrote the override should get their value. The Secret is
+    // still mounted either way, so an override that points somewhere inside
+    // `TLS_DIR` is a supported thing to do.
+    if let Some(cert) = &cluster.spec.tls.cert_secret {
+        if !cfg.extra_env.contains_key("KAUS_TLS_CERT") {
+            vars.push(ev("KAUS_TLS_CERT", &format!("{TLS_DIR}/{}", cert.cert_key)));
+        }
+        if !cfg.extra_env.contains_key("KAUS_TLS_KEY") {
+            vars.push(ev("KAUS_TLS_KEY", &format!("{TLS_DIR}/{}", cert.key_key)));
+        }
+    }
+
     for (k, v) in &cfg.extra_env {
         vars.push(ev(k, v));
     }
@@ -220,14 +250,103 @@ pub fn peers(cluster: &KausCluster) -> String {
 /// only way to give it those through this CRD is `config.extraEnv`. So this
 /// reads the one place the answer can be.
 ///
-/// Note what this does *not* fix: the operator's own client speaks plain
-/// HTTP to the pods, and the generated probes do not set `scheme: HTTPS`.
-/// Turning TLS on today therefore breaks index reconciliation, snapshots,
-/// failover and the probes. This function exists so that the peer addresses
-/// are not also wrong when that is fixed.
-fn serves_tls(cluster: &KausCluster) -> bool {
+/// Three things read this: the peer addresses, the probe scheme, and the
+/// operator's own client (`controller::tls_for`). All three are addresses
+/// someone dials, and all three are wrong in the same way if they disagree
+/// with what the port is actually serving — which is why they are all
+/// derived from this one answer rather than from three separate fields that
+/// can be set inconsistently.
+///
+/// Note what it reads, and what it does not. It reads `config.extraEnv`,
+/// which is what actually configures kausd. It deliberately does **not**
+/// read `spec.tls`: that field says what the *operator* should trust when
+/// the pods serve HTTPS, and a cluster that names a CA but never gives kausd
+/// a certificate is still a plain-HTTP cluster. Letting `spec.tls` flip this
+/// would make the probes and the peer URLs say `https` to a port serving
+/// cleartext.
+pub(crate) fn serves_tls(cluster: &KausCluster) -> bool {
     let env = &cluster.spec.config.extra_env;
-    env.contains_key("KAUS_TLS_CERT") || env.contains_key("KAUS_TLS_KEY")
+    cluster.spec.tls.cert_secret.is_some()
+        || env.contains_key("KAUS_TLS_CERT")
+        || env.contains_key("KAUS_TLS_KEY")
+}
+
+/// What the kausd container mounts.
+///
+/// A function rather than a literal because `spec.tls.certSecret` adds a
+/// fourth entry; the three below are unconditional and unchanged.
+fn volume_mounts(cluster: &KausCluster) -> Vec<VolumeMount> {
+    let mut mounts = vec![
+        VolumeMount {
+            name: "data".to_string(),
+            mount_path: DATA_DIR.to_string(),
+            ..Default::default()
+        },
+        VolumeMount {
+            name: "config".to_string(),
+            mount_path: CONFIG_DIR.to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        },
+        // The root filesystem is read-only, so anything that wants a scratch
+        // file needs somewhere to put it.
+        VolumeMount {
+            name: "tmp".to_string(),
+            mount_path: "/tmp".to_string(),
+            ..Default::default()
+        },
+    ];
+    if cluster.spec.tls.cert_secret.is_some() {
+        mounts.push(VolumeMount {
+            name: TLS_VOLUME.to_string(),
+            mount_path: TLS_DIR.to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+    }
+    mounts
+}
+
+fn volumes(cluster: &KausCluster) -> Vec<Volume> {
+    let mut volumes = vec![
+        Volume {
+            name: "config".to_string(),
+            config_map: Some(ConfigMapVolumeSource {
+                name: config_map_name(cluster),
+                items: Some(config_map_items(cluster)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        Volume {
+            name: "tmp".to_string(),
+            empty_dir: Some(Default::default()),
+            ..Default::default()
+        },
+    ];
+    if let Some(cert) = &cluster.spec.tls.cert_secret {
+        volumes.push(Volume {
+            name: TLS_VOLUME.to_string(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(cert.name.clone()),
+                // 0400. The pod runs as 65532 with fsGroup 65532, so the
+                // file is readable by kausd and by nothing else. A private
+                // key at the default 0644 is the kind of thing a cluster
+                // scanner flags and is right to.
+                default_mode: Some(0o400),
+                // The whole Secret, not just the two keys: a cert-manager
+                // Secret also carries `ca.crt`, and mounting only what we
+                // name here would quietly drop it.
+                items: None,
+                // The pod must not start without it. `optional: true` would
+                // give an empty directory and a kausd that fails to bind,
+                // which is a worse version of the same outcome.
+                optional: Some(false),
+            }),
+            ..Default::default()
+        });
+    }
+    volumes
 }
 
 /// The command that works out a pod's role before starting kausd.
@@ -392,14 +511,14 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
         // probe with a long failure budget instead of a huge readiness delay —
         // once startup succeeds, the readiness probe reacts quickly again.
         startup_probe: Some(Probe {
-            http_get: Some(http_get("/readyz")),
+            http_get: Some(http_get(cluster, "/readyz")),
             period_seconds: Some(10),
             timeout_seconds: Some(3),
             failure_threshold: Some(STARTUP_FAILURE_THRESHOLD),
             ..Default::default()
         }),
         readiness_probe: Some(Probe {
-            http_get: Some(http_get("/readyz")),
+            http_get: Some(http_get(cluster, "/readyz")),
             period_seconds: Some(5),
             timeout_seconds: Some(3),
             success_threshold: Some(1),
@@ -413,7 +532,7 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
         // restarting a replica that is simply still replaying would restart it
         // forever.
         liveness_probe: Some(Probe {
-            http_get: Some(http_get("/healthz")),
+            http_get: Some(http_get(cluster, "/healthz")),
             period_seconds: Some(10),
             timeout_seconds: Some(5),
             failure_threshold: Some(6),
@@ -441,26 +560,7 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
             }),
             ..Default::default()
         }),
-        volume_mounts: Some(vec![
-            VolumeMount {
-                name: "data".to_string(),
-                mount_path: DATA_DIR.to_string(),
-                ..Default::default()
-            },
-            VolumeMount {
-                name: "config".to_string(),
-                mount_path: CONFIG_DIR.to_string(),
-                read_only: Some(true),
-                ..Default::default()
-            },
-            // The root filesystem is read-only, so anything that wants a scratch
-            // file needs somewhere to put it.
-            VolumeMount {
-                name: "tmp".to_string(),
-                mount_path: "/tmp".to_string(),
-                ..Default::default()
-            },
-        ]),
+        volume_mounts: Some(volume_mounts(cluster)),
         ..Default::default()
     };
 
@@ -500,22 +600,7 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
         } else {
             Some(spec.scheduling.tolerations.clone())
         },
-        volumes: Some(vec![
-            Volume {
-                name: "config".to_string(),
-                config_map: Some(ConfigMapVolumeSource {
-                    name: config_map_name(cluster),
-                    items: Some(config_map_items(cluster)),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            Volume {
-                name: "tmp".to_string(),
-                empty_dir: Some(Default::default()),
-                ..Default::default()
-            },
-        ]),
+        volumes: Some(volumes(cluster)),
         ..Default::default()
     };
 
@@ -631,11 +716,24 @@ fn anti_affinity(cluster: &KausCluster) -> Affinity {
     }
 }
 
-fn http_get(path: &str) -> HTTPGetAction {
+/// A probe target on the pod's own HTTP port.
+///
+/// The scheme follows [`serves_tls`] for the same reason the peer addresses do:
+/// the kubelet opens the connection itself, and a plain-HTTP probe against a
+/// port serving TLS does not fail politely. It fails every time, so the pod
+/// never becomes Ready, the liveness probe restarts it, and the pod logs show
+/// a TLS handshake error from an address you cannot tie to anything --
+/// the kubelet is not in the peer list and has no pod name.
+///
+/// `HTTPS` here only means "speak TLS". The kubelet does not verify the
+/// certificate for either scheme, so a self-signed or cluster-CA certificate
+/// probes the same as a public one; that is Kubernetes' behaviour, not a
+/// choice made here.
+fn http_get(cluster: &KausCluster, path: &str) -> HTTPGetAction {
     HTTPGetAction {
         path: Some(path.to_string()),
         port: IntOrString::String("http".to_string()),
-        scheme: Some("HTTP".to_string()),
+        scheme: Some(if serves_tls(cluster) { "HTTPS" } else { "HTTP" }.to_string()),
         ..Default::default()
     }
 }
@@ -671,6 +769,7 @@ mod tests {
                 snapshot: Default::default(),
                 failover: Default::default(),
                 scheduling: Default::default(),
+                tls: Default::default(),
                 labels: Default::default(),
             },
         );
@@ -822,6 +921,161 @@ mod tests {
             .insert("KAUS_TLS_KEY".into(), "/etc/tls/tls.key".into());
         assert!(peers(&c).starts_with("demo-0=https://"), "{}", peers(&c));
         assert!(!peers(&c).contains("http://"), "{}", peers(&c));
+    }
+
+    fn with_cert_secret() -> KausCluster {
+        let mut c = cluster();
+        c.spec.tls.cert_secret = Some(crate::crd::ServingCertRef {
+            name: "kausd-tls".into(),
+            cert_key: "tls.crt".into(),
+            key_key: "tls.key".into(),
+        });
+        c
+    }
+
+    /// `spec.tls.certSecret` is the only way a certificate can get *into* a
+    /// pod through this CRD, so it has to do all three things: mount the
+    /// Secret, point kausd at the files, and make everything that reads
+    /// `serves_tls` agree that this cluster is now HTTPS.
+    #[test]
+    fn a_serving_cert_secret_is_mounted_and_pointed_at() {
+        let c = with_cert_secret();
+
+        let vars = env_map(&c);
+        assert_eq!(vars["KAUS_TLS_CERT"], "/etc/kaus-tls/tls.crt");
+        assert_eq!(vars["KAUS_TLS_KEY"], "/etc/kaus-tls/tls.key");
+        assert!(serves_tls(&c), "the pods serve TLS once there is a cert");
+        assert!(peers(&c).contains("https://"), "{}", peers(&c));
+
+        let sts = stateful_set(&c, "abc");
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+        let volume = pod
+            .volumes
+            .unwrap()
+            .into_iter()
+            .find(|v| v.name == "tls")
+            .expect("a tls volume");
+        let secret = volume.secret.expect("from a Secret");
+        assert_eq!(secret.secret_name.as_deref(), Some("kausd-tls"));
+        assert_eq!(
+            secret.optional,
+            Some(false),
+            "the pod must not start without it"
+        );
+        assert_eq!(
+            secret.default_mode,
+            Some(0o400),
+            "a private key is not 0644"
+        );
+
+        let mount = pod.containers[0]
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|m| m.name == "tls")
+            .expect("a tls mount");
+        assert_eq!(mount.mount_path, "/etc/kaus-tls");
+        assert_eq!(mount.read_only, Some(true));
+        assert!(
+            !mount.mount_path.starts_with(&format!("{CONFIG_DIR}/")),
+            "the Secret must not be mounted inside the ConfigMap volume"
+        );
+    }
+
+    /// Turning TLS on has to roll the pods, or they go on serving cleartext
+    /// while the peer URLs and the probes say `https`. The ConfigMap hash is
+    /// what does it, so the rendered env has to be in the ConfigMap.
+    #[test]
+    fn adding_a_serving_cert_changes_the_config_hash() {
+        let before = config_hash(&config_map(&cluster()));
+        let after = config_hash(&config_map(&with_cert_secret()));
+        assert_ne!(before, after);
+    }
+
+    /// `config.extraEnv` is documented as applied last and winning. A path
+    /// override must not produce two `KAUS_TLS_CERT` entries, which is a
+    /// thing Kubernetes permits and nothing defines.
+    #[test]
+    fn an_extra_env_path_override_replaces_the_rendered_one() {
+        let mut c = with_cert_secret();
+        c.spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_CERT".into(), "/etc/kaus-tls/chain.pem".into());
+
+        let names: Vec<_> = env(&c)
+            .into_iter()
+            .filter(|e| e.name == "KAUS_TLS_CERT")
+            .collect();
+        assert_eq!(names.len(), 1, "exactly one entry: {names:?}");
+        assert_eq!(names[0].value.as_deref(), Some("/etc/kaus-tls/chain.pem"));
+        // The key was not overridden, so it still comes from the Secret.
+        assert_eq!(env_map(&c)["KAUS_TLS_KEY"], "/etc/kaus-tls/tls.key");
+    }
+
+    /// A cluster that says nothing about TLS must render exactly what it
+    /// always did: three volume mounts, two volumes, no `KAUS_TLS_*`.
+    #[test]
+    fn a_cluster_without_tls_renders_no_tls_anything() {
+        let c = cluster();
+        assert!(!serves_tls(&c));
+        let vars = env_map(&c);
+        assert!(!vars.contains_key("KAUS_TLS_CERT"));
+        assert!(!vars.contains_key("KAUS_TLS_KEY"));
+
+        let sts = stateful_set(&c, "abc");
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod.volumes.unwrap().len(), 2);
+        assert_eq!(pod.containers[0].volume_mounts.as_ref().unwrap().len(), 3);
+    }
+
+    /// Every scheme a probe can carry, for every probe. The kubelet dials
+    /// these itself, so a plain-HTTP probe against a TLS port never succeeds
+    /// and the pod never becomes Ready — a cluster that is wholly broken by
+    /// a setting that reads like it only concerns clients.
+    #[test]
+    fn probe_schemes_follow_whether_the_pods_serve_tls() {
+        fn schemes(c: &KausCluster) -> Vec<String> {
+            let sts = stateful_set(c, "abc");
+            let container = sts
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap()
+                .containers
+                .remove(0);
+            [
+                container.startup_probe,
+                container.readiness_probe,
+                container.liveness_probe,
+            ]
+            .into_iter()
+            .map(|p| p.unwrap().http_get.unwrap().scheme.unwrap())
+            .collect()
+        }
+
+        assert_eq!(schemes(&cluster()), vec!["HTTP", "HTTP", "HTTP"]);
+
+        let mut tls = cluster();
+        tls.spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+        assert_eq!(schemes(&tls), vec!["HTTPS", "HTTPS", "HTTPS"]);
+
+        // The key alone is enough: `serves_tls` is deliberately an `||`, so a
+        // half-written config probes as TLS rather than as plain HTTP. kausd
+        // refuses to start with one of the two, and a probe that matched the
+        // *missing* half would describe a server that never exists.
+        let mut key_only = cluster();
+        key_only
+            .spec
+            .config
+            .extra_env
+            .insert("KAUS_TLS_KEY".into(), "/etc/tls/tls.key".into());
+        assert_eq!(schemes(&key_only), vec!["HTTPS", "HTTPS", "HTTPS"]);
     }
 
     /// Every rendered object has to be a pure function of the spec, or

@@ -407,8 +407,8 @@ KAUS_PEERS=demo-0=http://demo-0.demo-headless.search.svc:8080,
   get your value and not a coin toss. Override it if your pods are reachable
   by some other address — and then the list is yours to keep correct.
 - **`https` when the pods serve TLS**, i.e. when `config.extraEnv` sets
-  `KAUS_TLS_CERT` or `KAUS_TLS_KEY`. Be warned that TLS does not actually
-  work yet for other reasons — see the list at the bottom.
+  `KAUS_TLS_CERT` or `KAUS_TLS_KEY`. The probes and the operator's own client
+  are derived from the same answer — see "TLS" below.
 
 ### This changes when your pods restart
 
@@ -423,6 +423,87 @@ Two consequences, both deliberate:
   refuses to open any index that places a shard there, and skips it when
   shipping writes. The restart is what teaches them. The operator takes a
   snapshot first, as it does before any rollout, so the replay is short.
+
+## TLS
+
+Serving it is one job and trusting it is another. Both are `spec.tls`, and
+in the usual cert-manager setup both name the same Secret:
+
+```yaml
+spec:
+  tls:
+    certSecret:              # the pods serve HTTPS with this
+      name: kausd-tls
+    caSecret:                # the operator verifies them against this
+      name: kausd-tls
+      key: ca.crt            # the default
+```
+
+`certSecret` mounts the Secret read-only at `/etc/kaus-tls`, mode `0400`,
+and renders `KAUS_TLS_CERT` and `KAUS_TLS_KEY` pointing at it. It is the only
+way to get a certificate *into* a pod through this CRD: there is no general
+extra-volumes field, and `config.extraEnv` can set a path but cannot put a
+file there.
+
+Three other things follow from it, all from one function
+(`resources::serves_tls`) so they cannot drift apart: the rendered peer URLs
+become `https://`, the generated liveness and readiness probes get
+`scheme: HTTPS`, and the operator's own client switches to TLS. Setting
+`KAUS_TLS_CERT` in `config.extraEnv` has the same effect on all three, for
+pods whose certificate arrives some other way.
+
+| Field | Default | What it means |
+| --- | --- | --- |
+| `certSecret` | unset | Mount this Secret at `/etc/kaus-tls` and serve HTTPS from it. `certKey`/`keyKey` default to `tls.crt`/`tls.key`. |
+| `caSecret` | unset | Trust the PEM bundle at `key` in this Secret, in the KausCluster's namespace. Needs `get` on Secrets — see `deploy/rbac.yaml`. |
+| `caConfigMap` | unset | The same, from a ConfigMap. A CA certificate is public, so this is the lighter grant. Setting both is rejected. |
+| `serverName` | unset | Verify every pod's certificate against this name instead of the pod's own DNS name. Still full verification. |
+| `insecureSkipVerify` | `false` | Verify nothing at all. |
+
+Turning TLS on rolls the pods: `certSecret` adds two variables to the
+rendered ConfigMap, which changes the hash stamped on the pod template. The
+operator takes its usual pre-rollout snapshot first. Rotation afterwards is
+the kubelet's — it refreshes the mounted files in place — and whether kausd
+picks up a new certificate without a restart is kausd's question, not the
+operator's.
+
+### What it verifies, and what to do when that fails
+
+By default the operator requires the certificate to cover the address it
+dialled — `{statefulset}-{ordinal}.{headless}.{namespace}.svc` — and to chain
+to a CA you named. A cert-manager Certificate with
+`dnsNames: ["*.demo-headless.search.svc"]` satisfies both and needs nothing
+else.
+
+Two failures are common, and they look different in the status:
+
+- **`UnknownIssuer`** — the certificate is fine, you have not told the
+  operator who signed it. With no `caSecret`/`caConfigMap` the operator
+  trusts only its own container's CA store, which will not contain a
+  cluster-private CA. Name the CA.
+- **`certificate not valid for name ...`** — the chain is trusted, the name
+  is not covered. Either reissue with the per-pod names, or set
+  `serverName` to a name the certificate *does* carry. `serverName` keeps
+  the chain check; it only changes which name is required.
+
+`insecureSkipVerify: true` makes both go away by accepting any certificate
+from anything that answers on the address. That is encryption without
+authentication: on the cluster network, anything that can occupy the address
+can then read the index schemas the operator applies and answer its snapshot
+and promotion requests. Reach for `serverName` first; a name mismatch is the
+usual reason people disable verification, and it does not require this.
+
+### When the trust cannot be assembled
+
+A named Secret that is not there, a key that is not in it, a bundle that is
+not PEM: the operator does **not** fall back to plain HTTP and does not fall
+back to trusting the certificate. It talks to no replica for that pass,
+emits a `TlsClientUnavailable` Warning Event, and the reason appears in the
+`IndicesReconciled` condition. The ConfigMap, Services and StatefulSet are
+still applied — those are what gets a broken cluster fixed.
+
+Clusters without `KAUS_TLS_CERT` are untouched by all of this and take
+exactly the code path they did before any of it existed.
 
 ## Snapshots
 
@@ -540,6 +621,16 @@ spec:
     shutdownGraceMs: 5000        # --shutdown-grace-ms
     extraEnv: {}                 # raw env, applied last, wins.
                                  # KAUS_PEERS here replaces the generated one
+  tls:                           # see "TLS" above
+    certSecret:                  # mounted at /etc/kaus-tls; pods serve HTTPS
+      name: kausd-tls
+      certKey: tls.crt           # default
+      keyKey: tls.key            # default
+    caSecret:                    # or caConfigMap; name exactly one
+      name: kausd-tls
+      key: ca.crt                # default
+    serverName: ""               # verify against this instead of the pod DNS
+    insecureSkipVerify: false    # verify nothing. Not a default, ever.
   indices:                       # created on every replica, see above
     - name: products
       schema: '{"name":"products","fields":[]}'
@@ -659,17 +750,25 @@ Pinned with `=5.2.0` rather than `5.2` on purpose: this is a binary with a
 committed lockfile, and an operator silently picking up a new minor of its
 Kubernetes client on a rebuild is not a trade worth making.
 
+**One TLS stack, not two.** `rustls` 0.23 with the *ring* provider,
+`tokio-rustls` and `rustls-pki-types` are named in `Cargo.toml` and used by
+`src/tls.rs`, but none of them is new: `kube`'s own client already pulls every
+one of them in (`cargo tree -i rustls`), and adding those lines changed
+`Cargo.lock` by four dependency edges and zero packages. They are declared
+`default-features = false` deliberately — rustls and tokio-rustls both default
+to the `aws_lc_rs` provider, and taking the default would add a second crypto
+library and a C toolchain to the image build. `hyper-rustls` is skipped for a
+different reason: it is built around a pooling client, and the operator makes
+one connection per request on purpose.
+
 ## Before this is production-ready
 
 - Kubernetes Events for the rest of the operator. Failover emits them;
   nothing else does, so `kubectl describe` still cannot tell you when an
   index conflict or an unreachable replica started.
-- TLS. `config.extraEnv.KAUS_TLS_CERT` makes the pods serve HTTPS, and the
-  rendered peer addresses follow — but the operator's own client speaks
-  plain HTTP and the generated probes do not set `scheme: HTTPS`, so index
-  reconciliation, snapshots, failover and the probes all break. TLS is not
-  usable today; the peer scheme is correct so it is not one more thing to
-  fix when it is.
+- Client certificates to kausd (mTLS). `spec.tls` says what the operator
+  trusts about the *server*; there is no field for presenting a certificate
+  of its own, so a kausd configured to require one is not reachable.
 - A validating webhook or CEL rules, so `replicas > 1` can be rejected outright
   while the shared log does not exist.
 - A way to read the newest snapshot out of kausd, so `status.lastSnapshot`

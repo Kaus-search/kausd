@@ -38,7 +38,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 
-use crate::crd::ShardLeadership;
+use crate::crd::{IndexSpec, ShardLeadership};
 use crate::kausd::{LivePlacement, Placement};
 
 /// What the operator knows about one pod, reduced to the facts a promotion
@@ -680,6 +680,107 @@ where
     }
 
     report
+}
+
+/// One whole failover pass: read the declared placements, ask the engine what
+/// it is actually running, decide, and carry the decision out.
+///
+/// Everything that has to come from outside is an argument, which is the only
+/// reason this can be tested at all. In particular `address` turns a node id —
+/// which is a pod name — into something to connect to, exactly as [`execute`]
+/// takes it: a test points both at a stub listener and cluster DNS never comes
+/// into it. The controller supplies the pod list, because listing pods is the
+/// Kubernetes half and belongs with the client; `Err` here is "the list did
+/// not come back", which is a refusal to act rather than an empty cluster.
+///
+/// The order below is the order of increasing commitment: parse what the CRD
+/// says, work out who is alive, ask kausd what it is running, and only then
+/// decide. A step that cannot answer stops the pass with a reason rather than
+/// letting the next one guess.
+pub async fn run<F>(
+    indices: &[IndexSpec],
+    pods: Result<Vec<PodFacts>, String>,
+    known: &[ShardLeadership],
+    grace: Duration,
+    now: Timestamp,
+    address: F,
+) -> Report
+where
+    F: Fn(&str) -> crate::kausd::Node,
+{
+    let stamp = now.to_string();
+
+    // What the CRD says about placement. An index with no `shard_nodes` is not
+    // placed and cannot fail over; a cluster where none of them are placed
+    // costs us no requests at all.
+    let mut declared = Vec::new();
+    for index in indices {
+        match declared_placement(&index.name, &index.schema) {
+            Ok(Some(placement)) => declared.push((index.name.clone(), placement)),
+            Ok(None) => {}
+            Err(why) => return execute(&Plan::blocked(why), &address, &stamp).await,
+        }
+    }
+    if declared.is_empty() {
+        return Report::default();
+    }
+
+    let facts = match pods {
+        Ok(facts) => facts,
+        // Straight into the planner as `Unknown` rather than refused here: the
+        // refusal to act on a list we did not get is part of the decision, and
+        // belongs where the decision is tested.
+        Err(why) => {
+            let plan = plan(&[], Pods::Unknown(why), &[], grace, now);
+            return execute(&plan, &address, &stamp).await;
+        }
+    };
+
+    // What kausd is actually running, which is the thing a promotion would act
+    // on. Asked of any serving replica; they all read the same schema files, so
+    // a replica that answers is a replica whose view is current.
+    let serving: Vec<crate::kausd::Node> = facts
+        .iter()
+        .filter(|p| p.ready && !p.deleting)
+        .map(|p| address(&p.name))
+        .collect();
+
+    let mut placements = Vec::with_capacity(declared.len());
+    for (name, placement) in declared {
+        let mut live = None;
+        let mut last_error = None;
+        for node in &serving {
+            match node.placement(&name).await {
+                Ok(answer) => {
+                    live = Some(answer);
+                    break;
+                }
+                Err(e) => last_error = Some(e.to_string()),
+            }
+        }
+        let Some(live) = live else {
+            let why = format!(
+                "no serving replica would tell the operator where index {name}'s shards \
+                 are{}, so it cannot check the declared placement against the running \
+                 one. Nothing was promoted.",
+                last_error
+                    .map(|e| format!(" (last error: {e})"))
+                    .unwrap_or_else(|| " (none are serving)".to_string())
+            );
+            return execute(&Plan::blocked(why), &address, &stamp).await;
+        };
+        if live == LivePlacement::Absent {
+            continue;
+        }
+        placements.push(IndexPlacement {
+            index: name,
+            declared: Some(placement),
+            live,
+        });
+    }
+
+    let plan = plan(&placements, Pods::Listed(&facts), known, grace, now);
+    execute(&plan, &address, &stamp).await
 }
 
 /// Fold this pass's promotions into the table already in `status`.
@@ -1386,6 +1487,7 @@ mod tests {
             |_| crate::kausd::Node {
                 host: "127.0.0.1".into(),
                 port: 1,
+                tls: None,
             },
             "2026-12-14T09:00:00Z",
         )
@@ -1516,5 +1618,248 @@ mod tests {
         );
         assert!(p.promotions.is_empty(), "{p:?}");
         assert_eq!(p.stranded.len(), 1, "{p:?}");
+    }
+
+    // --------------------------------------------------------- the whole pass
+
+    /// The mirrored placement above, as the CRD declares it and as a stub
+    /// kausd answers `GET /v1/indices/posts`.
+    const MIRRORED_SCHEMA: &str =
+        r#"{"fields":[],"shard_nodes":[["demo-0","demo-1"],["demo-1","demo-0"]]}"#;
+
+    fn declared(name: &str) -> IndexSpec {
+        IndexSpec {
+            name: name.into(),
+            schema: MIRRORED_SCHEMA.into(),
+        }
+    }
+
+    /// A stub that answers the placement lookup and, if asked, a promotion.
+    async fn engine(promote: &'static str) -> crate::kausd::tests::Stub {
+        crate::kausd::tests::stub(vec![
+            (
+                "/v1/indices/posts",
+                hyper::StatusCode::OK,
+                r#"{"index":"posts","schema":{"fields":[],"shard_nodes":[["demo-0","demo-1"],["demo-1","demo-0"]]}}"#,
+            ),
+            ("/v1/_cluster/promote", hyper::StatusCode::OK, promote),
+        ])
+        .await
+    }
+
+    /// The steady state, and the one that has to stay cheap: both pods Ready,
+    /// nothing to do. A pass that promoted here would move leadership on a
+    /// healthy cluster.
+    #[tokio::test]
+    async fn a_pass_over_a_healthy_cluster_promotes_nothing() {
+        let s = engine(r#"{"promoted":[],"skipped":[]}"#).await;
+        let report = run(
+            &[declared("posts")],
+            Ok(vec![ready("demo-0"), ready("demo-1")]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert!(!report.unhealthy(), "{report:?}");
+        assert!(report.events.is_empty(), "{report:?}");
+    }
+
+    /// A leader that has been gone for less than the grace period is still
+    /// the leader. The pass reads the placement and then does nothing with
+    /// it, which is the difference between "patient" and "asleep".
+    #[tokio::test]
+    async fn a_leader_that_has_only_just_gone_is_left_alone_by_the_whole_pass() {
+        let s = engine(r#"{"promoted":[],"skipped":[]}"#).await;
+        let report = run(
+            &[declared("posts")],
+            Ok(vec![unready_since("demo-0", 30), ready("demo-1")]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert!(!report.unhealthy(), "{report:?}");
+        // Asked the engine where the shards are, and did not ask it to
+        // promote anything.
+        assert_eq!(s.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Past the grace period, shard 0's leader is gone and demo-1 holds the
+    /// other copy. End to end: placement read, decision made, request sent,
+    /// answer recorded.
+    #[tokio::test]
+    async fn a_leader_gone_past_the_grace_period_is_promoted_away_from() {
+        let s =
+            engine(r#"{"promoted":[{"index":"posts","shard":0,"epoch":7}],"skipped":[]}"#).await;
+        let report = run(
+            &[declared("posts")],
+            Ok(vec![unready_since("demo-0", 600), ready("demo-1")]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        assert_eq!(report.promoted.len(), 1, "{report:?}");
+        let moved = &report.promoted[0];
+        assert_eq!(moved.index, "posts");
+        assert_eq!(moved.shard, 0);
+        assert_eq!(moved.to, "demo-1");
+        assert_eq!(moved.epoch, Some(7));
+        assert_eq!(moved.at, at(NOW).to_string());
+        assert!(report
+            .events
+            .iter()
+            .any(|e| e.reason == "ShardPromoted" && !e.warning));
+
+        // Shard 1 is led by demo-1, which is Ready: it is not touched, and
+        // the pass does not become a general reshuffle because one pod died.
+        assert!(report.promoted.iter().all(|p| p.shard == 0), "{report:?}");
+    }
+
+    /// The pass that follows the one above, with the promotion now in
+    /// `status.shardLeaders`. demo-0 is still gone, and it must not be
+    /// promoted away from a second time: the shard already moved, and a
+    /// second POST would be a promotion with no cause written into the
+    /// status as though it had one.
+    #[tokio::test]
+    async fn a_shard_already_promoted_is_not_promoted_again() {
+        let s =
+            engine(r#"{"promoted":[{"index":"posts","shard":0,"epoch":8}],"skipped":[]}"#).await;
+        let known = vec![ShardLeadership {
+            index: "posts".into(),
+            shard: 0,
+            from: "demo-0".into(),
+            to: "demo-1".into(),
+            epoch: Some(7),
+            at: at(NOW - 600).to_string(),
+        }];
+        let report = run(
+            &[declared("posts")],
+            Ok(vec![unready_since("demo-0", 1200), ready("demo-1")]),
+            &known,
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        assert!(report.promoted.is_empty(), "{report:?}");
+        assert!(!report.unhealthy(), "{report:?}");
+        // One call: the placement lookup. Nothing was asked to promote.
+        assert_eq!(s.calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Failover is only as safe as the list of who is alive. A list that did
+    /// not come back looks exactly like a cluster where everything died, and
+    /// the pass has to refuse rather than act on it.
+    #[tokio::test]
+    async fn a_pod_list_that_did_not_come_back_blocks_the_whole_pass() {
+        let s = engine(r#"{"promoted":[],"skipped":[]}"#).await;
+        let report = run(
+            &[declared("posts")],
+            Err("pods is forbidden: User cannot list resource".into()),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        let why = report.blocked.as_deref().expect("blocked");
+        assert!(why.contains("forbidden"), "{why}");
+        assert!(report.promoted.is_empty());
+        assert_eq!(
+            s.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "nothing should have been asked of the engine"
+        );
+    }
+
+    /// An index the CRD places and no serving replica will answer for. The
+    /// operator cannot check the declared placement against the running one,
+    /// so it stops — rather than promoting against a placement it has not
+    /// seen.
+    #[tokio::test]
+    async fn a_placement_nobody_will_confirm_blocks_the_pass() {
+        // A stub that 500s the lookup: reachable, unhelpful.
+        let s = crate::kausd::tests::stub(vec![(
+            "/v1/indices/posts",
+            hyper::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"error":{"type":"internal","message":"index lock poisoned"}}"#,
+        )])
+        .await;
+        let report = run(
+            &[declared("posts")],
+            Ok(vec![ready("demo-0"), ready("demo-1")]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        let why = report.blocked.as_deref().expect("blocked");
+        assert!(why.contains("posts"), "{why}");
+        assert!(why.contains("Nothing was promoted"), "{why}");
+    }
+
+    /// Nothing placed, nothing asked. A cluster whose indices name no nodes
+    /// must not cost a request per reconcile, and must not be reported as a
+    /// problem either.
+    #[tokio::test]
+    async fn an_unplaced_cluster_costs_nothing_and_says_nothing() {
+        let s = engine(r#"{"promoted":[],"skipped":[]}"#).await;
+        let report = run(
+            &[IndexSpec {
+                name: "posts".into(),
+                schema: r#"{"fields":[]}"#.into(),
+            }],
+            Ok(vec![unready_since("demo-0", 6000)]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        assert_eq!(report, Report::default());
+        assert_eq!(s.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A schema the operator cannot parse stops the pass before it asks
+    /// anyone anything. "I could not read one of them, so I acted on the
+    /// others" is how you promote against a placement you have not seen.
+    #[tokio::test]
+    async fn an_unreadable_declared_schema_stops_the_pass_before_any_request() {
+        let s = engine(r#"{"promoted":[],"skipped":[]}"#).await;
+        let report = run(
+            &[
+                declared("posts"),
+                IndexSpec {
+                    name: "orders".into(),
+                    schema: "{not json".into(),
+                },
+            ],
+            Ok(vec![unready_since("demo-0", 600), ready("demo-1")]),
+            &[],
+            GRACE,
+            at(NOW),
+            address_of(&s.node),
+        )
+        .await;
+
+        let why = report.blocked.as_deref().expect("blocked");
+        assert!(why.contains("orders"), "{why}");
+        assert!(report.promoted.is_empty());
+        assert_eq!(s.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 }

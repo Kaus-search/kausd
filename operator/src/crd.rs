@@ -312,6 +312,14 @@ pub struct KausClusterSpec {
     #[serde(default)]
     pub scheduling: SchedulingSpec,
 
+    /// What the *operator's own client* trusts when the pods serve HTTPS.
+    ///
+    /// This does not switch TLS on; `config.extraEnv` does, by giving kausd
+    /// `KAUS_TLS_CERT` and `KAUS_TLS_KEY`. It says what the operator should
+    /// believe about the certificate it then meets.
+    #[serde(default)]
+    pub tls: TlsSpec,
+
     /// Extra labels to put on every generated object.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
@@ -398,8 +406,58 @@ pub struct ConfigSpec {
     /// Additional raw environment variables for the container. Escape hatch for
     /// flags this CRD does not model yet; they are set *after* the generated
     /// `KAUS_*` variables, so they win.
+    ///
+    /// Values are literals and a StatefulSet has one pod template, so every
+    /// pod gets the same string. `KAUS_NODE_ID` is refused here above one
+    /// replica for that reason: identical node ids make placement and
+    /// leadership meaningless. Leave it unset and kausd uses the pod name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra_env: BTreeMap<String, String>,
+}
+
+impl ConfigSpec {
+    /// Why this config cannot be deployed to `replicas` pods, if it cannot.
+    ///
+    /// # Why `KAUS_NODE_ID` is the one variable that is refused
+    ///
+    /// A node id is not a label. It is what an index's `shard_nodes` names,
+    /// what a replication push is addressed to, what a promotion records in
+    /// `status.shardLeaders`, and what a node uses to recognise its own
+    /// previous leadership. Two nodes answering to one id do not collide
+    /// loudly — the cluster comes up, every pod claims every shard placed on
+    /// that id, writes go to whichever one a peer resolved first, and the
+    /// operator has no way to tell them apart to notice. There is no symptom
+    /// except wrong answers.
+    ///
+    /// The operator can prove this statically, which is why the check is
+    /// here and not in kausd: `extraEnv` holds literals, a StatefulSet has
+    /// one pod template, so a value set here *is* the same value on every
+    /// pod. kausd, by contrast, cannot know at startup that another process
+    /// somewhere shares its id without asking peers that may not be up yet —
+    /// which would make booting depend on the cluster already being up.
+    ///
+    /// Only refused above one replica, because below it there is nothing to
+    /// duplicate and refusing a configuration that demonstrably works would
+    /// be the operator overreaching. Scaling up is itself a spec edit, and
+    /// this check runs before anything is applied, so the second pod is
+    /// never created with a borrowed id.
+    pub fn problem(&self, replicas: i32) -> Option<String> {
+        if replicas > 1 {
+            if let Some(id) = self.extra_env.get("KAUS_NODE_ID") {
+                return Some(format!(
+                    "config.extraEnv sets KAUS_NODE_ID={id:?}, and a StatefulSet gives \
+                     every pod the same template — so all {replicas} pods would call \
+                     themselves {id:?}. A node id is what an index's shard_nodes names \
+                     and what a promotion records, so duplicating it makes placement and \
+                     leadership mean nothing, silently and with no symptom but wrong \
+                     answers. Remove it: kausd defaults its id to the hostname, which in \
+                     a StatefulSet is the pod name — unique per pod and the same after \
+                     every restart, which is exactly what the id has to be"
+                ));
+            }
+        }
+        None
+    }
 }
 
 fn default_commit_interval_ms() -> u64 {
@@ -558,6 +616,178 @@ pub struct SchedulingSpec {
 
 fn default_topology_key() -> String {
     "kubernetes.io/hostname".to_string()
+}
+
+/// What the operator's own HTTP client trusts when it dials a kausd pod over
+/// HTTPS.
+///
+/// # When any of this applies
+///
+/// Only when the pods are actually serving TLS, which they do when
+/// `config.extraEnv` carries `KAUS_TLS_CERT` and `KAUS_TLS_KEY`. On a cluster
+/// without those, every field here is ignored and the operator speaks plain
+/// HTTP exactly as it always has. Setting these fields never turns TLS on.
+///
+/// # What happens if you set none of it
+///
+/// The operator trusts its own container's CA store (`/etc/ssl/certs`). That
+/// is enough for a publicly-issued certificate, and for a cluster that
+/// injects an organisation-wide trust bundle into every pod. It is **not**
+/// enough for the usual case — a cert-manager Issuer private to the cluster —
+/// and that shows up as `IndicesReconciled=False` quoting rustls'
+/// `UnknownIssuer`. Point `caSecret` at the CA and it goes away.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TlsSpec {
+    /// Mount this Secret into the kausd pods and point kausd at it, so the
+    /// pods actually serve HTTPS.
+    ///
+    /// This is the only way to get a certificate *into* a pod through this
+    /// CRD: there is no general extra-volumes field, and `config.extraEnv`
+    /// can set `KAUS_TLS_CERT` to a path but cannot put a file there. A
+    /// cert-manager Certificate's Secret has exactly the three keys this
+    /// expects (`tls.crt`, `tls.key`, and `ca.crt` for `caSecret` above), so
+    /// in the common case the same Secret is named twice and nothing else is
+    /// needed.
+    ///
+    /// Setting this renders `KAUS_TLS_CERT` and `KAUS_TLS_KEY` into the
+    /// cluster's ConfigMap, which changes the hash stamped on the pod
+    /// template — so turning TLS on rolls the pods, with the operator's usual
+    /// snapshot first. `config.extraEnv` still wins if it sets either
+    /// variable itself, in which case the Secret is still mounted and the
+    /// path is yours to get right.
+    ///
+    /// Rotation is the kubelet's: it refreshes the mounted files in place.
+    /// Whether kausd picks a new certificate up without a restart is kausd's
+    /// question, not this field's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_secret: Option<ServingCertRef>,
+
+    /// Trust the PEM CA bundle held in this Secret, in the same namespace as
+    /// the KausCluster.
+    ///
+    /// This is the field `config.extraEnv` cannot replace: `extraEnv` is a
+    /// `map<string,string>`, so it can hold a path but not a reference to the
+    /// object that supplies the bytes. A cert-manager Certificate writes its
+    /// issuing CA to `ca.crt` of the Secret it manages, which is this field's
+    /// default key, so the common case is three words of YAML.
+    ///
+    /// The operator needs `get` on Secrets in that namespace; `deploy/rbac.yaml`
+    /// grants it. A missing Secret, or a missing key, is reported and nothing
+    /// falls back to trusting more than it should.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_secret: Option<CaBundleRef>,
+
+    /// Trust the PEM CA bundle held in this ConfigMap, in the same namespace.
+    ///
+    /// The same thing for setups that keep the CA certificate — which is
+    /// public — out of Secrets. Kubernetes' own
+    /// `kube-root-ca.crt`-style bundles live in ConfigMaps, so this is the
+    /// field to use with a cluster trust-bundle controller.
+    ///
+    /// Setting both this and `caSecret` is rejected rather than silently
+    /// resolved in some order nobody can remember.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_config_map: Option<CaBundleRef>,
+
+    /// Verify every pod's certificate against this name instead of the pod's
+    /// own DNS name.
+    ///
+    /// By default the operator requires the certificate to cover the address
+    /// it dialled — `{statefulset}-{ordinal}.{headless}.{namespace}.svc` —
+    /// because a name that matches the address is the only thing proving the
+    /// answer came from the pod we meant. A certificate issued for the
+    /// Service name, or one shared unchanged by every replica, will not cover
+    /// those, and this field is the supported way to say so.
+    ///
+    /// It is **not** an escape hatch: the chain must still reach a trusted
+    /// CA, and the certificate must still carry this name. It only changes
+    /// *which* name is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+
+    /// Accept **any** certificate from whatever answers on the pod's address:
+    /// expired, self-signed, issued for a different name, or presented by
+    /// something that is not kausd at all.
+    ///
+    /// This turns the connection into encryption without authentication. On a
+    /// cluster network that means anything able to win a DNS race or occupy
+    /// the address can read the index schemas the operator applies and can
+    /// answer its snapshot and promotion requests. It is here because
+    /// self-signed test clusters are real, and it is off unless you write it
+    /// down.
+    ///
+    /// Before reaching for it, try `serverName`: a name mismatch is the
+    /// common reason people disable verification, and `serverName` fixes that
+    /// without giving up the rest.
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+
+/// A Secret or ConfigMap in the KausCluster's namespace holding a PEM CA
+/// bundle.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CaBundleRef {
+    /// Object name. Same namespace as the KausCluster; there is deliberately
+    /// no cross-namespace form, because that is a privilege-escalation
+    /// question dressed up as a convenience.
+    pub name: String,
+
+    /// Which key in it holds the PEM. Defaults to `ca.crt`, which is what
+    /// cert-manager and Kubernetes' own CA ConfigMaps use.
+    #[serde(default = "default_ca_key")]
+    pub key: String,
+}
+
+fn default_ca_key() -> String {
+    "ca.crt".to_string()
+}
+
+/// A Secret holding the certificate and key the kausd pods serve HTTPS with.
+///
+/// Mounted read-only at `/etc/kaus/tls`, with the whole Secret present —
+/// which is deliberate, because a cert-manager Secret also carries `ca.crt`
+/// and a sidecar or an init container may want it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ServingCertRef {
+    /// Secret name, in the KausCluster's namespace.
+    pub name: String,
+
+    /// Key holding the PEM certificate chain. Defaults to `tls.crt`, the
+    /// `kubernetes.io/tls` convention.
+    #[serde(default = "default_cert_key")]
+    pub cert_key: String,
+
+    /// Key holding the PEM private key. Defaults to `tls.key`.
+    #[serde(default = "default_key_key")]
+    pub key_key: String,
+}
+
+fn default_cert_key() -> String {
+    "tls.crt".to_string()
+}
+fn default_key_key() -> String {
+    "tls.key".to_string()
+}
+
+impl TlsSpec {
+    /// The one combination that cannot be honoured, as a sentence.
+    ///
+    /// Returned rather than resolved: picking one of the two CAs silently
+    /// means the cluster trusts something other than what its YAML says, and
+    /// nobody finds out until the wrong one expires.
+    pub fn problem(&self) -> Option<String> {
+        if self.ca_secret.is_some() && self.ca_config_map.is_some() {
+            return Some(
+                "spec.tls sets both caSecret and caConfigMap; name exactly one place for \
+                 the CA bundle"
+                    .to_string(),
+            );
+        }
+        None
+    }
 }
 
 /// Observed state. Written to the `status` subresource only.
@@ -727,12 +957,68 @@ mod tests {
         assert!(yaml.contains("kausclusters.kaus.sh"));
     }
 
+    /// Verification is on unless somebody writes down that it should not be.
+    /// A `true` default here is the whole feature undone.
+    #[test]
+    fn certificate_verification_is_on_by_default() {
+        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!spec.tls.insecure_skip_verify);
+        assert!(spec.tls.ca_secret.is_none());
+        assert!(spec.tls.ca_config_map.is_none());
+        assert!(spec.tls.server_name.is_none());
+        assert!(spec.tls.problem().is_none());
+
+        // And the structural schema the API server applies agrees, at both
+        // layers: the default for a spec with no `tls` block at all, and the
+        // default for a `tls` block that sets only the other fields.
+        let yaml = crd_yaml().unwrap();
+        assert!(
+            yaml.contains("insecureSkipVerify: false"),
+            "the `tls` object's own default must have verification on"
+        );
+        let property = yaml
+            .rfind("insecureSkipVerify:")
+            .expect("the opt-out property");
+        let window = &yaml[property..(property + 120).min(yaml.len())];
+        assert!(window.contains("default: false"), "{window}");
+    }
+
+    /// `ca.crt` is what cert-manager writes and what Kubernetes' own CA
+    /// ConfigMaps use, so naming only the object is the common case.
+    #[test]
+    fn a_ca_reference_defaults_to_the_conventional_key() {
+        let spec: KausClusterSpec =
+            serde_json::from_value(serde_json::json!({"tls": {"caSecret": {"name": "kausd-ca"}}}))
+                .unwrap();
+        let reference = spec.tls.ca_secret.unwrap();
+        assert_eq!(reference.name, "kausd-ca");
+        assert_eq!(reference.key, "ca.crt");
+    }
+
+    /// Two CAs is the one combination that has no right answer, so it is
+    /// refused rather than resolved in whichever order the code happens to
+    /// check them.
+    #[test]
+    fn naming_two_places_for_the_ca_is_a_problem_not_a_preference() {
+        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({"tls": {
+            "caSecret": {"name": "a"},
+            "caConfigMap": {"name": "b"},
+        }}))
+        .unwrap();
+        let problem = spec.tls.problem().expect("both CAs must be refused");
+        assert!(problem.contains("caSecret") && problem.contains("caConfigMap"));
+    }
+
     /// The shipped examples must actually deserialise into the types the
     /// operator reconciles — otherwise `kubectl apply` succeeds (the CRD schema
     /// is looser than serde) and the operator then chokes on every pass.
     #[test]
     fn shipped_examples_parse() {
-        for file in ["kauscluster-minimal.yaml", "kauscluster-indices.yaml"] {
+        for file in [
+            "kauscluster-minimal.yaml",
+            "kauscluster-indices.yaml",
+            "kauscluster-tls.yaml",
+        ] {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/");
             let text = std::fs::read_to_string(format!("{path}{file}")).unwrap();
             let parsed: KausCluster = serde_saphyr::from_str(&text)

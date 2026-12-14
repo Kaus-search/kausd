@@ -345,20 +345,38 @@ mod tests {
         metrics.started.store(true, Ordering::Relaxed);
         Metrics::incr(&metrics.reconcile_total, 7);
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // `serve` binds the address itself, so the only way to find a free
+        // port is to take one, let go of it, and hand over the number. That
+        // leaves a window in which something else can take the port — and
+        // this binary's TLS tests now open listeners of their own in
+        // parallel, so the window is not theoretical. Lose the race, pick
+        // another port.
+        let (addr, tx) = {
+            let mut attempt = 0;
+            loop {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                drop(listener);
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        serve(addr, metrics.clone(), async {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                match serve(addr, metrics.clone(), async {
+                    let _ = rx.await;
+                })
+                .await
+                {
+                    Ok(()) => break (addr, tx),
+                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 20 => {
+                        attempt += 1;
+                    }
+                    Err(e) => panic!("binding the metrics listener: {e}"),
+                }
+            }
+        };
 
         let node = Node {
             host: addr.ip().to_string(),
             port: addr.port() as i32,
+            tls: None,
         };
         assert!(node.ready().await.unwrap(), "/readyz should be 200");
 

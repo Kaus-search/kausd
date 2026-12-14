@@ -47,13 +47,49 @@ futures = "0.3"
 # under `kube`, so naming them here adds a line to this file and nothing to
 # the build; reqwest would drag in a second TLS stack and a second connection
 # pool to make two kinds of request we already have the pieces for. What we
-# need is plain HTTP/1 to a pod IP on the cluster network (kausd) and a plain
-# HTTP/1 listener (our own /healthz and /metrics), and that is exactly what
-# hyper is.
+# need is HTTP/1 to a pod on the cluster network (kausd) and a plain HTTP/1
+# listener (our own /healthz and /metrics), and that is exactly what hyper is.
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
+
+# TLS to the kausd pods (`src/tls.rs`). Design question 1, "which stack, and
+# does it duplicate one already here": there is exactly one TLS stack in this
+# binary and these lines do not add a second. `kube`'s client already pulls in
+# rustls 0.23 + tokio-rustls 0.26 + rustls-pki-types with the **ring** provider
+# (`cargo tree -i rustls`), so every crate named here was already compiled into
+# the operator before this file mentioned it; what changes is that we now use
+# it ourselves instead of only linking it for kube.
+#
+# `default-features = false` is load-bearing, not tidiness: rustls 0.23 and
+# tokio-rustls 0.26 both default to the `aws_lc_rs` provider, and taking the
+# defaults would pull aws-lc-sys into the build -- a second crypto provider,
+# a C toolchain in the Docker build, and a second place for a CVE to land.
+# `ring` is what kube already resolved to, so we ask for exactly that.
+#
+# Not hyper-rustls, even though it is also already in the graph: it is built
+# around `hyper-util`'s pooling client, and `kausd.rs` deliberately makes one
+# connection per request to a pod that may be rolling. tokio-rustls gives us
+# the one piece we actually need -- a `TlsStream` to hand to the same
+# `hyper::client::conn::http1::handshake` call as before.
+rustls = { version = "0.23", default-features = false, features = [
+    "logging",
+    "ring",
+    "std",
+    "tls12",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "logging",
+    "ring",
+    "tls12",
+] }
+# PEM parsing (`CertificateDer::pem_slice_iter`) lives here, so no
+# rustls-pemfile. Already in the lock file as a dependency of rustls itself.
+rustls-pki-types = { version = "1", features = ["std"] }
+# The default trust anchors when `spec.tls` names no CA: the operator image's
+# own `/etc/ssl/certs`. Already in the lock under `rustls-platform-verifier`.
+rustls-native-certs = "0.8"
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
