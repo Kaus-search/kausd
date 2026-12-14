@@ -161,11 +161,15 @@ fn nonsense_is_refused() {
 #[test]
 fn round_trips_through_the_calendar() {
     // Every day for twelve years, to catch an off-by-one in the leap rules.
-    let mut day = super::days_from_civil(2020, 1, 1);
-    let end = super::days_from_civil(2032, 1, 1);
+    let mut day = kaus_core::date::days_from_civil(2020, 1, 1);
+    let end = kaus_core::date::days_from_civil(2032, 1, 1);
     while day < end {
         let (y, m, d) = super::civil_from_days(day);
-        assert_eq!(super::days_from_civil(y, m, d), day, "{y}-{m}-{d}");
+        assert_eq!(
+            kaus_core::date::days_from_civil(y, m, d),
+            day,
+            "{y}-{m}-{d}"
+        );
         day += 1;
     }
 }

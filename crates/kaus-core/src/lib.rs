@@ -5,6 +5,7 @@
 //! depend on it without a cycle. Changing anything here affects all crates: open an
 //! ADR in `docs/adr/` first.
 
+pub mod date;
 pub mod doc;
 pub mod error;
 pub mod event;

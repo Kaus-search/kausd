@@ -82,6 +82,18 @@ pub(crate) fn to_bool(v: &Value) -> Result<bool> {
 /// milliseconds; ISO-8601 parsing belongs in `kaus-api`, which owns the wire
 /// format.
 pub(crate) fn to_millis(v: &Value) -> Result<i64> {
+    // Only a date field reaches here, so a string bound is unambiguous: it is
+    // an instant, not a term. The write path has always read one (a document
+    // may carry `"2026-12-14T07:32:36Z"`), and until this did too, a range
+    // query could be refused for the very timestamp the index had accepted.
+    if let Value::Str(s) = v {
+        let s = s.trim();
+        if let Ok(ms) = s.parse::<i64>() {
+            return Ok(ms);
+        }
+        return kaus_core::date::parse_iso_millis(s)
+            .map_err(|e| KausError::Query(format!("cannot read {s:?} as a date: {e}")));
+    }
     to_i64(v).map_err(|_| KausError::Query(format!("cannot read {v:?} as epoch milliseconds")))
 }
 
@@ -105,5 +117,46 @@ pub(crate) fn term_for(field: Field, def: &FieldDef, v: &Value) -> Result<Term> 
             "field {} is json: stored, not indexed",
             def.name
         ))),
+    }
+}
+
+#[cfg(test)]
+mod date_bound_tests {
+    use super::to_millis;
+    use kaus_core::Value;
+
+    /// The bug this guards: a document could be written with an ISO timestamp
+    /// and then not be found by a range query using the same spelling, because
+    /// only the write path knew how to read one.
+    #[test]
+    fn a_range_bound_may_be_written_the_way_the_document_was() {
+        let from_text = to_millis(&Value::Str("2026-12-14T07:32:36Z".into())).unwrap();
+        let from_number = to_millis(&Value::I64(1_797_233_556_000)).unwrap();
+        assert_eq!(from_text, from_number);
+    }
+
+    #[test]
+    fn a_date_only_bound_is_midnight_utc() {
+        assert_eq!(
+            to_millis(&Value::Str("1970-01-02".into())).unwrap(),
+            86_400_000
+        );
+    }
+
+    #[test]
+    fn epoch_milliseconds_still_work_as_a_number_and_as_a_string() {
+        assert_eq!(to_millis(&Value::I64(1_000)).unwrap(), 1_000);
+        assert_eq!(to_millis(&Value::Str("1000".into())).unwrap(), 1_000);
+    }
+
+    /// A bound that is not a date is refused by name, rather than silently
+    /// becoming some other instant.
+    #[test]
+    fn a_bound_that_is_not_a_date_is_refused() {
+        let err = to_millis(&Value::Str("not-a-date".into())).unwrap_err();
+        assert!(
+            err.to_string().contains("not-a-date"),
+            "the message should quote what it could not read: {err}"
+        );
     }
 }

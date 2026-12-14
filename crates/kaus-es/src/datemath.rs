@@ -64,75 +64,7 @@ fn parse_anchor(s: &str) -> Result<i64> {
     if let Ok(ms) = s.parse::<i64>() {
         return Ok(ms);
     }
-    parse_iso(s)
-}
-
-/// `YYYY-MM-DD`, optionally `THH:MM[:SS[.sss]]`, optionally `Z`.
-///
-/// Offsets other than `Z` are refused rather than ignored: reading `+05:30` as
-/// UTC would move the instant by five and a half hours and look like it worked.
-fn parse_iso(s: &str) -> Result<i64> {
-    let s = s.trim();
-    let (date, rest) = s.split_once(['T', ' ']).unwrap_or((s, ""));
-    let mut parts = date.split('-');
-    let y: i64 = num(parts.next(), "year", s)?;
-    let mo: i64 = parts
-        .next()
-        .map(|p| num(Some(p), "month", s))
-        .transpose()?
-        .unwrap_or(1);
-    let d: i64 = parts
-        .next()
-        .map(|p| num(Some(p), "day", s))
-        .transpose()?
-        .unwrap_or(1);
-    if parts.next().is_some() {
-        return Err(bad(format!("cannot read {s:?} as a date")));
-    }
-
-    let rest = rest.trim_end_matches('Z');
-    if rest.contains('+') || rest.matches('-').count() > 0 {
-        return Err(bad(format!(
-            "{s:?} carries a time zone offset. Kaus dates are UTC epoch \
-             milliseconds; convert the value before sending it"
-        )));
-    }
-    let mut t = rest.split(':');
-    let h: i64 = t
-        .next()
-        .filter(|p| !p.is_empty())
-        .map(|p| num(Some(p), "hour", s))
-        .transpose()?
-        .unwrap_or(0);
-    let mi: i64 = t
-        .next()
-        .map(|p| num(Some(p), "minute", s))
-        .transpose()?
-        .unwrap_or(0);
-    let (sec, milli) = match t.next() {
-        Some(p) => match p.split_once('.') {
-            Some((whole, frac)) => {
-                let frac: String = frac.chars().take(3).collect();
-                let scale = 10i64.pow(3 - frac.len() as u32);
-                (
-                    num(Some(whole), "second", s)?,
-                    num(Some(&frac), "millisecond", s)? * scale,
-                )
-            }
-            None => (num(Some(p), "second", s)?, 0),
-        },
-        None => (0, 0),
-    };
-
-    let days = days_from_civil(y, mo, d);
-    Ok(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + milli)
-}
-
-fn num(part: Option<&str>, what: &str, whole: &str) -> Result<i64> {
-    part.ok_or_else(|| bad(format!("{whole:?} has no {what}")))?
-        .trim()
-        .parse()
-        .map_err(|_| bad(format!("cannot read the {what} in {whole:?}")))
+    kaus_core::date::parse_iso_millis(s)
 }
 
 /// Apply `+3d`, `-1M`, `/h` and so on, in order.
@@ -221,11 +153,11 @@ fn round(at: i64, unit: u8, bound: Bound, whole: &str) -> Result<i64> {
         }
         b'M' => {
             let (y, m, _) = civil_from_days(at.div_euclid(MS_DAY));
-            days_from_civil(y, m, 1) * MS_DAY
+            kaus_core::date::days_from_civil(y, m, 1) * MS_DAY
         }
         b'y' => {
             let (y, _, _) = civil_from_days(at.div_euclid(MS_DAY));
-            days_from_civil(y, 1, 1) * MS_DAY
+            kaus_core::date::days_from_civil(y, 1, 1) * MS_DAY
         }
         other => return Err(unit_error(other, whole)),
     };
@@ -270,7 +202,7 @@ fn add_months(at: i64, n: i64) -> i64 {
     let total = y * 12 + (m - 1) + n;
     let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
     let d = d.min(days_in_month(ny, nm));
-    days_from_civil(ny, nm, d) * MS_DAY + time_of_day
+    kaus_core::date::days_from_civil(ny, nm, d) * MS_DAY + time_of_day
 }
 
 fn is_leap(y: i64) -> bool {
@@ -287,22 +219,7 @@ fn days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
-/// Days since 1970-01-01 for a civil date, exact for every year.
-///
-/// Howard Hinnant's algorithm: the year is shifted so that it starts in March,
-/// which makes the leap day the last day of the year and removes every special
-/// case from the arithmetic.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (m + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-/// The inverse of [`days_from_civil`].
+/// The inverse of [`kaus_core::date::days_from_civil`].
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
