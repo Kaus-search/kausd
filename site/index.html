@@ -7,7 +7,13 @@
 <meta name="description" content="Kaus (kausd) is a Tantivy-based search engine in Rust with an Elasticsearch-compatible HTTP surface. Counters update in place without reindexing the document, and ranking is a compiled expression over fast fields, live counters and request parameters.">
 <meta name="color-scheme" content="light dark">
 <link rel="stylesheet" href="style.css">
-<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2016%2016%27%3E%3Ctext%20y%3D%2713%27%20font-size%3D%2714%27%3E%E2%98%85%3C%2Ftext%3E%3C%2Fsvg%3E">
+<link rel="icon" type="image/png" sizes="32x32" href="img/favicon-32.png">
+<link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+<meta property="og:title" content="Kaus — a search engine for ranked feeds">
+<meta property="og:description" content="Counters update in place without reindexing the document, and ranking is a compiled expression over fast fields, live counters and request parameters.">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://kaus-search.github.io/kausd/img/og-card.png">
+<meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
 
@@ -15,7 +21,7 @@
 
 <div class="topbar">
   <div class="wrap">
-    <a class="brand" href="#top">kausd</a>
+    <a class="brand" href="#top"><img src="img/kaus-mark.png" alt="" width="26" height="26">kausd</a>
     <span class="ver">1.0.0</span>
     <nav class="topnav" aria-label="Sections">
       <a href="#counters">Counters</a>
@@ -32,7 +38,8 @@
 <!-- ===================== hero ===================== -->
 <section class="hero" id="top">
   <div class="wrap">
-    <h1>Kaus</h1>
+    <img class="brand-mark hero-logo" src="img/kaus-lockup.png" alt="" width="509" height="720">
+<h1>Kaus</h1>
     <p class="lede">A search engine for ranked feeds, where the numbers change
       more often than the documents.</p>
 
@@ -75,35 +82,55 @@ docker compose up</code></pre>
     <p class="eyebrow">What it does that the others don't</p>
     <h2>A like changes the ranking. Nothing is reindexed.</h2>
 
-    <p>Two posts match <code>hello</code> and tie on relevance. Bump a counter on
-      one of them:</p>
+    <p>Two products match <code>aurora</code> and tie exactly on text
+      relevance. Everything below runs against the corpus
+      <code>docker compose up</code> loads, so you can paste it and get these
+      numbers.</p>
 
-<pre><code>curl -XPOST localhost:8080/v1/indices/posts/_counters \
+<pre><code>curl -XPOST localhost:8080/v1/indices/products/_search \
   -H 'content-type: application/json' \
-  -d '{"id":"p2","ops":[{"kind":"incr","name":"likes","by":100}]}'</code></pre>
-<pre class="out"><code>{"index":"posts","id":"p2","result":"created","offset":2}</code></pre>
+  -d '{"index":"products","size":2,
+       "query":{"type":"match","field":"title","text":"aurora"}}'</code></pre>
+<pre class="out"><code>p1  score 1.565  Aurora noise cancelling headphones
+p2  score 1.565  Aurora wireless earbuds mini</code></pre>
 
-    <p><code>created</code>, because nothing had counted <code>p2</code> before;
-      the next bump says <code>updated</code>. Read it back without running a
-      query:</p>
+    <p>Five thousand people like <code>p2</code>. One request, no document in
+      it:</p>
 
-<pre><code>curl localhost:8080/v1/indices/posts/_counters/p2</code></pre>
-<pre class="out"><code>{"index":"posts","id":"p2","found":true,"counters":{"likes":100}}</code></pre>
+<pre><code>curl -XPOST localhost:8080/v1/indices/products/_counters \
+  -H 'content-type: application/json' \
+  -d '{"id":"p2","ops":[{"kind":"incr","name":"likes","by":5000}]}'</code></pre>
+<pre class="out"><code>{"index":"products","id":"p2","result":"updated","offset":20}
+<span class="c">took 6.8 ms</span></code></pre>
 
-    <p>Now the same query, scored by an expression over that counter:</p>
+    <p>Read the counters back without running a query at all:</p>
 
-<pre><code>curl -XPOST localhost:8080/v1/indices/posts/_search \
+<pre><code>curl localhost:8080/v1/indices/products/_counters/p2</code></pre>
+<pre class="out"><code>{"index":"products","id":"p2","found":true,
+ "counters":{"likes":5740,"shares":31,"views":9330}}</code></pre>
+
+    <p>Now rank by the text <em>and</em> by that counter.
+      <code>mode: multiply</code> is what combines the two: under the default
+      <code>replace</code> the expression stands alone and
+      <code>score()</code> is not part of it.</p>
+
+<pre><code>curl -XPOST localhost:8080/v1/indices/products/_search \
   -H 'content-type: application/json' -d '{
+  "index":"products","size":2,
   "query": {"type":"script_score",
-            "query": {"type":"match","field":"title","text":"hello"},
-            "expr":  "score() * saturation(counter(\"likes\"), 50.0)",
-            "mode":  "replace"},
-  "size": 2, "source": ["title"]}'</code></pre>
-<pre class="out"><code>p2  score=0.1215  Hello again      <span class="c">← 100 likes</span>
-p1  score=0.0000  Hello world      <span class="c">← none</span></code></pre>
+            "mode":  "multiply",
+            "query": {"type":"match","field":"title","text":"aurora"},
+            "expr":  "1.0 + saturation(counter(\"likes\"), 1000.0)"}}'</code></pre>
+<pre class="out"><code>p2  score 2.898  Aurora wireless earbuds mini   <span class="c">&#8592; was second</span>
+p1  score 2.420  Aurora noise cancelling headphones</code></pre>
 
-    <p>The document was never rewritten: no read-modify-write, no indexing
-      pipeline, no commit. A counter is a slot in a column, mutated in place.</p>
+    <p>The order moved and <strong>both documents are still at version 1</strong>.
+      No read-modify-write, no indexing pipeline, no commit, no waiting for a
+      refresh. A counter is a slot in a column, mutated in place.</p>
+
+    <p class="note"><code>scripts/demo.py</code> is this sequence, and it exits
+      non-zero if the ranking fails to change or either version moves — so it
+      reports a broken claim as a failure rather than printing one.</p>
 
     <h3>What that costs, against the closest thing OpenSearch has</h3>
 

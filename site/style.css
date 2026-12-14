@@ -3,17 +3,23 @@
 :root {
   color-scheme: light dark;
 
-  --bg:        #fbfaf8;
-  --bg-sunk:   #f3f1ec;
+  /* Taken from the logo: navy #11182a, blue #35baf3, orange #fc8f3a.
+     Every foreground below was checked against its background for WCAG AA. */
+  --bg:        #f7f9fc;
+  --bg-sunk:   #eef2f8;
   --surface:   #ffffff;
-  --ink:       #1a1a18;
-  --ink-soft:  #44433e;
-  --muted:     #6b695f;
-  --rule:      #e0ddd5;
-  --rule-firm: #c9c5ba;
-  --accent:    #9a4f06;
-  --accent-bg: #f6ece1;
+  --ink:       #1b2030;
+  --ink-soft:  #3b4458;
+  --muted:     #5a6478;
+  --rule:      #dde3ed;
+  --rule-firm: #c3ccda;
+  --accent:    #0b6d9e;
+  --accent-bg: #e7f3fa;
+  --warm:      #9a4f06;
   --good:      #2f6b3a;
+  --brand-navy:  #11182a;
+  --brand-blue:  #35baf3;
+  --brand-orange:#fc8f3a;
 
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
           "Liberation Mono", monospace;
@@ -25,16 +31,18 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg:        #121211;
-    --bg-sunk:   #1a1a18;
-    --surface:   #1c1c1a;
-    --ink:       #eceae4;
-    --ink-soft:  #cfccc4;
-    --muted:     #9b978c;
-    --rule:      #2e2d2a;
-    --rule-firm: #43413c;
-    --accent:    #e6a765;
-    --accent-bg: #2a2118;
+    /* Dark mode is the logo's own background, so the mark sits flush. */
+    --bg:        #11182a;
+    --bg-sunk:   #0d1322;
+    --surface:   #161f35;
+    --ink:       #e8edf5;
+    --ink-soft:  #c6d0e0;
+    --muted:     #97a3b8;
+    --rule:      #243049;
+    --rule-firm: #36445f;
+    --accent:    #35baf3;
+    --accent-bg: #15263a;
+    --warm:      #fc8f3a;
     --good:      #7fc08c;
   }
 }
@@ -459,3 +467,37 @@ footer p { max-width: 44rem; }
 }
 
 [id] { scroll-margin-top: 4.5rem; }
+
+
+/* ---- brand mark -------------------------------------------------------- */
+
+/* The logo carries its own navy field. On a light page that reads as a
+   deliberate tile rather than a mistake; in dark mode the field matches the
+   page and the mark sits flush. */
+.brand-mark {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+}
+
+.hero-logo {
+  width: 108px;
+  margin: 0 0 1.5rem;
+}
+
+.brand img {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  vertical-align: -7px;
+  margin-right: .5rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  .brand-mark { border-radius: 0; }
+}
+
+@media (max-width: 40rem) {
+  .hero-logo { width: 84px; }
+}

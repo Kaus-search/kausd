@@ -1,3 +1,5 @@
+<img src="site/img/kaus-lockup.png" alt="Kaus" width="150">
+
 # Kaus
 
 **A search engine for ranked feeds, where the numbers change more often than the
