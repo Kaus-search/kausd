@@ -175,6 +175,12 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref }}
       - uses: actions/download-artifact@v4
         with:
+          # Only the binaries. `docker/build-push-action` also leaves a
+          # `.dockerbuild` provenance blob per image, and with no pattern
+          # this step pulled those too -- unnecessary bytes to move, and
+          # `files: dist/*` below would have hung them off the release page
+          # as though they were something to download.
+          pattern: binary-*
           path: dist
           merge-multiple: true
 
