@@ -362,8 +362,9 @@ date-histogram and percentile aggregations, cross-index search, document- and
 field-level security, index lifecycle management, `_reindex`, a managed
 service, Kibana, and everyone else's production experience.
 
-**Gain:** counter updates that do not reindex the document (0.06 ms at p50
-against 0.40 ms for the equivalent scripted update), ranking as a compiled
+**Gain:** counter updates that do not reindex the document (0.05 ms at p50
+against 0.37 ms for the equivalent scripted update, from the generated
+[benchmarks](benchmarks.md#the-write-path-a-counter-bump)), ranking as a compiled
 expression that ships without a client release, exact `cardinality`, correct
 UAX #29 tokenisation for Indic scripts, about a fifth of the memory, and a p95
 less than half OpenSearch's at matched shard counts

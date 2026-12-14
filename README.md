@@ -38,8 +38,12 @@ with the code cited for each.
 **Docker** — nothing to build:
 
 ```bash
-docker run -p 8080:8080 ghcr.io/kaus-search/kausd:1.0.0
+git clone https://github.com/Kaus-search/kausd && cd kausd
+docker compose up          # kausd on :8080, demo corpus, dashboard
 ```
+
+The release also pushes `ghcr.io/kaus-search/kausd:1.0.0`, but that package
+is not public yet, so `docker run` against it will be refused until it is.
 
 **Binary** — [the release page](https://github.com/Kaus-search/kausd/releases/latest)
 has builds for Linux and macOS, x86-64 and arm64:
