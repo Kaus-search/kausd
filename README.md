@@ -64,6 +64,10 @@ docker compose up -d
 python3 scripts/demo.py
 ```
 
+Then open <http://localhost:8080> in a browser for the dashboard. The same
+URL serves the API to anything that does not ask for HTML, so `curl` gets
+JSON and a browser gets the UI.
+
 That script is the sixty-second version of why this exists. It runs a
 product search, re-ranks it by a live `likes` counter, has five thousand
 people like one of the results, and runs the same search again — the order
@@ -134,7 +138,17 @@ curl -XPOST localhost:8080/v1/indices/posts/_counters \
   -d '{"id":"p2","ops":[{"kind":"incr","name":"likes","by":100}]}'
 ```
 ```json
-{"index":"posts","id":"p2","result":"updated","offset":2}
+{"index":"posts","id":"p2","result":"created","offset":2}
+```
+
+`created`, because nothing had counted `p2` before; the next bump says
+`updated`. Read it back without running a query:
+
+```bash
+curl localhost:8080/v1/indices/posts/_counters/p2
+```
+```json
+{"index":"posts","id":"p2","found":true,"counters":{"likes":100}}
 ```
 
 The same query, scored by an expression over that counter:
@@ -213,7 +227,7 @@ own:
 | **You need automatic failover outside Kubernetes** | The Kubernetes operator does promote a copy when a leader's pod goes, borrowing etcd's agreement to decide safely. Without it, promotion is an operator calling an API. |
 | **You need fine-grained security** | Users, API keys, roles and TLS exist and are off until configured. Granularity stops at the index: no document- or field-level security, no mTLS, no OIDC, no audit log ([SECURITY.md](SECURITY.md)). |
 | **You need vector search, highlighting or rich aggregations** | None of them exist. See [What is not built yet](#what-is-not-built-yet). |
-| **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no official client libraries, no Stack Overflow answers. The source is the documentation. |
+| **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python and Ruby ([Kaus-search/kaus-clients](https://github.com/Kaus-search/kaus-clients)) and nothing else. The source is the documentation. |
 | **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
 **Vespa** is the honest comparison: it genuinely does all of this at much
@@ -473,7 +487,10 @@ searching only the first would be a wrong answer rather than a missing feature.
 Prometheus at `/metrics`: `kaus_http_requests_total`,
 `kaus_http_request_duration_seconds`, `kaus_searches_total`,
 `kaus_search_duration_seconds`, `kaus_search_timeouts_total`,
-`kaus_writes_total`, `kaus_auth_failures_total`. There are `tracing` spans but
+`kaus_writes_total`, `kaus_auth_failures_total`, `kaus_fenced_writes_total`
+(writes a superseded leader appended to the log and nobody will apply — any
+non-zero value is data a client was told it could not have). There are
+`tracing` spans but
 no OTLP exporter. `/healthz` is liveness; `/readyz` stays red until recovery
 has finished, so a client cannot observe a half-recovered node. The log filter
 changes at runtime through `PUT /v1/_logging`.
@@ -530,9 +547,13 @@ against the code for this list.
   whose leader is gone are refused until something calls the promote API.
 - **No resync of a demoted leader's divergent writes.** A fenced event is
   dropped by every applier — no dead-letter stream, no divergence log, no
-  reconciliation pass. Worse, a fenced write on a shared log is still
-  *acknowledged*: the deposed leader answers 201 and the event is then
-  discarded everywhere. Nothing tells you what was lost.
+  reconciliation pass. What is no longer true is that it happens silently:
+  a deposed leader now answers `409 not_leader` rather than 201, naming both
+  epochs and telling the client to retry against the current leader, and each
+  loss is logged at `warn` with the offset and counted by
+  `kaus_fenced_writes_total{index}`. The record is still in the log and still
+  unrecoverable through Kaus — it has to be replayed from the log by hand —
+  but nothing is lost without the client and the operator both being told.
 - ~~Index creation propagates only on the native route.~~ **Fixed.** Both
   `PUT /v1/indices/{index}` and the Elasticsearch-compatible `PUT /{index}`
   now go through one function, forwarding to every node the placement names
@@ -894,10 +915,15 @@ The full guide, with the refusal-by-refusal mapping table, is
 `_delete_by_query`, `_refresh`, `_search`, `_count`, `_search/scroll`, aliases,
 `_cat`, `_cluster/health`, index templates and `_rollover`, all at the same
 paths. Clients that identify a 7.x server and read `error.type` out of the
-error envelope generally work — but **no client library is tested against Kaus
-in CI**, and none is claimed as supported. The differential suite compares the
-two *engines* on 60 query shapes, writing each query twice, once in each
-dialect; it does not exercise the translation layer.
+error envelope generally work — but **no third-party Elasticsearch client is
+tested against Kaus in CI**, and none is claimed as supported. The differential
+suite compares the two *engines* on 60 query shapes, writing each query twice,
+once in each dialect; it does not exercise the translation layer.
+
+The clients that *are* tested are the native ones in
+[Kaus-search/kaus-clients](https://github.com/Kaus-search/kaus-clients) —
+TypeScript, Python and Ruby — which speak `/v1` rather than the
+Elasticsearch-compatible surface and run their suites against a live server.
 
 **What has to change.** Queries Kaus refuses by name (`nested`, `knn`,
 `more_like_this`, `span_*`, `geo_*`); aggregations outside the supported set;

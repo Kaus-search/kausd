@@ -53,6 +53,57 @@ pub struct Config {
     #[arg(long, env = "KAUS_ADDR", default_value = "0.0.0.0:8080")]
     pub addr: String,
 
+    /// Also serve the socket transport on this address. Off unless set.
+    ///
+    /// A second listener, on its own port, speaking length-prefixed frames
+    /// over one long-lived connection instead of one HTTP request per
+    /// request. The HTTP port is unaffected and stays the default: this is
+    /// additive, and a deployment that does not set this flag behaves
+    /// exactly as it did before.
+    ///
+    /// Worth setting for a client issuing thousands of small requests a
+    /// second, where HTTP/1.1's framing and header parsing is a real share
+    /// of a three-millisecond search. Not worth setting for anything else:
+    /// it is a second port to reach, to firewall and to think about, and it
+    /// has no TLS of its own, so on an untrusted network it needs a tunnel
+    /// that `--tls-cert` would not have needed. Authentication,
+    /// authorization, rate limiting and the cost limits all apply exactly
+    /// as they do over HTTP -- the same router answers both.
+    ///
+    /// The protocol is in docs/socket-protocol.md.
+    #[arg(long, env = "KAUS_SOCKET_ADDR")]
+    pub socket_addr: Option<String>,
+
+    /// Socket connections this node will hold open at once.
+    ///
+    /// Each one costs a task, a read buffer and up to 256 outstanding
+    /// requests, so this is the knob that bounds what the transport can cost
+    /// when every client misbehaves at once. Over the cap a connection is
+    /// accepted only far enough to be told why it is being closed, which is
+    /// kinder than a reset the client has to guess at.
+    ///
+    /// The right number is the number of client processes you expect, not
+    /// the number of requests: a client that needs more throughput should
+    /// pipeline on the connection it has rather than open another.
+    #[arg(long, env = "KAUS_SOCKET_MAX_CONNECTIONS", default_value_t = 1024)]
+    pub socket_max_connections: usize,
+
+    /// Largest socket frame this node will read, in bytes.
+    ///
+    /// A frame says its own length before it sends its body, so this is a
+    /// cap on what a client can make the server allocate before it has
+    /// proved anything about itself. A frame over it is refused -- the
+    /// client gets one error frame saying so and the connection closes,
+    /// because the server has not read the oversized payload and so no
+    /// longer knows where the next frame begins.
+    ///
+    /// The default, 64 MiB, is a large bulk body and far more than any
+    /// search. Raise it only if you have a bulk request that genuinely needs
+    /// it; the alternative, splitting the batch, is what this transport is
+    /// cheap at.
+    #[arg(long, env = "KAUS_SOCKET_MAX_FRAME_BYTES", default_value_t = kaus_api::socket::wire::DEFAULT_MAX_FRAME_BYTES)]
+    pub socket_max_frame_bytes: u32,
+
     /// How often the index commits, making writes searchable.
     #[arg(long, env = "KAUS_COMMIT_INTERVAL_MS", default_value_t = 1000)]
     pub commit_interval_ms: u64,
@@ -397,9 +448,28 @@ impl Config {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        self.peer_map()?;
+        let peers = self.peer_map()?;
         if self.node_id().is_empty() {
             return Err("--node-id must not be empty".to_string());
+        }
+        // A peer entry naming this node is always a mistake, and a quiet one.
+        // Nothing downstream filters the local node out of a fan-out: an
+        // index create is sent to every peer the placement names, so a node
+        // that lists itself under its own id sends its own writes to whatever
+        // URL that entry points at. If the URL is this node, the request
+        // arrives marked as already forwarded and is dropped; if it is
+        // another machine, that machine quietly becomes the home of shards
+        // this node believes it owns. Neither is visible until a read comes
+        // back empty.
+        if let Some(url) = peers.get(&self.node_id()) {
+            return Err(format!(
+                "--peer names this node's own id `{}` at {url:?}. A peer list is the \
+                 other nodes; this node is not a peer of itself. Nothing filters the \
+                 local node out of a fan-out, so this would send writes this node \
+                 owns to {url:?} as well. Drop the entry, or give this node a \
+                 different --node-id",
+                self.node_id()
+            ));
         }
         if self.follower && self.kafka_brokers.is_none() {
             return Err(
@@ -427,6 +497,32 @@ impl Config {
                     .to_string(),
             );
         }
+        if let Some(socket) = &self.socket_addr {
+            // Two listeners on one address is a bind failure a few seconds
+            // later, after recovery has already run. Saying so now costs
+            // nothing and saves reading a `kind: AddrInUse` out of a log.
+            // Port 0 is exempt: it means "whatever is free", so two
+            // listeners asking for it get two different ports. Tests ask for
+            // it on both, and refusing that would be refusing a
+            // configuration that works.
+            if socket.trim() == self.addr.trim() && !socket.trim().ends_with(":0") {
+                return Err(format!(
+                    "--socket-addr and --addr are both {socket:?}: the socket transport \
+                     is a second listener on a port of its own, not a second protocol \
+                     on the HTTP port"
+                ));
+            }
+            if socket.trim().is_empty() {
+                return Err("--socket-addr was given but is empty".to_string());
+            }
+            if self.socket_max_frame_bytes < 1024 {
+                return Err(format!(
+                    "--socket-max-frame-bytes is {}: a limit below a kilobyte refuses \
+                     every request with a body, which is every write and most searches",
+                    self.socket_max_frame_bytes
+                ));
+            }
+        }
         match (&self.tls_cert, &self.tls_key) {
             (Some(_), None) => {
                 return Err("--tls-cert needs --tls-key".to_string());
@@ -437,6 +533,17 @@ impl Config {
             _ => {}
         }
         Ok(())
+    }
+
+    /// What the socket listener is allowed to hold. The per-connection
+    /// in-flight limit is not a flag: see
+    /// `kaus_api::socket::MAX_INFLIGHT_PER_CONNECTION` for why.
+    pub fn socket_options(&self) -> kaus_api::SocketOptions {
+        kaus_api::SocketOptions {
+            max_connections: self.socket_max_connections.max(1),
+            max_frame_bytes: self.socket_max_frame_bytes,
+            ..kaus_api::SocketOptions::default()
+        }
     }
 
     /// What one request may cost.
@@ -458,6 +565,9 @@ impl Config {
         Config {
             data_dir,
             addr: "127.0.0.1:0".to_string(),
+            socket_addr: None,
+            socket_max_connections: 1024,
+            socket_max_frame_bytes: kaus_api::socket::wire::DEFAULT_MAX_FRAME_BYTES,
             commit_interval_ms: 50,
             snapshot_interval_s: 0,
             wal_sync: WalSync::Never,
@@ -507,6 +617,34 @@ mod tests {
     #[test]
     fn flags_are_well_formed() {
         Config::command().debug_assert();
+    }
+
+    #[test]
+    fn a_node_cannot_be_its_own_peer() {
+        // The failure this prevents is silent: nothing filters the local node
+        // out of an index-create fan-out, so a node listing itself sends its
+        // own shards somewhere else and only an empty read reveals it.
+        let c = Config::parse_from([
+            "kausd",
+            "--node-id",
+            "a",
+            "--peer",
+            "a=http://elsewhere:8080",
+        ]);
+        let err = c.check().expect_err("a self-peer must be refused");
+        assert!(err.contains("own id `a`"), "unhelpful message: {err}");
+
+        // Other nodes under other ids are the normal case and stay allowed.
+        let c = Config::parse_from([
+            "kausd",
+            "--node-id",
+            "a",
+            "--peer",
+            "b=http://b:8080",
+            "--peer",
+            "c=http://c:8080",
+        ]);
+        c.check().expect("peers that are not this node are fine");
     }
 
     #[test]
@@ -575,6 +713,38 @@ mod tests {
         let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
         cfg.kafka_topic_prefix = "  ".into();
         assert!(cfg.check().is_err());
+    }
+
+    #[test]
+    fn the_socket_transport_is_off_unless_asked_for() {
+        // The whole promise of the feature: a deployment that says nothing
+        // about it gets the server it had before.
+        let c = Config::parse_from(["kausd"]);
+        assert_eq!(c.socket_addr, None);
+        let c = Config::parse_from(["kausd", "--socket-addr", "0.0.0.0:8081"]);
+        assert_eq!(c.socket_addr.as_deref(), Some("0.0.0.0:8081"));
+        assert_eq!(c.socket_max_connections, 1024);
+        assert_eq!(c.socket_options().max_connections, 1024);
+    }
+
+    #[test]
+    fn the_socket_and_http_listeners_may_not_share_an_address() {
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.addr = "127.0.0.1:8080".into();
+        cfg.socket_addr = Some("127.0.0.1:8080".into());
+        let err = cfg.check().unwrap_err();
+        assert!(err.contains("second listener"), "{err}");
+    }
+
+    #[test]
+    fn a_frame_limit_that_refuses_every_write_is_refused() {
+        let mut cfg = Config::for_test(PathBuf::from("/tmp/x"));
+        cfg.socket_addr = Some("127.0.0.1:0".into());
+        cfg.socket_max_frame_bytes = 16;
+        assert!(cfg.check().is_err());
+        // The same silly number with the transport off is nobody's problem.
+        cfg.socket_addr = None;
+        assert!(cfg.check().is_ok());
     }
 
     #[test]
