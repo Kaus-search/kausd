@@ -202,7 +202,9 @@ async fn index_doc_update_counters_and_delete() {
         Some(json!({"id": "p1", "ops": [{"kind": "incr", "name": "likes", "by": 3}]})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    // 201: nothing had counted `p1` before, so this started the record.
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["result"], "created");
 
     let (status, body) = call(&app, "GET", "/v1/indices/posts/_doc/p1", None).await;
     assert_eq!(status, StatusCode::OK);
@@ -381,7 +383,9 @@ async fn bulk_applies_good_items_and_reports_the_bad_one() {
     assert_eq!(items[2]["error"]["type"], "bad_request");
     assert_eq!(items[3]["status"], 404);
     assert_eq!(items[3]["error"]["type"], "doc_not_found");
-    assert_eq!(items[4]["status"], 200);
+    // 201: the counter op started `b1`'s counter record rather than adding
+    // to one.
+    assert_eq!(items[4]["status"], 201);
 
     // The good items really landed.
     let (_, body) = call(&app, "POST", "/v1/indices/posts/_count", Some(json!({}))).await;
@@ -503,7 +507,7 @@ async fn ranking_expressions_rank() {
         Some(json!({"id": "p2", "ops": [{"kind": "incr", "name": "likes", "by": 4}]})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CREATED);
 
     let (status, body) = call(
         &app,
@@ -732,7 +736,9 @@ async fn unknown_named_query_is_404() {
     let app = app();
     let (status, body) = call(&app, "GET", "/v1/q/nope", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_error(&body, "doc_not_found");
+    // Its own type, not `doc_not_found`: a template nobody registered and a
+    // document that is not there mean opposite things to a client.
+    assert_error(&body, "query_not_found");
 }
 
 #[tokio::test]
@@ -827,12 +833,14 @@ async fn search_timeout_returns_partial_results_not_an_error() {
 fn openapi_covers_every_route() {
     let doc = kaus_api::OPENAPI_YAML;
     for path in [
+        "/v1",
         "/v1/indices",
         "/v1/indices/{index}",
         "/v1/indices/{index}/_doc",
         "/v1/indices/{index}/_doc/{id}",
         "/v1/indices/{index}/_update",
         "/v1/indices/{index}/_counters",
+        "/v1/indices/{index}/_counters/{id}",
         "/v1/indices/{index}/_bulk",
         "/v1/indices/{index}/_refresh",
         "/v1/indices/{index}/_search",
@@ -853,4 +861,43 @@ fn openapi_covers_every_route() {
             "openapi.yaml is missing a path entry for {path}"
         );
     }
+}
+
+/// `retain` on a repository was accepted and enforced nowhere, which is the
+/// one outcome an operator cannot plan around: they set a retention, believe
+/// old backups are going away, and learn otherwise from a full disk. It is
+/// refused now, and the refusal has to name the field or it is just another
+/// opaque 400.
+#[tokio::test]
+async fn a_repository_retention_is_refused_by_name() {
+    let app = app();
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/v1/_snapshot/backups",
+        Some(json!({"type": "fs", "settings": {"location": "/mnt/backups"}, "retain": 3})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_error(&body, "bad_request");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("retain"), "{message}");
+    assert!(
+        message.contains("DELETE /v1/_snapshot/{repo}/{name}"),
+        "the refusal has to say what to do instead: {message}"
+    );
+
+    // And it is the `retain` check that fired, not something the request was
+    // going to fail on anyway. The same body without it gets past this point
+    // and dies on the in-memory engine having no data directory.
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/v1/_snapshot/backups",
+        Some(json!({"type": "fs", "settings": {"location": "/mnt/backups"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(!message.contains("retain"), "{message}");
 }

@@ -257,6 +257,13 @@ ck "GET index returns stats" 'set(["num_docs","last_offset","committed_offset"])
 api GET /v1/indices
 ck "GET /v1/indices lists posts" 'status == 200 and "posts" in d["indices"]'
 
+# What a client reads to decide what it may send. `GET /` also answers, but
+# as Elasticsearch: its version.number is the API generation Kaus implements,
+# not Kaus's own version.
+api GET /v1
+ck "GET /v1 names the server, its version and the API generation" \
+   'status == 200 and d["name"] == "kaus" and d["api"] == "v1" and len(d["version"]) > 0'
+
 # ===========================================================================
 # 3. Bulk load the demo corpus
 # ===========================================================================
@@ -423,7 +430,20 @@ VER_BEFORE="$(python3 -c 'import json;print(json.load(open("'"$BODY"'"))["versio
 # No ?refresh here, on purpose: a counter write must be visible to the very
 # next query without any commit at all.
 api POST "/v1/indices/posts/_counters" '{"id":"p1","ops":[{"kind":"incr","name":"likes","by":50}]}'
-ck "_counters accepted an incr" 'status == 200 and d["result"] == "updated"'
+# 201/created: nothing had counted p1 before, so this started the record.
+# It answered 200/updated unconditionally until 1.0, which hid the one case
+# worth noticing -- a bump against an id nobody has ever counted.
+ck "_counters accepted an incr and reports that it created the record" \
+   'status == 201 and d["result"] == "created"'
+
+# Read it back. Before 1.0 there was no read at all and confirming a counter
+# write meant scoring a search against it.
+api GET "/v1/indices/posts/_counters/p1"
+ck "_counters/{id} reads the counter back" \
+   'status == 200 and d["found"] is True and float(d["counters"]["likes"]) == 50.0'
+api GET "/v1/indices/posts/_counters/never-counted"
+ck "_counters/{id} on an uncounted id is 200 with found false, not 404" \
+   'status == 200 and d["found"] is False'
 
 search "$COUNTER_EXPR"
 ck "the SAME query now scores differently (500 = 50/(50+50) * 1000)" \

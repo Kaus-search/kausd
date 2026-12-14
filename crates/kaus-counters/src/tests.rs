@@ -871,3 +871,89 @@ fn a_document_with_no_row_reads_the_declared_default() {
     assert_eq!(store.get(&written, "ratio"), store.get(&absent, "ratio"));
     assert_eq!(store.get(&written, "likes"), Value::I64(3));
 }
+
+// --------------------------------------------------------------------------
+// Reading a whole record: `has` and `all_for`
+// --------------------------------------------------------------------------
+
+/// `all_for` is what `GET /v1/indices/{index}/_counters/{id}` returns, so it
+/// has to resolve every counter exactly as `get` resolves one. If the two
+/// ever disagree, a client verifying a write sees a different number from the
+/// one the ranking used, which is worse than having no read at all.
+#[test]
+fn all_for_resolves_every_counter_the_way_get_resolves_one() {
+    let s = store();
+    let d = id("doc1");
+    s.apply(
+        &d,
+        &[
+            CounterOp::Incr {
+                name: "likes".into(),
+                by: 3.0,
+            },
+            CounterOp::AddToSet {
+                name: "viewers".into(),
+                values: vec![7, 8],
+            },
+        ],
+    )
+    .unwrap();
+
+    let all = s.all_for(&d);
+    // Every declared counter is present, not only the two written.
+    assert_eq!(
+        all.keys().cloned().collect::<Vec<_>>(),
+        vec!["likes", "rating", "score", "viewers", "views"],
+        "a caller comparing two documents needs the same keys in both"
+    );
+    for name in all.keys() {
+        assert_eq!(&s.get(&d, name), &all[name], "{name} disagrees with `get`");
+    }
+    assert_eq!(all["likes"], Value::I64(3));
+    assert_eq!(
+        all["viewers"],
+        Value::Arr(vec![Value::I64(7), Value::I64(8)])
+    );
+    // Declared, never written: the default, or null when there is none.
+    assert_eq!(all["score"], Value::F64(1.5));
+    assert_eq!(all["rating"], Value::Null);
+    assert_eq!(all["views"], Value::Null);
+}
+
+/// The defaults are the right answer for a document nobody has counted --
+/// they are what the scoring loop reads -- so `all_for` cannot be how you
+/// tell that case apart. `has` is.
+#[test]
+fn has_tells_an_untouched_document_from_one_written_back_to_its_default() {
+    let s = store();
+    let untouched = id("never-written");
+    let written = id("written");
+
+    assert!(!s.has(&untouched));
+    let all = s.all_for(&untouched);
+    assert_eq!(all["likes"], Value::I64(0), "the declared default");
+    assert_eq!(
+        all["viewers"],
+        Value::Arr(Vec::new()),
+        "an empty set reads as an empty array, never null"
+    );
+
+    s.apply(
+        &written,
+        &[CounterOp::Set {
+            name: "likes".into(),
+            value: 0.0,
+        }],
+    )
+    .unwrap();
+    assert!(s.has(&written));
+    assert_eq!(
+        s.all_for(&written)["likes"],
+        s.all_for(&untouched)["likes"],
+        "both read 0; only `has` can tell them apart"
+    );
+
+    // A delete takes the record away again.
+    s.remove(&written).unwrap();
+    assert!(!s.has(&written));
+}

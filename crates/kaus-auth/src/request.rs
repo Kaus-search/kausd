@@ -51,6 +51,12 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
     match p.as_slice() {
         // -------------------------------------------------- probes, metrics
         ["healthz"] | ["readyz"] => Some(Required::Nothing),
+        // What this server is. Free for the same reason the probes are: a
+        // client reads it to decide which requests to send, which includes
+        // deciding how to authenticate, so requiring authentication first is
+        // a circle. It names no index and discloses nothing a release note
+        // does not.
+        ["v1"] => Some(Required::Nothing),
         ["metrics"] | ["openapi.yaml"] => act(Action::Monitor),
 
         // ------------------------------------------------- the native v1 API
@@ -70,6 +76,14 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["v1", "indices", i, "_doc", _id] => match m.as_str() {
             "GET" => act(Action::Read(i.to_string())),
             "DELETE" => act(Action::Write(i.to_string())),
+            _ => None,
+        },
+        // Reading a document's counters is reading that document. Counters
+        // are a document's likes, views and viewer ids, so a grant that does
+        // not cover reading the document must not cover reading them either:
+        // the same `Read` as `_doc`, and nothing weaker.
+        ["v1", "indices", i, "_counters", _id] => match m.as_str() {
+            "GET" => act(Action::Read(i.to_string())),
             _ => None,
         },
         ["v1", "indices", i, "_search"]

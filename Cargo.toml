@@ -39,6 +39,7 @@ url        = "2"
 futures    = "0.3"
 bytes      = "1"
 axum       = "0.8"
+tower      = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["trace", "cors"] }
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

@@ -80,7 +80,10 @@ impl NamedQueries {
             .expect("named queries lock")
             .get(name)
             .cloned()
-            .ok_or_else(|| KausError::DocNotFound(format!("named query {name}")))
+            // Not `DocNotFound`: both are 404s, but a client that cannot tell
+            // "no such template" from "no such document" cannot tell a
+            // deployment mistake from a data one.
+            .ok_or_else(|| KausError::QueryNotFound(name.to_string()))
     }
 
     pub fn list(&self) -> Vec<NamedQuery> {

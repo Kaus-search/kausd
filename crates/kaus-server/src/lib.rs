@@ -99,12 +99,35 @@ impl Engines {
     }
 }
 
+/// Open the audit sink, if one was asked for.
+///
+/// Opened before anything binds: a path that cannot be written is a server
+/// that does not start, rather than one that serves traffic and audits none
+/// of it. `-` means stdout, for a deployment whose log pipeline is the audit
+/// store.
+fn build_audit_log(cfg: &config::Config) -> Result<Option<Arc<kaus_auth::AuditLog>>> {
+    let Some(path) = &cfg.audit_log else {
+        return Ok(None);
+    };
+    if path.as_os_str() == "-" {
+        tracing::info!("audit log: stdout");
+        return Ok(Some(kaus_auth::AuditLog::to_stdout()));
+    }
+    let log = kaus_auth::AuditLog::to_file(path)
+        .with_context(|| format!("opening --audit-log {}", path.display()))?;
+    tracing::info!(path = %path.display(), "audit log is on");
+    Ok(Some(log))
+}
+
 /// Load the credentials file, or run open and say so.
 ///
 /// The warning is deliberately loud and repeated in the readiness log,
 /// because the failure it guards against -- a port reachable from somewhere
 /// nobody meant it to be -- produces no symptom at all until it does.
-fn build_authenticator(cfg: &config::Config) -> Result<std::sync::Arc<kaus_auth::Authenticator>> {
+fn build_authenticator(
+    cfg: &config::Config,
+    audit: Option<Arc<kaus_auth::AuditLog>>,
+) -> Result<std::sync::Arc<kaus_auth::Authenticator>> {
     let Some(path) = &cfg.auth_file else {
         tracing::warn!(
             "no --auth-file: this server authenticates nobody and permits everything, \
@@ -113,7 +136,7 @@ fn build_authenticator(cfg: &config::Config) -> Result<std::sync::Arc<kaus_auth:
         return Ok(kaus_auth::Authenticator::open());
     };
     let creds = kaus_auth::Credentials::load(path).map_err(anyhow::Error::msg)?;
-    let auth = kaus_auth::Authenticator::secured(creds, cfg.anonymous_roles.clone())
+    let auth = kaus_auth::Authenticator::secured_with(creds, cfg.anonymous_roles.clone(), audit)
         .map_err(anyhow::Error::msg)?;
     tracing::info!(
         path = %path.display(),
@@ -123,10 +146,93 @@ fn build_authenticator(cfg: &config::Config) -> Result<std::sync::Arc<kaus_auth:
     Ok(auth)
 }
 
+/// Re-read the credentials file on SIGHUP.
+///
+/// # Why a signal rather than watching the file
+///
+/// A watcher reacts to writes, and a credentials file is rarely written
+/// once: an editor writes a temporary file and renames it, a shell
+/// redirection truncates and then fills, a Kubernetes projected secret
+/// swaps a symlinked directory. Each produces a different sequence of
+/// events on each platform, and several of them include a moment when the
+/// path holds a file that is empty or half-written. A watcher must
+/// therefore debounce, and a debounce is a guess about how long a write
+/// takes. A signal has none of that: it arrives after the file is complete,
+/// because the operator or the sidecar sends it then. It needs no new
+/// dependency, it is what `nginx`, `haproxy` and `sshd` have always used,
+/// and it is already how this process is asked to do anything else.
+///
+/// The cost is that a Kubernetes secret update does not send one. That is a
+/// `kubectl exec -- kill -HUP 1`, or a sidecar that watches the mount and
+/// signals -- both of which put the debouncing in the place that knows how
+/// the file is written.
+///
+/// A reload that fails changes nothing and says so at `error`. It does not
+/// stop the server: a node still serving with last week's credentials is
+/// better than a node that has stopped, and much better than one with none.
+#[cfg(unix)]
+fn spawn_reload_listener(
+    cfg: &Config,
+    auth: Arc<kaus_auth::Authenticator>,
+) -> Option<JoinHandle<()>> {
+    let path = cfg.auth_file.clone()?;
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut hup = match signal(SignalKind::hangup()) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(error = %e, "cannot listen for SIGHUP; credentials will not reload");
+            return None;
+        }
+    };
+    tracing::info!(
+        path = %path.display(),
+        "SIGHUP re-reads the credentials file"
+    );
+    Some(tokio::spawn(async move {
+        while hup.recv().await.is_some() {
+            let auth = auth.clone();
+            let path = path.clone();
+            // Reading and hashing nothing, but the file read is blocking and
+            // this task also owns the signal stream.
+            let done = tokio::task::spawn_blocking(move || auth.reload(&path)).await;
+            match done {
+                Ok(Ok(r)) => tracing::info!(
+                    users = r.users,
+                    api_keys = r.api_keys,
+                    roles = r.roles,
+                    "credentials reloaded on SIGHUP"
+                ),
+                Ok(Err(e)) => tracing::error!(
+                    error = %e,
+                    "SIGHUP: the credentials file was NOT reloaded. The credentials \
+                     that were in force before this signal are still in force; fix \
+                     the file and send SIGHUP again"
+                ),
+                Err(e) => tracing::error!(error = %e, "the credentials reload task failed"),
+            }
+        }
+    }))
+}
+
+#[cfg(not(unix))]
+fn spawn_reload_listener(
+    _cfg: &Config,
+    _auth: Arc<kaus_auth::Authenticator>,
+) -> Option<JoinHandle<()>> {
+    None
+}
+
 /// A running server, with the pieces shutdown needs.
 pub struct Running {
     pub addr: SocketAddr,
+    /// The socket transport, when `--socket-addr` asked for one. `addr` on
+    /// it is what it actually bound, which is what a test asking for port 0
+    /// needs.
+    pub socket: Option<kaus_api::SocketServer>,
     pub engines: Engines,
+    /// Who may do what, and the credential set a SIGHUP replaces. Exposed so
+    /// an embedder -- and the tests -- can reload without a signal.
+    pub auth: Arc<kaus_auth::Authenticator>,
     pub recovered: recover::Recovered,
     shutdown: tokio::sync::oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
@@ -174,7 +280,8 @@ pub async fn start(cfg: Config) -> Result<Running> {
         NamedQueries::with_file(cfg.data_dir.join("named_queries.json"))
             .context("loading named queries")?,
     );
-    let auth = build_authenticator(&cfg)?;
+    let audit = build_audit_log(&cfg)?;
+    let auth = build_authenticator(&cfg, audit)?;
     let limiter = if cfg.rate_limit_rps == 0 {
         kaus_api::ratelimit::RateLimiter::off()
     } else {
@@ -184,17 +291,37 @@ pub async fn start(cfg: Config) -> Result<Running> {
     };
     let state = AppState::new(engines.as_engine())
         .with_queries(queries)
-        .with_auth(auth)
+        .with_auth(auth.clone())
         .with_rate_limit(limiter)
         .with_limits(cfg.limits())
         .with_default_timeout_ms(cfg.search_timeout_ms);
     let app = router(state);
+    // Cloned, not rebuilt. The socket transport serves this very router --
+    // the same guard, the same rate limiter, the same cost limits. A second
+    // router built from the same state would be a second place for a layer
+    // to go missing, and the layer that went missing would be the guard.
+    let socket_app = app.clone();
 
     // The TLS config is built before anything binds, so a bad certificate is
     // a server that does not start rather than one that accepts connections
     // and fails every handshake.
     let tls = match (&cfg.tls_cert, &cfg.tls_key) {
-        (Some(cert), Some(key)) => Some(tls::load(cert, key)?),
+        (Some(cert), Some(key)) => {
+            let client_auth = cfg.tls_client_auth.unwrap_or(config::ClientAuth::Required);
+            if let Some(ca) = &cfg.tls_client_ca {
+                tracing::info!(
+                    bundle = %ca.display(),
+                    mode = ?client_auth,
+                    "client certificates are checked at the handshake"
+                );
+            }
+            Some(tls::load_with_client_auth(
+                cert,
+                key,
+                cfg.tls_client_ca.as_deref(),
+                client_auth,
+            )?)
+        }
         _ => None,
     };
 
@@ -286,8 +413,24 @@ pub async fn start(cfg: Config) -> Result<Running> {
         }
     };
 
+    // Bound after the HTTP listener and before the timers, so a port
+    // already in use is a server that does not start rather than one that
+    // serves HTTP and silently has no socket transport.
+    let socket = match &cfg.socket_addr {
+        Some(addr) => Some(
+            kaus_api::spawn_socket_listener(addr, cfg.socket_options(), socket_app)
+                .await
+                .with_context(|| format!("binding the socket transport on {addr}"))?,
+        ),
+        None => None,
+    };
+
     let mut timers = Vec::new();
     timers.push(spawn_commit_timer(&cfg, engines.clone()));
+    // Not a timer, but it is aborted on shutdown with them.
+    if let Some(h) = spawn_reload_listener(&cfg, auth.clone()) {
+        timers.push(h);
+    }
     if let Engines::Mem { .. } = &engines {
         if cfg.snapshot_interval_s > 0 {
             timers.push(spawn_snapshot_timer(&cfg, engines.clone()));
@@ -304,7 +447,9 @@ pub async fn start(cfg: Config) -> Result<Running> {
 
     Ok(Running {
         addr,
+        socket,
         engines,
+        auth,
         recovered,
         shutdown: tx,
         server,
@@ -439,6 +584,14 @@ impl Running {
         self.engines.set_ready(false);
         if !self.grace.is_zero() {
             tokio::time::sleep(self.grace).await;
+        }
+
+        // Both listeners stop accepting at the same moment, and both let
+        // what they already took finish. The socket one is awaited first
+        // only because it is the one that can still be mid-request after
+        // its listener closes.
+        if let Some(socket) = self.socket {
+            socket.shutdown().await;
         }
 
         let _ = self.shutdown.send(());

@@ -10,6 +10,7 @@ description = "Who is calling, and what they are allowed to do."
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
+arc-swap.workspace = true
 base64.workspace = true
 sha2.workspace = true
 subtle.workspace = true

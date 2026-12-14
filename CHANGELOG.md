@@ -5,17 +5,58 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
-## Unreleased — across machines, and a door on the front
+## 1.0.0 — across machines, and a door on the front
 
 0.2 split an index into shards inside one process. This spreads those shards
 over several machines, and then fits the engine with what a port reachable by
-anybody else needs: credentials, permissions, TLS, and a ceiling on what one
-request may cost. There are no numbers in this entry on purpose —
-[docs/comparison.md](docs/comparison.md) is being measured again over the
-cross-node path and with authentication on, and a figure from the old run would
-not describe either.
+anybody else needs: credentials, permissions, TLS, an audit trail, and a
+ceiling on what one request may cost.
+
+**What the version number promises.** The HTTP surface under `/v1`, the
+Elasticsearch-compatible subset, the on-disk format and the write-ahead log
+will not break within 1.x. An index written by 1.0 will open on every later
+1.x without a reload, and a client written against 1.0 will keep working.
+Where something has to change it arrives beside what it replaces, and the old
+shape keeps working until 2.0.
+
+**What it does not promise.** Not feature parity with OpenSearch — the gaps
+are listed below and in the README, and they are not small. Not that a large
+installed base has shaken the bugs out: this engine is young, and the numbers
+in [docs/comparison.md](docs/comparison.md) come from one machine. 1.0 here
+means the shape is settled enough to build against, not that it has been
+proven at scale by other people.
 
 ### Added
+
+- **An optional socket transport, on a port of its own.** `--socket-addr` adds
+  a second listener speaking length-prefixed binary frames over one long-lived
+  connection, instead of one HTTP message per request. Off unless the flag is
+  set; HTTP keeps its port, its behaviour and its place as the default.
+
+  It is not a second API. Each frame is turned into the HTTP request it
+  describes and handed to the same router, so authentication, authorization,
+  rate limiting, the per-request cost limits, the error envelope and the
+  metrics are the same code and not a second copy of it — a socket client with
+  no credentials gets the same 401, with the same `WWW-Authenticate` header,
+  as an HTTP one. What the frame removes is HTTP's own framing and header
+  parsing, which is the only thing it set out to remove.
+
+  A client may have many requests outstanding on one connection and responses
+  carry the request's id back, so they may arrive in any order. That is the
+  point: lockstep would cap a connection at one request per round trip, which
+  is what keep-alive already gives you. The cost is that a client must keep a
+  map of id to waiter and tolerate replies out of order.
+
+  Measured on one laptop it saves about 10 us per request -- 19% of a 53 us
+  search, and the same 1.19x whether requests go one at a time or 32 deep.
+  That is a fixed cost removed, not a factor: against a three-millisecond
+  answer the same 10 us is a rounding error. Worth it only for a client
+  issuing thousands of genuinely small searches a second. Not worth it
+  otherwise: it is a second port to reach and firewall, it has no TLS
+  of its own, and nothing but a purpose-written client speaks it. The protocol
+  is specified in [docs/socket-protocol.md](docs/socket-protocol.md) precisely
+  enough to write one against; `cargo run --release --example socket-vs-http
+  -p kaus-server` measures it against HTTP on your own machine.
 
 - **`shard_nodes` in the schema, and forwarding between nodes.** An index says
   which node holds each shard; each node is started with `--node-id` and a
@@ -138,6 +179,71 @@ not describe either.
   restore under another name and move the alias, or delete and restore — and an
   operator can see the state at each point.
 
+### API corrections before the freeze
+
+Six things the API got wrong, found by writing client SDKs against a running
+server. 1.0 fixes the shape of the API for good, so these had to be either
+corrected now or lived with; four of them change an answer a client already
+sees.
+
+- **There was no way to read a counter.** You could write one and rank on it,
+  and nothing gave one back: confirming a `_counters` write meant running a
+  `script_score` search or reading an `_explain` tree, each of which answers a
+  different question and costs a query to ask. `GET
+  /v1/indices/{index}/_counters/{id}` returns the document's whole counter
+  record, resolved exactly as the scoring loop resolves it. It needs the same
+  `Read` on the index that `_doc` does — likes, views and viewer ids are the
+  document. A document with no counter record is not a 404: the counter store
+  cannot tell "never counted" from "no such document", so the answer is the
+  values a query would see with `found: false` beside them.
+
+- **`POST /_counters` said `result: "updated"` even when it created the
+  record.** It now says `created` the first time a document is counted, and
+  answers 201, the way `_doc` does. The case worth seeing is a bump that
+  started a new record when you meant to add to an old one, which is nearly
+  always a wrong id, and it was indistinguishable from the ordinary one.
+
+- **`GET /v1/_snapshot/{repo}/{name}` ignored the name** and listed the whole
+  repository whatever you asked about. The name now means that backup, and
+  `_all` means the repository; asking about a backup the repository does not
+  hold is a 404 rather than a list of other people's backups. `_all` is
+  refused as a backup name, since a backup called that could never be read
+  back on its own.
+
+- **A missing named query reported `doc_not_found`,** the same type as a
+  missing document. They are both 404s and they mean opposite things — a
+  wrong id or a write that has not landed, against a template nobody
+  registered on this cluster — and a client could only tell them apart by
+  matching on the message. There is now a `query_not_found`.
+
+- **There was no cheap way to ask what you are talking to.** `GET /` answers,
+  but it answers as Elasticsearch: `version.number` is `7.10.2`, the API
+  generation Kaus implements, and Kaus's own version is tucked inside it as
+  `version.kaus_version`. That banner keeps its shape, because clients probe
+  it on connect. `GET /v1` is the native answer — name, version, API
+  generation — and is unauthenticated for the same reason the probes are: a
+  client reads it to decide what to send, including how to authenticate.
+
+- **`Retry-After` on a 429 was the literal `1`.** It is now computed from the
+  refused caller's own token bucket. This changes no answer today and is not
+  a bug fix: `--rate-limit-rps` is a whole number of requests a second, so one
+  token is never more than a second away and the literal was right by
+  arithmetic. It was right by coincidence, though, and nothing would have said
+  so if the refill had changed.
+
+### Fixed
+
+- **A ranking expression could panic the request that carried it.** The
+  lexer checked that a `\u` escape had four bytes after it and then sliced
+  the source by byte offset, which panics when the fourth byte falls inside
+  a multi-byte character. `"\uaaA\u{a1}"` is the whole exploit: three hex
+  digits and then the first byte of a two-byte character. The escape is
+  malformed either way, so the fix is to return the error the lexer already
+  had. Expressions arrive in request bodies, and `kaus-expr` promises not to
+  panic on user input; this was reachable by anyone who could search. Found
+  by the property test that exists for exactly this, which had never
+  happened to generate the input before.
+
 ### Also
 
 - The documentation said `kausctl restore` existed. It never has: there is no
@@ -148,9 +254,29 @@ not describe either.
 
 ### Still not there
 
-Promotion when a leader is lost, rebalancing a shard onto another node, schema
-propagation of any kind (an index must be created on every node), aggregations
-and sorting across nodes, and document- or field-level security.
+Most of what the previous draft of this section listed now exists — promotion
+when a leader is lost, schema propagation, and moving a shard onto another
+node all arrived in this release. What remains:
+
+- **Nothing decides that a shard should move.** Relocation is the operation a
+  rebalancer would call; there is no rebalancer, nothing watches disk or node
+  count, and nothing reacts to a node being added.
+- **A move refuses writes to that index on the source for its duration.** No
+  live handover, no log tail replayed after the snapshot. One shard per call,
+  leader copies only, `--write-streams 1` only.
+- **Power loss itself is untested.** The write-ahead log is tested against the
+  states a crash leaves on disk — every truncation point, every single-bit
+  flip, NUL-padded tails — and `fsync` is shown to be called. But nothing here
+  makes the operating system discard writes it has accepted, and nothing shows
+  the drive honours `fsync` rather than acknowledging out of a volatile cache.
+- **Indexing falls behind OpenSearch above four shards**, because every shard
+  takes a durable commit on its own interval where OpenSearch refreshes
+  without an fsync. Measured and explained in `docs/comparison.md`; the fix is
+  a visible/durable split, which changes what a power loss can destroy.
+- **No document- or field-level security**, no OIDC, and mTLS authenticates
+  the transport without yet mapping a certificate to a user.
+- **No aggregations or sorting across nodes**, no cross-index search, no
+  vector search, no highlighting, no index lifecycle management, no reindex.
 
 ## 0.2.0 — local sharding, routed
 

@@ -432,6 +432,35 @@ Make the credentials file with `kausd hash-password` and
 `kausd generate-api-key`. Both read from standard input, never from an
 argument, because an argument is visible in `ps`.
 
+**Rotating a credential is `kill -HUP`**, not a restart. The file is read
+again, validated whole, and swapped in atomically; the 60-second verification
+cache is emptied at the same moment, so a password that changed or a role
+that was withdrawn stops working immediately rather than when the cache
+expires. A file that does not parse leaves the running credentials exactly as
+they were and says so at `error` — a half-written file caught by a signal
+must not be able to disarm a node or lock everyone out. Nothing watches the
+file: on Kubernetes a rotated Secret needs `kubectl exec -- kill -HUP 1` or a
+sidecar that signals, which is also where the knowledge of how that file is
+written belongs.
+
+**`--audit-log <path>`** writes one JSON line per authorization decision —
+`ts`, `principal`, `principal_kind`, `action`, `index`, `decision` and, on a
+refusal, `reason`. `-` writes them to stdout instead. It is its own sink
+because the ordinary log's filter can be changed at runtime by a request, and
+an audit record that a caller can switch off is not one. Off by default: it
+costs about 6 µs per request, measured at 2.8% of throughput against
+`/_cluster/health` and far less than that against a search. No password, no
+API key and no `Authorization` header ever reaches it, not even truncated.
+
+**`--tls-client-ca <bundle>`** turns on mTLS: the handshake refuses any
+client whose certificate none of the authorities in the bundle signed.
+`--tls-client-auth optional` verifies a certificate when one is offered and
+still admits a client that offers none, for rolling the change out. The
+bundle is read and checked at startup like the rest. A certificate is a gate
+on the connection and not a login — the identity is still the credential in
+the header. Without the flag nothing changes: no client authentication, as
+before.
+
 ### Rate and cost limits
 
 **Cost limits** check the *shape* of a request before any of it runs: `size`,
@@ -459,7 +488,9 @@ not solved ([SECURITY.md](SECURITY.md)).
 
 On the same port, alongside `/v1`. `GET /` reports
 `{"version": {"distribution": "kaus", "number": "7.10.2"}}`, which is what makes
-7.x-era clients proceed.
+7.x-era clients proceed. That `number` is the API generation Kaus implements,
+not Kaus's own version; a native client asks `GET /v1`, which answers with the
+name, the Kaus version and the API generation and needs no credentials.
 
 | | |
 |---|---|
@@ -529,12 +560,24 @@ against the code for this list.
 
 ### Cluster
 
-- **Nothing moves a shard's data.** Placement is `shard_nodes` in the schema.
-  `POST /v1/_cluster/promote` and `PUT /v1/indices/{index}/_schema` change
-  *which existing copy leads*; neither copies a shard's files to a node that
-  does not already hold them. A node named for a shard it does not have starts
-  with an empty one. Nothing rebalances when a node is added and nothing drains
-  one that is going away.
+- ~~Nothing moves a shard's data.~~ **One shard at a time now does, and
+  writes to its index stop while it does.**
+  `POST /v1/indices/{index}/_schema` with
+  `{"op":"relocate","shard":2,"from":"a","to":"b"}` takes a consistent
+  snapshot of the shard on `a`, has `b` pull it file by file and check each
+  one against a manifest of lengths and SHA-256 digests, and only then
+  changes `shard_nodes` — target first, so a reader never sees a shard with
+  no copy. Writes to that index on `a` are refused with `409 not_leader`
+  from the first step to the last, saying which move holds it; a write is
+  never taken and then dropped. That is a **cold** move, deliberately: a
+  live one needs the tail of the log replayed after the snapshot, and a
+  lost tail looks exactly like a successful move. **What is still missing**:
+  nothing moves a *replica* copy (only the one that leads a shard), nothing
+  moves more than one shard per call, nothing decides on its own that a
+  shard should move — so there is still no rebalancer, only the operation a
+  rebalancer would call. A node whose last shard of an index leaves deletes
+  that index locally, which is what draining means; a node that keeps other
+  shards leaves the moved shard's files on disk for an operator to remove.
 - **No dynamic node discovery.** Peers are static `--peer id=url` flags,
   checked when an index opens. There is no gossip, no membership protocol and
   no registration. `_cat/nodes` lists the configuration and probes it.
@@ -585,16 +628,46 @@ against the code for this list.
   whole index. A request whose index set the path does not pin down — `/_search`
   with no index, `/_bulk` whose lines name their own — is refused rather than
   filtered down to what the caller may see.
-- **No mTLS and no OIDC.** TLS is served with `with_no_client_auth()`;
-  credentials are a password or an API key and nothing else.
-- **No audit log.** Authentication failures are logged at `warn` with the name
-  attempted and the peer address, and counted in `kaus_auth_failures_total`,
-  which is enough to alert on a brute-force attempt and not enough to
-  reconstruct who read what. A successful request logs no identity at all.
-- **Credentials are read once at startup.** The authenticator holds them in a
-  plain field, not behind a lock, so there is no runtime swap: changing them
-  means restarting the node. And a credential removed from the file keeps
-  working for up to the 60-second verification cache.
+- **A client certificate is not an identity, and there is no OIDC.**
+  `--tls-client-ca` turns on mTLS: the handshake refuses any client whose
+  certificate no authority in the bundle signed, and `--tls-client-auth
+  optional` relaxes that to "verified when offered" while a fleet is being
+  rolled over. What it is not is a *login*. The certificate gates the
+  connection; the caller is still the password or API key in the
+  `Authorization` header, and the roles are still the ones in the credentials
+  file. Mapping a certificate's subject onto a user is **not implemented**:
+  the identity is built from the `Authorization` header in one middleware,
+  and the peer certificate does not reach it, because the per-connection
+  service is created before the handshake runs. Doing it properly also means
+  deciding what a subject may claim — a private CA that can mint a
+  certificate for any name must not thereby be able to mint users — so it is
+  a design with a decision in it rather than a wiring job. Unset, the
+  default, the TLS config is built with `with_no_client_auth()` exactly as
+  before.
+- **The audit log covers the authorization decision, not the request.**
+  `--audit-log` writes one JSON line per decision — who, which index, what
+  verb, allow or deny, when — to a file of its own, or to stdout with `-`.
+  Off by default; it costs about 6 µs a request, which measured 2.8% of
+  throughput on `/_cluster/health`, the cheapest endpoint this server has,
+  and is in the noise of a search. It is a second sink rather than a line in
+  the ordinary log because `--log-level` and `PUT /v1/_logging` change what
+  that log emits, at runtime, from a request — a record an authenticated
+  caller can switch off is not evidence. What the record does **not** carry
+  is the peer address, the HTTP method or the path: the audit hook sits at
+  the authorization check, which is given the privilege and the index and not
+  the request. Authentication failures still carry the address in the
+  ordinary `warn` line. And auditing needs `--auth-file`: with no credentials
+  file there is no identity to attribute anything to, so the flag is refused
+  rather than producing a file that names nobody.
+- **Credentials reload on SIGHUP, and only on SIGHUP.** The set lives behind
+  an `ArcSwap`, so `kill -HUP` re-reads the file and swaps it in without a
+  restart, and the verification cache is emptied with it so that a changed
+  password or a withdrawn role takes effect at once rather than after 60
+  seconds. A file that does not parse, or that no longer defines an
+  `--anonymous-role`, is rejected whole: the node logs at `error` and keeps
+  the credentials it had, never ending up with none. Nothing *watches* the
+  file, which matters on Kubernetes: a rotated Secret is picked up by
+  `kubectl exec -- kill -HUP 1` or by a sidecar that signals, not on its own.
 - **Nothing authenticates a node.** The internal endpoints check the caller's
   own credentials, so a coordinator can never grant more than the caller had —
   but anything that can reach the port and hold a valid credential can pose as

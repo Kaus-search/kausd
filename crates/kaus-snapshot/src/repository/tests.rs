@@ -7,7 +7,6 @@ fn fs_repo(name: &str, location: &Path) -> Repository {
         kind: RepositoryKind::Fs {
             location: location.to_path_buf(),
         },
-        retain: None,
     }
 }
 
@@ -103,7 +102,6 @@ fn s3_repo(bucket: &str, base_path: Option<&str>) -> Repository {
             bucket: bucket.into(),
             base_path: base_path.map(str::to_string),
         },
-        retain: None,
     }
 }
 

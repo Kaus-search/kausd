@@ -192,7 +192,15 @@ async fn shipped_examples_still_work() {
         json!({"id": "p1", "ops": [{"kind": "incr", "name": "likes", "by": 50}]}),
     )
     .await;
-    assert_eq!(status, 200);
+    // 200 or 201: a counter write says `created` the first time a document
+    // is counted. Which one it is here depends on whether the shipped
+    // example has already counted `p1`, and this test is about the score
+    // changing without a reindex, not about that distinction -- which has
+    // its own tests in `kaus-api`.
+    assert!(
+        status == 200 || status == 201,
+        "a counter write should have been accepted, got {status}"
+    );
     let (_, after) = post(&base, "/v1/indices/posts/_search", scoring).await;
     let after_score = after["hits"][0]["score"].as_f64().unwrap();
     assert!(

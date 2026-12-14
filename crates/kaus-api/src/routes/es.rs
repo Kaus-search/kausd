@@ -1566,6 +1566,11 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
     let is_native = {
         let p = req.uri().path();
         p.starts_with("/v1/")
+            // The version endpoint is `/v1` exactly, with no trailing slash,
+            // so the prefix above does not cover it. It is as native as the
+            // rest of `/v1`, and a 429 on it should not come back dressed as
+            // an Elasticsearch exception.
+            || p == "/v1"
             || p == "/healthz"
             || p == "/readyz"
             || p == "/metrics"
@@ -1647,6 +1652,16 @@ fn es_error_type(kaus_type: &str) -> &'static str {
         // silent loop.
         "not_found" => "resource_not_found_exception",
         "doc_not_found" => "document_missing_exception",
+        // A named query the server does not hold. Not
+        // `document_missing_exception`: the thing that is missing is a
+        // stored query, and a client that reads this as a missing document
+        // will go looking in the wrong place.
+        "query_not_found" => "resource_not_found_exception",
+        // This node was the leader for the shard and is not any more, so
+        // the write was refused and must be retried against whoever is.
+        // Elasticsearch's nearest equivalent is the one it raises when a
+        // primary moves out from under a request in flight.
+        "not_leader" => "primary_shard_not_active_exception",
         "already_exists" => "resource_already_exists_exception",
         "version_conflict" => "version_conflict_engine_exception",
         "timeout" => "search_phase_execution_exception",

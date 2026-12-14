@@ -653,14 +653,16 @@ async fn the_rate_limit_refuses_with_429_and_a_retry_after() {
             .with_rate_limit(kaus_api::ratelimit::RateLimiter::new(1, 2)),
     );
 
-    // Two in hand, then nothing until a token refills.
+    // Two in hand, then nothing until a token refills. Not `/healthz`:
+    // probes are exempt from the limiter on an open server as well as a
+    // secured one, so a probe can never produce the 429 this is about.
     for i in 0..2 {
-        let (status, _, _) = call(&app, "GET", "/healthz", None, None).await;
+        let (status, _, _) = call(&app, "GET", "/v1/indices", None, None).await;
         assert_eq!(status, StatusCode::OK, "request {i} of the burst");
     }
     let req = Request::builder()
         .method("GET")
-        .uri("/healthz")
+        .uri("/v1/indices")
         .body(Body::empty())
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();

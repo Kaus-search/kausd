@@ -1491,6 +1491,7 @@ dependencies = [
  "rskafka",
  "serde",
  "serde_json",
+ "sha2",
  "tantivy",
  "tempfile",
  "thiserror 2.0.21",
@@ -1505,6 +1506,7 @@ dependencies = [
 name = "kaus-auth"
 version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "argon2",
  "base64 0.22.1",
  "parking_lot",
@@ -1714,6 +1716,7 @@ dependencies = [
  "axum",
  "axum-server",
  "base64 0.22.1",
+ "bytes",
  "clap",
  "kaus-api",
  "kaus-auth",

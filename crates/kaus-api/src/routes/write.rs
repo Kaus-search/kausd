@@ -129,6 +129,12 @@ pub struct CountersBody {
 
 /// `POST /v1/indices/{index}/_counters` — in-place counter ops. No reindex, and
 /// no commit needed: counters are read live during scoring.
+///
+/// Says `created` the first time a document is counted and `updated` after
+/// that, the same distinction `_doc` draws and for the same reason: a client
+/// bumping a counter it believed already existed wants to know that it has
+/// instead started a new record, which is usually a wrong id. It answered
+/// `updated` unconditionally until 1.0.
 pub async fn counters(
     State(state): State<AppState>,
     Path(index): Path<String>,
@@ -150,7 +156,7 @@ pub async fn counters(
     )
     .await?;
     settle(&state, &index, ack.offset, refresh).await?;
-    Ok(write_response(&index, Some(id), ack, "updated", "updated"))
+    Ok(write_response(&index, Some(id), ack, "created", "updated"))
 }
 
 /// `DELETE /v1/indices/{index}/_doc/{id}`.

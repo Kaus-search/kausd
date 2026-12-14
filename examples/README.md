@@ -109,9 +109,16 @@ cursors for users, scroll for jobs.
 Bump them without touching the document:
 
 ```
-curl -XPOST localhost:8080/v1/indices/posts/docs/p1/_counters \
+curl -XPOST localhost:8080/v1/indices/posts/_counters \
   -H 'content-type: application/json' \
-  -d '{"likes": 1, "views": 1}'
+  -d '{"id":"p1","ops":[{"kind":"incr","name":"likes","by":1},
+                        {"kind":"incr","name":"views","by":1}]}'
+```
+
+And read them back, without scoring a search to do it:
+
+```
+curl localhost:8080/v1/indices/posts/_counters/p1
 ```
 
 `i64_set` holds a set rather than a number, which is how you answer "has this

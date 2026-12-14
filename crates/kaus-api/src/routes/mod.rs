@@ -13,8 +13,12 @@ mod indices;
 mod internal;
 mod queries;
 pub(crate) mod read;
+/// Changing a placement by moving the data, rather than only recording it.
+mod relocation;
 mod repositories;
 mod write;
+
+pub use relocation::freeze_layer;
 
 use crate::engine::Engine;
 use crate::error::{ApiError, ApiResult};
@@ -49,6 +53,9 @@ pub struct AppState {
     /// Index templates: what an index matching a pattern should be, for the
     /// time-series indices that are born on a schedule rather than by hand.
     pub templates: Arc<es_templates::Templates>,
+    /// Shard moves this node is part of, and the writes they are holding
+    /// off. See [`crate::relocate`].
+    pub relocations: Arc<crate::relocate::Relocations>,
     pub metrics: Option<PrometheusHandle>,
     /// What one request is allowed to cost. See `kaus_core::limits`.
     pub limits: Arc<kaus_core::limits::Limits>,
@@ -75,6 +82,7 @@ impl AppState {
             queries: Arc::new(NamedQueries::new()),
             aliases,
             templates,
+            relocations: crate::relocate::Relocations::new(),
             metrics: obs::install(),
             default_timeout_ms: 5_000,
             wait_for_timeout_ms: 10_000,
@@ -110,6 +118,8 @@ impl AppState {
 /// Build the router. Routes are listed in the same order as SPEC.md.
 pub fn router(state: AppState) -> Router {
     Router::new()
+        // What this is, for a client that has to decide what it may send.
+        .route("/v1", get(version))
         // Index lifecycle.
         .route("/v1/indices", get(indices::list))
         .route(
@@ -122,6 +132,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/indices/{index}/_doc", post(write::index_doc))
         .route("/v1/indices/{index}/_update", post(write::update))
         .route("/v1/indices/{index}/_counters", post(write::counters))
+        .route(
+            "/v1/indices/{index}/_counters/{id}",
+            get(read::get_counters),
+        )
         .route(
             "/v1/indices/{index}/_doc/{id}",
             get(read::get_doc).delete(write::delete_doc),
@@ -160,7 +174,16 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/_logging", get(logging_get).put(logging_put))
         .route("/v1/_cluster/role", get(role_get).put(role_put))
         .route("/v1/_cluster/promote", post(cluster::promote))
-        .route("/v1/indices/{index}/_schema", put(cluster::put_schema))
+        // `PUT` records a placement this node already satisfies -- the one
+        // hop a promotion makes. `POST` makes a placement true, moving a
+        // shard's files to a node that does not have them, which is the
+        // only way a cluster can be grown or drained. Same path because it
+        // is the same thing at two depths, and because one path is one
+        // entry in the privilege table rather than five.
+        .route(
+            "/v1/indices/{index}/_schema",
+            put(cluster::put_schema).post(relocation::change_placement),
+        )
         .route("/v1/_snapshot", post(snapshot).get(repositories::list))
         .route(
             "/v1/_snapshot/{repo}",
@@ -256,6 +279,15 @@ pub fn router(state: AppState) -> Router {
         // goes on first and so sits closest to the handlers: everything it
         // refuses is still counted by `obs::track` and still traced, which is
         // how an operator sees a rise in 401s at all.
+        // Innermost of all: a shard being moved refuses writes to its index,
+        // and counts the ones already inside a handler so that the snapshot
+        // taken for the move cannot miss a write that has been
+        // acknowledged. It goes inside the replication layer because a
+        // write it refuses was never applied and so has nothing to ship.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            relocation::freeze_layer,
+        ))
         // Outside the handlers and inside the gate: a write is shipped to
         // the other copies before its response leaves, and only after the
         // caller has been shown to be allowed to make it.
@@ -485,6 +517,44 @@ pub(crate) fn write_response(
 }
 
 // ------------------------------------------------------------ operational ---
+
+#[derive(Debug, Serialize)]
+struct Version {
+    /// The server. Fixed, so a client can tell Kaus from something else
+    /// answering on the same address.
+    name: &'static str,
+    /// Kaus's own version, from `CARGO_PKG_VERSION`.
+    version: &'static str,
+    /// The API generation these routes are. Bumped only by a breaking change
+    /// to the `/v1` surface, so a client can feature-gate on a number that
+    /// does not move for a patch release.
+    api: &'static str,
+}
+
+/// `GET /v1` — what a client is talking to.
+///
+/// `GET /` already answers, but it answers as Elasticsearch: its
+/// `version.number` is `7.10.2`, which is the API generation Kaus implements
+/// and deliberately not Kaus's version, and the real one is tucked into
+/// `version.kaus_version` where only someone who already knows would look.
+/// That banner exists for Elasticsearch clients and must keep its shape, so
+/// a native client gets a native answer here instead of being asked to parse
+/// a compatibility story.
+///
+/// Unauthenticated, like `/healthz`. A version string is not a secret: it is
+/// in the release notes, the Docker tag and the `Server` header, and a client
+/// has to read it *before* it knows which authentication the server offers.
+/// It names no index and says nothing about what is stored.
+async fn version() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        Json(Version {
+            name: "kaus",
+            version: env!("CARGO_PKG_VERSION"),
+            api: "v1",
+        }),
+    )
+}
 
 #[derive(Debug, Serialize)]
 struct Health {

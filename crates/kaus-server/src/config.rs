@@ -36,6 +36,25 @@ pub enum LogFormat {
     Json,
 }
 
+/// What a client certificate has to be for a TLS connection to be accepted.
+///
+/// Only consulted when `--tls-client-ca` names a bundle. Without one there is
+/// no client authentication at all, which is the default and what every
+/// existing deployment gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "lower")]
+pub enum ClientAuth {
+    /// No certificate, no connection. What `--tls-client-ca` means unless
+    /// you say otherwise.
+    Required,
+    /// A certificate is verified against the bundle when one is offered, and
+    /// a client that offers none still connects. For rolling mTLS out across
+    /// a fleet that cannot be changed all at once; it is not a security
+    /// boundary on its own, because declining to send a certificate is
+    /// something any client can do.
+    Optional,
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "kausd",
@@ -355,6 +374,45 @@ pub struct Config {
     #[arg(long, env = "KAUS_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
 
+    /// PEM bundle of the certificate authorities that may issue client
+    /// certificates. Turns on mTLS. Needs --tls-cert.
+    ///
+    /// Unset -- the default, and what every deployment that does not add
+    /// this flag keeps -- means no client authentication: TLS proves the
+    /// server to the client and nothing about the client to the server.
+    ///
+    /// Set, the TLS handshake itself refuses a client whose certificate no
+    /// authority in the bundle signed, before a byte of HTTP is read. That
+    /// is a connection gate, not an identity: the caller is still the user
+    /// or API key in the `Authorization` header, and the roles that decide
+    /// what they may do are still the ones in the credentials file. See the
+    /// README on what a certificate does not yet do here.
+    #[arg(long, env = "KAUS_TLS_CLIENT_CA")]
+    pub tls_client_ca: Option<PathBuf>,
+
+    /// Whether a client certificate is required, once --tls-client-ca names
+    /// a bundle. Defaults to `required`.
+    #[arg(long, env = "KAUS_TLS_CLIENT_AUTH", value_enum)]
+    pub tls_client_auth: Option<ClientAuth>,
+
+    /// Write an audit record for every authorization decision to this file,
+    /// as JSON lines. `-` writes them to stdout instead.
+    ///
+    /// Off by default. One record per request, flushed as it is written, so
+    /// it costs a small allocation and a write syscall on every request --
+    /// measured at well under a tenth of a percent of a search, and still
+    /// not something to turn on without meaning to.
+    ///
+    /// Its own file rather than the ordinary log, because `--log-level` and
+    /// `PUT /v1/_logging` change what the ordinary log emits, at runtime,
+    /// and an audit record that an authenticated caller can switch off is
+    /// not evidence. Records are JSON lines whatever `--log-format` says.
+    ///
+    /// Needs --auth-file: with no credentials file there are no identities,
+    /// and a file full of records naming nobody is not an audit trail.
+    #[arg(long, env = "KAUS_AUDIT_LOG")]
+    pub audit_log: Option<PathBuf>,
+
     /// JSON corpus to load at boot, so `docker run` gives a working demo.
     #[arg(long, env = "KAUS_SEED")]
     pub seed: Option<PathBuf>,
@@ -532,6 +590,31 @@ impl Config {
             }
             _ => {}
         }
+        if self.tls_client_ca.is_some() && self.tls_cert.is_none() {
+            return Err(
+                "--tls-client-ca needs --tls-cert: client certificates are checked \
+                 during the TLS handshake, and without --tls-cert this node serves \
+                 plain HTTP and there is no handshake to check them in"
+                    .to_string(),
+            );
+        }
+        if self.tls_client_auth.is_some() && self.tls_client_ca.is_none() {
+            return Err(
+                "--tls-client-auth needs --tls-client-ca: with no bundle of issuing \
+                 authorities there is nothing to verify a client certificate against, \
+                 and `required` would refuse every connection"
+                    .to_string(),
+            );
+        }
+        if self.audit_log.is_some() && self.auth_file.is_none() {
+            return Err(
+                "--audit-log needs --auth-file: with no credentials file every request \
+                 is already permitted everything and no request has an identity, so \
+                 the audit log would record a stream of decisions naming nobody. That \
+                 reads as an audit trail and is not one"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 
@@ -598,6 +681,9 @@ impl Config {
             no_cost_limits: false,
             tls_cert: None,
             tls_key: None,
+            tls_client_ca: None,
+            tls_client_auth: None,
+            audit_log: None,
             peers: Vec::new(),
             seed: None,
             seed_index: None,
@@ -648,9 +734,88 @@ mod tests {
     }
 
     #[test]
+    fn client_certificates_are_off_unless_a_bundle_is_named() {
+        // The default this must never change: no flag, no client auth.
+        let c = Config::parse_from(["kausd"]);
+        assert!(c.tls_client_ca.is_none());
+        assert!(c.tls_client_auth.is_none());
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn a_client_ca_without_a_server_certificate_is_refused() {
+        // There is no handshake to check a client certificate in.
+        let c = Config::parse_from(["kausd", "--tls-client-ca", "/tmp/ca.pem"]);
+        let e = c.check().expect_err("mTLS over plain HTTP means nothing");
+        assert!(e.contains("--tls-client-ca needs --tls-cert"), "{e}");
+    }
+
+    #[test]
+    fn a_client_auth_mode_without_a_bundle_is_refused() {
+        let c = Config::parse_from([
+            "kausd",
+            "--tls-cert",
+            "/tmp/c.pem",
+            "--tls-key",
+            "/tmp/k.pem",
+            "--tls-client-auth",
+            "required",
+        ]);
+        let e = c.check().expect_err("there is nothing to verify against");
+        assert!(e.contains("--tls-client-auth needs --tls-client-ca"), "{e}");
+    }
+
+    #[test]
+    fn a_full_mtls_configuration_is_accepted() {
+        let c = Config::parse_from([
+            "kausd",
+            "--tls-cert",
+            "/tmp/c.pem",
+            "--tls-key",
+            "/tmp/k.pem",
+            "--tls-client-ca",
+            "/tmp/ca.pem",
+            "--tls-client-auth",
+            "optional",
+        ]);
+        c.check().unwrap();
+        assert_eq!(c.tls_client_auth, Some(ClientAuth::Optional));
+    }
+
+    #[test]
+    fn an_audit_log_needs_a_credentials_file() {
+        let c = Config::parse_from(["kausd", "--audit-log", "/tmp/audit.jsonl"]);
+        let e = c.check().expect_err("there would be nobody to name");
+        assert!(e.contains("--audit-log needs --auth-file"), "{e}");
+
+        let c = Config::parse_from([
+            "kausd",
+            "--audit-log",
+            "/tmp/audit.jsonl",
+            "--auth-file",
+            "/tmp/creds.json",
+        ]);
+        c.check().unwrap();
+    }
+
+    #[test]
+    fn a_lone_dash_means_stdout_and_clap_does_not_read_it_as_a_flag() {
+        let c = Config::parse_from([
+            "kausd",
+            "--audit-log",
+            "-",
+            "--auth-file",
+            "/tmp/creds.json",
+        ]);
+        assert_eq!(c.audit_log, Some(PathBuf::from("-")));
+        c.check().unwrap();
+    }
+
+    #[test]
     fn defaults_match_the_spec() {
         let c = Config::parse_from(["kausd"]);
         assert_eq!(c.addr, "0.0.0.0:8080");
+        assert!(c.audit_log.is_none());
         assert_eq!(c.commit_interval_ms, 1000);
         assert_eq!(c.wal_sync, WalSync::Interval);
         assert_eq!(c.engine, EngineKind::Tantivy);

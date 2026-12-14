@@ -42,7 +42,7 @@ export default {
 
     root.append(el('div', { class: 'stack' }, [
       panel('Document', [
-        el('p', { class: 'panel-note tiny', html: 'Counters live in their own store, keyed by document id, and are read live during scoring. There is no <code>GET _counters</code> route, so the dashboard reads them with a <code>sort: _expr</code> search — see the request below.' }),
+        el('p', { class: 'panel-note tiny', html: 'Counters live in their own store, keyed by document id, and are read live during scoring. <code>GET /v1/indices/{index}/_counters/{id}</code> reads them back directly; this panel still reads them with a <code>sort: _expr</code> search, which is what you had to do before that route existed — see the request below.' }),
         el('div', { class: 'row' }, [
           idInput,
           el('button', { class: 'primary', text: 'Load counters', onclick: () => loadCounters() }),
@@ -93,7 +93,7 @@ export default {
             el('td', { class: 'mono', text: c.name }),
             el('td', { text: c.type }),
             el('td', { class: 'num mono', text: v === null || v === undefined ? '—' : fmtNum(v, 4) }),
-            el('td', { class: 'tiny muted', text: c.type === 'i64_set' ? 'set size (members are not readable over HTTP)' : (c.default !== null && c.default !== undefined ? `default ${c.default}` : '') }),
+            el('td', { class: 'tiny muted', text: c.type === 'i64_set' ? 'set size; the members are in GET _counters/{id}' : (c.default !== null && c.default !== undefined ? `default ${c.default}` : '') }),
           ]);
         });
         current.append(

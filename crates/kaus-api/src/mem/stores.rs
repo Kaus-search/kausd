@@ -123,6 +123,22 @@ impl CounterStore for MemCounters {
             .unwrap_or(Value::Null)
     }
 
+    fn has(&self, id: &DocId) -> bool {
+        self.inner.read().expect("counters lock").contains_key(id)
+    }
+
+    fn all_for(&self, id: &DocId) -> BTreeMap<String, Value> {
+        // No schema here, so "every declared counter" is every counter this
+        // document has. `MemEngine` lays the index's declared defaults under
+        // this, which is what makes the two engines agree.
+        self.inner
+            .read()
+            .expect("counters lock")
+            .get(id)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), Value::from(v))).collect())
+            .unwrap_or_default()
+    }
+
     fn remove(&self, id: &DocId) -> Result<()> {
         self.inner.write().expect("counters lock").remove(id);
         Ok(())

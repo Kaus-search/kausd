@@ -42,11 +42,26 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
     }
 
     // An open server still rate limits, keyed by address because there are
-    // no identities to key by.
+    // no identities to key by -- but not the probes. A liveness probe that
+    // gets a 429 is a healthy pod that Kubernetes kills, and the secured
+    // path below has always exempted them (`Required::Nothing`). This
+    // branch did not, so `--rate-limit-rps` without `--auth-file` could
+    // restart a node for being busy.
+    //
+    // The route table is consulted only to spot a probe. A path it does not
+    // know is still rate limited and still handed to the router, which
+    // answers it or 404s it: deciding that here would take the dashboard,
+    // which is not in the table, off an open server.
     if auth.is_open() {
-        let key = peer_key(&request);
-        if !limiter.allow(&key) {
-            return refuse(too_many(&key), false);
+        let is_probe = matches!(
+            kaus_auth::request::required(request.method().as_str(), request.uri().path()),
+            Some(kaus_auth::request::Required::Nothing)
+        );
+        if !is_probe {
+            let key = peer_key(&request);
+            if !limiter.allow(&key) {
+                return refuse(too_many(&key), false, Some(limiter.retry_after_secs(&key)));
+            }
         }
         return next.run(request).await;
     }
@@ -63,6 +78,7 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
             return refuse(
                 KausError::IndexNotFound(format!("no route for {method} {path}")),
                 false,
+                None,
             )
         }
     };
@@ -86,10 +102,15 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
         // client told 401 would go and fetch new credentials it does not
         // need. 429 tells it the truth: come back.
         Err(AuthError::Busy) => {
+            // Not the limiter's 429, and the limiter has nothing to say
+            // about it: the verifier is saturated, which clears in however
+            // long the hashes in flight take. A second is the shortest
+            // honest answer and the one that costs least if it is wrong.
             return refuse(
                 KausError::TooManyRequests(AuthError::Busy.to_string()),
                 false,
-            )
+                Some(1),
+            );
         }
         Err(e) => {
             // The one security event worth a line of its own. A burst of
@@ -106,7 +127,7 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
                 "authentication failed"
             );
             metrics::counter!("kaus_auth_failures_total", "reason" => e.reason()).increment(1);
-            return refuse(KausError::Unauthenticated(e.to_string()), true);
+            return refuse(KausError::Unauthenticated(e.to_string()), true, None);
         }
     };
 
@@ -121,7 +142,7 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
     if !limiter.allow(&key) {
         tracing::debug!(caller = %key, "rate limited");
         metrics::counter!("kaus_rate_limited_total").increment(1);
-        return refuse(too_many(&key), false);
+        return refuse(too_many(&key), false, Some(limiter.retry_after_secs(&key)));
     }
 
     if let Err(e) = auth.authorize(&who, &action) {
@@ -131,9 +152,9 @@ pub async fn guard(State(gate): State<Gate>, request: Request, next: Next) -> Re
         tracing::info!(who = who.name(), %method, %path, "refused");
         metrics::counter!("kaus_auth_failures_total", "reason" => "forbidden").increment(1);
         let AuthError::Forbidden { .. } = &e else {
-            return refuse(KausError::Unauthenticated(e.to_string()), true);
+            return refuse(KausError::Unauthenticated(e.to_string()), true, None);
         };
-        return refuse(KausError::Forbidden(e.to_string()), false);
+        return refuse(KausError::Forbidden(e.to_string()), false, None);
     }
 
     let mut request = request;
@@ -160,7 +181,13 @@ fn peer_key(request: &Request) -> String {
 
 /// Build the refusal. `challenge` adds `WWW-Authenticate`, which is what
 /// tells a client library to try again with credentials rather than give up.
-fn refuse(e: KausError, challenge: bool) -> Response {
+///
+/// `retry_after` is the number of seconds to put in `Retry-After` on a 429.
+/// It comes from whatever refused the request -- the limiter can work out
+/// when this caller's bucket next holds a token -- rather than being a
+/// constant here, so the header cannot say one thing while the limiter does
+/// another.
+fn refuse(e: KausError, challenge: bool, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = serde_json::to_vec(&ErrorBody::of(&e)).unwrap_or_else(|_| b"{}".to_vec());
     let mut res = Response::builder()
@@ -171,8 +198,10 @@ fn refuse(e: KausError, challenge: bool) -> Response {
     if status == StatusCode::TOO_MANY_REQUESTS {
         // Without this a client has to guess, and the usual guess is "retry
         // immediately", which is the behaviour the limit exists to stop.
-        res.headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+        let secs = retry_after.unwrap_or(1);
+        if let Ok(value) = header::HeaderValue::from_str(&secs.to_string()) {
+            res.headers_mut().insert(header::RETRY_AFTER, value);
+        }
     }
     if challenge {
         res.headers_mut().insert(

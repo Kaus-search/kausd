@@ -353,6 +353,47 @@ pub async fn get_doc(
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct GetCountersResponse {
+    pub index: String,
+    pub id: DocId,
+    /// Whether this document has a counter record at all. False with a
+    /// non-empty `counters` is the ordinary case for a document nobody has
+    /// counted yet: those values are the schema's defaults, which is what a
+    /// query scoring the document would read.
+    pub found: bool,
+    pub counters: BTreeMap<String, kaus_core::Value>,
+}
+
+/// `GET /v1/indices/{index}/_counters/{id}` — read a document's counters.
+///
+/// Counters are written in place and never reindexed, which is the whole
+/// point of them, and for a long time it also meant there was no way to read
+/// one back: confirming a `_counters` write meant running a `script_score`
+/// search or reading an `_explain` tree, both of which answer a different
+/// question and cost a query to ask. This answers the question directly.
+///
+/// A document with no counter record is not a 404. The counter store cannot
+/// tell "this id has never been counted" from "this id does not exist", and
+/// answering 404 would assert the second when only the first is known. The
+/// honest answer is the values a query would see -- the declared defaults --
+/// with `found: false` beside them.
+pub async fn get_counters(
+    State(state): State<AppState>,
+    Path((index, id)): Path<(String, String)>,
+) -> ApiResult<Json<GetCountersResponse>> {
+    let engine = state.engine.clone();
+    let idx = index.clone();
+    let key = id.clone();
+    let read = blocking(move || engine.counters_get(&idx, &key)).await?;
+    Ok(Json(GetCountersResponse {
+        index,
+        id,
+        found: read.found,
+        counters: read.counters,
+    }))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MgetBody {
     pub ids: Vec<DocId>,

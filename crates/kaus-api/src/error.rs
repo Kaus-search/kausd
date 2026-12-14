@@ -15,6 +15,7 @@ pub fn error_type(e: &KausError) -> &'static str {
     match e {
         KausError::IndexNotFound(_) => "index_not_found",
         KausError::DocNotFound(_) => "doc_not_found",
+        KausError::QueryNotFound(_) => "query_not_found",
         KausError::VersionConflict { .. } => "version_conflict",
         KausError::AlreadyExists(_) => "already_exists",
         KausError::BadRequest(_) => "bad_request",
@@ -28,6 +29,7 @@ pub fn error_type(e: &KausError) -> &'static str {
         KausError::Forbidden(_) => "forbidden",
         KausError::TooCostly(_) => "too_costly",
         KausError::TooManyRequests(_) => "too_many_requests",
+        KausError::NotLeader(_) => "not_leader",
     }
 }
 
@@ -72,9 +74,20 @@ impl ApiError {
     /// instead would turn the peer's "no such index" into this node's
     /// "something went wrong", which is strictly less true.
     pub fn from_peer(status: StatusCode, body: &[u8]) -> Self {
-        let message = serde_json::from_slice::<ErrorBody>(body)
+        let parsed = serde_json::from_slice::<ErrorBody>(body).ok();
+        let etype = parsed.as_ref().map(|b| b.error.etype.as_str());
+        // A peer that refused the write because its leadership was superseded
+        // has to come back as that and not as `already_exists`: 409 is shared
+        // by both, but the two tell a client to do opposite things -- one to
+        // re-read the document, one to send the write to another node.
+        if status.as_u16() == 409 && etype == Some("not_leader") {
+            return ApiError(KausError::NotLeader(
+                parsed.expect("etype came from it").error.message,
+            ));
+        }
+        let message = parsed
             .map(|b| b.error.message)
-            .unwrap_or_else(|_| String::from_utf8_lossy(body).trim().to_string());
+            .unwrap_or_else(|| String::from_utf8_lossy(body).trim().to_string());
         ApiError(match status.as_u16() {
             404 => KausError::IndexNotFound(message),
             409 => KausError::AlreadyExists(message),

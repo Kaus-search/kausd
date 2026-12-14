@@ -373,7 +373,17 @@ fn lex_unicode_escape(src: &str, esc: usize) -> Result<(char, usize)> {
         if at + 4 > b.len() {
             return Err(err_at(src, esc, "truncated `\\u` escape"));
         }
-        let hex = &src[at..at + 4];
+        // `get`, not `&src[at..at + 4]`. The length check above says the four
+        // bytes are there; it does not say they end on a character boundary,
+        // and slicing a `str` through the middle of a multi-byte character
+        // panics. `"\uaaA\u{a1}"` is enough to do it: three hex digits and
+        // then the first byte of a two-byte character. The escape is
+        // malformed either way, so the answer is the error this already has
+        // and never a panic -- `kaus-expr` promises not to panic on user
+        // input, and an expression arrives from an HTTP request body.
+        let hex = src
+            .get(at..at + 4)
+            .ok_or_else(|| err_at(src, esc, "bad `\\u` escape: expected four hex digits"))?;
         u32::from_str_radix(hex, 16)
             .map_err(|_| err_at(src, esc, format!("bad `\\u` escape `{hex}`")))
     };

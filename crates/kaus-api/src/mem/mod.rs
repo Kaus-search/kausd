@@ -237,8 +237,12 @@ impl MemEngine {
                 Ok((None, false))
             }
             WriteOp::Counters { id, ops } => {
+                // Asked before the apply, because after it the record always
+                // exists. A counter write is the one write whose "created"
+                // cannot come from the document store: it never touches it.
+                let created = !st.counters.has(id);
                 st.counters.apply(id, ops)?;
-                Ok((None, false))
+                Ok((None, created))
             }
             WriteOp::DeleteByQuery { query } => {
                 let victims: Vec<DocId> = {
@@ -772,6 +776,35 @@ impl Engine for MemEngine {
             version,
             source,
         }))
+    }
+
+    fn counters_get(&self, index: &str, id: &DocId) -> Result<crate::engine::DocCounters> {
+        use kaus_core::schema::CounterType;
+
+        let st = self.state(index)?;
+        let stored = st.counters.all_for(id);
+        // Every counter the index declares, not merely the ones this document
+        // has been written with: a reader comparing two documents needs the
+        // same keys in both, and a declared counter nobody has touched is not
+        // absent to a query -- it reads as its default.
+        let counters = st
+            .schema
+            .read()
+            .expect("schema lock")
+            .counters
+            .iter()
+            .map(|def| {
+                let value = stored.get(&def.name).cloned().unwrap_or(match def.ctype {
+                    CounterType::I64Set => Value::Arr(Vec::new()),
+                    _ => def.default.map_or(Value::Null, Value::F64),
+                });
+                (def.name.clone(), value)
+            })
+            .collect();
+        Ok(crate::engine::DocCounters {
+            found: st.counters.has(id),
+            counters,
+        })
     }
 
     fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {

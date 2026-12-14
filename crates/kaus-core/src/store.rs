@@ -12,6 +12,21 @@ use crate::{DocId, Result, Version};
 pub trait CounterStore: Send + Sync {
     fn apply(&self, id: &DocId, ops: &[CounterOp]) -> Result<()>;
     fn get(&self, id: &DocId, name: &str) -> Value;
+    /// Whether this document has a counter record at all -- that is, whether
+    /// anything has ever been written for the id.
+    ///
+    /// The write path needs this to answer "created or updated", and asking
+    /// for one named counter cannot: a declared counter with a default reads
+    /// the same on a row that exists and on one that does not.
+    fn has(&self, id: &DocId) -> bool;
+    /// Every declared counter for one document, each resolved exactly as
+    /// [`CounterStore::get`] resolves it, so a read of the whole record and a
+    /// read of one counter can never disagree.
+    ///
+    /// A document with no record still gets the declared counters at their
+    /// defaults, because that is what a query scoring it would see. Use
+    /// [`CounterStore::has`] to tell that case apart.
+    fn all_for(&self, id: &DocId) -> std::collections::BTreeMap<String, Value>;
     fn remove(&self, id: &DocId) -> Result<()>;
     /// Point-in-time view, so a query sees a consistent set of counters even
     /// while writes continue.

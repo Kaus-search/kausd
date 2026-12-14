@@ -113,6 +113,35 @@ fn unicode_input_is_rejected_cleanly_not_panicked_on() {
     assert!(msg.contains("unexpected character"), "{msg}");
 }
 
+/// A `\u` escape whose four bytes end inside a multi-byte character.
+///
+/// The lexer checked that four bytes were there and then sliced the source
+/// by byte offset, which panics when the fourth byte is in the middle of a
+/// character. `"\uaaA\u{a1}"` is the shortest case: three hex digits and
+/// then the first byte of a two-byte character. The escape is malformed
+/// either way, so the only question was whether it came back as an error or
+/// as a panic -- and an expression arrives in an HTTP request body, so a
+/// panic is reachable by anyone who can search.
+#[test]
+fn a_unicode_escape_cut_short_by_a_multibyte_character_is_an_error_not_a_panic() {
+    for src in [
+        "\"\\uaaA\u{a1}\"",
+        "\"\\u00\u{e9}\"",
+        "\"\\u\u{1f389}\"",
+        "\"\\uab\u{65e5}\"",
+    ] {
+        let e = Expr::compile(src);
+        assert!(e.is_err(), "`{src}` should not compile");
+        assert!(
+            e.unwrap_err().to_string().contains("`\\u` escape"),
+            "`{src}` should be refused as a bad escape"
+        );
+    }
+    // The well-formed escapes next door still work.
+    assert!(Expr::compile("\"\\u0041\"").is_ok());
+    assert!(Expr::compile("\"\\ud83c\\udf89\"").is_ok());
+}
+
 #[test]
 fn deep_nesting_returns_an_error_instead_of_overflowing_the_stack() {
     for depth in [MAX_DEPTH, 1_000, 10_000, 100_000] {

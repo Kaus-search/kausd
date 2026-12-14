@@ -51,3 +51,6 @@ tikv-jemallocator = "0.6"
 [dev-dependencies]
 reqwest.workspace = true
 tempfile.workspace = true
+# The socket-transport test writes frames by hand, which is what a client
+# does; `bytes` is how the wire types carry a body.
+bytes.workspace = true

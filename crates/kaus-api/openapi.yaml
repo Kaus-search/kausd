@@ -14,7 +14,7 @@ info:
 
     | type | status |
     |------|--------|
-    | `index_not_found`, `doc_not_found`, `not_found` | 404 |
+    | `index_not_found`, `doc_not_found`, `query_not_found`, `not_found` | 404 |
     | `version_conflict`, `already_exists` | 409 |
     | `bad_request`, `schema`, `expr`, `query` | 400 |
     | `timeout` | 504 |
@@ -39,6 +39,41 @@ tags:
     description: Health, metrics and snapshots.
 
 paths:
+  /v1:
+    get:
+      tags: [ops]
+      summary: What this server is.
+      description: |
+        Unauthenticated, like `/healthz`: a client reads this to decide which
+        requests to send, which includes deciding how to authenticate, so
+        requiring authentication first would be a circle. It names no index.
+
+        `GET /` also answers, but it answers as Elasticsearch — its
+        `version.number` is the API generation Kaus implements (`7.10.2`) and
+        deliberately not Kaus's own version. Read this one instead.
+      operationId: version
+      security: []
+      responses:
+        "200":
+          description: Version.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, version, api]
+                properties:
+                  name: { type: string, example: kaus }
+                  version:
+                    type: string
+                    description: Kaus's own version.
+                    example: "1.0.0"
+                  api:
+                    type: string
+                    description: >-
+                      The API generation these routes are. Bumped only by a
+                      breaking change to the `/v1` surface.
+                    example: v1
+
   /v1/indices:
     get:
       tags: [indices]
@@ -237,12 +272,74 @@ paths:
                 - { kind: trim_set, name: viewers, max: 1000 }
       responses:
         "200":
-          description: Applied.
+          description: >-
+            Applied to a document that already had counters; `result` is
+            `updated`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WriteResponse" }
+        "201":
+          description: |
+            The document had no counter record and now has one
+            (`result: created`). Usually what you want to see once; seeing it
+            on a document you believed you had already counted means the id
+            is wrong.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WriteResponse" }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+
+  /v1/indices/{index}/_counters/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+      - $ref: "#/components/parameters/DocId"
+    get:
+      tags: [read]
+      summary: Read a document's counters.
+      description: |
+        Counters are written in place and never reindexed, which is the point
+        of them. This reads them back directly, rather than by scoring a
+        `script_score` search or reading an `_explain` tree.
+
+        The map holds every counter the index declares, each resolved exactly
+        as the scoring loop resolves it: a declared counter nobody has written
+        reads as its `CounterDef` default, an empty `i64_set` as `[]`, and a
+        declared counter with no default as `null`.
+
+        A document with no counter record is **not** a 404. The counter store
+        cannot tell "never counted" from "no such document", so it answers
+        with the values a query would see and `found: false` beside them.
+      operationId: getCounters
+      responses:
+        "200":
+          description: The document's counters.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [index, id, found, counters]
+                properties:
+                  index: { type: string }
+                  id: { type: string }
+                  found:
+                    type: boolean
+                    description: >-
+                      Whether the document has a counter record at all. False
+                      with a non-empty `counters` means those are defaults.
+                  counters:
+                    type: object
+                    additionalProperties: true
+              example:
+                index: posts
+                id: p1
+                found: true
+                counters: { likes: 42, score: 0.0, viewers: [4711] }
+        "404":
+          description: No such index.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorBody" }
 
   /v1/indices/{index}/_doc/{id}:
     parameters:
@@ -782,6 +879,7 @@ components:
           enum:
             - index_not_found
             - doc_not_found
+            - query_not_found
             - not_found
             - version_conflict
             - already_exists

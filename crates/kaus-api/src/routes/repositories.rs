@@ -57,6 +57,9 @@ pub struct RepositoryBody {
     pub kind: String,
     #[serde(default)]
     pub settings: Value,
+    /// Refused, not honoured — see [`put`]. Deserialised only so that the
+    /// refusal can name it; dropping it with `deny_unknown_fields` would
+    /// reject a dozen harmless typos with the same unhelpful message.
     #[serde(default)]
     pub retain: Option<usize>,
 }
@@ -81,9 +84,20 @@ fn data_dir(state: &AppState) -> Result<std::path::PathBuf, KausError> {
         .ok_or_else(|| KausError::BadRequest("this engine has no data directory".into()))
 }
 
+/// The name that means "every backup in this repository" rather than a
+/// backup. Reserved by [`check_name`], so nothing can be called it.
+pub const ALL_BACKUPS: &str = "_all";
+
 /// Reject anything that would escape the repository root when used as a path
 /// segment. Names arrive from a URL, so this is the boundary that matters.
 fn check_name(what: &str, name: &str) -> Result<(), KausError> {
+    if what == "snapshot" && name == ALL_BACKUPS {
+        return Err(KausError::BadRequest(format!(
+            "`{ALL_BACKUPS}` is reserved: `GET /v1/_snapshot/{{repo}}/{ALL_BACKUPS}` means \
+             every backup in the repository, so a backup of that name could never be \
+             read back on its own"
+        )));
+    }
     if name.is_empty()
         || !name
             .chars()
@@ -99,12 +113,31 @@ fn check_name(what: &str, name: &str) -> Result<(), KausError> {
 }
 
 /// `PUT /v1/_snapshot/{repo}` — register a repository.
+///
+/// `retain` is refused rather than recorded. It was recorded and ignored for a
+/// while, which is the worst of the three options: an operator who sets it
+/// believes old backups are being cleaned up, and finds out otherwise from a
+/// full disk. Why it is not implemented instead is on
+/// [`Repository`][kaus_snapshot::repository::Repository].
 pub async fn put(
     State(state): State<AppState>,
     AxPath(repo): AxPath<String>,
     Json(body): Json<RepositoryBody>,
 ) -> ApiResult<Json<Acknowledged>> {
     check_name("repository", &repo)?;
+    if body.retain.is_some() {
+        return Err(KausError::BadRequest(
+            "`retain` is not accepted: nothing prunes a repository, and recording a \
+             retention you are not getting is worse than refusing it. Backups here are \
+             named by hand, so `keep the newest N` has no reliable order to count down, \
+             and each node prunes its own shards with no agreement about which backup \
+             that is. Delete one with `DELETE /v1/_snapshot/{repo}/{name}`, or set a \
+             lifecycle rule on the bucket. `--snapshot-retain` still bounds the local \
+             snapshots, which is a different thing"
+                .into(),
+        )
+        .into());
+    }
     let kind = match body.kind.as_str() {
         "fs" => {
             let location = body
@@ -161,7 +194,6 @@ pub async fn put(
     let repository = Repository {
         name: repo.clone(),
         kind,
-        retain: body.retain,
     };
     let out = blocking(move || {
         // Checked before it is written, so a repository in the registry is one
@@ -286,13 +318,22 @@ pub async fn backup(
     }))
 }
 
-/// `GET /v1/_snapshot/{repo}/_all` — what is in a repository.
+/// `GET /v1/_snapshot/{repo}/{name}` — describe one backup, or `_all` of them.
+///
+/// It used to ignore `{name}` and list the whole repository whatever was
+/// asked for, so `GET /v1/_snapshot/repo/nightly-2026-01-01` answered with
+/// every backup there is and a client had no way to ask about one. The name
+/// now means what it says: `_all` lists, any other name describes that backup
+/// and 404s if the repository does not hold it. This is OpenSearch's shape,
+/// which is where an operator's expectations come from.
 pub async fn list_backups(
     State(state): State<AppState>,
-    AxPath((repo, _which)): AxPath<(String, String)>,
+    AxPath((repo, which)): AxPath<(String, String)>,
 ) -> ApiResult<Json<SnapshotList>> {
     let dir = data_dir(&state)?;
     let scratch = scratch_dir(&state)?;
+    let wanted = (which != ALL_BACKUPS).then(|| which.clone());
+    let repo_name = repo.clone();
     let out = blocking(move || {
         let regs = Repositories::load(&dir)?;
         let repository = regs.get(&repo)?;
@@ -307,10 +348,23 @@ pub async fn list_backups(
         for index_name in repository.indices(&scratch)? {
             let store = repository.store_for(&index_name, &scratch)?;
             for snap_name in store.list()? {
+                if wanted.as_ref().is_some_and(|w| *w != snap_name) {
+                    continue;
+                }
                 by_name
                     .entry(snap_name)
                     .or_default()
                     .push(index_name.clone());
+            }
+        }
+        if let Some(name) = &wanted {
+            if by_name.is_empty() {
+                // 404, not an empty list: the caller asked about one backup
+                // by name, and an empty list would read as "it is there and
+                // holds nothing".
+                return Err(KausError::IndexNotFound(format!(
+                    "no backup {name} in repository {repo_name}"
+                )));
             }
         }
         Ok(SnapshotList {

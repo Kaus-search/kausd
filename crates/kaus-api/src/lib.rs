@@ -33,15 +33,21 @@ pub mod named;
 pub mod object_replication;
 pub mod obs;
 pub mod ratelimit;
+/// Moving a shard's data from one node to another, and changing the
+/// placement to match.
+pub mod relocate;
 pub mod replicate;
 pub mod routes;
+/// A second transport: length-prefixed frames over one long-lived
+/// connection, serving the same router as HTTP. Off unless `--socket-addr`.
+pub mod socket;
 pub mod tantivy_engine;
 
 pub use dashboard::DashboardConfig;
 pub use engine::{
-    AnalyzeRequest, AnalyzeResponse, AnalyzeToken, CompiledExpr, Created, Engine, ExplainRequest,
-    ExplainResponse, ExprEngine, IndexInfo, IndexStats, NullLog, StoredDoc, UnavailableExprEngine,
-    WriteAck, WriteLog,
+    AnalyzeRequest, AnalyzeResponse, AnalyzeToken, CompiledExpr, Created, DocCounters, Engine,
+    ExplainRequest, ExplainResponse, ExprEngine, IndexInfo, IndexStats, NullLog, StoredDoc,
+    UnavailableExprEngine, WriteAck, WriteLog,
 };
 pub use error::{ApiError, ApiResult, ErrorBody, ErrorDetail};
 pub use exprs::KausExprEngine;
@@ -49,6 +55,7 @@ pub use mem::MemEngine;
 pub use named::{NamedQueries, NamedQuery};
 pub use routes::router as api_router;
 pub use routes::AppState;
+pub use socket::{spawn_listener as spawn_socket_listener, SocketOptions, SocketServer};
 pub use tantivy_engine::{EngineOptions, Recovered, Role, TantivyEngine};
 
 /// Every API route, plus the dashboard mounted at `/`.

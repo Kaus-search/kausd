@@ -72,12 +72,14 @@ Required surface:
 ## HTTP API (`kaus-api`)
 
 ```
+GET    /v1                            name, Kaus version, API generation
 PUT    /v1/indices/{index}            create index from a schema
 GET    /v1/indices/{index}            schema and stats
 DELETE /v1/indices/{index}
 POST   /v1/indices/{index}/_doc       index a document
 POST   /v1/indices/{index}/_update    field-level update, optional upsert
 POST   /v1/indices/{index}/_counters  in-place counter ops
+GET    /v1/indices/{index}/_counters/{id}  read a document's counters
 DELETE /v1/indices/{index}/_doc/{id}
 POST   /v1/indices/{index}/_bulk      newline-delimited operations
 POST   /v1/indices/{index}/_search    SearchRequest -> SearchResponse
@@ -96,7 +98,17 @@ GET    /healthz  /readyz  /metrics
 ```
 
 Errors return `{"error": {"type": "...", "message": "..."}}` with the status from
-`KausError::status_code()`.
+`KausError::status_code()`. The types are distinct where the remedies differ:
+`doc_not_found` and `query_not_found` are both 404, but the first means an id
+that is wrong or a write that has not landed and the second means a template
+nobody registered, and a client cannot act on the difference if the server
+reports both the same way.
+
+`GET /v1` is unauthenticated, like the probes: a client reads it to work out
+what it is talking to, and that has to be answerable before it knows how to
+authenticate. `GET /` also answers, in the Elasticsearch shape, where
+`version.number` is the API generation Kaus implements and not Kaus's own
+version.
 
 ## Quality gate
 

@@ -345,6 +345,12 @@ features that are not here -- runtime fields, the point-in-time API, kNN.
 Claiming 8.x would be both a lie and a worse experience, because the client would
 start sending requests Kaus has to refuse.
 
+Kaus's own version is in the same banner, as `version.kaus_version`, but a
+native client should not have to know that: `GET /v1` answers with the name,
+the Kaus version and the API generation, in a shape that owes Elasticsearch
+nothing. It is unauthenticated, like the probes — a client reads it to decide
+what to send, which includes deciding how to authenticate.
+
 ---
 
 ## Migrating an index
@@ -473,9 +479,12 @@ are asking. See [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## What you give up, and what you gain
 
-Giving up: a cluster, replicas and automatic failover; nested documents;
-geospatial; vectors; Painless; and the parts of the query DSL
-[FEATURES.md](../FEATURES.md) lists as absent.
+Giving up: nested documents; geospatial; vectors; Painless beyond what a
+scoring script can say (no loops, no mutable state — the table above has the
+list); and the parts of the query DSL [FEATURES.md](../FEATURES.md) lists as
+absent. Outside Kubernetes you also give up automatic failover: the engine
+will not promote a copy on its own, and only the operator may (see
+[replication.md](replication.md)).
 
 Gaining: one process to run, counters that update in place without a reindex,
 ranking expressions compiled rather than interpreted, and the latency in

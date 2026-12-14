@@ -106,6 +106,39 @@ impl RateLimiter {
         }
     }
 
+    /// How long this caller must wait before a request of theirs can pass,
+    /// in whole seconds, for `Retry-After`.
+    ///
+    /// Derived from the caller's own bucket rather than guessed, so the
+    /// header cannot drift away from what the limiter will actually do. It
+    /// rounds **up** and never returns zero: `Retry-After` has one-second
+    /// resolution and a client that honours it exactly must not come back to
+    /// a refusal, so the only safe rounding is the one that waits too long.
+    ///
+    /// A caller with no bucket -- or a limiter that is off -- gets one
+    /// second. Neither should reach here, and one second is the answer that
+    /// costs least if one does.
+    pub fn retry_after_secs(&self, key: &str) -> u64 {
+        self.retry_after_secs_at(key, Instant::now())
+    }
+
+    /// [`retry_after_secs`](Self::retry_after_secs) with the clock passed in.
+    pub fn retry_after_secs_at(&self, key: &str, now: Instant) -> u64 {
+        if self.is_off() {
+            return 1;
+        }
+        let buckets = self.buckets.lock();
+        let Some(bucket) = buckets.get(key) else {
+            return 1;
+        };
+        // The same refill `allow_at` would compute, so the two agree about
+        // what this caller has.
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        let tokens = (bucket.tokens + elapsed * self.rps).min(self.burst);
+        let wait = (1.0 - tokens).max(0.0) / self.rps;
+        (wait.ceil() as u64).max(1)
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.buckets.lock().len()

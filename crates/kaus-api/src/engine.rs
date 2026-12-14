@@ -28,6 +28,19 @@ pub struct WriteAck {
     pub created: bool,
 }
 
+/// One document's counters, read back.
+///
+/// `found` and `counters` answer different questions and both are needed.
+/// `counters` is what the scoring loop sees, so a declared counter nobody has
+/// written is present at its default; `found` says whether the document has a
+/// counter record at all, which is the only way to tell "never written" from
+/// "written back to its default".
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocCounters {
+    pub found: bool,
+    pub counters: BTreeMap<String, Value>,
+}
+
 /// Result of `PUT /v1/indices/{index}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Created {
@@ -528,6 +541,28 @@ pub trait Engine: Send + Sync + 'static {
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>>;
 
     fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>>;
+
+    /// One document's counters, as a query scoring that document would see
+    /// them.
+    ///
+    /// Counters are the one part of a document that is written in place and
+    /// never reindexed, so until this existed nothing could read one back: a
+    /// client verifying a `_counters` write had to score a search against it
+    /// or read an `_explain` tree, both of which answer a different question
+    /// and both of which cost a query.
+    ///
+    /// The map holds every counter the index declares, each resolved exactly
+    /// as the scoring loop resolves it -- a declared counter nobody has
+    /// written reads as its default. `found` says whether the document has a
+    /// counter record at all, which is the thing defaults would otherwise
+    /// hide.
+    ///
+    /// Wiring: `CounterStore::has` and `CounterStore::all_for` on the shard
+    /// that can hold the id.
+    ///
+    /// Required, not defaulted: an engine that cannot answer this should
+    /// fail to compile rather than fail at runtime on a documented route.
+    fn counters_get(&self, index: &str, id: &DocId) -> Result<DocCounters>;
 
     /// Take a snapshot of every store plus the log position.
     /// Wiring: `kaus_snapshot::LocalSnapshotter::snapshot`.

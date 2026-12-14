@@ -478,6 +478,34 @@ impl CounterStore for MemCounterStore {
         }
     }
 
+    #[inline]
+    fn has(&self, id: &DocId) -> bool {
+        self.shards[self.shard_of(id)]
+            .read()
+            .contains_key(id.as_str())
+    }
+
+    fn all_for(&self, id: &DocId) -> std::collections::BTreeMap<String, Value> {
+        // One lock for the whole record rather than one per counter: a caller
+        // reading a document's counters is asking what they are *together*,
+        // and taking the lock once is also the only way the answer is a
+        // consistent one rather than a smear across concurrent writes.
+        let guard = self.shards[self.shard_of(id)].read();
+        let row = guard.get(id.as_str());
+        self.schema
+            .defs
+            .iter()
+            .enumerate()
+            .map(|(slot, def)| {
+                let value = match row {
+                    Some(row) => resolve(def, row.slots.get(slot)),
+                    None => resolve(def, None),
+                };
+                (def.name.clone(), value)
+            })
+            .collect()
+    }
+
     fn remove(&self, id: &DocId) -> Result<()> {
         let mut guard = self.shards[self.shard_of(id)].write();
         if guard.remove(id.as_str()).is_some() {

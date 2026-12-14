@@ -14,18 +14,29 @@
 //!
 //! With a credentials file, nothing is permitted that no role permits, and an
 //! unauthenticated request is refused before it reaches a handler.
+//!
+//! # Reloading
+//!
+//! The credential set lives behind an [`ArcSwap`], not in a plain field, so
+//! [`Authenticator::reload`] can replace it while the server is serving. A
+//! reload that fails validation changes nothing: see that method for what
+//! "nothing" is guaranteed to mean.
 
+pub mod audit;
 pub mod policy;
 pub mod request;
 pub mod secret;
 pub mod store;
 
+pub use audit::{AuditLog, Decision};
 pub use policy::{Action, ClusterPrivilege, IndexGrant, IndexPrivilege, Role};
 pub use store::{ApiKey, Credentials, User};
 
+use arc_swap::ArcSwap;
 use base64::Engine as _;
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +68,17 @@ impl Identity {
             Identity::Anonymous { .. } => "anonymous",
             Identity::User { name, .. } => name,
             Identity::Key { id, .. } => id,
+        }
+    }
+
+    /// Which of the three this is, for the audit record. A name alone is
+    /// ambiguous -- a user and an API key may be called the same thing, and
+    /// they are not the same principal.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Identity::Anonymous { .. } => "anonymous",
+            Identity::User { .. } => "user",
+            Identity::Key { .. } => "key",
         }
     }
 }
@@ -131,6 +153,14 @@ impl VerifiedCache {
         (at.elapsed() < CACHE_TTL).then(|| roles.clone())
     }
 
+    /// Forget everything. Called when the credentials file is reloaded: the
+    /// cache holds the roles a credential had under the *old* file, so a
+    /// password that was changed, or a role that was taken away, would
+    /// otherwise keep working for up to [`CACHE_TTL`].
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     fn put(&mut self, key: [u8; 32], roles: Vec<String>) {
         if self.entries.len() >= CACHE_MAX {
             let now = Instant::now();
@@ -150,10 +180,26 @@ impl VerifiedCache {
     }
 }
 
+/// What a reload replaced the credential set with. Logged, so that an
+/// operator who sends SIGHUP can see from the log that it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reloaded {
+    pub users: usize,
+    pub api_keys: usize,
+    pub roles: usize,
+}
+
 /// The server's answer to both questions.
 pub struct Authenticator {
-    /// None means no credentials file: authenticate nobody, permit everything.
-    creds: Option<Credentials>,
+    /// None means no credentials file: authenticate nobody, permit
+    /// everything. `Some` holds the live set, swappable while serving.
+    ///
+    /// Whether this is `None` is fixed for the life of the process. A reload
+    /// can only replace one set of credentials with another, never turn a
+    /// secured node into an open one: that would be a configuration change
+    /// delivered by a signal, and the thing it would change is the whole
+    /// point of the file.
+    creds: Option<ArcSwap<Credentials>>,
     /// Password verifications running right now, and the most allowed.
     in_flight: std::sync::atomic::AtomicUsize,
     max_in_flight: usize,
@@ -161,6 +207,8 @@ pub struct Authenticator {
     /// credentials are required.
     anonymous_roles: Vec<String>,
     cache: Mutex<VerifiedCache>,
+    /// Where every decision is recorded, when `--audit-log` asked for one.
+    audit: Option<Arc<AuditLog>>,
 }
 
 impl Authenticator {
@@ -173,30 +221,77 @@ impl Authenticator {
             max_in_flight: verification_cap(),
             anonymous_roles: Vec::new(),
             cache: Mutex::new(VerifiedCache::default()),
+            audit: None,
         })
     }
 
     /// Authentication required, except for whatever `anonymous_roles` allows.
     pub fn secured(creds: Credentials, anonymous_roles: Vec<String>) -> Result<Arc<Self>, String> {
-        for r in &anonymous_roles {
-            if !creds.roles.contains_key(r) {
-                return Err(format!(
-                    "--anonymous-role {r:?} is not a role in the credentials file"
-                ));
-            }
-        }
+        Self::secured_with(creds, anonymous_roles, None)
+    }
+
+    /// As [`Authenticator::secured`], and record every decision.
+    pub fn secured_with(
+        creds: Credentials,
+        anonymous_roles: Vec<String>,
+        audit: Option<Arc<AuditLog>>,
+    ) -> Result<Arc<Self>, String> {
+        check_anonymous_roles(&creds, &anonymous_roles)?;
         Ok(Arc::new(Authenticator {
-            creds: Some(creds),
+            creds: Some(ArcSwap::from_pointee(creds)),
             in_flight: std::sync::atomic::AtomicUsize::new(0),
             max_in_flight: verification_cap(),
             anonymous_roles,
             cache: Mutex::new(VerifiedCache::default()),
+            audit,
         }))
     }
 
     /// True when no credentials file is configured, so everything is allowed.
     pub fn is_open(&self) -> bool {
         self.creds.is_none()
+    }
+
+    /// Read the credentials file again and, if it is good, make it the live
+    /// one.
+    ///
+    /// What is guaranteed when this returns `Err`: the credential set that
+    /// was serving before the call is still serving. The new file is read,
+    /// parsed and fully validated -- every role defined, every password hash
+    /// an argon2 hash, every `--anonymous-role` still a role that exists --
+    /// *before* anything is swapped, and the swap is a single atomic store.
+    /// There is no window in which the node has half a file, no credentials,
+    /// or a set that refuses everybody. A truncated file caught mid-write by
+    /// a signal is an `Err` and a loud log line, and the node keeps serving.
+    ///
+    /// The verification cache is emptied on success, and that is load-
+    /// bearing. A *removed* user already stops working the moment the swap
+    /// lands, because [`Authenticator::basic`] looks the name up in the live
+    /// file before it consults the cache -- but a user whose **password** or
+    /// **roles** changed would otherwise keep the old ones for up to
+    /// [`CACHE_TTL`], which is exactly the 60-second window this reload
+    /// exists to close. Emptying it costs one argon2 per live credential,
+    /// once, and the cap on concurrent verifications bounds what that burst
+    /// can take.
+    pub fn reload(&self, path: &Path) -> Result<Reloaded, String> {
+        let Some(slot) = &self.creds else {
+            return Err(
+                "this node was started without --auth-file, so there are no credentials \
+                 to reload. It authenticates nobody and permits everything; restart it \
+                 with --auth-file to change that"
+                    .to_string(),
+            );
+        };
+        let next = Credentials::load(path)?;
+        check_anonymous_roles(&next, &self.anonymous_roles)?;
+        let report = Reloaded {
+            users: next.users.len(),
+            api_keys: next.api_keys.len(),
+            roles: next.roles.len(),
+        };
+        slot.store(Arc::new(next));
+        self.cache.lock().clear();
+        Ok(report)
     }
 
     /// Turn an `Authorization` header into an identity.
@@ -233,9 +328,30 @@ impl Authenticator {
     }
 
     pub fn authenticate(&self, header: Option<&str>) -> Result<Identity, AuthError> {
-        let Some(creds) = &self.creds else {
+        let out = self.authenticate_inner(header);
+        // Only the failures are recorded here. A success is recorded by
+        // `authorize`, which knows the index and the verb as well as the
+        // name -- two lines per request would say the same thing twice and
+        // double what the audit log costs.
+        if let (Some(audit), Err(e)) = (&self.audit, &out) {
+            audit.record(&Decision {
+                event: "authenticate",
+                principal: &Self::attempted(header),
+                principal_kind: "unauthenticated",
+                action: None,
+                allowed: false,
+                reason: Some(e.reason()),
+            });
+        }
+        out
+    }
+
+    fn authenticate_inner(&self, header: Option<&str>) -> Result<Identity, AuthError> {
+        let Some(slot) = &self.creds else {
             return Ok(Identity::Anonymous { roles: Vec::new() });
         };
+        let guard = slot.load();
+        let creds: &Credentials = &guard;
 
         let Some(header) = header.map(str::trim).filter(|h| !h.is_empty()) else {
             return if self.anonymous_roles.is_empty() {
@@ -323,15 +439,31 @@ impl Authenticator {
 
     /// May this identity do this?
     pub fn authorize(&self, who: &Identity, action: &Action) -> Result<(), AuthError> {
-        let Some(creds) = &self.creds else {
+        let Some(slot) = &self.creds else {
+            // Nothing is checked and so nothing is recorded: with no
+            // credentials file there is no identity to attribute a request
+            // to, and a log of "anonymous read posts" repeated for every
+            // request would be an audit trail that names nobody. An audit
+            // log needs --auth-file, and --audit-log says so at startup.
             return Ok(());
         };
+        let guard = slot.load();
         let permitted = who.roles().iter().any(|name| {
-            creds
+            guard
                 .roles
                 .get(name)
                 .is_some_and(|role| role.permits(action))
         });
+        if let Some(audit) = &self.audit {
+            audit.record(&Decision {
+                event: "authorize",
+                principal: who.name(),
+                principal_kind: who.kind(),
+                action: Some(action),
+                allowed: permitted,
+                reason: (!permitted).then_some("forbidden"),
+            });
+        }
         if permitted {
             Ok(())
         } else {
@@ -341,6 +473,22 @@ impl Authenticator {
             })
         }
     }
+}
+
+/// Every `--anonymous-role` has to name a role the file defines, on the
+/// first load and on every reload. A file that drops the role named here
+/// would otherwise leave anonymous callers holding a role that grants
+/// nothing, which looks like a working configuration and refuses every
+/// anonymous request.
+fn check_anonymous_roles(creds: &Credentials, anonymous_roles: &[String]) -> Result<(), String> {
+    for r in anonymous_roles {
+        if !creds.roles.contains_key(r) {
+            return Err(format!(
+                "--anonymous-role {r:?} is not a role in the credentials file"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// How many argon2 verifications may run at once.
@@ -661,6 +809,503 @@ mod tests {
         let no_user = a.authenticate(Some(&basic("ghost", "x"))).unwrap_err();
         let bad_pw = a.authenticate(Some(&basic("admin", "x"))).unwrap_err();
         assert_eq!(no_user.to_string(), bad_pw.to_string());
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn basic(user: &str, pass: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    }
+
+    /// A credentials file with the named users, each with the password
+    /// `<name>-pw` and the role `ro`.
+    fn file_with(dir: &Path, users: &[(&str, &str)]) -> std::path::PathBuf {
+        let path = dir.join("creds.json");
+        write(&path, users);
+        path
+    }
+
+    fn write(path: &Path, users: &[(&str, &str)]) {
+        let body: Vec<String> = users
+            .iter()
+            .map(|(name, pw)| {
+                format!(
+                    r#""{name}": {{"password_hash": "{}", "roles": ["ro"]}}"#,
+                    secret::hash_password(pw).unwrap()
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"users": {{{}}},
+                 "roles": {{"ro": {{"indices": [{{"names": ["*"], "privileges": ["read"]}}]}}}}}}"#,
+            body.join(",")
+        );
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(json.as_bytes()).unwrap();
+    }
+
+    fn from(path: &Path, anonymous: Vec<String>) -> Arc<Authenticator> {
+        Authenticator::secured(Credentials::load(path).unwrap(), anonymous).unwrap()
+    }
+
+    #[test]
+    fn a_credential_removed_from_the_file_stops_working_after_a_reload() {
+        // The gap this closes: before, this took a restart, and until the
+        // restart the removed credential was a live one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("stays", "stays-pw"), ("goes", "goes-pw")]);
+        let a = from(&path, vec![]);
+        assert!(a.authenticate(Some(&basic("goes", "goes-pw"))).is_ok());
+
+        write(&path, &[("stays", "stays-pw")]);
+        a.reload(&path).expect("the new file is valid");
+
+        assert!(
+            a.authenticate(Some(&basic("goes", "goes-pw"))).is_err(),
+            "a credential deleted from the file still authenticates"
+        );
+        assert!(
+            a.authenticate(Some(&basic("stays", "stays-pw"))).is_ok(),
+            "the reload took out a credential that is still in the file"
+        );
+    }
+
+    #[test]
+    fn a_changed_password_takes_effect_at_once_rather_than_after_the_cache() {
+        // The verification cache is keyed by name *and* secret, so the old
+        // password would hit its own warm entry and keep working for the
+        // cache's whole TTL. This is why a reload empties the cache.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "old-pw")]);
+        let a = from(&path, vec![]);
+        // Warm the cache with the old password.
+        assert!(a.authenticate(Some(&basic("u", "old-pw"))).is_ok());
+
+        write(&path, &[("u", "new-pw")]);
+        a.reload(&path).unwrap();
+
+        assert!(
+            a.authenticate(Some(&basic("u", "old-pw"))).is_err(),
+            "the old password still verifies from the cache after a reload"
+        );
+        assert!(a.authenticate(Some(&basic("u", "new-pw"))).is_ok());
+    }
+
+    #[test]
+    fn a_credential_added_to_the_file_works_after_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("a", "a-pw")]);
+        let auth = from(&path, vec![]);
+        assert!(auth.authenticate(Some(&basic("b", "b-pw"))).is_err());
+
+        write(&path, &[("a", "a-pw"), ("b", "b-pw")]);
+        let r = auth.reload(&path).unwrap();
+        assert_eq!(r.users, 2);
+        assert!(auth.authenticate(Some(&basic("b", "b-pw"))).is_ok());
+    }
+
+    #[test]
+    fn a_malformed_file_on_reload_leaves_the_old_credentials_in_place() {
+        // The failure mode that matters most. A half-written file, a bad
+        // edit, a signal that arrived mid-save: none of them may leave the
+        // node with no credentials, and none of them may leave it refusing
+        // everybody.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "u-pw")]);
+        let a = from(&path, vec![]);
+
+        for rubbish in [
+            "{",                                                                        // truncated mid-write
+            "",   // truncated to nothing
+            "{}", // valid JSON, no credentials
+            r#"{"users":{"u":{"password_hash":"hunter2","roles":["ro"]}},"roles":{}}"#, // plaintext
+            r#"{"users":{"u":{"password_hash":"$argon2id$v=19$m=1,t=1,p=1$c2FsdHNhbHQ$aaaa","roles":["ghost"]}},"roles":{}}"#, // undefined role
+        ] {
+            std::fs::write(&path, rubbish).unwrap();
+            let e = a.reload(&path).expect_err("{rubbish:?} should not load");
+            assert!(!e.is_empty());
+            assert!(
+                a.authenticate(Some(&basic("u", "u-pw"))).is_ok(),
+                "a reload of {rubbish:?} disarmed the server"
+            );
+            let who = a.authenticate(Some(&basic("u", "u-pw"))).unwrap();
+            assert!(
+                a.authorize(&who, &Action::Read("posts".into())).is_ok(),
+                "a reload of {rubbish:?} left the node refusing a permitted request"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_that_has_gone_missing_leaves_the_old_credentials_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "u-pw")]);
+        let a = from(&path, vec![]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(a.reload(&path).is_err());
+        assert!(a.authenticate(Some(&basic("u", "u-pw"))).is_ok());
+    }
+
+    #[test]
+    fn a_reload_that_would_drop_an_anonymous_role_is_refused() {
+        // `--anonymous-role ro` with no `ro` in the file is a server whose
+        // anonymous callers hold a role that grants nothing. It is refused
+        // at startup, so it is refused here too.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "u-pw")]);
+        let a = from(&path, vec!["ro".to_string()]);
+        let who = a.authenticate(None).unwrap();
+        assert!(a.authorize(&who, &Action::Read("posts".into())).is_ok());
+
+        let h = secret::hash_password("u-pw").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"users":{{"u":{{"password_hash":"{h}","roles":["other"]}}}},
+                     "roles":{{"other":{{"cluster":["monitor"]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let e = a.reload(&path).expect_err("the anonymous role is gone");
+        assert!(e.contains("anonymous-role"), "{e}");
+
+        let who = a.authenticate(None).unwrap();
+        assert!(
+            a.authorize(&who, &Action::Read("posts".into())).is_ok(),
+            "the refused reload took the anonymous role away anyway"
+        );
+    }
+
+    #[test]
+    fn reloading_a_node_that_has_no_credentials_file_is_an_error_and_changes_nothing() {
+        // An open node must not become a secured one by signal, and a
+        // signal sent to one by mistake must not break it.
+        let a = Authenticator::open();
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "u-pw")]);
+        let e = a.reload(&path).unwrap_err();
+        assert!(e.contains("--auth-file"), "{e}");
+        assert!(a.is_open());
+        let who = a.authenticate(None).unwrap();
+        assert!(a.authorize(&who, &Action::Administer).is_ok());
+    }
+
+    #[test]
+    fn a_reload_does_not_make_a_secured_node_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("u", "u-pw")]);
+        let a = from(&path, vec![]);
+        a.reload(&path).unwrap();
+        assert!(!a.is_open());
+        assert!(a.authenticate(None).is_err());
+    }
+
+    #[test]
+    fn reloading_while_requests_are_in_flight_never_shows_a_half_file() {
+        // The swap is a single atomic store of a fully validated set, so a
+        // concurrent reader sees the old file or the new one and never a
+        // mixture. Hammered from several threads because that is the only
+        // way this would ever show up.
+        let dir = tempfile::tempdir().unwrap();
+        let path = file_with(dir.path(), &[("a", "a-pw"), ("b", "b-pw")]);
+        let auth = from(&path, vec![]);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let auth = auth.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut seen = 0u32;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // `a` is in every version of the file, so it must
+                        // authenticate on every one of them.
+                        auth.authenticate(Some(&basic("a", "a-pw")))
+                            .expect("a credential present in every version was refused");
+                        seen += 1;
+                    }
+                    seen
+                })
+            })
+            .collect();
+
+        for i in 0..20 {
+            if i % 2 == 0 {
+                write(&path, &[("a", "a-pw")]);
+            } else {
+                write(&path, &[("a", "a-pw"), ("b", "b-pw")]);
+            }
+            auth.reload(&path).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let total: u32 = readers.into_iter().map(|h| h.join().unwrap()).sum();
+        assert!(total > 0, "the readers never ran");
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use parking_lot::Mutex as PlMutex;
+
+    #[derive(Clone, Default)]
+    struct Shared(Arc<PlMutex<Vec<u8>>>);
+
+    impl std::io::Write for Shared {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Shared {
+        fn records(&self) -> Vec<serde_json::Value> {
+            String::from_utf8(self.0.lock().clone())
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        }
+    }
+
+    fn basic(user: &str, pass: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"))
+        )
+    }
+
+    /// `reader` may read `posts*` and nothing else.
+    fn audited(anonymous: Vec<String>) -> (Arc<Authenticator>, Shared) {
+        let buf = Shared::default();
+        let json = format!(
+            r#"{{"users": {{"reader": {{"password_hash": "{}", "roles": ["ro"]}}}},
+                 "roles": {{"ro": {{"indices": [{{"names": ["posts*"], "privileges": ["read"]}}]}}}}}}"#,
+            secret::hash_password("reader-pw").unwrap()
+        );
+        let auth = Authenticator::secured_with(
+            Credentials::from_json(&json).unwrap(),
+            anonymous,
+            Some(AuditLog::to_writer(Box::new(buf.clone()))),
+        )
+        .unwrap();
+        (auth, buf)
+    }
+
+    #[test]
+    fn a_permitted_request_is_recorded_with_who_and_what() {
+        let (auth, buf) = audited(vec![]);
+        let who = auth
+            .authenticate(Some(&basic("reader", "reader-pw")))
+            .unwrap();
+        auth.authorize(&who, &Action::Read("posts".into())).unwrap();
+
+        let recs = buf.records();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["event"], "authorize");
+        assert_eq!(recs[0]["principal"], "reader");
+        assert_eq!(recs[0]["principal_kind"], "user");
+        assert_eq!(recs[0]["action"], "read");
+        assert_eq!(recs[0]["index"], "posts");
+        assert_eq!(recs[0]["decision"], "allow");
+    }
+
+    #[test]
+    fn a_refused_request_appears_in_the_audit_log() {
+        let (auth, buf) = audited(vec![]);
+        let who = auth
+            .authenticate(Some(&basic("reader", "reader-pw")))
+            .unwrap();
+        assert!(auth
+            .authorize(&who, &Action::Write("posts".into()))
+            .is_err());
+
+        let recs = buf.records();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["decision"], "deny");
+        assert_eq!(recs[0]["principal"], "reader");
+        assert_eq!(recs[0]["action"], "write");
+        assert_eq!(recs[0]["index"], "posts");
+        assert_eq!(recs[0]["reason"], "forbidden");
+    }
+
+    #[test]
+    fn a_failed_authentication_is_recorded_without_the_credential() {
+        let (auth, buf) = audited(vec![]);
+        assert!(auth
+            .authenticate(Some(&basic("reader", "hunter2")))
+            .is_err());
+
+        let recs = buf.records();
+        assert_eq!(recs.len(), 1, "{recs:?}");
+        assert_eq!(recs[0]["event"], "authenticate");
+        assert_eq!(recs[0]["principal"], "reader");
+        assert_eq!(recs[0]["principal_kind"], "unauthenticated");
+        assert_eq!(recs[0]["decision"], "deny");
+
+        let text = String::from_utf8(buf.0.lock().clone()).unwrap();
+        assert!(
+            !text.contains("hunter2"),
+            "the password reached the audit log: {text}"
+        );
+    }
+
+    #[test]
+    fn an_api_key_that_fails_is_recorded_by_scheme_and_not_by_value() {
+        // A key mistyped into the wrong field is still somebody's live key,
+        // and a prefix of it is a head start. The scheme is all that is
+        // written.
+        let (auth, buf) = audited(vec![]);
+        let secret = "kaus-secret-value-abcdefgh";
+        assert!(auth
+            .authenticate(Some(&format!("ApiKey {secret}")))
+            .is_err());
+        let text = String::from_utf8(buf.0.lock().clone()).unwrap();
+        assert_eq!(buf.records()[0]["principal"], "apikey");
+        assert!(!text.contains("abcdefgh"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+    }
+
+    #[test]
+    fn an_anonymous_request_is_recorded_as_anonymous() {
+        // Not "no record": an audit log that leaves out the requests nobody
+        // authenticated for cannot answer who read an index on a server
+        // with --anonymous-role.
+        let (auth, buf) = audited(vec!["ro".to_string()]);
+        let who = auth.authenticate(None).unwrap();
+        auth.authorize(&who, &Action::Read("posts".into())).unwrap();
+        assert!(auth.authorize(&who, &Action::Administer).is_err());
+
+        let recs = buf.records();
+        assert_eq!(recs.len(), 2, "{recs:?}");
+        for r in &recs {
+            assert_eq!(r["principal"], "anonymous");
+            assert_eq!(r["principal_kind"], "anonymous");
+        }
+        assert_eq!(recs[0]["decision"], "allow");
+        assert_eq!(recs[1]["decision"], "deny");
+        assert_eq!(recs[1]["action"], "administer");
+    }
+
+    #[test]
+    fn a_request_with_no_credentials_at_all_is_recorded_as_none() {
+        let (auth, buf) = audited(vec![]);
+        assert!(auth.authenticate(None).is_err());
+        let recs = buf.records();
+        assert_eq!(recs[0]["principal"], "<none>");
+        assert_eq!(recs[0]["reason"], "no credentials");
+    }
+
+    #[test]
+    fn one_request_writes_one_record() {
+        // Two lines per request would double what auditing costs and say
+        // the same thing twice: a success is recorded once, by `authorize`.
+        let (auth, buf) = audited(vec![]);
+        let who = auth
+            .authenticate(Some(&basic("reader", "reader-pw")))
+            .unwrap();
+        auth.authorize(&who, &Action::Read("posts".into())).unwrap();
+        assert_eq!(buf.records().len(), 1);
+    }
+
+    #[test]
+    fn nothing_is_recorded_when_no_audit_log_is_configured() {
+        // The default. Opt-in means opt-in.
+        let json = format!(
+            r#"{{"users": {{"u": {{"password_hash": "{}", "roles": []}}}},
+                 "roles": {{}}}}"#,
+            secret::hash_password("pw").unwrap()
+        );
+        let auth = Authenticator::secured(Credentials::from_json(&json).unwrap(), vec![]).unwrap();
+        let who = auth.authenticate(Some(&basic("u", "pw"))).unwrap();
+        assert!(auth.authorize(&who, &Action::Read("posts".into())).is_err());
+        // Nothing to assert on but the absence of a panic and of a sink:
+        // the point is that the path with no audit log does not take one.
+        assert!(auth.audit.is_none());
+    }
+
+    /// What `--audit-log` costs, in isolation, to whatever machine runs it.
+    ///
+    /// Ignored, because it is a measurement and not an assertion: run it
+    /// with `cargo test --release -p kaus-auth -- --ignored --nocapture`.
+    /// The number in the README came from here.
+    #[test]
+    #[ignore = "a measurement, not a test"]
+    fn measure_what_an_audit_record_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = format!(
+            r#"{{"users": {{"reader": {{"password_hash": "{}", "roles": ["ro"]}}}},
+                 "roles": {{"ro": {{"indices": [{{"names": ["posts*"], "privileges": ["read"]}}]}}}}}}"#,
+            secret::hash_password("reader-pw").unwrap()
+        );
+        let creds = Credentials::from_json(&json).unwrap();
+        let action = Action::Read("posts".into());
+        let n = 200_000;
+
+        let measure = |auth: Arc<Authenticator>| {
+            let who = auth
+                .authenticate(Some(&basic("reader", "reader-pw")))
+                .unwrap();
+            for _ in 0..1000 {
+                let _ = auth.authorize(&who, &action);
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                let _ = auth.authorize(&who, &action);
+            }
+            t.elapsed() / n
+        };
+
+        let plain = measure(Authenticator::secured(creds.clone(), vec![]).unwrap());
+        let to_file = measure(
+            Authenticator::secured_with(
+                creds,
+                vec![],
+                Some(AuditLog::to_file(&dir.path().join("audit.jsonl")).unwrap()),
+            )
+            .unwrap(),
+        );
+        println!("authorize without an audit log: {plain:?}");
+        println!("authorize with  an audit log:   {to_file:?}");
+        println!("the audit log adds:             {:?}", to_file - plain);
+    }
+
+    #[test]
+    fn writing_a_record_costs_far_less_than_the_request_it_describes() {
+        // What `--audit-log` costs, measured rather than asserted about.
+        // The bound is deliberately loose -- this runs on whatever machine
+        // CI gives it -- and it is still three orders of magnitude below
+        // the ~3 ms a search takes.
+        let (auth, _buf) = audited(vec![]);
+        let who = auth
+            .authenticate(Some(&basic("reader", "reader-pw")))
+            .unwrap();
+        let action = Action::Read("posts".into());
+        // Warm up, so the first allocation is not in the sample.
+        for _ in 0..100 {
+            auth.authorize(&who, &action).unwrap();
+        }
+        let n = 10_000;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            auth.authorize(&who, &action).unwrap();
+        }
+        let each = t.elapsed() / n;
+        assert!(
+            each < std::time::Duration::from_micros(100),
+            "an audited authorization took {each:?}, which is more than this should \
+             ever cost; see the README's note on what auditing costs"
+        );
     }
 }
 

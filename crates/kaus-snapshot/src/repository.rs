@@ -54,15 +54,36 @@ pub enum RepositoryKind {
 }
 
 /// A registered repository.
+///
+/// # Why there is no `retain` here
+///
+/// There used to be one, written into the registry and read by nothing. It is
+/// gone rather than implemented, and `PUT /v1/_snapshot/{repo}` now says so
+/// instead of accepting it. The reason is that "keep the newest N" is not a
+/// question this type can answer:
+///
+/// - A backup's name is written by whoever took it, not generated. The store
+///   lists names in lexicographic order, which is age order for the ids the
+///   snapshotter mints and nothing at all for `before-upgrade`,
+///   `nightly-2026-12-01` and `pre-migration`. Counting down that list deletes
+///   whatever sorts first, which is not the oldest.
+/// - Ordering by timestamp instead fixes that and breaks the other half. A
+///   backup is only whole if every shard's copy of it survives, and each node
+///   prunes its own shard directories with no coordination. Two nodes that
+///   disagree by one about which backup is oldest leave a backup that lists as
+///   present and restores with a gap — a backup that is wrong only when you
+///   need it.
+///
+/// So retention over a repository is either unsafe or needs agreement the
+/// engine does not have. What does prune is `--snapshot-retain`, over the
+/// *local* snapshots, where the ids are generated and one node owns them.
+/// For a repository, a bucket lifecycle rule or `DELETE
+/// /v1/_snapshot/{repo}/{name}` is the answer, and both already work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repository {
     pub name: String,
     #[serde(flatten)]
     pub kind: RepositoryKind,
-    /// How many snapshots to keep here. `None` keeps every one, which is a
-    /// choice an operator should make deliberately rather than inherit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retain: Option<usize>,
 }
 
 impl Repository {

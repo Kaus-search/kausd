@@ -445,6 +445,18 @@ Caveats:
   document with no row reads `Value::Null`; a declared-but-never-written slot reads
   the `CounterDef` default, or null if there is none; an empty `i64_set` reads as an
   empty array, never null.
+- `GET /v1/indices/{index}/_counters/{id}` reads the whole record back, through the
+  same resolution the scoring loop uses, so the two can never disagree. Before 1.0
+  there was no read at all: confirming a counter write meant running a `script_score`
+  search or reading an `_explain` tree, both of which answer a different question and
+  cost a query to ask. A document with no record is not a 404 — the counter store
+  cannot tell "never counted" from "no such document", so the answer is the values a
+  query would see with `found: false` beside them.
+- A counter write answers `created` the first time a document is counted and
+  `updated` after that, the same distinction `_doc` draws. It said `updated`
+  unconditionally until 1.0, which hid the one case worth noticing: a bump that
+  started a new record when you thought you were adding to an old one is almost
+  always a wrong id.
 - Each query takes one point-in-time counter snapshot and shares it across all
   collectors and scorers, so one response can never be assembled from two views.
   The snapshot is copy-on-write and cached, but **under a continuous write stream
@@ -807,9 +819,16 @@ privilege cannot be worked out is refused rather than waved through.
 
 | Cluster privilege | Covers |
 |---|---|
-| `monitor` | health, metrics, readiness, listing indices and templates |
-| `manage` | snapshots, repositories, role changes, log level — and `monitor` |
+| `monitor` | health, metrics, readiness, listing indices, and listing the named query templates at `GET /v1/q` |
+| `manage` | snapshots, repositories, role changes, log level, *index* templates — and `monitor` |
 | `all` | both |
+
+The two kinds of template are not the same grant, and the names are close
+enough to be worth saying twice. A **named query template** (`/v1/q`) is a
+stored query someone runs; listing them is `monitor`, and registering or
+deleting one is `manage`. An **index template** (`/_index_template`) decides
+the shape of every index yet to be created, so every method on it — `GET`
+included — is `manage`.
 
 Checks happen in one middleware in front of every route
 (`crates/kaus-api/src/guard.rs`), not in each handler, because a handler that
@@ -831,8 +850,10 @@ Caveats:
   refusing is the answer that cannot leak a document.
 - A path this build does not serve is a 404 rather than a 403, so a prober
   cannot read "forbidden" as "that route exists".
-- There is **no document-level or field-level security**, no mTLS client
-  authentication and no OIDC. The granularity stops at the index.
+- There is **no document-level or field-level security** and no OIDC. The
+  granularity stops at the index. mTLS is available (`--tls-client-ca`) but
+  gates the connection rather than naming a caller: a certificate does not
+  map to an identity.
 
 ### TLS
 
@@ -852,6 +873,13 @@ traffic recorded today and decrypted later.
 
 There is no client-certificate verification: TLS here protects the connection,
 and who is calling is still the credentials file's question.
+
+TLS covers the HTTP listener only. The optional socket transport
+(`--socket-addr`) has none, so credentials sent to it cross the wire in the
+clear unless something else encrypts the path. Everything else about that
+transport goes through this same guard -- it is the same router behind it --
+but on an untrusted network it needs a tunnel, and the simpler answer is to
+leave it off and use HTTPS. [docs/socket-protocol.md](docs/socket-protocol.md).
 
 ### Query cost limits
 
@@ -895,6 +923,14 @@ be one bucket for everybody. With no credentials file there are no identities
 and the address is used. The map of buckets is capped at 65,536 so that a flood
 from many keys cannot grow it without end.
 
+A 429 carries `Retry-After`, read out of the refused caller's own bucket rather
+than written down as a constant, so the header cannot say one thing while the
+limiter does another. It is in whole seconds and rounds up, because a client
+that honours it exactly must not come back to a second refusal. With
+`--rate-limit-rps` a whole number of requests a second, one token is never more
+than a second away, so today the answer is always `1` — the point of deriving
+it is that it stays true if the refill ever changes.
+
 There is no per-index and no global limit, and nothing weighs an expensive
 request more heavily than a cheap one. The cost limits above are the other half
 of that: this bounds how many requests a caller may send, they bound what one
@@ -920,7 +956,10 @@ them. These are the ones whose behaviour is easiest to get wrong:
 | `--seed-index` | `KAUS_SEED_INDEX` | unset | which index a bare-array seed file loads into |
 | `--node-id` | `KAUS_NODE_ID` | the hostname | this node's name: which shards of a distributed index it holds, and the tiebreak between two nodes promoted at the same log offset |
 | `--peer` | `KAUS_PEERS` | none | `--peer b=http://10.0.0.2:9200`, repeatable. Every node a distributed index names must be here, and that is checked when the index opens rather than at the first request that needs it |
-| `--auth-file` | `KAUS_AUTH_FILE` | unset | users, API keys and roles. Unset authenticates nobody and permits everything |
+| `--auth-file` | `KAUS_AUTH_FILE` | unset | users, API keys and roles. Unset authenticates nobody and permits everything. SIGHUP re-reads it |
+| `--audit-log` | `KAUS_AUDIT_LOG` | unset | one JSON line per authorization decision, to this file or to stdout with `-`. Needs `--auth-file` |
+| `--tls-client-ca` | `KAUS_TLS_CLIENT_CA` | unset | PEM bundle of the authorities allowed to issue client certificates. Turns on mTLS; needs `--tls-cert` |
+| `--tls-client-auth` | `KAUS_TLS_CLIENT_AUTH` | `required` | `required` or `optional`, once `--tls-client-ca` is set |
 | `--no-cost-limits` | `KAUS_NO_COST_LIMITS` | `false` | removes every per-request cost limit |
 | `--dashboard` | `KAUS_DASHBOARD` | `true` | serve the web dashboard at `/`. The API is unaffected either way |
 
@@ -1009,7 +1048,7 @@ an operator who has run OpenSearch already knows these calls
 | `GET /v1/_snapshot`, `GET /v1/_snapshot/{repo}` | list them, or one |
 | `DELETE /v1/_snapshot/{repo}` | forget it. The backups in it are left alone |
 | `PUT /v1/_snapshot/{repo}/{name}` | back every index up into it |
-| `GET /v1/_snapshot/{repo}/{name}` | list what is in it |
+| `GET /v1/_snapshot/{repo}/{name}` | describe that one backup — which indices it holds — or every backup when `{name}` is `_all`. It ignored `{name}` and listed the whole repository whatever was asked for until 1.0, so a client had no way to ask about one backup; `_all` is reserved as a backup name for the same reason |
 | `DELETE /v1/_snapshot/{repo}/{name}` | delete a backup |
 | `POST /v1/_snapshot/{repo}/{name}/_restore` | restore, optionally naming `indices` |
 
@@ -1033,9 +1072,10 @@ Caveats:
   environment, the way every other AWS client reads them, because the registry
   is a plain file in the data directory and `GET /v1/_snapshot` hands its
   contents to anyone permitted to read it.
-- **A repository's `retain` is recorded and nothing more.** Nothing prunes old
-  backups in a repository; `--snapshot-retain` bounds only the local snapshots
-  inside the data directory.
+- **A repository's `retain` is refused, not recorded.** Nothing prunes old
+  backups in a repository, and `PUT /v1/_snapshot/{repo}` says so rather than
+  accepting a setting it will not honour. `--snapshot-retain` bounds only the
+  local snapshots inside the data directory.
 - Backing up the volume still works and is still worth doing — a CSI
   `VolumeSnapshot`, or `kubectl exec … tar`. A crash-consistent volume snapshot
   is fine: the data directory is exactly what kausd recovers from after an
@@ -1050,15 +1090,26 @@ Caveats:
 Hand-authored OpenAPI at `crates/kaus-api/openapi.yaml`, served at
 `GET /openapi.yaml`. Routes are wired in `crates/kaus-api/src/routes/mod.rs`.
 
+Everything below is reachable over HTTP, which is the default and is always
+on. It is also reachable, unchanged, over the optional socket transport
+(`--socket-addr`, off unless set): a frame carries the method, path, headers
+and body of one of these requests and is turned into exactly that request
+before the same router answers it, so there is no second list of routes and
+no second set of semantics. Frame format and limits:
+[docs/socket-protocol.md](docs/socket-protocol.md); the transport is
+`crates/kaus-api/src/socket/`.
+
 | Method | Path | Notes |
 |---|---|---|
+| `GET` | `/v1` | name, Kaus version, API generation; unauthenticated |
 | `GET` | `/v1/indices` | list index names |
 | `PUT` | `/v1/indices/{index}` | create from a schema; identical re-send is 200, different is 409 |
 | `GET` | `/v1/indices/{index}` | schema and stats |
 | `DELETE` | `/v1/indices/{index}` | index and everything in it |
 | `POST` | `/v1/indices/{index}/_doc` | index a document; `?if_version=` for CAS |
 | `POST` | `/v1/indices/{index}/_update` | field-level update, optional upsert |
-| `POST` | `/v1/indices/{index}/_counters` | in-place counter ops |
+| `POST` | `/v1/indices/{index}/_counters` | in-place counter ops; `created` the first time a document is counted, `updated` after |
+| `GET` | `/v1/indices/{index}/_counters/{id}` | read a document's counters back |
 | `GET` | `/v1/indices/{index}/_doc/{id}` | doc-store read, immediately consistent |
 | `DELETE` | `/v1/indices/{index}/_doc/{id}` | — |
 | `POST` | `/v1/indices/{index}/_bulk` | newline-delimited `WriteOp` objects |
@@ -1075,7 +1126,7 @@ Hand-authored OpenAPI at `crates/kaus-api/openapi.yaml`, served at
 | `POST` | `/v1/_snapshot` | snapshot now, into the local data directory |
 | `GET` | `/v1/_snapshot` | registered repositories |
 | `PUT`, `GET`, `DELETE` | `/v1/_snapshot/{repo}` | register, read, forget a repository |
-| `PUT`, `GET`, `DELETE` | `/v1/_snapshot/{repo}/{name}` | back up, list, delete a backup |
+| `PUT`, `GET`, `DELETE` | `/v1/_snapshot/{repo}/{name}` | back up, describe, delete one backup; `GET …/_all` lists the repository |
 | `POST` | `/v1/_snapshot/{repo}/{name}/_restore` | restore; refuses over an index that exists |
 | `GET`, `PUT` | `/v1/_cluster/role` | read or change leader/follower, fenced by epoch |
 | `GET`, `PUT` | `/v1/_logging` | read or change the log filter at runtime |
@@ -1267,20 +1318,30 @@ ship, and [Security](#security) describes each. What is still absent:
 
 - **No document-level or field-level security.** A role grants or refuses a
   whole index. Filtering a result set by who asked is a much larger feature.
-- **No mTLS client authentication and no OIDC.** TLS here protects the
-  connection; who is calling is the credentials file's question, and the file
-  holds passwords and API keys only.
+- **A client certificate is not an identity, and there is no OIDC.**
+  `--tls-client-ca` makes the handshake refuse a client whose certificate no
+  authority in the bundle signed, and `--tls-client-auth optional` relaxes
+  that while a fleet is rolled over. Who is calling is still the credentials
+  file's question, and the file holds passwords and API keys only.
 - **Nothing narrows a request whose indices the path does not name.** `/_search`
   with no index and `/_bulk` whose lines name their own are permitted only by a
   grant over every index, rather than being filtered down to what the caller
   may see.
-- **The credentials file is not reloaded on its own.** It is read at startup,
-  and a password removed from it keeps working for up to the 60-second
-  verification cache.
+- **The credentials file is not watched.** SIGHUP re-reads it, validates it
+  whole and swaps it in atomically, emptying the verification cache so a
+  changed password or a withdrawn role takes effect at once; a file that does
+  not parse leaves the running credentials untouched and logs at `error`. But
+  nothing notices a change on its own, so a rotated Kubernetes Secret needs
+  `kubectl exec -- kill -HUP 1` or a sidecar that signals.
 - **No per-index or global rate limit**, and nothing weighs an expensive
   request more heavily than a cheap one.
-- **No audit log.** A refusal is a log line and a metric; there is no record of
-  who read what.
+- **The audit log does not carry the request.** `--audit-log` writes one JSON
+  line per authorization decision -- principal, privilege, index, allow or
+  deny, time -- to its own file or to stdout, and that is enough to
+  reconstruct who read what. What it does not carry is the peer address, the
+  HTTP method or the path: the hook sits at the authorization check, which is
+  given the privilege and the index and not the request. It also needs
+  `--auth-file`, since without one no request has an identity.
 
 ### Operator gaps
 

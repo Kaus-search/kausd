@@ -40,9 +40,10 @@ with one call, and the API can require credentials and serve HTTPS itself.
   hits; aggregations, collapse, an explicit sort and cursors still need a
   routing key. See [sharding.md](sharding.md).
 - **Snapshot retention/pruning by the operator**, and in a repository.
-  `spec.snapshot.retain` is recorded, not enforced, and a repository's `retain`
-  likewise. kausd's own `--snapshot-retain` prunes the local snapshots and
-  nothing else.
+  `spec.snapshot.retain` is recorded, not enforced. A repository's `retain` is
+  refused outright, for the reasons under
+  [Backup and restore](#backup-and-restore). kausd's own
+  `--snapshot-retain` prunes the local snapshots and nothing else.
 - **Shard and placement awareness in the operator.** It renders a StatefulSet
   of interchangeable full copies. An index spread across named nodes is
   configured by hand, not by the CRD, and the operator will not notice if the
@@ -171,6 +172,9 @@ prints it; what follows is all of it, grouped, with what each one costs.
 |---|---|---|---|
 | `--data-dir` | `KAUS_DATA_DIR` | `./data` (image: `/var/lib/kaus`) | — |
 | `--addr` | `KAUS_ADDR` | `0.0.0.0:8080` | — |
+| `--socket-addr` | `KAUS_SOCKET_ADDR` | unset | a second listener on its own port speaking length-prefixed binary frames over one long-lived connection instead of one HTTP message per request, for a client issuing thousands of small searches a second. **Off unless set**, and HTTP is unaffected either way. It is the same router behind it, so authentication, rate limiting and the cost limits all apply unchanged — but it has **no TLS of its own**, so on an untrusted network it needs a tunnel `--tls-cert` would not have needed. [docs/socket-protocol.md](socket-protocol.md) |
+| `--socket-max-connections` | `KAUS_SOCKET_MAX_CONNECTIONS` | `1024` | socket connections held at once. Over it a connection is accepted only far enough to be told why it is closing, which is kinder than a reset the client has to guess at. The number you want is the number of client processes, not of requests: a client needing more throughput should pipeline on the connection it has |
+| `--socket-max-frame-bytes` | `KAUS_SOCKET_MAX_FRAME_BYTES` | `67108864` | largest socket frame read, so a cap on what a client can make the server allocate before it has proved anything about itself. A frame over it gets one error frame and the connection closes — the payload was never read, so the server no longer knows where the next frame begins |
 | `--log-format` | `KAUS_LOG_FORMAT` | `text` (image: `json`) | — |
 | `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter. It can also be changed at runtime through `PUT /v1/_logging` |
 | `--engine` | `KAUS_ENGINE` | `tantivy` | `mem` is the in-memory reference implementation: same HTTP surface, naive matcher, no Tantivy. It exists so the contract can be tested against two implementations and is not a deployment option |
@@ -210,6 +214,9 @@ prints it; what follows is all of it, grouped, with what each one costs.
 | `--anonymous-role` | `KAUS_ANONYMOUS_ROLES` | none | give unauthenticated requests this role, repeatable. The usual use is a read-only role for a dashboard that cannot hold a secret. Needs `--auth-file`: without one every request is already permitted everything, and naming a role here would read as a restriction and impose none |
 | `--tls-cert` | `KAUS_TLS_CERT` | unset | PEM certificate chain to serve HTTPS with. Needs `--tls-key` |
 | `--tls-key` | `KAUS_TLS_KEY` | unset | PEM private key, PKCS#8, PKCS#1 or SEC1. Both files are read and validated at startup, so a wrong path or a key that does not match the certificate stops the server rather than failing every connection later |
+| `--tls-client-ca` | `KAUS_TLS_CLIENT_CA` | unset | PEM bundle of the certificate authorities allowed to issue client certificates. Turns on mTLS: the handshake refuses a client whose certificate none of them signed. Needs `--tls-cert`. Unset, there is no client authentication, which is the default every earlier release had |
+| `--tls-client-auth` | `KAUS_TLS_CLIENT_AUTH` | `required` | `required`, or `optional` to verify a certificate when one is offered and still admit a client with none — for rolling mTLS out across a fleet. Only meaningful with `--tls-client-ca` |
+| `--audit-log` | `KAUS_AUDIT_LOG` | unset | write one JSON line per authorization decision to this file — principal, privilege, index, allow or deny, time — or to stdout with `-`. Its own sink, because the ordinary log's filter can be changed at runtime by a request. Costs about 6 µs a request. Needs `--auth-file` |
 
 #### What one request may cost
 
@@ -453,8 +460,11 @@ curl -XPUT localhost:8080/v1/_snapshot/backups \
 # Back every index up under a name.
 curl -XPUT localhost:8080/v1/_snapshot/backups/nightly-2026-12-14
 
-# What is in there.
+# Describe that one backup: which indices it holds.
 curl -s localhost:8080/v1/_snapshot/backups/nightly-2026-12-14
+
+# Every backup in the repository.
+curl -s localhost:8080/v1/_snapshot/backups/_all
 
 # Restore, optionally naming indices.
 curl -XPOST localhost:8080/v1/_snapshot/backups/nightly-2026-12-14/_restore \
@@ -478,8 +488,15 @@ Three things to know before you plan around this:
   alias, or delete the index and restore — and you can see the state at each
   point.
 - **There is no `kausctl restore`.** Restoring is the HTTP call above.
-- **Nothing prunes a repository.** `--snapshot-retain` bounds the local
-  snapshots inside the data directory and nothing else. Expire old backups with
+- **Nothing prunes a repository**, and `retain` on one is refused rather than
+  quietly ignored. Two things would have to be true for it to work, and they
+  pull against each other: a backup's name is written by whoever took it, so
+  listing names in order gives age order for generated ids and nothing at all
+  for `before-upgrade` and `pre-migration`; and ordering by timestamp instead
+  means every node deciding independently which backup is oldest, where one
+  disagreement leaves a backup that lists as present and restores with a gap.
+  `--snapshot-retain` bounds the local snapshots inside the data directory,
+  where the ids *are* generated and one node owns them. Expire old backups with
   whatever expires objects in your bucket, or delete them with
   `DELETE /v1/_snapshot/{repo}/{name}`.
 
@@ -594,7 +611,8 @@ replica is not serving.
   and nobody is woken up by that unless you wire an alert to it.
 - Authentication and TLS actually switched on — `--auth-file`, `--tls-cert`,
   `--tls-key`. They exist; unset, the port is open to anything that can reach
-  it.
+  it. `--audit-log` if you will ever have to answer who read what, and
+  `--tls-client-ca` if the clients are yours and can hold a certificate.
 - A rate limit and the cost limits left on. `--rate-limit-rps` defaults to off,
   and `--no-cost-limits` is an easy flag to copy from a laptop configuration.
 - A registered repository, backups on a schedule, and a documented, tested

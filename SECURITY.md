@@ -19,15 +19,64 @@ read-only one for a dashboard that cannot hold a secret.
 and the credentials above cross the network in the clear, which is worse than no
 credentials at all if the network is not trusted.
 
+**`--tls-client-ca` adds mTLS.** With a PEM bundle of the authorities allowed to issue
+client certificates, the TLS handshake refuses any client whose certificate none of them
+signed, before a byte of HTTP is read. `--tls-client-auth optional` verifies a
+certificate when one is offered and still admits a client with none, which is for
+rolling the change out across a fleet and is not a boundary on its own. Without the
+flag there is no client authentication at all, which is the default and what every
+earlier release did.
+
+**Credentials reload on SIGHUP.** `kill -HUP` re-reads `--auth-file`, validates it
+whole, and swaps it in atomically, so rotating or withdrawing a credential does not
+mean restarting the node. The verification cache is emptied at the same moment, so a
+changed password or a withdrawn role takes effect immediately instead of at the end of
+the cache's 60 seconds. A file that does not parse, that defines nothing that could
+authenticate, or that no longer defines a role named by `--anonymous-role` is rejected
+whole: the node logs at `error` and keeps serving the credentials it already had. There
+is no state in which a reload leaves the node with no credentials or refusing
+everybody.
+
+**`--audit-log` records every authorization decision**: one JSON line per decision with
+the principal, its kind, the privilege, the index, allow or deny, the reason for a
+refusal and the time. To a file of its own, or to stdout with `-`. It is deliberately
+not the ordinary log, because `--log-level` and `PUT /v1/_logging` change what that log
+emits at runtime and from a request. No credential is ever written to it: a failed
+basic-auth attempt records the username, and a failed API key records only the word
+`apikey` — not a prefix of the key, because a key mistyped into the password field is
+somebody's live key.
+
 ### What is not there
 
 - No document-level or field-level security. A role that can read an index can read
   every document and every field in it.
-- No mTLS and no OIDC. Credentials are a password or an API key, nothing else.
-- No audit log. Authentication failures are logged at `warn` with the name attempted
-  and the peer address, and counted in `kaus_auth_failures_total`, which is enough to
-  alert on a brute-force attempt and not enough to reconstruct who read what.
-- Credentials are read once at startup. Changing them means restarting the node.
+- No OIDC, and a client certificate does not map to a user. mTLS gates the connection;
+  the identity is still the password or API key in the `Authorization` header. Mapping
+  a certificate subject onto an identity is not implemented. Two things stand in the
+  way and both are worth saying: the identity is built from the `Authorization` header
+  in one middleware that the peer certificate never reaches, because the connection's
+  service is created before the handshake runs; and the mapping itself needs a policy,
+  since a private CA that can mint a certificate for any name must not thereby be able
+  to mint users.
+- The audit record does not carry the peer address, the HTTP method or the path. The
+  audit hook sits at the authorization check, which is given the privilege and the
+  index and not the request; the address is in the `warn` line an authentication
+  failure already writes. Auditing also needs `--auth-file` — with no credentials file
+  there is no identity to attribute a request to, and the flag is refused rather than
+  writing a file that names nobody.
+- Nothing watches the credentials file. A Kubernetes Secret that rotates is picked up
+  by `kubectl exec -- kill -HUP 1`, or by a sidecar that watches the mount and signals;
+  it is not picked up on its own.
+- The audit file is opened once and never reopened. Rotation by truncation
+  (`copytruncate`) works; rotation by rename does not, because the descriptor follows
+  the rename. SIGHUP is taken by the credentials reload and does not reopen it. A
+  deployment that rotates by rename wants `--audit-log -` and its log pipeline.
+- The socket transport (`--socket-addr`, off by default) has **no TLS of its own**.
+  It runs the same guard as HTTP, so authorization is the same and a request with no
+  credentials is refused the same way -- but the credentials themselves cross the
+  wire in the clear unless something else encrypts the path. On an untrusted network
+  it needs a tunnel that `--tls-cert` would not have needed, and the honest
+  alternative is to leave it off and use HTTPS.
 - The internal endpoints nodes use to talk to each other check the caller's own
   credentials, not the fact that a node sent the request, so a coordinator can never
   grant more than the caller had. But nothing authenticates the *node*: anything that
@@ -53,6 +102,10 @@ If you are looking for somewhere to start, these take untrusted input:
   cleanly.
 - The write-ahead log reader (`kaus-ingest`) — a truncated or corrupted log must be
   detected, not silently applied.
+- The socket frame decoder (`kaus-api/src/socket/wire.rs`) — it reads lengths an
+  unauthenticated client chose, before any credential has been checked. A frame that
+  lies about its own size must be refused without allocating what it claimed and
+  without desynchronising the stream.
 
 Resource exhaustion through expensive-but-valid queries is bounded rather than solved.
 A request is checked before it runs against limits on result window, clause count,

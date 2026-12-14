@@ -1642,6 +1642,19 @@ fn stamp_and_apply(
         // never going to work is better not written down at all.
         let id: Option<DocId> = op_id(&op).map(str::to_string);
         let existed = id.as_ref().map(|id| ctx.docs.contains(id)).unwrap_or(false);
+        // A counter write never touches the document store, so `existed`
+        // above cannot speak for it: the record it creates is the counter
+        // row. Asked before the apply, because after it the row is always
+        // there.
+        // Taken from the variant, not from `id` above: `op_id` deliberately
+        // reports None for a counter write, because a counter write is not a
+        // change to a document and most callers of `op_id` are asking about
+        // documents. It still has an id, and this is the one thing that
+        // needs it.
+        let counters_existed = match &op {
+            WriteOp::Counters { id, .. } => Some(ctx.counters.has(id)),
+            _ => None,
+        };
         match &op {
             WriteOp::Delete { id } | WriteOp::DocDelete { id } => {
                 if !ctx.docs.contains(id) && ctx.index.get_document(id)?.is_none() {
@@ -1692,7 +1705,10 @@ fn stamp_and_apply(
         Ok(WriteAck {
             offset,
             version: version.filter(|v| *v > 0),
-            created: version.is_some() && !existed,
+            created: match counters_existed {
+                Some(existed) => !existed,
+                None => version.is_some() && !existed,
+            },
         })
     }
 }
@@ -4137,6 +4153,34 @@ impl Engine for TantivyEngine {
                 "score": score,
                 "details": details,
             }),
+        })
+    }
+
+    fn counters_get(&self, index: &str, id: &DocId) -> Result<crate::engine::DocCounters> {
+        let shards = self.shards(index)?;
+        let candidates = shards.lookup_by_id(id)?;
+        // The first shard that actually holds a record answers. A routed
+        // index can have several candidates and only one of them has the
+        // document; an id-sharded one has exactly one candidate.
+        for ctx in &candidates {
+            if ctx.counters.has(id) {
+                return Ok(crate::engine::DocCounters {
+                    found: true,
+                    counters: ctx.counters.all_for(id),
+                });
+            }
+        }
+        // Nothing has ever counted this id. The declared counters at their
+        // defaults are still the right answer -- they are what a query
+        // scoring the document would read -- and every shard carries the
+        // same schema, so any candidate can produce them.
+        let counters = match candidates.first() {
+            Some(ctx) => ctx.counters.all_for(id),
+            None => std::collections::BTreeMap::new(),
+        };
+        Ok(crate::engine::DocCounters {
+            found: false,
+            counters,
         })
     }
 

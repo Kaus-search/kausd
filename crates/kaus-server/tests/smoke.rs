@@ -90,7 +90,11 @@ async fn boots_indexes_searches_and_shuts_down() {
         json!({"id": "p1", "ops": [{"kind": "incr", "name": "likes", "by": 7}]}),
     )
     .await;
-    assert_eq!(status, 200);
+    // 201: nothing has counted p1 before, so this write creates the counter
+    // row. A second bump of the same id answers 200. The distinction is
+    // tested properly in `api_corrections.rs`; this test only needs the
+    // write to succeed.
+    assert_eq!(status, 201);
     // Counters are not fields, so they are read through an expression rather
     // than named as a sort key: `sort` keys must be declared `fast` fields.
     let (status, body) = post(
