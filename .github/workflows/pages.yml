@@ -3,10 +3,16 @@ name: pages
 # The project page in site/. Plain HTML and CSS: nothing to build, so the
 # artifact is the directory as it is in the repository.
 
+# Manual only for now. GitHub Pages is not yet enabled on this repository,
+# and `configure-pages` fails rather than skipping when it is not, so a push
+# trigger would paint every commit that touches site/ red for a reason that
+# has nothing to do with the commit. Once Pages is switched to "GitHub
+# Actions" in the repository settings, add back:
+#
+#   push:
+#     branches: [main]
+#     paths: ['site/**', '.github/workflows/pages.yml']
 on:
-  push:
-    branches: [main]
-    paths: ['site/**', '.github/workflows/pages.yml']
   workflow_dispatch:
 
 permissions:
