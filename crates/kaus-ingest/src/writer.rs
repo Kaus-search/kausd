@@ -529,10 +529,26 @@ impl Writer {
         *self.stats.lock()
     }
 
+    /// The newest leadership this writer has seen in the log, which is what
+    /// the fence compares against.
+    ///
+    /// A caller that has just been handed [`ApplyOutcome::Fenced`] needs this
+    /// to say *who* superseded it. The outcome cannot carry the epoch itself:
+    /// it is `Copy` and an `Epoch` owns a `String`.
+    pub fn current_epoch(&self) -> Epoch {
+        self.max_epoch.lock().clone()
+    }
+
+    /// The index this writer owns. For a sharded index this is the shard's
+    /// name, not the index's, because a shard is what has a writer.
+    pub fn index_name(&self) -> &str {
+        &self.cfg.index_name
+    }
+
     /// Apply one event. Idempotent with respect to the offset fence: an event
     /// at or below the fence is dropped.
     pub fn apply(&self, event: &WriteEvent) -> Result<ApplyOutcome> {
-        self.apply_inner(event, false)
+        self.apply_inner(event, None)
     }
 
     /// Apply an event, treating any gap before it as records that belonged
@@ -556,8 +572,28 @@ impl Writer {
     /// still refuses a gap, because for a writer reading a log of its own
     /// a gap means events are missing, and applying across one would
     /// silently lose them.
-    pub fn apply_after_foreign(&self, event: &WriteEvent) -> Result<ApplyOutcome> {
-        self.apply_inner(event, true)
+    /// `batch_start` is the first offset the current batch appended. A gap
+    /// is tolerated only when it lies inside that batch -- those are the
+    /// records this very call wrote for the index's other shards. A gap
+    /// reaching back before the batch means records this writer never saw,
+    /// which is the thing the fence exists to refuse.
+    ///
+    /// That distinction is not a detail. Without it this method also
+    /// forgives the gap a *deposed leader* sees: a node that missed the new
+    /// leader's write finds the log one record ahead of its fence, and
+    /// jumping over it would let a stale leader apply to its own index. The
+    /// epoch stops that everywhere else, but not on the stale leader
+    /// itself, which has not heard of the new epoch -- there the offset
+    /// fence is the only thing in the way, and
+    /// `the_old_leader_stops_counting_without_being_told` is the test that
+    /// says so. The first version of this method had no bound and that test
+    /// caught it.
+    pub fn apply_after_foreign(
+        &self,
+        event: &WriteEvent,
+        batch_start: LogOffset,
+    ) -> Result<ApplyOutcome> {
+        self.apply_inner(event, Some(batch_start))
     }
 
     /// Move the fence to `next_offset` without applying anything, for a
@@ -578,7 +614,11 @@ impl Writer {
         self.stats.lock().foreign += 1;
     }
 
-    fn apply_inner(&self, event: &WriteEvent, foreign_gap_ok: bool) -> Result<ApplyOutcome> {
+    fn apply_inner(
+        &self,
+        event: &WriteEvent,
+        foreign_gap_within: Option<LogOffset>,
+    ) -> Result<ApplyOutcome> {
         let mut guard = self.gate.lock();
         let fence = guard.next_offset();
 
@@ -593,7 +633,11 @@ impl Writer {
             return Ok(ApplyOutcome::Skipped(event.offset));
         }
         if event.offset > fence {
-            if !foreign_gap_ok {
+            // Only a gap wholly inside the current batch is explained by
+            // the other shards sharing this log. Anything older is a
+            // record this writer never saw.
+            let explained = matches!(foreign_gap_within, Some(start) if fence >= start);
+            if !explained {
                 drop(guard);
                 return Err(KausError::Internal(format!(
                     "gap in the write log: expected offset {fence}, got {}. Events are \
@@ -601,7 +645,6 @@ impl Writer {
                     event.offset
                 )));
             }
-            // The records in between were other shards' on a shared log.
             guard.set_next_offset(event.offset);
         }
 
@@ -632,6 +675,7 @@ impl Writer {
                 drop(guard);
                 self.stats.lock().fenced += 1;
                 tracing::warn!(
+                    index = self.cfg.index_name,
                     offset = event.offset,
                     fenced_at = fenced.at,
                     fenced_by = %fenced.by,
@@ -1284,6 +1328,95 @@ mod tests {
         );
     }
 
+    /// A writer may step over another shard's records, and only those.
+    ///
+    /// The shards of an index share a log, so a shard's own records are
+    /// scattered through it and its fence has to cross the gaps between
+    /// them. `apply_after_foreign` allows that -- bounded to the current
+    /// batch, because a gap reaching further back is not another shard's
+    /// record but one this writer never saw.
+    #[test]
+    fn a_gap_inside_the_batch_is_another_shard_and_a_gap_before_it_is_not() {
+        let h = harness();
+        h.writer
+            .apply(&ev(
+                0,
+                WriteOp::Index {
+                    doc: Document::new("a"),
+                    if_version: None,
+                },
+            ))
+            .unwrap();
+
+        // Offsets 1 and 2 went to other shards of this index in a batch
+        // that began at 1. This writer's record is offset 3, so it steps
+        // over them.
+        h.writer
+            .apply_after_foreign(
+                &ev(
+                    3,
+                    WriteOp::Index {
+                        doc: Document::new("b"),
+                        if_version: None,
+                    },
+                ),
+                1,
+            )
+            .unwrap();
+        assert_eq!(h.writer.next_offset(), 4);
+    }
+
+    /// The reason the bound exists.
+    ///
+    /// A leader that has been replaced carries on writing. Its records
+    /// still reach the log, and its own fence is the only thing refusing
+    /// them, because it never read the new leader's record and so never
+    /// learned the new epoch. Without the bound, the stale leader's gap
+    /// looks exactly like a sibling shard's and it applies to its own
+    /// index.
+    ///
+    /// This is not hypothetical: the first version of
+    /// `apply_after_foreign` had no bound, and
+    /// `the_old_leader_stops_counting_without_being_told` caught it -- but
+    /// only in CI, which is the one place a real broker exists. Hence this
+    /// one, which runs everywhere.
+    #[test]
+    fn a_gap_from_before_the_batch_is_still_refused() {
+        let h = harness();
+        h.writer
+            .apply(&ev(
+                0,
+                WriteOp::Index {
+                    doc: Document::new("a"),
+                    if_version: None,
+                },
+            ))
+            .unwrap();
+
+        // The fence is at 1. This record is offset 2, and the batch it
+        // belongs to also begins at 2 -- so offset 1 was written by
+        // somebody else entirely, and was never seen here.
+        let err = h
+            .writer
+            .apply_after_foreign(
+                &ev(
+                    2,
+                    WriteOp::Index {
+                        doc: Document::new("b"),
+                        if_version: None,
+                    },
+                ),
+                2,
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("gap in the write log"), "{err}");
+        assert_eq!(
+            h.writer.next_offset(),
+            1,
+            "a refused event leaves the fence where it was"
+        );
+    }
+
     /// The key test: replaying the same log twice must leave counters identical.
     #[test]
     fn replaying_the_same_events_does_not_double_count() {
@@ -1670,6 +1803,59 @@ mod tests {
 
         assert_eq!(out, ApplyOutcome::Fenced(2));
         assert_eq!(h.index.indexed(), vec!["before", "after"]);
+    }
+
+    #[test]
+    fn replaying_a_log_holding_fenced_records_is_not_an_error() {
+        // This is the half of fencing that must stay quiet. A replay at
+        // startup and a follower keeping up both come through here, and for
+        // them a superseded leader's record is the ordinary thing that
+        // happens, not a failure: a node that errored on one could never
+        // start again over a log that had ever been written by a deposed
+        // leader. Only the path that answers a client refuses -- see
+        // `stamp_and_apply` in kaus-api.
+        let h = harness();
+        let batch = vec![
+            ev_at(0, 10, "a", put("first")),
+            ev_at(1, 20, "b", put("second")),
+            // The deposed leader's record, in the log and unremovable.
+            ev_at(2, 10, "a", put("stale")),
+            ev_at(3, 20, "b", put("third")),
+        ];
+
+        let applied = h
+            .writer
+            .apply_batch(&batch)
+            .expect("a fenced record must not fail the batch");
+
+        assert_eq!(applied, 3, "the fenced record must not be counted applied");
+        assert_eq!(h.index.indexed(), vec!["first", "second", "third"]);
+        assert_eq!(h.writer.stats().fenced, 1);
+        assert_eq!(
+            h.writer.next_offset(),
+            4,
+            "the fence has to end up past the fenced record, or the next \
+             good event is refused as a gap"
+        );
+    }
+
+    #[test]
+    fn a_fenced_writer_can_say_who_superseded_it() {
+        // The caller that has to turn a fenced outcome into an error needs
+        // the other epoch, and the outcome cannot carry it.
+        let h = harness();
+        h.writer.apply(&ev_at(0, 20, "b", put("theirs"))).unwrap();
+        let out = h.writer.apply(&ev_at(1, 10, "a", put("mine"))).unwrap();
+
+        assert_eq!(out, ApplyOutcome::Fenced(1));
+        assert_eq!(
+            h.writer.current_epoch(),
+            Epoch {
+                at: 20,
+                by: "b".into()
+            }
+        );
+        assert_eq!(h.writer.index_name(), "posts");
     }
 
     #[test]

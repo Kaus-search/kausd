@@ -58,7 +58,7 @@ use kaus_docstore::MemDocStore;
 use kaus_index::{IndexOptions, KausIndex};
 use kaus_ingest::kafka::KafkaSource;
 use kaus_ingest::write_log::WriteLog;
-use kaus_ingest::{SyncPolicy, Wal, WalConfig, WalSource, Writer, WriterConfig};
+use kaus_ingest::{ApplyOutcome, SyncPolicy, Wal, WalConfig, WalSource, Writer, WriterConfig};
 use kaus_query::{Counters, QueryCtx};
 use kaus_schema::SchemaRegistry;
 use kaus_snapshot::{LiveDirs, LocalSnapshotter, SnapshotScheduler, SnapshotStores};
@@ -879,9 +879,10 @@ impl TantivyEngine {
         // Not cosmetic. The epoch is not persisted and the events stamped with
         // it are, so a leader that restarted without re-claiming would come
         // back unclaimed, replay its own higher-epoch events, and then fence
-        // every write it made afterwards -- accepting them, answering 201, and
-        // discarding them. That is the rollout path: restarting the leader is
-        // the last step of every rolling update.
+        // every write it made afterwards -- refusing all of them, as a node
+        // that has lost its leadership should, except that it has not lost it
+        // and there is nobody else to send them to. That is the rollout path:
+        // restarting the leader is the last step of every rolling update.
         //
         // Claiming here also gets the ordering right for free. The new epoch
         // is the log's end offset, which is at least as large as any epoch
@@ -1085,7 +1086,10 @@ impl TantivyEngine {
         };
         let guard = stream.shared.write_lock.lock().expect("write lock");
         let mut batch = stream.shared.log.batch();
-        let out = stamp_and_apply(ctx, &stream.writer, &leadership, &mut batch, op);
+        // No siblings: an unsharded index is the only writer on its log, so
+        // nothing here has to be told where the log reached.
+        let mut span = BatchSpan::default();
+        let out = stamp_and_apply(ctx, &mut span, &stream.writer, &leadership, &mut batch, op);
         let flushed = batch.finish();
         drop(guard);
         flushed?;
@@ -1107,9 +1111,10 @@ impl TantivyEngine {
     ) {
         let guard = stream.shared.write_lock.lock().expect("write lock");
         let mut batch = stream.shared.log.batch();
+        let mut span = BatchSpan::default();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
         for (at, op) in run {
-            out[at] = stamp_and_apply(ctx, &stream.writer, leadership, &mut batch, op);
+            out[at] = stamp_and_apply(ctx, &mut span, &stream.writer, leadership, &mut batch, op);
             applied.push(at);
         }
         let flushed = batch.finish();
@@ -1206,13 +1211,10 @@ impl TantivyEngine {
         let guard = shared.write_lock.lock().expect("write lock");
         let mut batch = shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
-        let mut end: Option<kaus_core::LogOffset> = None;
+        let mut span = BatchSpan::default();
         for (slot, ctx, op) in run {
             let writer = ctx.streams[stream].writer.clone();
-            let ack = stamp_and_apply(&ctx, &writer, leadership, &mut batch, op);
-            if let Ok(ack) = &ack {
-                end = Some(ack.offset + 1);
-            }
+            let ack = stamp_and_apply(&ctx, &mut span, &writer, leadership, &mut batch, op);
             out[slot] = Some(ack);
             applied.push(slot);
         }
@@ -1220,7 +1222,7 @@ impl TantivyEngine {
         // rather than being handed each of this batch's events in turn.
         // Their fences end up exactly where the old per-event fan-out put
         // them; the difference is one lock each instead of one per event.
-        if let Some(end) = end {
+        if let Some(end) = span.end {
             for w in &writers {
                 w.skip_to(end);
             }
@@ -1268,6 +1270,9 @@ impl TantivyEngine {
             .map(|s| s.shared.write_lock.lock().expect("write lock"))
             .collect();
         let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.shared.log.batch()).collect();
+        // One per stream, because each stream has its own batch and so its
+        // own first offset.
+        let mut spans: Vec<BatchSpan> = (0..batches.len()).map(|_| BatchSpan::default()).collect();
         let mut out: Vec<Result<WriteAck>> = Vec::with_capacity(ops.len());
 
         for op in ops {
@@ -1277,6 +1282,7 @@ impl TantivyEngine {
                 Some(i) => {
                     let ack = stamp_and_apply(
                         ctx,
+                        &mut spans[i],
                         &ctx.streams[i].writer,
                         leadership,
                         &mut batches[i],
@@ -1290,6 +1296,7 @@ impl TantivyEngine {
                     for (i, stream) in ctx.streams.iter().enumerate() {
                         let ack = stamp_and_apply(
                             ctx,
+                            &mut spans[i],
                             &stream.writer,
                             leadership,
                             &mut batches[i],
@@ -1393,14 +1400,18 @@ impl TantivyEngine {
             let shared = first.streams[stream].shared.clone();
             let guard = shared.write_lock.lock().expect("write lock");
             let mut batch = shared.log.batch();
-            let mut end: Option<kaus_core::LogOffset> = None;
+            let mut span = BatchSpan::default();
             for part in &parts {
                 let writer = part.streams[stream].writer.clone();
-                match stamp_and_apply(part, &writer, &leadership, &mut batch, op.clone()) {
-                    Ok(ack) => {
-                        end = Some(ack.offset + 1);
-                        applied = Some(ack)
-                    }
+                match stamp_and_apply(
+                    part,
+                    &mut span,
+                    &writer,
+                    &leadership,
+                    &mut batch,
+                    op.clone(),
+                ) {
+                    Ok(ack) => applied = Some(ack),
                     Err(KausError::DocNotFound(id)) => {
                         missing.get_or_insert(KausError::DocNotFound(id));
                     }
@@ -1413,7 +1424,7 @@ impl TantivyEngine {
             }
             // As in `apply_sharded_run`: the writers that did not own any
             // of these events are told where the log reached, once.
-            if let Some(end) = end {
+            if let Some(end) = span.end {
                 for w in &writers {
                     w.skip_to(end);
                 }
@@ -1521,6 +1532,50 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
     Ok(())
 }
 
+/// What a deposed leader says to a write its own fence has just discarded.
+///
+/// The record is in the shared log and nothing can take it out again: every
+/// node, this one included, reads it, sees an epoch older than the leadership
+/// it knows about, and drops it. So this is not a refusal in the ordinary
+/// sense -- the write *happened* to the log and then happened to nobody -- and
+/// the one thing that must not follow is a 201.
+///
+/// The loss is also recorded where an operator can see it without reading a
+/// client's error: a `warn` naming the offset, both epochs and the shard, and
+/// `kaus_fenced_writes_total`. A full divergence log -- the fenced records
+/// kept somewhere they can be replayed against the new leader -- is a larger
+/// design than it looks (it needs a durable store of its own, a retention
+/// policy, and a reconciliation pass that can tell a genuinely superseded
+/// write from one that merely raced), so it is deliberately not half-built
+/// here. What is here makes the loss countable and attributable, which is the
+/// part that cannot wait.
+fn fenced_refusal(
+    index: &str,
+    offset: LogOffset,
+    wrote_under: &Epoch,
+    superseded_by: &Epoch,
+) -> KausError {
+    metrics::counter!("kaus_fenced_writes_total", "index" => index.to_string()).increment(1);
+    tracing::warn!(
+        index,
+        offset,
+        wrote_at = wrote_under.at,
+        wrote_by = %wrote_under.by,
+        current_at = superseded_by.at,
+        current_by = %superseded_by.by,
+        "fenced write: this node's leadership was superseded, so the record it \
+         appended at this offset will be discarded by every node including this \
+         one. The client was told the write failed; the record cannot be withdrawn"
+    );
+    KausError::NotLeader(format!(
+        "this node is no longer the leader of shard `{index}`: it writes under epoch \
+         {}/`{}` and the log has already moved on to {}/`{}`. The write was NOT applied, \
+         here or anywhere -- the record reached the log at offset {offset} and every node \
+         discards it. Retry it against the current leader.",
+        wrote_under.at, wrote_under.by, superseded_by.at, superseded_by.by
+    ))
+}
+
 /// What a follower says to a write. See [`TantivyEngine::apply_to`].
 fn follower_refusal() -> KausError {
     KausError::BadRequest(
@@ -1529,6 +1584,24 @@ fn follower_refusal() -> KausError {
          finds there"
             .into(),
     )
+}
+
+/// How far one run of appends has got in the shared log.
+///
+/// Both halves are needed by the shards that did *not* own a given record:
+/// `start` is how far back a writer may jump its fence (only over this
+/// batch's records, never over anything older), and `end` is where the log
+/// reached, which is what they are told once at the end of the run.
+///
+/// `end` moves on every append, including one whose operation was then
+/// refused. The record is in the log whatever the caller was told, and a
+/// writer that was not brought past it sees the *next* batch as a gap and
+/// fails it with an internal error -- which is how a refusal for one shard
+/// turned into a 500 for the shard next door.
+#[derive(Default)]
+struct BatchSpan {
+    start: Option<LogOffset>,
+    end: Option<LogOffset>,
 }
 
 /// Check one operation's preconditions, write it to the log and apply it.
@@ -1548,6 +1621,11 @@ fn follower_refusal() -> KausError {
 /// the rest merely keep up.
 fn stamp_and_apply(
     ctx: &Arc<IndexCtx>,
+    // How far this batch has appended. Its `start` is set by the first
+    // append and read by every one after it: a writer may jump its fence
+    // over records inside this batch -- those are the other shards' -- and
+    // over nothing older. See `Writer::apply_after_foreign`.
+    span: &mut BatchSpan,
     // The writer that owns this event -- this shard's, on this stream.
     // Not every writer on the log: see `Writer::apply_after_foreign` for
     // why handing the event to all of them was costing nearly half the
@@ -1590,7 +1668,25 @@ fn stamp_and_apply(
         };
 
         let offset = batch.append(&mut event)?;
-        writer.apply_after_foreign(&event)?;
+        let start = *span.start.get_or_insert(offset);
+        // Before the apply, and whatever the apply says: from here the
+        // record exists and every writer on this log has to end up past it.
+        span.end = Some(offset + 1);
+        // A fenced outcome is an `Ok` from the writer, and rightly so: on the
+        // replay and follower paths it is the ordinary thing that happens to
+        // a superseded leader's record and must not stop either loop. Here it
+        // is the opposite. This is the one path that answers a client, and
+        // answering 201 to a write that no node will hold is the data loss
+        // this guards against: the client believes it, nothing has it, and
+        // nothing anywhere says so.
+        if let ApplyOutcome::Fenced(at) = writer.apply_after_foreign(&event, start)? {
+            return Err(fenced_refusal(
+                writer.index_name(),
+                at,
+                &event.epoch,
+                &writer.current_epoch(),
+            ));
+        }
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
@@ -1632,7 +1728,9 @@ impl TantivyEngine {
         // stamped with it are, so a promoted single-writer node came back from
         // a restart unclaimed, replayed its own higher-epoch events, and then
         // fenced every write it made afterwards -- accepting them, returning
-        // 201, and discarding them. There is a test for exactly that.
+        // 201, and discarding them. A fenced write is refused now rather than
+        // acknowledged, so the same mistake would cost availability instead of
+        // data; it is still a mistake, and there is a test for exactly that.
         if self.opts.kafka_brokers.is_none() {
             return Err(KausError::BadRequest(
                 "this node has no shared log, so there is no leadership to take: it is \
@@ -4359,3 +4457,381 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<TantivyEngine>();
 };
+
+/// What happens to a write a deposed leader accepts.
+///
+/// These live in the crate rather than in `tests/` because reaching the
+/// situation needs the shared log itself: a record from a newer leadership
+/// has to be in it, and this node has to have read it. On a real cluster
+/// that comes from another node; here it is appended directly, which is the
+/// same thing as far as every applier is concerned -- the log is the only
+/// channel between them.
+#[cfg(test)]
+mod fencing_tests {
+    use super::*;
+    use kaus_core::doc::Document;
+    use kaus_core::schema::FieldDef;
+    use kaus_core::SearchRequest;
+    use kaus_ingest::now_ms;
+
+    fn keyword(name: &str) -> FieldDef {
+        FieldDef {
+            name: name.into(),
+            ftype: FieldType::Keyword { lowercase: false },
+            stored: true,
+            indexed: true,
+            fast: true,
+            multi: false,
+        }
+    }
+
+    fn schema() -> IndexSchema {
+        IndexSchema {
+            name: "t".into(),
+            id_field: "id".into(),
+            fields: vec![keyword("id")],
+            counters: Vec::new(),
+            commit_interval_ms: 10,
+            shards: 1,
+            routing_field: None,
+            shard_nodes: None,
+        }
+    }
+
+    fn opts(dir: &std::path::Path) -> EngineOptions {
+        EngineOptions {
+            data_dir: dir.to_path_buf(),
+            snapshot_interval: None,
+            node_id: "node-a".into(),
+            role: Role::Leader,
+            ..Default::default()
+        }
+    }
+
+    fn index(id: &str) -> WriteOp {
+        let mut fields = BTreeMap::new();
+        fields.insert("id".to_string(), Value::Str(id.to_string()));
+        WriteOp::Index {
+            doc: Document {
+                id: DocId::from(id.to_string()),
+                fields,
+            },
+            if_version: None,
+        }
+    }
+
+    fn match_all() -> SearchRequest {
+        SearchRequest {
+            index: "t".into(),
+            query: Query::MatchAll,
+            from: 0,
+            size: 50,
+            sort: Vec::new(),
+            collapse: None,
+            aggs: Default::default(),
+            source: Vec::new(),
+            params: Default::default(),
+            timeout_ms: None,
+            track_total_hits: false,
+            routing: None,
+            cursor: None,
+        }
+    }
+
+    fn settle(engine: &TantivyEngine) {
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            engine.commit_tick();
+        }
+    }
+
+    /// Put a record from a newer leadership into the shared log and let this
+    /// node's writer read it, which is exactly what a promotion elsewhere
+    /// looks like from here.
+    fn a_newer_leader_writes(engine: &TantivyEngine, id: &str, epoch: Epoch) {
+        let shards = engine.shards("t").expect("shards");
+        let ctx = shards.at(0).expect("shard 0");
+        let stream = &ctx.streams[0];
+        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let mut event = WriteEvent {
+            offset: 0,
+            index: ctx.name.clone(),
+            ts: now_ms(),
+            op: index(id),
+            epoch,
+        };
+        let at = stream.shared.log.append(&mut event).expect("append");
+        stream
+            .shared
+            .log
+            .sync()
+            .expect("the record has to survive the restart");
+        stream
+            .writer
+            .apply_after_foreign(&event, at)
+            .expect("the newer leader's own write applies");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_fenced_write_is_refused_rather_than_acknowledged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+        engine.create_index(schema()).expect("create index");
+        engine.apply("t", index("one")).expect("write");
+
+        a_newer_leader_writes(
+            &engine,
+            "from-the-new-leader",
+            Epoch {
+                at: 9,
+                by: "node-b".into(),
+            },
+        );
+
+        // This node has not been told anything and still believes it leads.
+        let err = engine
+            .apply("t", index("lost"))
+            .expect_err("a fenced write must not be acknowledged");
+
+        // 409, not 201 and not 500: the request is fine, this node is not.
+        assert_eq!(err.status_code(), 409, "{err}");
+        assert!(
+            matches!(err, KausError::NotLeader(_)),
+            "a fenced write has to be its own kind of conflict, or a client \
+             retries it here: {err:?}"
+        );
+        let msg = err.to_string();
+        // The three things the caller cannot act on without.
+        assert!(msg.contains("no longer the leader"), "{msg}");
+        assert!(msg.contains("NOT applied"), "{msg}");
+        assert!(msg.contains("Retry it against the current leader"), "{msg}");
+        // And who superseded it, so an operator can find the other node.
+        assert!(msg.contains("node-b"), "{msg}");
+
+        settle(&engine);
+        let out = engine.search(&match_all(), None).expect("search");
+        assert_eq!(
+            out.total, 2,
+            "the fenced document must not be in the index either"
+        );
+    }
+
+    #[test]
+    fn a_fenced_bulk_run_refuses_every_operation_in_it() {
+        // The run path is a separate one through `stamp_and_apply`, and a
+        // bulk request is how most writes arrive.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+        engine.create_index(schema()).expect("create index");
+        engine.apply("t", index("one")).expect("write");
+
+        a_newer_leader_writes(
+            &engine,
+            "from-the-new-leader",
+            Epoch {
+                at: 9,
+                by: "node-b".into(),
+            },
+        );
+
+        let results = engine.apply_batch("t", vec![index("a"), index("b"), index("c")]);
+        assert_eq!(results.len(), 3);
+        for (i, r) in results.iter().enumerate() {
+            match r {
+                Ok(ack) => panic!("operation {i} was acknowledged: {ack:?}"),
+                Err(e) => assert_eq!(e.status_code(), 409, "operation {i}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_restarts_over_a_log_holding_fenced_records() {
+        // Replay must treat a fenced record as the ordinary thing it is. If
+        // the refusal added to the acknowledging path leaked into this one,
+        // a node that had ever been fenced could never start again.
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+            engine.create_index(schema()).expect("create index");
+            engine.apply("t", index("one")).expect("write");
+            a_newer_leader_writes(
+                &engine,
+                "from-the-new-leader",
+                Epoch {
+                    at: 9,
+                    by: "node-b".into(),
+                },
+            );
+            // Refused now -- but the record is in the log all the same, and
+            // that is what the restart has to read past.
+            engine
+                .apply("t", index("lost"))
+                .expect_err("fenced, and the record is in the log");
+            settle(&engine);
+        }
+
+        let engine = TantivyEngine::open(opts(dir.path()))
+            .expect("a node must come up over a log holding fenced records");
+        settle(&engine);
+        let out = engine.search(&match_all(), None).expect("search");
+        assert_eq!(
+            out.total, 2,
+            "replay must apply what stands and drop only what was fenced"
+        );
+
+        // And it is still usable: the fence is where the log ends, not one
+        // short of it, so the next write is not refused as a gap.
+        a_newer_leader_writes(
+            &engine,
+            "later",
+            Epoch {
+                at: 20,
+                by: "node-b".into(),
+            },
+        );
+        settle(&engine);
+        assert_eq!(engine.search(&match_all(), None).expect("search").total, 3);
+    }
+
+    /// The sharded version: a newer leadership writes once to every shard,
+    /// which is what makes every writer on the shared log aware of it.
+    fn a_newer_leader_takes_over_every_shard(engine: &TantivyEngine, epoch: &Epoch) {
+        let shards = engine.shards("t").expect("shards");
+        let parts = shards.led();
+        let shared = parts[0].streams[0].shared.clone();
+        let guard = shared.write_lock.lock().expect("write lock");
+        let mut start = None;
+        let mut end = 0;
+        for (n, part) in parts.iter().enumerate() {
+            let mut event = WriteEvent {
+                offset: 0,
+                index: part.name.clone(),
+                ts: now_ms(),
+                op: index(&format!("theirs-{n}")),
+                epoch: epoch.clone(),
+            };
+            let at = shared.log.append(&mut event).expect("append");
+            let from = *start.get_or_insert(at);
+            part.streams[0]
+                .writer
+                .apply_after_foreign(&event, from)
+                .expect("the newer leader's own writes apply");
+            end = at + 1;
+        }
+        for part in &parts {
+            part.streams[0].writer.skip_to(end);
+        }
+        shared.log.sync().expect("sync");
+        drop(guard);
+    }
+
+    #[test]
+    fn a_fenced_shard_does_not_turn_the_next_write_into_a_gap() {
+        // The shards of an index share one log, so a record appended for one
+        // of them has to move every other shard's fence too -- and that is
+        // true of a record whose operation was refused, because the record
+        // is in the log either way. Derive "where the log reached" from the
+        // acknowledgement and a fenced run moves nobody, so the *next* run
+        // looks like a gap to whichever shard did not own the last record,
+        // and a 409 for one shard becomes a 500 for the one next door.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+        let mut sharded = schema();
+        sharded.shards = 4;
+        engine.create_index(sharded).expect("create index");
+
+        let warm: Vec<WriteOp> = (0..20).map(|i| index(&format!("warm-{i}"))).collect();
+        for (i, r) in engine.apply_batch("t", warm).into_iter().enumerate() {
+            r.unwrap_or_else(|e| panic!("warm-up write {i}: {e}"));
+        }
+
+        a_newer_leader_takes_over_every_shard(
+            &engine,
+            &Epoch {
+                at: 9_999,
+                by: "node-b".into(),
+            },
+        );
+
+        // Three runs, because the bug only shows from the second onwards:
+        // within one run a writer is allowed to jump its fence over the
+        // records its siblings just appended.
+        for round in 0..3 {
+            let ops: Vec<WriteOp> = (0..20).map(|i| index(&format!("r{round}-{i}"))).collect();
+            for (i, r) in engine.apply_batch("t", ops).into_iter().enumerate() {
+                match r {
+                    Ok(ack) => panic!("round {round} op {i} was acknowledged: {ack:?}"),
+                    Err(e) => assert_eq!(
+                        e.status_code(),
+                        409,
+                        "round {round} op {i} should be a fenced write and nothing \
+                         else: {e}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fenced_delete_by_query_is_refused_on_every_shard() {
+        // The third way into `stamp_and_apply`: an operation that has to be
+        // appended once per shard. It must not be acknowledged either, and
+        // it must leave every writer's fence where the log is -- the same
+        // bookkeeping as the run above, on a different code path.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+        let mut sharded = schema();
+        sharded.shards = 4;
+        engine.create_index(sharded).expect("create index");
+
+        let warm: Vec<WriteOp> = (0..20).map(|i| index(&format!("warm-{i}"))).collect();
+        for (i, r) in engine.apply_batch("t", warm).into_iter().enumerate() {
+            r.unwrap_or_else(|e| panic!("warm-up write {i}: {e}"));
+        }
+
+        a_newer_leader_takes_over_every_shard(
+            &engine,
+            &Epoch {
+                at: 9_999,
+                by: "node-b".into(),
+            },
+        );
+
+        for round in 0..3 {
+            let err = engine
+                .apply(
+                    "t",
+                    WriteOp::DeleteByQuery {
+                        query: Query::MatchAll,
+                    },
+                )
+                .expect_err("a fenced delete by query must not be acknowledged");
+            assert_eq!(err.status_code(), 409, "round {round}: {err}");
+        }
+
+        // The documents are all still there: a fenced delete deletes nothing.
+        settle(&engine);
+        assert_eq!(
+            engine.search(&match_all(), None).expect("search").total,
+            24,
+            "20 warm-up documents and one per shard from the newer leader"
+        );
+    }
+
+    #[test]
+    fn an_unfenced_leader_is_untouched() {
+        // The case that must not regress: no epoch anywhere, every write
+        // acknowledged, which is every single-writer deployment.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = TantivyEngine::open(opts(dir.path())).expect("open");
+        engine.create_index(schema()).expect("create index");
+        for i in 0..10 {
+            engine
+                .apply("t", index(&format!("doc-{i}")))
+                .unwrap_or_else(|e| panic!("write {i} was refused: {e}"));
+        }
+        settle(&engine);
+        assert_eq!(engine.search(&match_all(), None).expect("search").total, 10);
+    }
+}

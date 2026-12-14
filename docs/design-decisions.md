@@ -583,11 +583,24 @@ Three details that matter:
   the last step of every rolling update, so this is the rollout path, not an
   edge case.
 
-**What it does not prevent, and this is the sharp edge:** a fenced write is
-still *accepted and acknowledged*. The deposed leader answers the client 201,
-appends the event, and the event is then dropped by every applier including
-eventually itself. The client is told the write succeeded and it did not. The
-fence protects the index's consistency; it does not protect the client.
+**What it does not prevent, and this is the sharp edge:** the event still
+reaches the log. Nothing can withdraw it, so it is dropped by every applier
+including eventually the node that wrote it. What *has* changed is that the
+client is no longer told otherwise: the acknowledging path turns a fenced
+outcome into `409 not_leader`, naming both epochs and the offset and saying
+to retry against the current leader, and the loss is logged at `warn` and
+counted in `kaus_fenced_writes_total`. The fence protects the index's
+consistency; the refusal is what protects the client.
+
+Note the asymmetry that makes this work: a fenced outcome is an ordinary
+`Ok` everywhere else. Startup replay, the follower loop and push replication
+all run over logs that may contain a superseded leader's records, and for
+them dropping one is the correct, expected thing — a node that errored on it
+could never start again. Only `stamp_and_apply`, the single path that answers
+a client, treats it as a failure.
+
+Still missing: there is no divergence log. The fenced record stays in the
+shared log and Kaus will not replay it against the new leader for you.
 
 **Epoch fencing does not apply to shard-copy replication.** `promote()` refuses
 on a node with no `--kafka-brokers`, so without a shared log no epoch is ever
@@ -940,6 +953,14 @@ The caller is the authenticated user or API key, not the address: behind a load
 balancer every request arrives from one address, and a per-address bucket would
 be one bucket for everybody. With no credentials file there are no identities,
 so the address is used.
+
+The `Retry-After` on the 429 is computed from the refused caller's bucket —
+how long until it holds one token, rounded up to a whole second and never
+zero. It was the literal `1` for a long time, and the literal happened to be
+right, because `--rate-limit-rps` is a whole number of requests a second and
+one token is therefore never more than a second away. Deriving it is still
+worth the six lines: a constant that is right by coincidence stops being right
+the moment the refill changes, and nothing would have failed to tell us.
 
 It is off by default. There is no default number because "the right number
 depends entirely on the deployment, and a default that guessed wrong would turn

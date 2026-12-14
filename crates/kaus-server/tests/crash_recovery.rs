@@ -19,20 +19,24 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
 
-fn free_port() -> u16 {
-    let s = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    s.local_addr().unwrap().port()
-}
-
 /// The binary, not a library handle: a test that calls `shutdown()` is
 /// testing shutdown, and this is about what happens when nothing does.
-fn start(dir: &std::path::Path, port: u16) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_kausd"))
+///
+/// Returns the port it actually got. The first version of this took a port
+/// from a listener it had already closed, which is the usual trick and is
+/// a race: between the close and the server's bind, any other test in a
+/// parallel run can take it. It passed alone and failed inside
+/// `cargo test --all`, which is the worst way for a test to be wrong --
+/// green when you are looking at it, red on somebody else's branch.
+///
+/// Binding `:0` and reading back what the kernel gave has no such window.
+fn start(dir: &std::path::Path) -> (Child, u16) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kausd"))
         .args([
             "--data-dir",
             dir.to_str().unwrap(),
             "--addr",
-            &format!("127.0.0.1:{port}"),
+            "127.0.0.1:0",
             "--engine",
             "tantivy",
             // Every acknowledged write is on the disk before it is
@@ -41,12 +45,52 @@ fn start(dir: &std::path::Path, port: u16) -> Child {
             "--wal-sync",
             "always",
             "--no-cost-limits",
+            // Ask for structured logs and read the bound port out of them.
+            // The alternative -- binding a port in the test, closing it and
+            // passing the number -- races any other test doing the same.
+            // The human-readable format is ANSI-coloured, so `addr=` is not
+            // even a contiguous substring of it; JSON has no such problem.
+            "--log-format",
+            "json",
         ])
-        .stdout(Stdio::null())
+        // tracing's fmt layer writes to stdout, not stderr. Reading the
+        // wrong one here does not fail, it hangs: the test blocks forever
+        // on a pipe nothing will ever write to.
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("starting kausd");
-    child
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut port = None;
+    for _ in 0..400 {
+        let mut line = String::new();
+        if std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        // `"addr":"127.0.0.1:54321"`, flattened onto the event by
+        // `flatten_event(true)` in the server's own logging setup.
+        if let Some(rest) = line.split("\"addr\":\"").nth(1) {
+            if let Some(found) = rest.split('"').next() {
+                if let Some(p) = found.rsplit(':').next().and_then(|p| p.parse().ok()) {
+                    port = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    // Nothing reads the rest of stdout, and a pipe nobody drains eventually
+    // blocks the writer. The server is about to be killed either way, but a
+    // test that wedges is worse than one that fails.
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut sink = Vec::new();
+        let _ = reader.read_to_end(&mut sink);
+    });
+
+    let port = port.expect("kausd never printed the address it bound");
+    (child, port)
 }
 
 fn wait_ready(port: u16) {
@@ -186,9 +230,8 @@ fn kill_hard(mut child: Child) {
 #[test]
 fn every_acknowledged_write_survives_losing_the_process() {
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
 
-    let server = start(dir.path(), port);
+    let (server, port) = start(dir.path());
     wait_ready(port);
     create(port, 4);
     write_acknowledged(port, 500);
@@ -196,8 +239,7 @@ fn every_acknowledged_write_survives_losing_the_process() {
     // refresh was asked for. The documents exist only in the log.
     kill_hard(server);
 
-    let port2 = free_port();
-    let server2 = start(dir.path(), port2);
+    let (server2, port2) = start(dir.path());
     wait_ready(port2);
     let found = count(port2);
     kill_hard(server2);
@@ -216,16 +258,14 @@ fn the_same_holds_when_the_writes_are_spread_over_many_shards() {
     // wrong writer, or skipped a writer's records as another's, would show
     // up here and nowhere else.
     let dir = tempfile::tempdir().unwrap();
-    let port = free_port();
 
-    let server = start(dir.path(), port);
+    let (server, port) = start(dir.path());
     wait_ready(port);
     create(port, 16);
     write_acknowledged(port, 500);
     kill_hard(server);
 
-    let port2 = free_port();
-    let server2 = start(dir.path(), port2);
+    let (server2, port2) = start(dir.path());
     wait_ready(port2);
     let found = count(port2);
     kill_hard(server2);

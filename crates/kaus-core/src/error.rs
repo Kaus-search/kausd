@@ -10,6 +10,17 @@ pub enum KausError {
     IndexNotFound(String),
     #[error("document not found: {0}")]
     DocNotFound(String),
+    /// No stored query by that name.
+    ///
+    /// Its own variant rather than a [`KausError::DocNotFound`], which is
+    /// what it used to be. Both are 404s, but they tell a client to do
+    /// opposite things: a missing document means the id was wrong or the
+    /// write has not landed, and retrying is reasonable; a missing named
+    /// query means the template was never registered on this cluster, and
+    /// retrying will never work. A client that cannot tell them apart from
+    /// the error type has to match on the message, which is not a contract.
+    #[error("named query not found: {0}")]
+    QueryNotFound(String),
     #[error("version conflict on {id}: expected {expected}, found {actual}")]
     VersionConflict {
         id: String,
@@ -47,6 +58,19 @@ pub enum KausError {
     /// Too many requests from this caller.
     #[error("{0}")]
     TooManyRequests(String),
+    /// This node's leadership of the shard was superseded, so the write it
+    /// was given will not be applied by anyone.
+    ///
+    /// Distinct from every other 409 here, and deliberately so. The two that
+    /// existed -- [`KausError::VersionConflict`] and
+    /// [`KausError::AlreadyExists`] -- are both about a *document*, and a
+    /// client that sees either re-reads the document and retries against the
+    /// same node. That is exactly the wrong move: the document is not the
+    /// problem and this node will refuse the retry just as it refused the
+    /// first attempt. The instruction this carries is "send it somewhere
+    /// else", which needs a discriminant of its own.
+    #[error("{0}")]
+    NotLeader(String),
 }
 
 impl KausError {
@@ -54,8 +78,19 @@ impl KausError {
     /// re-derive the mapping.
     pub fn status_code(&self) -> u16 {
         match self {
-            KausError::IndexNotFound(_) | KausError::DocNotFound(_) => 404,
-            KausError::VersionConflict { .. } | KausError::AlreadyExists(_) => 409,
+            KausError::IndexNotFound(_)
+            | KausError::DocNotFound(_)
+            | KausError::QueryNotFound(_) => 404,
+            // 409, not 503. The request is well formed and must not change,
+            // so 400 is wrong; this node did not malfunction, so 500 is
+            // wrong; and "unavailable" would promise that waiting here helps,
+            // when this node will refuse the write for as long as it holds
+            // the epoch it holds. What actually happened is a conflict with
+            // state that moved under the request -- the shard's leadership --
+            // and the fix is to retry, unchanged, against the current leader.
+            KausError::VersionConflict { .. }
+            | KausError::AlreadyExists(_)
+            | KausError::NotLeader(_) => 409,
             KausError::BadRequest(_)
             | KausError::Schema(_)
             | KausError::Expr(_)
