@@ -1,7 +1,7 @@
 # FAQ
 
 Short answers. The README covers [when not to use Kaus](../README.md#is-kaus-for-you)
-and [what is not built yet](../README.md#what-is-not-built-yet);
+and [what is not built yet](../FEATURES.md#not-implemented);
 [FEATURES.md](../FEATURES.md) is the complete inventory.
 
 ---

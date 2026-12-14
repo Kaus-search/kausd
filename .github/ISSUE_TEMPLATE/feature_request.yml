@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        [What is not built yet](../blob/main/README.md#what-is-not-built-yet)
+        [What is not built yet](../blob/main/FEATURES.md#not-implemented)
         lists the gaps that are already known. Saying your use case is still
         useful even when the gap is listed — it is how the list gets ordered.
   - type: textarea

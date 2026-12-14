@@ -380,4 +380,4 @@ each list.
 - [queries.md](queries.md) — every query shape with its OpenSearch equivalent
 - [comparison.md](comparison.md) — the two engines measured the same way
 - [faq.md](faq.md) — why a BM25 score differs, and what to do about it
-- [../README.md#what-is-not-built-yet](../README.md#what-is-not-built-yet)
+- [../FEATURES.md#not-implemented](../FEATURES.md#not-implemented)

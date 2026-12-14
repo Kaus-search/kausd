@@ -801,7 +801,7 @@ That is the price of this decision and it is not a small one.
 It also means the cluster has no membership protocol at all. Peers are static
 `--peer id=url` flags checked when an index opens, placement is static in the
 schema, and nothing discovers, joins, drains or rebalances. See
-[what is left](../README.md#what-is-not-built-yet).
+[what is left](../FEATURES.md#not-implemented).
 
 ---
 
