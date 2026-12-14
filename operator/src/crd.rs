@@ -332,7 +332,7 @@ fn default_image() -> String {
     "ghcr.io/kaus-search/kausd".to_string()
 }
 fn default_version() -> String {
-    "0.2.0".to_string()
+    "1.0.0".to_string()
 }
 
 /// Per-replica persistent volume for the data directory.

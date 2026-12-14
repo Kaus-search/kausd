@@ -10,10 +10,10 @@ description: >-
 type: application
 
 # Chart version. Bump on every change to the chart itself.
-version: 0.2.0
+version: 1.0.0
 
 # The kausd version this chart ships by default. Also the default image tag.
-appVersion: "0.2.0"
+appVersion: "1.0.0"
 
 keywords:
   - search

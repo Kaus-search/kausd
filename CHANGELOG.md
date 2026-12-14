@@ -26,6 +26,16 @@ in [docs/comparison.md](docs/comparison.md) come from one machine. 1.0 here
 means the shape is settled enough to build against, not that it has been
 proven at scale by other people.
 
+**What was checked on real machines, not just a laptop.** Three x86_64 Linux
+nodes on separate hosts over a real network: all seven relocation tests pass
+there, so a shard genuinely moves between machines and a node can be drained.
+A clean clone builds on Linux from nothing. And the durability claim was
+tested the only way it can honestly be tested — by cutting the power with
+`az vm stop --skip-shutdown`, which is a virtual power cut with no ACPI and
+no flush: 287 acknowledged writes, 287 present after the node came back on
+its own. What is still untested is scale and time. Nobody has run this for a
+month, and the performance numbers remain one machine's.
+
 ### Added
 
 - **An optional socket transport, on a port of its own.** `--socket-addr` adds

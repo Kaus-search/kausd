@@ -104,7 +104,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
 # ---------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
-ARG VERSION=0.2.0
+ARG VERSION=1.0.0
 LABEL org.opencontainers.image.title="kausd" \
       org.opencontainers.image.description="Kaus search engine server" \
       org.opencontainers.image.version="${VERSION}" \

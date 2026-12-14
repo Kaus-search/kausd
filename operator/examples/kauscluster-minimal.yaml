@@ -8,7 +8,7 @@ metadata:
 spec:
   replicas: 1
   image: ghcr.io/kaus-search/kausd
-  version: "0.2.0"
+  version: "1.0.0"
   storage:
     size: 20Gi
   resources:

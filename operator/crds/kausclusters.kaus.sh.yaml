@@ -627,7 +627,7 @@ spec:
                     type: string
                 type: object
               version:
-                default: "0.2.0"
+                default: "1.0.0"
                 description: Image tag, i.e. the kausd version to run.
                 type: string
             type: object
