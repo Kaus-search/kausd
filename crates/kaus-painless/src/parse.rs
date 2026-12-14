@@ -248,11 +248,30 @@ fn parse_block(c: &mut Cursor, nested: bool) -> Result<Vec<Stmt>> {
         }
         for banned in ["for", "while", "do", "try", "throw", "switch"] {
             if c.starts_with(banned) {
+                // A loop over a multi-valued field is the common case, and it
+                // is nearly always asking one question: does this document
+                // share a value with a list the request carries. `intersects`
+                // answers that in one expression, so the message says so
+                // rather than leaving the reader to find it.
+                let hint = if banned == "for" {
+                    "\n\nA loop over a multi-valued field is usually asking whether \
+                     the document shares a value with a list, which `intersects` \
+                     answers directly:\n\n    \
+                     max(intersects(field(\"circle_ids\"), param(\"a\")) ? 4 : 0,\n        \
+                     intersects(field(\"circle_ids\"), param(\"b\")) ? 3 : 0)\n\n\
+                     Note that this is a maximum over the tiers. A loop that \
+                     `break`s takes the tier of the *first* matching value in \
+                     doc-values order instead, which is not the same answer \
+                     when one document matches two tiers -- so the rewrite is \
+                     a decision about what the rule means, not a translation."
+                } else {
+                    ""
+                };
                 return Err(err(format!(
                     "`{banned}` is not supported. Kaus compiles a script to one \
                      expression evaluated per document, which has no place to put a \
                      loop or a thrown exception. Rewrite the scoring rule without \
-                     it, or move the work into the indexed data"
+                     it, or move the work into the indexed data{hint}"
                 )));
             }
         }

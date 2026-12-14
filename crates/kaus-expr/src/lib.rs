@@ -344,4 +344,121 @@ mod tests {
             Node::Ident(_)
         ));
     }
+
+    /// `intersects` exists because a feed ranker asks "does this document's
+    /// multi-valued field share anything with the list this request cares
+    /// about". Before it, that question needed a loop, and a loop is the one
+    /// thing a single expression cannot hold.
+    mod intersects_tests {
+        use super::*;
+        use kaus_core::store::EvalContext;
+
+        struct Doc(Value);
+        impl EvalContext for Doc {
+            fn field(&self, _: &str) -> Value {
+                self.0.clone()
+            }
+            fn counter(&self, _: &str) -> Value {
+                Value::Null
+            }
+            fn param(&self, _: &str) -> Value {
+                Value::Arr(vec![Value::I64(3), Value::I64(900)])
+            }
+            fn score(&self) -> f64 {
+                1.0
+            }
+            fn now_ms(&self) -> i64 {
+                0
+            }
+        }
+
+        fn run(doc: Value, src: &str) -> Value {
+            let b = Bindings::new().field("circle_ids").param("wanted");
+            Expr::compile_with(src, &b)
+                .unwrap()
+                .eval(&Doc(doc))
+                .unwrap()
+        }
+
+        #[test]
+        fn a_shared_value_is_found_whichever_side_it_is_on() {
+            let doc = Value::Arr(vec![Value::I64(7), Value::I64(900)]);
+            assert_eq!(
+                run(doc, r#"intersects(field("circle_ids"), param("wanted"))"#),
+                Value::Bool(true)
+            );
+        }
+
+        #[test]
+        fn disjoint_lists_do_not_intersect() {
+            let doc = Value::Arr(vec![Value::I64(7), Value::I64(8)]);
+            assert_eq!(
+                run(doc, r#"intersects(field("circle_ids"), param("wanted"))"#),
+                Value::Bool(false)
+            );
+        }
+
+        /// A single value is a list of one, which is what a field holding one
+        /// id looks like.
+        #[test]
+        fn a_single_value_counts_as_a_list_of_one() {
+            assert_eq!(
+                run(
+                    Value::I64(900),
+                    r#"intersects(field("circle_ids"), param("wanted"))"#
+                ),
+                Value::Bool(true)
+            );
+        }
+
+        /// Matching `any`, not `contains`: a field holding I64 still matches a
+        /// param that arrived as F64, because JSON numbers lose that
+        /// distinction on the way in.
+        #[test]
+        fn numbers_match_across_widths() {
+            let doc = Value::Arr(vec![Value::F64(900.0)]);
+            assert_eq!(
+                run(doc, r#"intersects(field("circle_ids"), param("wanted"))"#),
+                Value::Bool(true)
+            );
+        }
+
+        #[test]
+        fn a_missing_field_intersects_nothing_rather_than_erroring() {
+            assert_eq!(
+                run(
+                    Value::Null,
+                    r#"intersects(field("circle_ids"), param("wanted"))"#
+                ),
+                Value::Bool(false)
+            );
+        }
+
+        /// The shape this was added for: tiers selected by set membership,
+        /// combined with `max`, which is what a loop accumulating a maximum
+        /// was computing. A bool does not multiply -- the language refuses
+        /// `4 * intersects(..)` rather than quietly reading true as 1 -- so a
+        /// tier is written as the ternary it is.
+        #[test]
+        fn tiers_combine_with_max_the_way_an_accumulating_loop_did() {
+            let doc = Value::Arr(vec![Value::I64(900)]);
+            let got = run(
+                doc,
+                r#"max(0, intersects(field("circle_ids"), param("wanted")) ? 4 : 0)"#,
+            );
+            assert_eq!(got.as_f64().unwrap(), 4.0);
+        }
+
+        #[test]
+        fn a_bool_is_not_a_number_and_says_so() {
+            let b = Bindings::new().field("circle_ids").param("wanted");
+            let err = Expr::compile_with(
+                r#"4 * intersects(field("circle_ids"), param("wanted"))"#,
+                &b,
+            )
+            .and_then(|e| e.eval(&Doc(Value::Arr(vec![Value::I64(900)]))))
+            .unwrap_err();
+            assert!(err.to_string().contains("bool"), "{err}");
+        }
+    }
 }

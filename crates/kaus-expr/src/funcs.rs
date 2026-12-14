@@ -27,6 +27,7 @@ pub enum Func {
     Contains,
     Sum,
     Any,
+    Intersects,
     Coalesce,
     Now,
     Saturation,
@@ -77,6 +78,7 @@ impl Func {
             "contains" => Func::Contains,
             "sum" => Func::Sum,
             "any" => Func::Any,
+            "intersects" => Func::Intersects,
             "coalesce" => Func::Coalesce,
             "now" => Func::Now,
             "saturation" => Func::Saturation,
@@ -104,6 +106,7 @@ impl Func {
             Func::Contains => "contains",
             Func::Sum => "sum",
             Func::Any => "any",
+            Func::Intersects => "intersects",
             Func::Coalesce => "coalesce",
             Func::Now => "now",
             Func::Saturation => "saturation",
@@ -117,9 +120,12 @@ impl Func {
         match self {
             Func::Min | Func::Max | Func::Coalesce => Arity::AtLeast(2),
             Func::Now => Arity::Exact(0),
-            Func::Pow | Func::Saturation | Func::LogFeature | Func::Contains | Func::Any => {
-                Arity::Exact(2)
-            }
+            Func::Pow
+            | Func::Saturation
+            | Func::LogFeature
+            | Func::Contains
+            | Func::Any
+            | Func::Intersects => Arity::Exact(2),
             Func::Sigmoid => Arity::Exact(3),
             _ => Arity::Exact(1),
         }
@@ -297,6 +303,25 @@ pub(crate) fn apply<'a>(f: Func, vals: &[Cow<'a, Value>]) -> Result<Cow<'a, Valu
                 ))
             }
         }
+        Func::Intersects => {
+            // "does this document's multi-valued field share any value with
+            // this list": the shape a feed ranker needs to ask when a document
+            // carries many ids and a request carries the ones that matter to
+            // this user. `any` answers it for a single needle; doing it for a
+            // list meant a loop, which a single expression has no place for.
+            //
+            // Comparison is the language's `==`, matching `any`, so a field
+            // holding I64 ids still matches params that arrived as F64.
+            if vals[0].is_null() || vals[1].is_null() {
+                owned(Value::Bool(false))
+            } else {
+                let found = vals[0]
+                    .iter_values()
+                    .any(|a| vals[1].iter_values().any(|b| ops::eq_values(a, b)));
+                owned(Value::Bool(found))
+            }
+        }
+
         Func::Sum => {
             let mut acc = Num::I(0);
             for e in vals[0].iter_values() {

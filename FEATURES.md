@@ -243,7 +243,8 @@ field name, precisely because that order would silently shadow one of them.
 - **Functions** (the complete list, from `Func::from_name` in
   `crates/kaus-expr/src/funcs.rs`): `min`, `max`, `abs`, `exp`, `ln`, `log10`,
   `sqrt`, `pow`, `floor`, `ceil`, `round`, `size`, `contains`, `sum`, `any`,
-  `coalesce`, `now`, `saturation`, `log_feature`, `sigmoid`, `linear`.
+  `intersects`, `coalesce`, `now`, `saturation`, `log_feature`, `sigmoid`,
+  `linear`.
 - **Rank features:** `saturation(x, pivot)` = `x/(x+pivot)`;
   `log_feature(x, scaling)` = `ln(scaling + x)`;
   `sigmoid(x, pivot, exp)` = `x^exp/(x^exp + pivot^exp)`; `linear(x)` = `x`.
@@ -260,7 +261,7 @@ Null semantics are fixed, documented and individually tested
 | null in a boolean or ternary condition | false |
 | `!null` | `true` |
 | `size(null)` | `0` |
-| `contains(null, x)`, `any(null, x)` | `false` |
+| `contains(null, x)`, `any(null, x)`, `intersects(null, xs)` | `false` |
 | `min(1, null)`, `max(null, 2)`, `saturation(null, 2)` | `null` |
 | `sum([1, null, 2])` | `3` — nulls contribute nothing |
 | division or `%` by zero | `null`, never a panic and never infinity |
@@ -271,9 +272,51 @@ Two more:
 - `contains` is strict `Value` equality, so `contains([1], 1.0)` is **false**
   (`I64(1) != F64(1.0)`). `any` uses the language's `==`, which compares across
   numeric widths. They are not interchangeable.
+- `intersects(a, b)` is true when the two share any value, comparing like `any`.
+  It is the multi-valued form of the question `any` answers for one value: *does
+  this document's list of ids meet the list this request carries*. Without it
+  that needs a loop, and an expression has no loop — see **Porting a scripted
+  ranker** below.
 - Arithmetic on a value that is neither numeric nor null — a string, an array, a
   bool — is an **error**, not a silent coercion. Between two literals it is caught
   at compile time.
+
+### Porting a scripted ranker that loops
+
+A Painless ranker over a multi-valued field is usually written as a loop:
+
+```java
+double C = 0;
+for (circleId in doc['circle_ids']) {
+  if (params.a.contains(circleId)) { C = 4; break; }
+  else if (params.b.contains(circleId)) { C = 3; break; }
+  else if (params.c.contains(circleId) && C < 0.5) { C = 0.5; }
+}
+```
+
+Kaus compiles a script to one expression per document and refuses the loop by
+name. The rewrite is `intersects` and `max`:
+
+```
+max(intersects(field("circle_ids"), param("a")) ? 4 : 0,
+    intersects(field("circle_ids"), param("b")) ? 3 : 0,
+    intersects(field("circle_ids"), param("c")) ? 0.5 : 0)
+```
+
+**These are not the same function, and the difference is easy to miss.** The
+loop `break`s on the first matching value in doc-values order, which is sorted
+ascending, so a document matching two break-tiers takes the tier of its
+*lowest id* — not its best tier. The rewrite takes the best tier. For
+`circle_ids = [5, 900]` with `5` in tier 1 and `900` in tier 4, the loop scores
+1 and the rewrite scores 4.
+
+They agree whenever a document cannot match two break-tiers at once, which is
+the usual case and often an invariant of the data. Check that it holds before
+porting: if it does the rewrite is exact, and if it does not, the rewrite is a
+decision about what the rule should mean.
+
+A bool is not a number here: `4 * intersects(...)` is an error rather than
+`4 * 1`. Write the tier as a ternary, as above.
 
 A scoring expression that errors yields a score of 0.0 (`Expr::eval_score`); a
 filter expression that errors yields `false` (`Expr::eval_bool`). Nothing panics on
