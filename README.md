@@ -60,8 +60,20 @@ tar xzf kaus-*.tar.gz
 
 ```bash
 git clone https://github.com/Kaus-search/kausd && cd kausd
-docker compose up
+docker compose up -d
+python3 scripts/demo.py
 ```
+
+That script is the sixty-second version of why this exists. It runs a
+product search, re-ranks it by a live `likes` counter, has five thousand
+people like one of the results, and runs the same search again — the order
+changes and **not one document is rewritten**, which it proves by printing
+each document's version before and after.
+
+It is also a test. It exits non-zero if the ranking does not actually
+change or if a version moves, and CI runs it, because the one script
+certain to be run in front of an audience is the worst possible place for
+a claim to quietly stop being true.
 
 **From source** needs a recent stable Rust: `cargo build --release -p kaus-server`.
 
@@ -521,12 +533,11 @@ against the code for this list.
   reconciliation pass. Worse, a fenced write on a shared log is still
   *acknowledged*: the deposed leader answers 201 and the event is then
   discarded everywhere. Nothing tells you what was lost.
-- **Index creation propagates only on the native route.**
-  `PUT /v1/indices/{index}` is forwarded to every node the schema's placement
-  names, and fails the whole create if one cannot be reached. The
-  Elasticsearch-compatible `PUT /{index}` is **not** forwarded — it creates
-  locally. Earlier versions of this file said no schema propagated at all,
-  which is no longer true.
+- ~~Index creation propagates only on the native route.~~ **Fixed.** Both
+  `PUT /v1/indices/{index}` and the Elasticsearch-compatible `PUT /{index}`
+  now go through one function, forwarding to every node the placement names
+  and failing the whole create if one cannot be reached. They were two
+  implementations, which is exactly how they came to disagree.
 
 ### Query surface
 
@@ -941,7 +952,8 @@ checklist.
 | [docs/benchmarks.md](docs/benchmarks.md) | How the hot paths were found, including the run that had to be thrown out |
 | [docs/sharding.md](docs/sharding.md) | What sharding costs, what routing buys, and why they are not the same question |
 | [docs/replication.md](docs/replication.md) | What a copy promises, and what it does not |
-| [docs/deployment.md](docs/deployment.md) | Docker, Helm, the operator, replication, and all 36 flags |
+| [docs/deployment.md](docs/deployment.md) | Docker, Helm, the operator, replication, and all 42 flags |
+| [docs/socket-protocol.md](docs/socket-protocol.md) | The optional socket transport: the frame format, and when it is worth a second port |
 | [docs/migration.md](docs/migration.md) | Moving an index off OpenSearch |
 | [docs/opensearch.md](docs/opensearch.md) | The compatibility layer, feature by feature |
 | [docs/sizing.md](docs/sizing.md) | What it costs to run: memory, disk and CPU |

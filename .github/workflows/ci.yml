@@ -58,6 +58,24 @@ jobs:
       # so one that stops working fails the build rather than the reader.
       - name: the worked examples still work
         run: ./scripts/run-examples.sh
+      # The demo is the first thing anybody sees, and it is the one piece of
+      # this repository most likely to be run in front of an audience. It
+      # asserts that the ranking actually changed and that no document
+      # version moved, and exits non-zero if either is untrue -- so running
+      # it here means a change that quietly breaks the headline feature
+      # fails the build instead of failing on stage.
+      - name: the demo demonstrates what it claims
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/demo-data
+          ./target/release/kausd --data-dir /tmp/demo-data --addr 127.0.0.1:8080 \
+            --engine tantivy --seed deploy/seed/demo.json &
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8080/healthz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          DEMO_FAST=1 python3 scripts/demo.py
+          kill %1
       - name: upload the server log on failure
         if: failure()
         uses: actions/upload-artifact@v4

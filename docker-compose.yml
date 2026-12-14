@@ -4,10 +4,13 @@
 #
 # gives you a working engine on http://localhost:8080 rather than an empty one.
 #
-# This is the shape Kaus is actually built for in v0.1: one process, one full
-# copy of the data, a local write-ahead log. There is no second service here
-# because there is nothing for it to do — there is no leader to elect, no shard
-# to route to and no peer to replicate from. See docs/deployment.md.
+# One process, one full copy of the data, a local write-ahead log. That is
+# the smallest useful Kaus and the right shape for a laptop, not the only
+# one it has: sharding, replication, leader election and failover all exist
+# and all need more than one node, so none of them appear here. For a
+# cluster see docs/deployment.md and the Helm chart under deploy/.
+#
+# Once this is up, `python3 scripts/demo.py` shows the thing Kaus is for.
 
 services:
   kausd:
