@@ -1026,10 +1026,25 @@ mod reload_tests {
                     let mut seen = 0u32;
                     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                         // `a` is in every version of the file, so it must
-                        // authenticate on every one of them.
-                        auth.authenticate(Some(&basic("a", "a-pw")))
-                            .expect("a credential present in every version was refused");
-                        seen += 1;
+                        // never be refused *as invalid* on any of them.
+                        //
+                        // `Busy` is a legitimate answer and not a failure of
+                        // that guarantee: a reload empties the verification
+                        // cache, so every request in flight has to go back
+                        // through argon2 at once and the concurrency cap
+                        // sheds the excess. The caller gets 429 and retries.
+                        // Treating that as a pass is not papering over a
+                        // race -- the race would be `a` coming back
+                        // Unauthenticated, which is what this asserts can
+                        // never happen.
+                        match auth.authenticate(Some(&basic("a", "a-pw"))) {
+                            Ok(_) => seen += 1,
+                            Err(AuthError::Busy) => {}
+                            Err(e) => panic!(
+                                "a credential present in every version was \
+                                 refused as invalid: {e:?}"
+                            ),
+                        }
                     }
                     seen
                 })

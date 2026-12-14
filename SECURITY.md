@@ -37,6 +37,15 @@ whole: the node logs at `error` and keeps serving the credentials it already had
 is no state in which a reload leaves the node with no credentials or refusing
 everybody.
 
+Emptying the cache has a cost worth planning for: every request arriving just after a
+reload has to go back through argon2, which is deliberately slow, and the cap on
+concurrent verifications sheds the excess as `429 busy` with a `Retry-After`. On a busy
+node a reload is therefore a brief burst of retries rather than a free operation. No
+valid credential is ever refused *as invalid* — the refusal is "try again", and clients
+that honour `Retry-After` ride it out. Invalidating only the entries whose credential
+actually changed would remove the burst, and is the obvious improvement here; it is not
+done, because clearing everything is the version that cannot be subtly wrong.
+
 **`--audit-log` records every authorization decision**: one JSON line per decision with
 the principal, its kind, the privilege, the index, allow or deny, the reason for a
 refusal and the time. To a file of its own, or to stdout with `-`. It is deliberately

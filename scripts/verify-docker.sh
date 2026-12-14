@@ -238,7 +238,10 @@ post '/v1/indices/products/_doc?refresh=true' \
 ckj "a document written through the container is acknowledged" 'd["result"] in ("created","updated")'
 
 post /v1/indices/products/_counters '{"id":"restart-probe","ops":[{"kind":"incr","name":"likes","by":4242}]}'
-ckj "a counter written through the container is acknowledged" 'd["result"] == "updated"'
+# "created" on a first count of this id, "updated" on a later one. The
+# container is reused across runs of this script, so either is correct here;
+# which one it is has its own tests in api_corrections.rs.
+ckj "a counter written through the container is acknowledged" 'd["result"] in ("created","updated")'
 
 # ---------------------------------------------------------------------------
 section "5. restart the container and check recovery"

@@ -38,6 +38,7 @@
 
 use crate::config::ClientAuth;
 use anyhow::{Context, Result};
+use rustls_pki_types::pem::PemObject as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -84,7 +85,7 @@ pub fn load_with_client_auth(
     let key_pem = std::fs::read(key_path)
         .with_context(|| format!("reading --tls-key {}", key_path.display()))?;
 
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_pem.as_slice())
+    let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(&cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("parsing certificates in {}", cert_path.display()))?;
     if certs.is_empty() {
@@ -98,15 +99,13 @@ pub fn load_with_client_auth(
     // PKCS#8, PKCS#1 and SEC1 are all in use depending on what produced the
     // key, and telling someone their perfectly good key is the wrong shape is
     // a bad reason to fail.
-    let key = rustls_pemfile::private_key(&mut key_pem.as_slice())
-        .with_context(|| format!("parsing the private key in {}", key_path.display()))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} holds no private key. Expected a PRIVATE KEY, RSA PRIVATE KEY or \
-                 EC PRIVATE KEY block.",
-                key_path.display()
-            )
-        })?;
+    let key = rustls_pki_types::PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
+        anyhow::anyhow!(
+            "{} holds no usable private key ({e}). Expected a PRIVATE KEY, \
+             RSA PRIVATE KEY or EC PRIVATE KEY block.",
+            key_path.display()
+        )
+    })?;
 
     let builder = rustls::ServerConfig::builder();
     let builder = match client_ca {
@@ -142,7 +141,7 @@ fn client_verifier(
 ) -> Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
     let pem = std::fs::read(ca_path)
         .with_context(|| format!("reading --tls-client-ca {}", ca_path.display()))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_slice())
+    let certs: Vec<_> = rustls_pki_types::CertificateDer::pem_slice_iter(&pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("parsing certificates in {}", ca_path.display()))?;
     if certs.is_empty() {

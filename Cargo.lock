@@ -1726,7 +1726,7 @@ dependencies = [
  "metrics-exporter-prometheus",
  "reqwest 0.12.28",
  "rustls",
- "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",

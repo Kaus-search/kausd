@@ -62,7 +62,10 @@ rand       = "0.8"
 # API keys are 256-bit random and use SHA-256: see crates/kaus-auth/src/secret.rs.
 argon2     = "0.5"
 percent-encoding = "2"
-rustls-pemfile = "2"
+# `rustls-pemfile` is flagged unmaintained (its own README points here);
+# `rustls-pki-types` carries the PEM parsing now and rustls already
+# depends on it, so this is one crate fewer, not one more.
+rustls-pki-types = { version = "1", features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 proptest   = "1"
