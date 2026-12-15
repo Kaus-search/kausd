@@ -33,9 +33,18 @@ jobs:
         with: { components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: workspace }
+      # cargo runs test binaries one at a time; this workspace has 61 of them,
+      # so the suite is mostly spent waiting. nextest runs them across the
+      # runner. Settings are in .config/nextest.toml.
+      - uses: taiki-e/install-action@v2
+        with: { tool: cargo-nextest }
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      - run: cargo test --all
+      - run: cargo nextest run --workspace --profile ci
+      # nextest does not run doctests, and never will -- there is no stable
+      # interface for it. Left out, this job would silently stop checking
+      # eight of them.
+      - run: cargo test --doc --all
 
   # -------------------------------------------------------------------------
   # The thing the unit tests cannot tell you: that a real kausd, built from a

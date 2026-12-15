@@ -73,7 +73,36 @@ the exit status is non-zero if any binary failed.
 [`cargo-nextest`](https://nexte.st) does this properly, with retries,
 per-test timeouts and JUnit output. It is worth installing
 (`cargo install cargo-nextest --locked`) and the script exists so that a clone
-with nothing but cargo still gets the parallelism.
+with nothing but cargo still gets the parallelism. CI uses nextest; the script
+is for a clone that has only cargo.
+
+Neither runs doctests -- `--no-run` does not build them and nextest has no
+interface for them -- so both follow up with `cargo test --doc`. A test runner
+that quietly stops checking a category is worse than a slow one.
+
+### When the suite outgrows this
+
+CI jobs run in parallel, so the wall clock is the slowest job, not the sum.
+Today that is the chart-on-a-cluster job at 8.2 minutes; `fmt, clippy, test`
+is 3.7. **Tests can roughly double before they are what you wait for**, and
+adding tests until then costs nothing in CI time.
+
+When they do become the slowest job, split them across runners rather than
+making any one of them faster -- nextest partitions a suite by design:
+
+```yaml
+strategy:
+  matrix: { shard: [1, 2, 3, 4] }
+steps:
+  - run: cargo nextest run --workspace --partition count:${{ matrix.shard }}/4
+```
+
+That is linear in runners and needs no new build system. Reach for Bazel or
+Buck2 when the argument is one those cannot answer -- caching *test results*
+across commits so unchanged targets never re-run, or sharing a build cache
+between machines. Both are real, and neither is what a 9-minute CI needs;
+`crate_universe` over 420 locked dependencies is a standing cost to weigh
+against whatever it buys.
 
 The operator is a **separate cargo workspace**, so `cargo build -p kaus-operator`
 from the repository root will tell you no such package exists:
