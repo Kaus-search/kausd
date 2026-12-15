@@ -32,6 +32,14 @@ pub use kaus_index::{FastColumn, FieldMap, SegmentFastFields};
 /// `kaus_schema::require_fast` produces the message that tells the caller to add
 /// `"fast": true` rather than leaving them with empty buckets.
 pub fn fast_slot(fields: &FieldMap, schema: &IndexSchema, name: &str) -> Result<usize> {
+    // `_id` names the schema's id field here too, so a sort or an aggregation
+    // written the way a client writes one resolves to the same column a query
+    // on `_id` searches.
+    let name = if name == "_id" {
+        schema.id_field.as_str()
+    } else {
+        name
+    };
     kaus_schema::require_fast(schema, name)?;
     fields.fast_slot(name).ok_or_else(|| {
         KausError::Internal(format!(
@@ -472,5 +480,43 @@ mod tests {
         assert!(err.to_string().contains("nope"), "{err}");
 
         assert!(fast_slot(&fm, &schema, "id").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod underscore_id_tests {
+    use super::fast_slot;
+    use kaus_core::schema::{FieldDef, FieldType, IndexSchema};
+
+    fn schema() -> IndexSchema {
+        IndexSchema {
+            name: "t".into(),
+            id_field: "doc_key".into(),
+            fields: vec![FieldDef {
+                name: "doc_key".into(),
+                ftype: FieldType::Keyword { lowercase: false },
+                stored: true,
+                indexed: true,
+                fast: true,
+                multi: false,
+            }],
+            counters: Vec::new(),
+            commit_interval_ms: 1000,
+            shards: 1,
+            routing_field: None,
+            shard_nodes: Default::default(),
+        }
+    }
+
+    /// Sorting on `_id` has to find the same column as sorting on whatever
+    /// the schema calls its id field -- here a name a client could not guess.
+    #[test]
+    fn sorting_on_underscore_id_finds_the_schemas_id_field() {
+        let s = schema();
+        let fields = kaus_index::FieldMap::build(&s).expect("field map");
+        assert_eq!(
+            fast_slot(&fields, &s, "_id").expect("_id resolves"),
+            fast_slot(&fields, &s, "doc_key").expect("doc_key resolves"),
+        );
     }
 }

@@ -1611,3 +1611,55 @@ fn every_variant_compiles_and_runs() {
         assert_eq!(hits, counted, "{variant:?}");
     }
 }
+
+/// `_id` is how every Elasticsearch client spells the id field: an `ids`
+/// query is defined in terms of it, pinning one document is
+/// `{"term": {"_id": ..}}`, and neither mentions whatever the schema happens
+/// to call that field. Resolving it in one place means each of these paths
+/// gets it, so they cannot drift apart.
+mod underscore_id {
+    use super::*;
+
+    #[test]
+    fn a_term_query_may_name_the_id_field_as_underscore_id() {
+        let f = fixture();
+        assert_eq!(
+            f.ids(&term("_id", Value::Str("3".into()))),
+            f.ids(&term("id", Value::Str("3".into()))),
+        );
+        assert_eq!(f.ids(&term("_id", Value::Str("3".into()))), ids(&["3"]));
+    }
+
+    #[test]
+    fn a_terms_query_may_too_which_is_what_an_ids_query_becomes() {
+        let f = fixture();
+        let q = Query::Terms {
+            field: "_id".into(),
+            values: vec![Value::Str("2".into()), Value::Str("4".into())],
+        };
+        assert_eq!(f.ids(&q), ids(&["2", "4"]));
+    }
+
+    /// The field map resolves it, which is what the query compiler reads.
+    /// The fast-slot lookup used for sorting and aggregation is a separate
+    /// path, covered in `kaus-collect`, and was the one that still refused
+    /// `_id` after the first fix.
+    #[test]
+    fn the_field_map_resolves_it_to_the_same_entry() {
+        let f = fixture();
+        let alias = f.ctx.mapped("_id").expect("_id resolves");
+        let named = f.ctx.mapped("id").expect("id resolves");
+        assert_eq!(alias.field, named.field);
+    }
+
+    /// The alias is the query layer's. A document that arrives carrying a
+    /// field called `_id` is still naming a field the schema does not declare.
+    #[test]
+    fn a_field_the_schema_does_not_declare_is_still_refused() {
+        let f = fixture();
+        let err = f
+            .compile(&term("_nope", Value::Str("x".into())))
+            .unwrap_err();
+        assert!(err.to_string().contains("_nope"), "{err}");
+    }
+}

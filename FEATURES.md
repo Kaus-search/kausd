@@ -156,6 +156,15 @@ Caveats:
 | `exists` | — |
 | `bool` | `must`, `should`, `filter`, `must_not`, `minimum_should_match`. |
 | `const_score`, `boost` | Wrap a query. |
+| `ids` | Any of the given document ids. Translated to `terms` on `_id`. |
+
+**`_id` names the schema's id field** in any query, sort or aggregation that
+takes a field name. A schema calls that field whatever it likes — `id`,
+`doc_key`, a primary key's name — and a client does not know which: an `ids`
+query is defined in terms of `_id`, and pinning one document to the top of a
+feed is `{"term": {"_id": ..}}`. The alias is resolved in the query layer, so
+a document that arrives *carrying* a field called `_id` is still naming a
+field the schema does not declare, and is still refused.
 
 Caveats:
 

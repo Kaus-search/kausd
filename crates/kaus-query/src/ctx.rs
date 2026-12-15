@@ -151,7 +151,20 @@ impl QueryCtx {
     }
 
     /// The field map's record of a declared field.
+    ///
+    /// `_id` is accepted as a spelling of whichever field the schema names as
+    /// its id. Every Elasticsearch client writes it that way -- an `ids` query
+    /// is defined in terms of `_id`, and pinning one document is
+    /// `{"term": {"_id": ..}}` -- and the schema's own name for that field is
+    /// something the caller usually does not know. Resolving it here rather
+    /// than in each query type means `term`, `terms`, `ids`, `range`, `sort`
+    /// and the rest all accept it, and cannot drift apart.
     pub fn mapped(&self, name: &str) -> Result<&MappedField> {
+        let name = if name == "_id" {
+            self.schema.id_field.as_str()
+        } else {
+            name
+        };
         self.fields
             .get(name)
             .ok_or_else(|| KausError::Query(format!("no such field: {name}")))

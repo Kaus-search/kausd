@@ -402,6 +402,16 @@ fn validate_counter_default(counter: &CounterDef) -> Result<()> {
 /// known. Returns `KausError::Schema`, which the API renders as HTTP 400, so the
 /// caller learns to add `"fast": true` instead of getting empty buckets.
 pub fn require_fast(schema: &IndexSchema, field: &str) -> Result<()> {
+    // `_id` is how a client spells the id field, and a sort or an aggregation
+    // may name it just as a query may. Resolved here and not in
+    // `IndexSchema::field`, because this is the query layer: a *document* that
+    // arrives carrying a field called `_id` is still an undeclared field, and
+    // should still be refused as one.
+    let field = if field == "_id" {
+        schema.id_field.as_str()
+    } else {
+        field
+    };
     let Some(def) = schema.field(field) else {
         return Err(schema_err(format!(
             "field {field:?} is not declared in index {:?}",
