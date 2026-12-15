@@ -67,8 +67,8 @@ docker compose up</code></pre>
     <div class="note">
       <p><strong>It is not a drop-in replacement for OpenSearch.</strong> A large
         part of the API is there, and a differential suite checks 60 query shapes
-        against a real OpenSearch, but there is no vector search, no highlighting,
-        no suggesters, no stemming or synonyms, no date-histogram or percentile
+        against a real OpenSearch, but there is no vector search, no suggesters,
+        no synonyms, no date-histogram or percentile
         aggregations, no cross-index <code>/_search</code>,
         and no document- or field-level security.
         <a href="#limits">What is not built</a> is the specific list.</p>
@@ -455,9 +455,10 @@ GET /v1/q/home_feed?user_id=42</code></pre>
       <div>
         <h4>Query surface</h4>
         <ul class="plain">
-          <li><strong>No vector or kNN search, no highlighting, no
-            suggesters</strong>, and no stemming, stop words or synonyms in the
-            analysers.</li>
+          <li><strong>No vector or kNN search and no suggesters.</strong>
+            Highlighting returns one fragment per field, not several, and
+            stemming covers the eighteen Snowball languages -- but there is no
+            stop-word removal, no synonyms and no ASCII folding.</li>
           <li><strong>Narrow aggregations.</strong> No
             <code>date_histogram</code>, no <code>histogram</code>, no
             <code>percentiles</code>, no <code>filters</code> (plural).

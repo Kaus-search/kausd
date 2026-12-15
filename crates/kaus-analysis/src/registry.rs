@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 
 use kaus_core::{KausError, Result};
-use tantivy::tokenizer::{RawTokenizer, TextAnalyzer, TokenStream, TokenizerManager};
+use tantivy::tokenizer::{
+    Language, RawTokenizer, Stemmer, TextAnalyzer, TokenStream, TokenizerManager,
+};
 
 use crate::filters::{EdgeNgramFilter, LowerCaser, ShingleFilter};
 use crate::token::Token;
@@ -45,6 +47,36 @@ pub const BUILTIN_ANALYZERS: [&str; 6] = [
     SHINGLE_3,
 ];
 
+/// Language analyzers, named as Elasticsearch names them, so a mapping that
+/// says `"analyzer": "english"` means here what it means there.
+///
+/// Every language Tantivy's Snowball binding offers is registered. There is no
+/// `stop` filter in these chains: Elasticsearch's language analyzers remove
+/// stop words as well as stemming, and Kaus does not, so `the` is a term here
+/// and is not there. That difference is visible in scores rather than in
+/// matches, and removing words the user typed is the kind of help that is very
+/// hard to debug from the outside.
+pub const STEMMING_ANALYZERS: &[(&str, Language)] = &[
+    ("arabic", Language::Arabic),
+    ("danish", Language::Danish),
+    ("dutch", Language::Dutch),
+    ("english", Language::English),
+    ("finnish", Language::Finnish),
+    ("french", Language::French),
+    ("german", Language::German),
+    ("greek", Language::Greek),
+    ("hungarian", Language::Hungarian),
+    ("italian", Language::Italian),
+    ("norwegian", Language::Norwegian),
+    ("portuguese", Language::Portuguese),
+    ("romanian", Language::Romanian),
+    ("russian", Language::Russian),
+    ("spanish", Language::Spanish),
+    ("swedish", Language::Swedish),
+    ("tamil", Language::Tamil),
+    ("turkish", Language::Turkish),
+];
+
 /// Name to analyzer chain.
 ///
 /// Cloning a `TextAnalyzer` is cheap (it boxes a cloneable tokenizer), and running
@@ -72,6 +104,9 @@ impl AnalyzerRegistry {
         registry.register(PREFIX, prefix_analyzer());
         registry.register(SHINGLE_2, shingle_analyzer(2, 2));
         registry.register(SHINGLE_3, shingle_analyzer(3, 3));
+        for (name, lang) in STEMMING_ANALYZERS {
+            registry.register(*name, stemming_analyzer(*lang));
+        }
         registry
     }
 
@@ -186,6 +221,24 @@ pub fn analyze(analyzer_name: &str, text: &str) -> Result<Vec<Token>> {
 pub fn standard_analyzer() -> TextAnalyzer {
     TextAnalyzer::builder(UnicodeWordTokenizer::new())
         .filter(LowerCaser)
+        .build()
+}
+
+/// UAX #29 word split, lowercased, then reduced to its Snowball stem.
+///
+/// Stemming is lossy and deliberately so: `running`, `runs` and `ran` all
+/// become `run`, which is what makes a search for one of them find the
+/// others. It also means the stem is not a word -- English `business` stems
+/// to `busi` -- so a stemmed field is for matching, never for display.
+///
+/// **The same analyzer must run over the query.** That is already how Kaus
+/// works: a field names one analyzer and both the writer and the query
+/// compiler ask the registry for it by name. Highlighting depends on the same
+/// property, which is why it analyses rather than comparing strings.
+pub fn stemming_analyzer(language: Language) -> TextAnalyzer {
+    TextAnalyzer::builder(UnicodeWordTokenizer::new())
+        .filter(LowerCaser)
+        .filter(Stemmer::new(language))
         .build()
 }
 
@@ -343,5 +396,77 @@ mod tests {
         for h in handles {
             assert_eq!(h.join().unwrap(), 2);
         }
+    }
+}
+
+#[cfg(test)]
+mod stemming_tests {
+    use super::*;
+
+    fn terms(analyzer: &str, text: &str) -> Vec<String> {
+        analyze(analyzer, text)
+            .expect("analyzer is registered")
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
+    }
+
+    #[test]
+    fn english_folds_the_forms_of_a_verb_onto_one_stem() {
+        // The whole point: one of these finds the others.
+        assert_eq!(terms("english", "running"), terms("english", "runs"));
+        assert_eq!(terms("english", "running"), ["run"]);
+    }
+
+    #[test]
+    fn the_standard_analyzer_still_does_not_stem() {
+        assert_eq!(terms("standard", "running"), ["running"]);
+    }
+
+    #[test]
+    fn every_language_in_the_table_is_registered_and_runs() {
+        for (name, _) in STEMMING_ANALYZERS {
+            let got = analyze(name, "test word")
+                .unwrap_or_else(|e| panic!("analyzer {name} is not usable: {e}"));
+            assert!(!got.is_empty(), "{name} produced no tokens");
+        }
+    }
+
+    #[test]
+    fn a_language_analyzer_lowercases_as_well_as_stems() {
+        assert_eq!(terms("english", "RUNNING"), ["run"]);
+    }
+
+    #[test]
+    fn stemming_is_per_language_and_they_disagree() {
+        // German `laufen` -> `lauf`; the English stemmer leaves it alone.
+        assert_eq!(terms("german", "laufen"), ["lauf"]);
+        assert_ne!(terms("english", "laufen"), terms("german", "laufen"));
+    }
+
+    #[test]
+    fn stop_words_survive_because_kaus_does_not_remove_them() {
+        // Elasticsearch's `english` analyzer drops `the`. Kaus keeps it, and
+        // the mapping translator says so rather than letting it surprise
+        // somebody comparing scores.
+        assert!(terms("english", "the dog").contains(&"the".to_string()));
+    }
+
+    #[test]
+    fn the_analyzer_is_stable_across_calls() {
+        // A stemmer holding mutable state across token streams would make the
+        // second document in a batch analyse differently from the first.
+        let once = terms("english", "running jumping");
+        let twice = terms("english", "running jumping");
+        assert_eq!(once, twice);
+        assert_eq!(once, ["run", "jump"]);
+    }
+
+    #[test]
+    fn the_query_and_the_document_reduce_to_the_same_term() {
+        // This is the property highlighting and matching both depend on.
+        let doc = terms("english", "she was running fast");
+        let query = terms("english", "run");
+        assert!(doc.contains(&query[0]));
     }
 }

@@ -165,14 +165,40 @@ fn types_with_no_equivalent_are_named_not_dropped() {
 }
 
 #[test]
-fn a_non_standard_analyzer_is_reported_as_an_approximation() {
+fn an_analyzer_kaus_does_not_have_is_reported_and_falls_back() {
     let t = translate_props(json!({
-        "body": { "type": "text", "analyzer": "english" },
+        "body": { "type": "text", "analyzer": "my_custom_chain" },
     }));
     assert!(t.unsupported.is_empty());
     let a = t.approximations.iter().find(|a| a.field == "body").unwrap();
     assert!(a.reason.contains("tokenisation will differ"));
-    assert!(matches!(field(&t, "body").ftype, FieldType::Text { .. }));
+    match &field(&t, "body").ftype {
+        FieldType::Text { analyzer, .. } => assert_eq!(analyzer, "standard"),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_language_analyzer_carries_over_instead_of_being_flattened() {
+    // `english` is registered here under the name Elasticsearch uses, so the
+    // mapping keeps it. Flattening it to `standard` would silently stop the
+    // index stemming, and a search for `run` would stop finding `running`.
+    let t = translate_props(json!({
+        "body": { "type": "text", "analyzer": "english" },
+    }));
+    assert!(t.unsupported.is_empty());
+    match &field(&t, "body").ftype {
+        FieldType::Text { analyzer, .. } => assert_eq!(analyzer, "english"),
+        other => panic!("expected text, got {other:?}"),
+    }
+    // Still an approximation, for a different reason: Elasticsearch's language
+    // analyzers remove stop words and these do not.
+    let a = t.approximations.iter().find(|a| a.field == "body").unwrap();
+    assert!(
+        a.reason.contains("stop words"),
+        "the stop-word difference must be stated, not discovered in scores: {}",
+        a.reason
+    );
 }
 
 #[test]

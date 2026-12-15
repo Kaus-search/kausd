@@ -69,8 +69,13 @@ fail if anyone changes this.
 
 Caveats:
 
-- **There is no stemming, no stop-word removal, no synonym expansion and no ASCII
-  folding.** The analyzer chains above are the complete set.
+- **Stemming covers the eighteen Snowball languages**, under the names
+  Elasticsearch uses (`english`, `french`, `german`, ...), so a mapping that
+  names one carries over. **There is still no stop-word removal, no synonym
+  expansion and no ASCII folding**, and the first of those is a deliberate
+  difference: Elasticsearch's language analyzers drop stop words and these do
+  not, so `the` is a term here and is not there. Matching is unaffected;
+  scores differ.
 - **Custom analyzers cannot be defined over HTTP.** `AnalyzerRegistry::register`
   exists (`crates/kaus-analysis/src/registry.rs`) but no API route reaches it; a
   schema can only *name* a built-in. Naming an unregistered analyzer is an error at
@@ -1501,8 +1506,8 @@ What is not there:
 
 ### Other absences, for the avoidance of doubt
 
-No vector or kNN search. No highlighting. No suggesters or "did you mean". No
-stemming, stop words or synonyms. No nested documents or parent/child joins. No
+No vector or kNN search. No suggesters or "did you mean". No stop words or
+synonyms. Highlighting returns one fragment per field rather than several. No nested documents or parent/child joins. No
 percolation. No cross-index search — `/_search` with no index names the indices
 there are and refuses. No component templates — an
 [index template](#index-templates-and-rollover) is whole and cannot be composed

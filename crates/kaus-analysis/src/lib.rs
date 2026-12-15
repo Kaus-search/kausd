@@ -52,8 +52,9 @@ mod testutil;
 pub use filters::{EdgeNgramFilter, LowerCaser, ShingleFilter, SHINGLE_SEPARATOR};
 pub use registry::{
     analyze, default_registry, keyword_analyzer, keyword_lower_analyzer, prefix_analyzer,
-    shingle_analyzer, standard_analyzer, AnalyzerRegistry, BUILTIN_ANALYZERS, KEYWORD,
-    KEYWORD_LOWER, PREFIX, PREFIX_MAX_GRAM, PREFIX_MIN_GRAM, SHINGLE_2, SHINGLE_3, STANDARD,
+    shingle_analyzer, standard_analyzer, stemming_analyzer, AnalyzerRegistry, BUILTIN_ANALYZERS,
+    KEYWORD, KEYWORD_LOWER, PREFIX, PREFIX_MAX_GRAM, PREFIX_MIN_GRAM, SHINGLE_2, SHINGLE_3,
+    STANDARD, STEMMING_ANALYZERS,
 };
 pub use token::Token;
 pub use tokenizer::UnicodeWordTokenizer;

@@ -282,23 +282,42 @@ fn walk(
             Some(FieldType::Keyword { lowercase: false })
         }
         "text" | "match_only_text" | "search_as_you_type" => {
-            let analyzer = spec
+            let named = spec
                 .get("analyzer")
                 .and_then(Value::as_str)
                 .unwrap_or("standard");
-            if analyzer != "standard" {
+            // A language analyzer -- `english`, `french` -- is registered here
+            // under the same name Elasticsearch uses, so the mapping carries
+            // over instead of being flattened to `standard`.
+            let known = named == "standard"
+                || kaus_analysis::STEMMING_ANALYZERS
+                    .iter()
+                    .any(|(n, _)| *n == named);
+            let analyzer = if known { named } else { "standard" };
+            if !known {
                 approximations.push(Unsupported {
                     field: path.to_string(),
-                    source_type: format!("text, analyzer `{analyzer}`"),
+                    source_type: format!("text, analyzer `{named}`"),
                     reason: format!(
-                        "the `{analyzer}` analyzer has no Kaus equivalent registered; \
+                        "the `{named}` analyzer has no Kaus equivalent registered; \
                          `standard` is used, so tokenisation will differ. Register a \
                          matching analyzer before loading documents if this matters"
                     ),
                 });
+            } else if named != "standard" {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: format!("text, analyzer `{named}`"),
+                    reason: format!(
+                        "`{named}` stems with the same Snowball algorithm Elasticsearch \
+                         uses, but Kaus does not remove stop words and Elasticsearch's \
+                         `{named}` analyzer does. Matching is the same; scores differ, \
+                         because a stop word is a term here and is not there"
+                    ),
+                });
             }
             Some(FieldType::Text {
-                analyzer: "standard".into(),
+                analyzer: analyzer.into(),
                 // OpenSearch's `search_as_you_type` indexes shingles and an
                 // edge-ngram field beside the text. Kaus has the same thing
                 // behind a flag, so the mapping carries straight over rather

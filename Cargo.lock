@@ -1699,6 +1699,7 @@ dependencies = [
 name = "kaus-schema"
 version = "1.0.1"
 dependencies = [
+ "kaus-analysis",
  "kaus-core",
  "proptest",
  "serde",
