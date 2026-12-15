@@ -1222,9 +1222,40 @@ There is also an Elasticsearch-compatible surface at the root —
 `/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`,
 `/{index}/_mapping`, `/{index}/_delete_by_query`, `/_aliases`,
 `/_index_template/{name}`, `/{index}/_rollover`, `/_cluster/health`,
-`/_msearch`, `/_search/scroll` and their kin. It is a translation layer over the same engine,
+`/_msearch`, `/_reindex`, `/_search/scroll` and their kin. It is a translation layer over the same engine,
 not a second implementation, and [docs/opensearch.md](docs/opensearch.md) says
 where it differs.
+
+### Reindex
+
+`POST /_reindex` copies every document matching a query from one index into
+another, synchronously:
+
+```json
+{"source": {"index": "old", "query": {"range": {"views": {"gte": 100}}}},
+ "dest":   {"index": "new"}}
+```
+
+It reads through a scroll, so the copy is of the source as it was when the
+reindex began. Writes arriving afterwards are not in it: this is a copy, not
+a sync, which is the same guarantee and the same consequence as Elasticsearch's.
+
+What is not here is refused by name rather than ignored, because a reindex
+whose `script` was silently dropped produces a copy that looks right and is
+not: `script`, `max_docs`, `conflicts`, `source.remote`, a list of source
+indices, `dest.op_type`, `dest.version_type`, `dest.pipeline`,
+`dest.routing`, and `wait_for_completion=false` — that last needs a task to
+report progress against, and there is no task API.
+
+Both indices are named in the body, so neither is the one the authorization
+guard checked. The route needs a grant over every index to reach at all, and
+then the source is checked for `read` and the destination for `write`:
+a caller who may write anywhere but not read an index must not be able to
+copy it somewhere they can read.
+
+A document that will not write does not stop the copy, but it is listed in
+`failures` with its id. A reindex that reported success over a document it
+lost is how a migration loses data quietly.
 
 ### Index templates and rollover
 

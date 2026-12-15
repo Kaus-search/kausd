@@ -142,6 +142,11 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // `_msearch` is `_search` in bulk: its header lines each name their
         // own index, so the path cannot say which indices it reads.
         ["_msearch"] => act(Action::ReadAny),
+        // Both indices are in the body. This gate is the broad one; the
+        // handler then checks Read on the source and Write on the
+        // destination, because a caller who may write anywhere but not read
+        // the source could otherwise copy it somewhere they can read.
+        ["_reindex"] => act(Action::WriteAny),
         ["_search"] | ["_search", "scroll"] | ["_search", "scroll", _] => act(Action::ReadAny),
 
         // One node asking another during a scatter-gather. Reading an index
@@ -339,8 +344,14 @@ mod tests {
         // Were these to fall through to the `[i]` arm, a caller granted an
         // index literally named `_nodes` would reach a cluster route.
         assert_eq!(required("GET", "/_nodes"), None);
-        assert_eq!(required("POST", "/_reindex"), None);
         assert_eq!(required("GET", "/_cluster/settings"), None);
+        // `_reindex` is served now, and the point still holds: it resolves
+        // to a cluster-wide grant, not to a read of an index called
+        // `_reindex`.
+        assert_eq!(
+            required("POST", "/_reindex"),
+            Some(Required::Action(Action::WriteAny))
+        );
         // A `_cat` endpoint Kaus does not serve is still not an index.
         assert_eq!(required("GET", "/_cat/allocation"), None);
         // A template path Kaus does not serve is not an index either, and

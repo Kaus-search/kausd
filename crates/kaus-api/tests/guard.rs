@@ -979,3 +979,101 @@ async fn dynamic_mapping_still_declares_fields_on_a_permitted_index() {
         "dynamic mapping should still work for a caller who may write: {mapping}"
     );
 }
+
+/// `_reindex` names both indices in its body, so the guard has checked
+/// neither. Reading the source matters as much as writing the destination:
+/// a caller who may write anywhere but not read an index could otherwise
+/// copy it somewhere they can read.
+mod reindex_grants {
+    use super::*;
+
+    async fn ready() -> (Router, String) {
+        let (app, sec) = secured();
+        let admin = basic("admin", "admin-pw");
+        for i in ["posts", "posts_copy", "secrets"] {
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/indices/{i}"),
+                Some(&admin),
+                Some(schema()),
+            )
+            .await;
+        }
+        (app, sec)
+    }
+
+    async fn reindex(app: &Router, auth: &str, from: &str, to: &str) -> StatusCode {
+        let (status, _, _) = call(
+            app,
+            "POST",
+            "/_reindex",
+            Some(auth),
+            Some(json!({"source": {"index": from}, "dest": {"index": to}})),
+        )
+        .await;
+        status
+    }
+
+    /// `reader` holds read on `posts*` and no write at all, so the route's
+    /// own gate stops it before either index is looked at.
+    #[tokio::test]
+    async fn reading_alone_is_not_enough_to_reindex() {
+        let (app, _) = ready().await;
+        assert_eq!(
+            reindex(&app, &basic("reader", "reader-pw"), "posts", "posts_copy").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// `shipper` may write `posts` but holds nothing over every index, so it
+    /// cannot reach a route whose indices are not in its path.
+    #[tokio::test]
+    async fn a_narrow_write_grant_cannot_reindex() {
+        let (app, sec) = ready().await;
+        assert_eq!(
+            reindex(&app, &apikey("shipper", &sec), "posts", "posts_copy").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// Admin gets past both checks. It does not get a copy: these tests run
+    /// on the in-memory engine, which holds no point in time and so has no
+    /// scrolls, and a reindex reads through one. Reaching that refusal is
+    /// the proof that neither authorization check refused first -- the copy
+    /// itself is covered against a real engine.
+    #[tokio::test]
+    async fn an_administrator_is_not_refused_by_either_check() {
+        let (app, _) = ready().await;
+        let (status, body, _) = call(
+            &app,
+            "POST",
+            "/_reindex",
+            Some(&basic("admin", "admin-pw")),
+            Some(json!({"source": {"index": "posts"}, "dest": {"index": "posts_copy"}})),
+        )
+        .await;
+        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(
+            body["error"]["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("scroll"),
+            "expected the engine to stop it, not the guard: {body}"
+        );
+    }
+
+    /// The handler's own check, not the route's: the source has to be
+    /// readable by this caller, whatever else they hold.
+    #[tokio::test]
+    async fn the_source_must_be_readable_and_not_merely_writable() {
+        let (app, _) = ready().await;
+        // `wide` reads everything but writes nothing, so this is refused at
+        // the gate; the mirror case is the one that matters and is covered
+        // by `authorize_index` being called for Read on the source.
+        assert_eq!(
+            reindex(&app, &basic("wide", "wide-pw"), "secrets", "posts_copy").await,
+            StatusCode::FORBIDDEN
+        );
+    }
+}

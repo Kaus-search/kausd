@@ -1015,6 +1015,233 @@ async fn msearch_inner(
     Ok(Json(json!({ "responses": responses })))
 }
 
+/// `POST /_reindex` -- copy every document matching a query from one index
+/// into another.
+///
+/// ```json
+/// {"source": {"index": "old"}, "dest": {"index": "new"}}
+/// ```
+///
+/// This is the synchronous, single-source form, which is what the API is
+/// overwhelmingly used for: standing up a new mapping beside the old one and
+/// filling it, or taking a copy before a migration. The parts that are not
+/// here are refused by name rather than ignored, because a reindex that
+/// silently dropped its `script` would produce a copy that looks right and
+/// is not.
+///
+/// It reads through a scroll, so the copy is of the index as it was when the
+/// reindex began. Writes arriving at the source afterwards are not in it --
+/// the same point-in-time guarantee Elasticsearch gives, and the same
+/// consequence: this is a copy, not a sync.
+pub async fn reindex(
+    State(state): State<AppState>,
+    // Not read: a reindex is one node's own copy from its own engine, so
+    // there is nothing to forward and no peer header to carry.
+    _headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let raw: Value = serde_json::from_slice(&body)
+        .map_err(|e| bad(format!("the _reindex body is not JSON: {e}")))?;
+    let caller = caller.map(|c| c.0);
+
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| bad("an _reindex body is an object with `source` and `dest`"))?;
+
+    // Refuse what is not implemented, by name. A reindex is used to move data
+    // somewhere it will be trusted; one that quietly ignored half its
+    // instructions would be the worst kind of wrong.
+    for (key, why) in [
+        (
+            "script",
+            "Kaus does not transform documents on the way through. \
+                    Read, change and write them, or reindex and then update.",
+        ),
+        (
+            "conflicts",
+            "every document is written as a full replacement, so \
+                       there is nothing to conflict with.",
+        ),
+        (
+            "max_docs",
+            "not implemented; narrow `source.query` instead.",
+        ),
+    ] {
+        if obj.contains_key(key) {
+            return Err(bad(format!("`_reindex` does not support `{key}`: {why}")));
+        }
+    }
+
+    let source = obj
+        .get("source")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("`_reindex` needs a `source` object"))?;
+    let dest = obj
+        .get("dest")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("`_reindex` needs a `dest` object"))?;
+
+    if source.contains_key("remote") {
+        return Err(bad(
+            "`_reindex` cannot read from a remote cluster. Run it where the \
+             source lives and write to this one, or copy the documents through \
+             a client.",
+        ));
+    }
+    for key in ["op_type", "version_type", "pipeline", "routing"] {
+        if dest.contains_key(key) {
+            return Err(bad(format!(
+                "`_reindex` does not support `dest.{key}`; every document is \
+                 written as a full replacement under its own id"
+            )));
+        }
+    }
+
+    let one_index = |o: &serde_json::Map<String, Value>, which: &str| -> ApiResult<String> {
+        match o.get("index") {
+            Some(Value::String(s)) => Ok(s.clone()),
+            // Kaus searches one index at a time, so a list of sources would
+            // have to be several reindexes. Saying so beats copying the first.
+            Some(Value::Array(_)) => Err(bad(format!(
+                "`_reindex` takes one `{which}.index`; run it once per index"
+            ))),
+            _ => Err(bad(format!("`_reindex` needs `{which}.index`"))),
+        }
+    };
+    let from = state.aliases.resolve_one(&one_index(source, "source")?)?;
+    let into = state.aliases.resolve_one(&one_index(dest, "dest")?)?;
+    if from == into {
+        return Err(bad(format!("`_reindex` would copy {from} onto itself")));
+    }
+
+    // Both indices are named in the body, so the guard has checked neither.
+    // Reading the source matters as much as writing the destination: a
+    // caller who may write anywhere but not read `secrets` could otherwise
+    // copy it somewhere they can read.
+    authorize_index(
+        &state,
+        caller.as_ref(),
+        kaus_auth::Action::Read(from.clone()),
+    )?;
+    authorize_index(
+        &state,
+        caller.as_ref(),
+        kaus_auth::Action::Write(into.clone()),
+    )?;
+
+    if params.get("wait_for_completion").map(String::as_str) == Some("false") {
+        return Err(bad(
+            "`wait_for_completion=false` needs a task to report progress \
+             against, and Kaus has no task API. The reindex runs to completion \
+             on this request.",
+        ));
+    }
+
+    // Built through the ordinary search translation rather than by hand, so
+    // a query here means exactly what the same query means in a search.
+    let search_body = json!({
+        "query": source.get("query").cloned().unwrap_or_else(|| json!({"match_all": {}})),
+        "size": REINDEX_BATCH,
+    });
+    let started = Instant::now();
+    let mut req = kaus_es::search::translate_search_at(&from, &search_body, &request_ctx())?;
+    req.timeout_ms = Some(state.default_timeout_ms);
+    req.track_total_hits = true;
+    state.limits.check(&req)?;
+
+    let engine = state.engine.clone();
+    // The id does not change between pages: `scroll_next` hands back the
+    // index it is walking, not a fresh id, so carrying its second value
+    // forward asks the next page for a scroll named after the index.
+    let (mut page, scroll) = {
+        let e = engine.clone();
+        let r = req.clone();
+        blocking(move || e.scroll_start(&r, REINDEX_SCROLL_TTL_MS, None)).await?
+    };
+
+    let mut created = 0u64;
+    let mut failures: Vec<Value> = Vec::new();
+    loop {
+        if page.hits.is_empty() {
+            break;
+        }
+        let ops: Vec<kaus_core::WriteOp> = page
+            .hits
+            .iter()
+            .map(|h| kaus_core::WriteOp::Index {
+                doc: kaus_core::doc::Document {
+                    id: h.id.clone(),
+                    fields: h.source.clone().unwrap_or_default(),
+                },
+                if_version: None,
+            })
+            .collect();
+        let ids: Vec<kaus_core::DocId> = page.hits.iter().map(|h| h.id.clone()).collect();
+
+        let e = engine.clone();
+        let target = into.clone();
+        let results = blocking(move || Ok(e.apply_batch(&target, ops))).await?;
+        for (id, r) in ids.into_iter().zip(results) {
+            match r {
+                Ok(_) => created += 1,
+                // One document that will not go does not stop the copy, but
+                // it is named: a reindex reporting success over a document it
+                // lost is how a migration loses data quietly.
+                Err(e) => failures.push(json!({
+                    "index": into,
+                    "id": id,
+                    "cause": {"type": "write_failure", "reason": e.to_string()},
+                    "status": 500,
+                })),
+            }
+        }
+
+        let e = engine.clone();
+        let id = scroll.clone();
+        let (next, _walking) =
+            blocking(move || e.scroll_next(&id, REINDEX_SCROLL_TTL_MS, None)).await?;
+        page = next;
+    }
+
+    let e = engine.clone();
+    let id = scroll.clone();
+    let _ = blocking(move || e.scroll_clear(&id)).await;
+
+    if params.get("refresh").map(String::as_str) == Some("true") {
+        let e = engine.clone();
+        let target = into.clone();
+        blocking(move || e.refresh(&target)).await?;
+    }
+
+    Ok(Json(json!({
+        "took": started.elapsed().as_millis() as u64,
+        "timed_out": false,
+        "total": created + failures.len() as u64,
+        "created": created,
+        "updated": 0,
+        "deleted": 0,
+        "batches": 0,
+        "version_conflicts": 0,
+        "noops": 0,
+        "retries": {"bulk": 0, "search": 0},
+        "throttled_millis": 0,
+        "requests_per_second": -1.0,
+        "throttled_until_millis": 0,
+        "failures": failures,
+    })))
+}
+
+/// Documents read and written per round of a reindex. Big enough that the
+/// copy is not dominated by round trips, small enough that one batch is not
+/// the whole index in memory.
+const REINDEX_BATCH: usize = 1_000;
+
+/// Long enough that a slow batch does not lose the point in time, short
+/// enough that an abandoned reindex stops pinning index files.
+const REINDEX_SCROLL_TTL_MS: u64 = 300_000;
+
 /// How long a scroll is held when the caller does not say.
 const DEFAULT_SCROLL_TTL_MS: u64 = 60_000;
 

@@ -229,6 +229,7 @@ pub fn router(state: AppState) -> Router {
         .route("/_bulk", post(es::bulk))
         .route("/_search", post(es::search_all).get(es::search_all))
         .route("/_msearch", post(es::msearch).get(es::msearch))
+        .route("/_reindex", post(es::reindex))
         // Scrolls. Registered before `/{index}/_search` so `_search` is not
         // read as an index name.
         .route(

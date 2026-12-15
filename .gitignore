@@ -6,3 +6,9 @@ target/
 *.snapshot
 .DS_Store
 /operator/bin
+
+# Python bytecode caches. These embed the absolute path of the source file
+# they were compiled from, which on a contributor's machine is their home
+# directory. One was committed before this line existed.
+__pycache__/
+*.pyc
