@@ -48,6 +48,33 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all
 ```
 
+### A faster test run
+
+`cargo test` compiles every test target and then runs the resulting binaries
+**one at a time**. Each binary threads its own tests, but this workspace has 61
+of them and the longest takes 11 seconds, so the suite sums to 91s of work and
+spends 95s of wall clock leaving most of a ten-core machine idle. Cargo has no
+flag for running the binaries concurrently
+([rust-lang/cargo#5609](https://github.com/rust-lang/cargo/issues/5609)).
+
+```bash
+./scripts/test-parallel.sh                 # 50s instead of 95s, same 1335 tests
+./scripts/test-parallel.sh -p kaus-query   # cargo arguments pass through
+JOBS=4 ./scripts/test-parallel.sh          # fewer at once
+NO_DOCTESTS=1 ./scripts/test-parallel.sh   # skip the doctest pass
+```
+
+It asks cargo for the test executables it built and runs them across the
+machine, then runs the doctests in a second pass, because `--no-run` does not
+build those and a runner that forgets them quietly tests eight fewer things
+than it claims. Output is captured per binary and only failures are reprinted;
+the exit status is non-zero if any binary failed.
+
+[`cargo-nextest`](https://nexte.st) does this properly, with retries,
+per-test timeouts and JUnit output. It is worth installing
+(`cargo install cargo-nextest --locked`) and the script exists so that a clone
+with nothing but cargo still gets the parallelism.
+
 The operator is a **separate cargo workspace**, so `cargo build -p kaus-operator`
 from the repository root will tell you no such package exists:
 
