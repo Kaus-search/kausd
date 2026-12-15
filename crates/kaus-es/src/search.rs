@@ -259,10 +259,67 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             query: Box::new(translate_query_at(body, ctx)?),
             aggs: sub,
         }),
-        "filters" => Err(bad(format!(
-            "aggregation `{name}`: `filters` is not implemented; one `filter` \
-             aggregation per bucket does the same thing"
-        ))),
+        "filters" => {
+            // Elasticsearch spells this two ways. Named:
+            //   {"filters": {"filters": {"hot": q1, "cold": q2}}}
+            // and anonymous, where position is the only name a bucket has:
+            //   {"filters": {"filters": [q1, q2]}}
+            // The answer's shape follows: an object for the first, a list
+            // for the second.
+            let inner = body
+                .get("filters")
+                .ok_or_else(|| bad(format!("`filters` aggregation `{name}` needs `filters`")))?;
+            if body.get("other_bucket").is_some() || body.get("other_bucket_key").is_some() {
+                return Err(bad(format!(
+                    "`filters` aggregation `{name}`: `other_bucket` is not \
+                     supported. The buckets here are independent filters and a \
+                     document may be in several, so \"everything else\" is a \
+                     `must_not` of all of them -- which is what it would have \
+                     to compute, and is clearer written out."
+                )));
+            }
+            let (buckets, anonymous) = match inner {
+                Value::Object(map) => (
+                    map.iter()
+                        .map(|(k, q)| {
+                            Ok(kaus_core::search::FilterBucket {
+                                key: k.clone(),
+                                query: translate_query_at(q, ctx)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    false,
+                ),
+                Value::Array(list) => (
+                    list.iter()
+                        .enumerate()
+                        .map(|(i, q)| {
+                            Ok(kaus_core::search::FilterBucket {
+                                key: i.to_string(),
+                                query: translate_query_at(q, ctx)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    true,
+                ),
+                _ => {
+                    return Err(bad(format!(
+                        "`filters` aggregation `{name}`: `filters` is a map of \
+                         named queries or a list of queries"
+                    )))
+                }
+            };
+            if buckets.is_empty() {
+                return Err(bad(format!(
+                    "`filters` aggregation `{name}` names no buckets"
+                )));
+            }
+            Ok(Aggregation::Filters {
+                buckets,
+                aggs: sub,
+                anonymous,
+            })
+        }
         other => Err(bad(format!(
             "aggregation `{name}`: `{other}` is not implemented"
         ))),

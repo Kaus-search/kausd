@@ -104,6 +104,27 @@ pub enum Aggregation {
         #[serde(default)]
         aggs: BTreeMap<String, Aggregation>,
     },
+    /// Several named `filter` buckets over one pass of the matching
+    /// documents. A document may land in more than one: these are
+    /// independent predicates, not a partition.
+    Filters {
+        /// Ordered, because Elasticsearch's anonymous form (`filters` given
+        /// as a list) answers with a list in the order asked for, and a map
+        /// would lose that.
+        buckets: Vec<FilterBucket>,
+        #[serde(default)]
+        aggs: BTreeMap<String, Aggregation>,
+        /// The anonymous form answers `buckets` as an array rather than an
+        /// object, and the client decides which is which by position.
+        #[serde(default)]
+        anonymous: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilterBucket {
+    pub key: String,
+    pub query: crate::query::Query,
 }
 fn agg_size() -> usize {
     10

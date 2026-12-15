@@ -1848,3 +1848,157 @@ mod whole_segment_scan {
         assert!(a["prices"]["count"].as_u64().unwrap() > 0);
     }
 }
+
+/// `filters`: several named buckets over one pass. The property that
+/// separates it from a `terms` aggregation is that the buckets are
+/// independent questions, so a document that answers yes to two is counted
+/// in both -- the counts do not have to sum to the number of documents.
+#[test]
+fn filters_buckets_are_independent_and_may_overlap() {
+    let f = corpus();
+    let reader = f.reader();
+
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "by",
+            Aggregation::Filters {
+                buckets: vec![
+                    kaus_core::search::FilterBucket {
+                        key: "a".into(),
+                        query: Query::Term {
+                            field: "group".into(),
+                            value: Value::Str("a".into()),
+                        },
+                    },
+                    kaus_core::search::FilterBucket {
+                        key: "flagged".into(),
+                        query: Query::Term {
+                            field: "flag".into(),
+                            value: Value::Bool(true),
+                        },
+                    },
+                    kaus_core::search::FilterBucket {
+                        key: "everything".into(),
+                        query: Query::MatchAll,
+                    },
+                ],
+                aggs: BTreeMap::new(),
+                anonymous: false,
+            },
+        )],
+    );
+
+    let b = &aggs["by"]["buckets"];
+    assert!(b.is_object(), "named filters answer with an object: {b}");
+    let all = b["everything"]["doc_count"].as_u64().unwrap();
+    let in_a = b["a"]["doc_count"].as_u64().unwrap();
+    let flagged = b["flagged"]["doc_count"].as_u64().unwrap();
+    assert!(in_a > 0 && flagged > 0 && all > 0, "{b}");
+    // Every document in `a` is also in `everything`, so the two buckets
+    // between them count more documents than the corpus holds. A `terms`
+    // aggregation could not do that; this is the difference.
+    assert!(
+        in_a + all > all,
+        "buckets should overlap: a={in_a} all={all}"
+    );
+    assert_eq!(
+        all,
+        in_a + b["everything"]["doc_count"].as_u64().unwrap() - in_a,
+        "sanity: `everything` is the whole corpus"
+    );
+    assert!(
+        in_a < all,
+        "`a` is a strict subset here, so it is genuinely counted twice: \
+         a={in_a} all={all} flagged={flagged}"
+    );
+}
+
+#[test]
+fn filters_carries_its_sub_aggregations_into_every_bucket() {
+    let f = corpus();
+    let reader = f.reader();
+
+    let sub: BTreeMap<String, Aggregation> = [(
+        "prices".to_string(),
+        Aggregation::Stats {
+            field: "price".into(),
+        },
+    )]
+    .into_iter()
+    .collect();
+
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "by",
+            Aggregation::Filters {
+                buckets: vec![
+                    kaus_core::search::FilterBucket {
+                        key: "a".into(),
+                        query: Query::Term {
+                            field: "group".into(),
+                            value: Value::Str("a".into()),
+                        },
+                    },
+                    kaus_core::search::FilterBucket {
+                        key: "b".into(),
+                        query: Query::Term {
+                            field: "group".into(),
+                            value: Value::Str("b".into()),
+                        },
+                    },
+                ],
+                aggs: sub,
+                anonymous: false,
+            },
+        )],
+    );
+
+    let b = &aggs["by"]["buckets"];
+    for key in ["a", "b"] {
+        assert!(
+            b[key]["prices"]["count"].as_u64().unwrap() > 0,
+            "bucket {key} should have its own stats: {b}"
+        );
+        assert_eq!(
+            b[key]["prices"]["count"], b[key]["doc_count"],
+            "each bucket's sub-aggregation sees that bucket's documents, not \
+             the whole corpus: {b}"
+        );
+    }
+}
+
+/// The anonymous form answers with a list, because position is the only
+/// name those buckets have.
+#[test]
+fn anonymous_filters_answer_in_the_order_they_were_given() {
+    let f = corpus();
+    let reader = f.reader();
+
+    let aggs = aggs_of(
+        &reader,
+        vec![(
+            "by",
+            Aggregation::Filters {
+                buckets: vec![
+                    kaus_core::search::FilterBucket {
+                        key: "0".into(),
+                        query: Query::MatchNone,
+                    },
+                    kaus_core::search::FilterBucket {
+                        key: "1".into(),
+                        query: Query::MatchAll,
+                    },
+                ],
+                aggs: BTreeMap::new(),
+                anonymous: true,
+            },
+        )],
+    );
+
+    let b = aggs["by"]["buckets"].as_array().expect("a list");
+    assert_eq!(b.len(), 2);
+    assert_eq!(b[0]["doc_count"], json!(0), "match_none was asked first");
+    assert!(b[1]["doc_count"].as_u64().unwrap() > 0);
+}

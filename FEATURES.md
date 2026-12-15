@@ -409,9 +409,26 @@ Tantivy's own aggregation engine is deliberately not used.
 | `cardinality` | `{"value": n}` |
 | `value_count` | `{"value": n}` |
 | `stats` | `{"count", "min", "max", "sum", "avg"}` |
-| `filter` | `{"doc_count": n, "<sub-agg>": {...}}` — the only one that nests |
+| `filter` | `{"doc_count": n, "<sub-agg>": {...}}` — nests |
+| `filters` | `{"buckets": {"<key>": {"doc_count": n, ...}}}`, or a list for the anonymous form — nests |
 
 Caveats:
+
+- **`filters` buckets are independent, not a partition.** Each is its own
+  predicate run over every matching document, so a document answering two of
+  them is counted in both and the counts need not sum to the number of
+  matches. That is the difference from `terms`, where each document picks one
+  bucket. Each bucket carries its own copy of the sub-aggregations, and the
+  request's bucket limit counts one per bucket rather than one for the whole
+  aggregation.
+- `filters` has two spellings in Elasticsearch and both work. A map of named
+  queries answers with an object keyed by those names; a list of queries
+  answers with a list in the order given, because position is the only name
+  those buckets have.
+- **`other_bucket` is not supported** and says so. "Everything else" is only
+  well defined when the buckets partition the matches, which these do not: it
+  would have to be a `must_not` of every filter, which is clearer written out
+  as its own bucket.
 
 - **`cardinality` is exact, not approximate.** It is a real distinct count backed
   by a hash set, not HyperLogLog. Kaus holds the whole dataset locally, so an

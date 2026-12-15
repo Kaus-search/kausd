@@ -780,6 +780,38 @@ pub fn aggregate(
             }
             serde_json::Value::Object(sub)
         }
+        Aggregation::Filters {
+            buckets,
+            aggs,
+            anonymous,
+        } => {
+            // One bucket per filter, each over the same documents: a
+            // document matching two filters is counted in both.
+            let mut rendered = Vec::with_capacity(buckets.len());
+            for b in buckets {
+                let mut kept = Vec::new();
+                for (d, s) in docs {
+                    if matcher.score(d, &b.query)?.is_some() {
+                        kept.push((*d, *s));
+                    }
+                }
+                let mut sub = serde_json::Map::new();
+                sub.insert("doc_count".into(), serde_json::json!(kept.len()));
+                for (n, a) in aggs {
+                    sub.insert(n.clone(), aggregate(n, a, &kept, matcher)?);
+                }
+                rendered.push((b.key.clone(), serde_json::Value::Object(sub)));
+            }
+            if *anonymous {
+                serde_json::json!({
+                    "buckets": rendered.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+                })
+            } else {
+                let map: serde_json::Map<String, serde_json::Value> =
+                    rendered.into_iter().collect();
+                serde_json::json!({ "buckets": serde_json::Value::Object(map) })
+            }
+        }
     })
 }
 

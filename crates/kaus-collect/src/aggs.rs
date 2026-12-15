@@ -169,6 +169,15 @@ enum AggSpec {
         factory: Arc<dyn PredicateFactory>,
         children: AggsPlan,
     },
+    /// `filters`: several named buckets, each its own predicate, sharing one
+    /// sub-aggregation plan. A document is offered to every bucket, so one
+    /// document can be counted in several -- they are independent filters,
+    /// not a partition of the matches.
+    Filters {
+        buckets: Vec<(String, Arc<dyn PredicateFactory>)>,
+        children: AggsPlan,
+        anonymous: bool,
+    },
 }
 
 /// Turns a `filter` aggregation's query into something that can say, per document,
@@ -228,6 +237,18 @@ impl AggsPlan {
                     factory: make_filter(query, env)?,
                     children: AggsPlan::compile_with(aggs, env, make_filter)?,
                 },
+                Aggregation::Filters {
+                    buckets,
+                    aggs,
+                    anonymous,
+                } => AggSpec::Filters {
+                    buckets: buckets
+                        .iter()
+                        .map(|b| Ok((b.key.clone(), make_filter(&b.query, env)?)))
+                        .collect::<Result<Vec<_>>>()?,
+                    children: AggsPlan::compile_with(aggs, env, make_filter)?,
+                    anonymous: *anonymous,
+                },
             };
             specs.push((name.clone(), spec));
         }
@@ -252,6 +273,19 @@ impl AggsPlan {
                     doc_count: 0,
                     children: Box::new(children.for_segment(reader, ff)?),
                 },
+                AggSpec::Filters {
+                    buckets, children, ..
+                } => {
+                    let mut nodes = Vec::with_capacity(buckets.len());
+                    for (_, factory) in buckets {
+                        nodes.push((
+                            factory.for_segment(reader, ff)?,
+                            0u64,
+                            Box::new(children.for_segment(reader, ff)?),
+                        ));
+                    }
+                    SegAgg::Filters(nodes)
+                }
             });
         }
         Ok(SegAggs { nodes })
@@ -535,6 +569,24 @@ impl AggsPlan {
                     *doc_count += 1;
                     child_plan.collect(children, doc, ff, eval);
                 }
+                (
+                    SegAgg::Filters(nodes),
+                    AggSpec::Filters {
+                        children: child_plan,
+                        ..
+                    },
+                ) => {
+                    // Every bucket sees every document: a `filters`
+                    // aggregation is a list of independent questions, so one
+                    // document can answer yes to several.
+                    for (pred, doc_count, children) in nodes.iter_mut() {
+                        if !pred.matches(doc, eval) {
+                            continue;
+                        }
+                        *doc_count += 1;
+                        child_plan.collect(children, doc, ff, eval);
+                    }
+                }
                 // Unreachable: state is built from this very plan.
                 _ => {}
             }
@@ -586,6 +638,25 @@ impl AggSpec {
                         .collect(),
                 ),
             },
+            AggSpec::Filters {
+                buckets, children, ..
+            } => AggFruit::Filters(
+                buckets
+                    .iter()
+                    .map(|_| {
+                        (
+                            0u64,
+                            AggFruits(
+                                children
+                                    .specs
+                                    .iter()
+                                    .map(|(_, s)| s.empty_fruit())
+                                    .collect(),
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
         }
     }
 
@@ -636,6 +707,35 @@ impl AggSpec {
                 }
                 serde_json::Value::Object(obj)
             }
+            (
+                AggSpec::Filters {
+                    buckets,
+                    children,
+                    anonymous,
+                },
+                AggFruit::Filters(per_bucket),
+            ) => {
+                let one = |(count, fruits): &(u64, AggFruits)| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("doc_count".into(), json!(count));
+                    for (name, value) in children.merge(vec![fruits.clone()]) {
+                        obj.insert(name, value);
+                    }
+                    serde_json::Value::Object(obj)
+                };
+                // The anonymous form is answered as a list, in the order the
+                // filters were given, because that position is the only name
+                // the client has for them.
+                if *anonymous {
+                    json!({ "buckets": per_bucket.iter().map(one).collect::<Vec<_>>() })
+                } else {
+                    let mut map = serde_json::Map::new();
+                    for ((key, _), fruit) in buckets.iter().zip(per_bucket.iter()) {
+                        map.insert(key.clone(), one(fruit));
+                    }
+                    json!({ "buckets": serde_json::Value::Object(map) })
+                }
+            }
             // Unreachable: fruits are built from this very plan.
             _ => serde_json::Value::Null,
         }
@@ -659,6 +759,7 @@ pub enum AggFruit {
     ValueCount(u64),
     Stats(StatsAcc),
     Filter { doc_count: u64, children: AggFruits },
+    Filters(Vec<(u64, AggFruits)>),
 }
 
 /// One segment's results for a whole aggregation level, in plan order.
@@ -696,6 +797,14 @@ impl AggFruit {
                     slot.merge(value);
                 }
             }
+            (AggFruit::Filters(a), AggFruit::Filters(b)) => {
+                for ((count, children), (b_count, b_children)) in a.iter_mut().zip(b) {
+                    *count += b_count;
+                    for (slot, value) in children.0.iter_mut().zip(b_children.0) {
+                        slot.merge(value);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -710,6 +819,7 @@ impl SegAgg {
             SegAgg::ValueCount(_) => "value_count",
             SegAgg::Stats(_) => "stats",
             SegAgg::Filter { .. } => "filter",
+            SegAgg::Filters(_) => "filters",
         }
     }
 }
@@ -815,6 +925,7 @@ enum SegAgg {
         doc_count: u64,
         children: Box<SegAggs>,
     },
+    Filters(Vec<(Box<dyn DocPredicate>, u64, Box<SegAggs>)>),
 }
 
 /// One segment's aggregation state.
@@ -868,6 +979,16 @@ impl AggsPlan {
                         doc_count,
                         children: plan.harvest_segment(*children, ff),
                     },
+                    (SegAgg::Filters(nodes), AggSpec::Filters { children: plan, .. }) => {
+                        AggFruit::Filters(
+                            nodes
+                                .into_iter()
+                                .map(|(_, count, children)| {
+                                    (count, plan.harvest_segment(*children, ff))
+                                })
+                                .collect(),
+                        )
+                    }
                     // `for_segment` builds one node per spec, in order, so the pairs
                     // above are exhaustive in practice.
                     (node, _) => {

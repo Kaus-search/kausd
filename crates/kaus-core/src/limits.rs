@@ -246,6 +246,22 @@ impl Limits {
                     self.check_query(query)?;
                     1usize.saturating_add(self.count_buckets(aggs, depth + 1)?)
                 }
+                // Each bucket is its own predicate, run over every matching
+                // document, and carries its own copy of the sub-aggregations.
+                // Counting the whole thing as one would let a request ask for
+                // a thousand filters under a limit meant to stop ten.
+                Aggregation::Filters { buckets, aggs, .. } => {
+                    let mut n = 0usize;
+                    let sub = self.count_buckets(aggs, depth + 1)?;
+                    for b in buckets {
+                        self.check_query(&b.query)?;
+                        n = n.saturating_add(1usize.saturating_add(sub));
+                        if n > self.max_agg_buckets {
+                            return Ok(n);
+                        }
+                    }
+                    n
+                }
             };
             total = total.saturating_add(n);
             if total > self.max_agg_buckets {
@@ -461,6 +477,51 @@ mod tests {
         );
         let e = Limits::default().check(&r).unwrap_err();
         assert!(e.to_string().contains("buckets"), "{e}");
+    }
+
+    /// A `filters` aggregation runs one predicate per bucket over every
+    /// matching document, so a thousand buckets is a thousand filters. If it
+    /// counted as one, the limit meant to stop ten would let through any
+    /// number.
+    #[test]
+    fn a_filters_aggregation_costs_one_per_bucket() {
+        let mut r = req();
+        r.aggs.insert(
+            "many".into(),
+            Aggregation::Filters {
+                buckets: (0..100_000)
+                    .map(|i| crate::search::FilterBucket {
+                        key: format!("b{i}"),
+                        query: Query::MatchAll,
+                    })
+                    .collect(),
+                aggs: BTreeMap::new(),
+                anonymous: false,
+            },
+        );
+        let e = Limits::default().check(&r).unwrap_err();
+        assert!(e.to_string().contains("buckets"), "{e}");
+    }
+
+    /// And a modest one is not refused, so the check counts rather than
+    /// simply disliking the shape.
+    #[test]
+    fn a_small_filters_aggregation_is_allowed() {
+        let mut r = req();
+        r.aggs.insert(
+            "few".into(),
+            Aggregation::Filters {
+                buckets: (0..5)
+                    .map(|i| crate::search::FilterBucket {
+                        key: format!("b{i}"),
+                        query: Query::MatchAll,
+                    })
+                    .collect(),
+                aggs: BTreeMap::new(),
+                anonymous: false,
+            },
+        );
+        assert!(Limits::default().check(&r).is_ok());
     }
 
     #[test]
