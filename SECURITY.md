@@ -91,6 +91,51 @@ somebody's live key.
   grant more than the caller had. But nothing authenticates the *node*: anything that
   can reach the port and hold a valid credential can pose as a peer.
 
+## Fixed
+
+### 1.0.1 — an index named in a request body was not checked (affects 1.0.0)
+
+Two issues, same root. `/{index}/_bulk` takes the index in its path as a
+*default*: an action line may name its own, and that is where the write goes.
+The authorization check only ever saw the path.
+
+```
+a key granted write on "posts" only:
+
+POST /posts/_bulk
+{"index":{"_index":"secrets","_id":"x"}}
+{"id":"x", ...}
+
+1.0.0 -> 201 created, and the document is in "secrets"
+1.0.1 -> 403 security_exception, and it is not
+```
+
+The second is the same hole one layer earlier. Dynamic mapping runs over the
+whole batch before any line is applied, to pay one index rebuild per batch
+rather than one per document, and it resolved the same body-supplied index
+names without checking them. So even once the write was refused, a caller
+could still declare fields on — and thereby rebuild — an index they could not
+write to, which is also a way to make that index do expensive work on demand.
+
+**Who is affected.** Anyone running 1.0.0 with `--auth-file` and a role whose
+write grant is narrower than every index. A deployment with no credentials
+file is not *more* exposed by this, because everything was already open.
+Read-only roles cannot reach either path.
+
+**Fixed in 1.0.1.** Every index a request body names is now checked before it
+is touched, by the write path and by the mapping pass. In a bulk the refusal
+is that item's 403 rather than the request's, since earlier lines have already
+been applied. `/_msearch` and `/_reindex`, both added in 1.0.1 and both naming
+indices in their bodies, were built with the same check.
+
+**If you cannot upgrade**, grant write only through `/{index}/_doc` and
+`/v1/indices/{index}/_bulk` — the native bulk always uses the index in its
+path — or give bulk-writing roles a grant that already covers every index they
+could name, so that naming another is not an escalation.
+
+Found while adding `/_msearch`, by the repository's own test that every route
+must declare a required privilege.
+
 ## Reporting a vulnerability
 
 Open a draft security advisory on the repository, or a regular issue if the problem is

@@ -5,6 +5,50 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.0.1 — an index named in a body is checked too
+
+**A write could name an index the caller had no grant for.** `/{index}/_bulk`
+treats the path index as a default and lets an action line name its own; only
+the path was ever checked. A key granted write on one index could write to any
+other. The same hole sat one layer earlier in the dynamic-mapping pass, which
+declared a document's new fields — rebuilding the index to do it — before any
+line was applied. Both are fixed: every index a body names is checked before
+it is touched. In a bulk a refusal is that item's 403, not the request's,
+because the lines before it have already landed. See SECURITY.md for who is
+affected and what to do if upgrading has to wait.
+
+**`POST /_msearch`.** Several searches in one request body, in either of
+Elasticsearch's spellings. A search that fails occupies its own slot with the
+error and the rest still answer, which is the only reason to batch.
+
+**`POST /_reindex`.** Copies every document matching a query from one index
+into another, synchronously, reading through a scroll so the copy is of the
+source as it was when it began. What is not implemented is refused by name —
+`script`, `max_docs`, `conflicts`, remote sources, `wait_for_completion=false`
+— because a reindex that quietly dropped half its instructions produces a copy
+that looks right and is not.
+
+**The `filters` aggregation.** Several named buckets over one pass, each its
+own predicate. The buckets are independent questions rather than a partition,
+so a document matching two is counted in both. The request cost limit counts
+one per bucket; counting the whole aggregation as one would have let a limit
+set to stop ten admit ten thousand.
+
+**`_id` names the schema's id field** in any query, sort or aggregation. An
+`ids` query and `{"term": {"_id": ...}}` — how every client pins a document to
+the top of a result — previously matched nothing.
+
+**A date range accepts the spelling a document is written with.** A range
+bound given as `"2026-12-14T07:32:36Z"` was refused while the same string was
+accepted on the way in.
+
+**`intersects(a, b)`** in the expression language, for the common shape of a
+scripted ranker that loops over a list to find a tier.
+
+Not a change to the engine: a Python bytecode cache was tracked since 1.0.0
+and carried the absolute path it was compiled from. It is untracked and
+ignored now, and still present in the history of 1.0.0.
+
 ## 1.0.0 — across machines, and a door on the front
 
 0.2 split an index into shards inside one process. This spreads those shards
