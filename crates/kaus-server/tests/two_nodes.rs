@@ -68,19 +68,32 @@ fn node(dir: &std::path::Path, id: &str, addr: &str, peers: Vec<String>) -> Conf
     cfg
 }
 
-/// A free port, released again straight away.
+/// Two free ports, chosen together and released together.
 ///
 /// Each node has to be told the other's address before either starts, and
-/// `127.0.0.1:0` only reveals a port once it is already listening. Taking two
-/// ports and letting them go is the usual way out of that, and the window in
-/// which something else could take one is not worth a port-allocation
-/// protocol in a test.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("its address")
-        .port()
+/// `127.0.0.1:0` only reveals a port once it is already listening, so the
+/// ports have to be taken and let go before the nodes bind them.
+///
+/// **Both listeners are held at once.** Taking one port, dropping it, then
+/// asking for another lets the operating system hand back the port just
+/// released -- the two nodes are then told to bind the same one, and the
+/// second fails. Holding both open until both numbers are known makes that
+/// impossible. CI caught this as a bind failure in
+/// `a_search_without_a_routing_key_asks_every_node_and_merges`.
+///
+/// What is left is the window between releasing and binding, where another
+/// process could take one. Closing that would mean passing listeners into
+/// `start`, shaping the server's API around a test; the window is a few
+/// microseconds and the same-port bug above was the one actually being hit.
+fn free_ports() -> (u16, u16) {
+    let a = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let b = std::net::TcpListener::bind("127.0.0.1:0").expect("another free port");
+    let ports = (
+        a.local_addr().expect("its address").port(),
+        b.local_addr().expect("its address").port(),
+    );
+    assert_ne!(ports.0, ports.1, "two live listeners cannot share a port");
+    ports
 }
 
 /// Which tenant lands on which node, worked out the way the engine does.
@@ -108,7 +121,7 @@ async fn a_request_reaches_the_node_that_holds_its_shard() {
 
     // Both addresses are decided before either node starts, because each has
     // to be told where the other is.
-    let (port_a, port_b) = (free_port(), free_port());
+    let (port_a, port_b) = free_ports();
     let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
     let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
 
@@ -217,7 +230,7 @@ impl Cluster {
     async fn start(nodes: [&str; 4]) -> Cluster {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
-        let (port_a, port_b) = (free_port(), free_port());
+        let (port_a, port_b) = free_ports();
         let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
         let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
         let a = kaus_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
@@ -504,7 +517,7 @@ async fn post_as(base: &str, path: &str, body: Value, user: &str, pw: &str) -> (
 async fn a_search_across_nodes_carries_the_callers_credentials() {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
-    let (port_a, port_b) = (free_port(), free_port());
+    let (port_a, port_b) = free_ports();
     let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
     let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
 
@@ -651,7 +664,7 @@ async fn start_pair(
 ) {
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
-    let (port_a, port_b) = (free_port(), free_port());
+    let (port_a, port_b) = free_ports();
     let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
     let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
     let a = kaus_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
@@ -1156,7 +1169,7 @@ async fn creating_an_index_reaches_every_node_it_places_shards_on() {
     // scattered search, and nothing said so until a write failed.
     let dir_a = tempfile::tempdir().unwrap();
     let dir_b = tempfile::tempdir().unwrap();
-    let (port_a, port_b) = (free_port(), free_port());
+    let (port_a, port_b) = free_ports();
     let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
     let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
     let a = kaus_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
