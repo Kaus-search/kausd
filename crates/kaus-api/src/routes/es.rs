@@ -790,6 +790,22 @@ pub async fn search(
     } else {
         serde_json::from_slice(&body)?
     };
+    Ok(Json(
+        search_one(&state, &headers, name, raw, &params).await?,
+    ))
+}
+
+/// One search, from a parsed body: what `POST /{index}/_search` does, and
+/// what each line of an `_msearch` does. Shared so the two cannot drift --
+/// a multi-search whose scoring, limits or forwarding differed from the
+/// single search it stands in for would be worse than not having one.
+async fn search_one(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    name: String,
+    raw: Value,
+    params: &std::collections::HashMap<String, String>,
+) -> ApiResult<Value> {
     let index = state.aliases.resolve_one(&name)?;
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     if req.timeout_ms.is_none() {
@@ -816,7 +832,7 @@ pub async fn search(
         let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
         let mut out = kaus_es::response::search(&name, &resp);
         with_scroll_id(&mut out, &id);
-        return Ok(Json(out));
+        return Ok(out);
     }
     // Across nodes by the same path the native route takes. Going straight
     // to the local engine here meant an Elasticsearch client searching a
@@ -833,12 +849,170 @@ pub async fn search(
             .get("allow_partial_search_results")
             .map(String::as_str),
     )?;
-    let authorization = crate::forward::Peers::authorization(&headers);
-    let forwarded_by = crate::forward::Peers::already_forwarded(&headers);
-    let resp = crate::routes::read::run_search_from(&state, req, forwarded_by, authorization, opts)
+    let authorization = crate::forward::Peers::authorization(headers);
+    let forwarded_by = crate::forward::Peers::already_forwarded(headers);
+    let resp = crate::routes::read::run_search_from(state, req, forwarded_by, authorization, opts)
         .await?
         .0;
-    Ok(Json(kaus_es::response::search(&name, &resp)))
+    Ok(kaus_es::response::search(&name, &resp))
+}
+
+/// `POST /_msearch` and `POST /{index}/_msearch` -- several searches in one
+/// request body.
+///
+/// The body is NDJSON in pairs: a header line naming the index, then the
+/// search itself.
+///
+/// ```text
+/// {"index": "posters"}
+/// {"query": {"match": {"title": "road"}}, "size": 3}
+/// {"index": "circles"}
+/// {"query": {"match_all": {}}}
+/// ```
+///
+/// **A search that fails does not fail the request.** Its slot in
+/// `responses` holds that error and its status, and the rest still answer,
+/// which is the whole reason a client batches: one bad index name should not
+/// cost it the other nine answers. The response is 200 even when every one
+/// of them failed, matching Elasticsearch.
+///
+/// The searches run one after another rather than at once. Elasticsearch
+/// runs them concurrently; here the saving is the round trips, not the
+/// server-side parallelism, and a batch that could start an unbounded number
+/// of concurrent searches is a way to drive one node's load from one
+/// request.
+pub async fn msearch(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    msearch_inner(state, headers, caller.map(|c| c.0), None, params, body).await
+}
+
+/// `POST /{index}/_msearch` -- header lines may leave the index to the path.
+pub async fn msearch_for_index(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(index): Path<String>,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    msearch_inner(
+        state,
+        headers,
+        caller.map(|c| c.0),
+        Some(index),
+        params,
+        body,
+    )
+    .await
+}
+
+async fn msearch_inner(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    caller: Option<crate::guard::Caller>,
+    path_index: Option<String>,
+    params: std::collections::HashMap<String, String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let text = std::str::from_utf8(&body)
+        .map_err(|_| bad("an _msearch body must be UTF-8 NDJSON".to_string()))?;
+
+    // Pair the lines up first, so a body that is malformed as a whole is
+    // refused as a whole. Only a search that fails on its own terms gets an
+    // error slot; "your request is not NDJSON" is not one of those.
+    let mut pairs: Vec<(Value, Value)> = Vec::new();
+    let mut header: Option<Value> = None;
+    for (n, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_str(line).map_err(|e| bad(format!("_msearch line {}: {e}", n + 1)))?;
+        match header.take() {
+            None => header = Some(v),
+            Some(h) => pairs.push((h, v)),
+        }
+    }
+    if header.is_some() {
+        return Err(bad(
+            "_msearch ended on a header with no search after it; the body is              pairs of lines, one naming the index and one holding the search"
+                .to_string(),
+        ));
+    }
+
+    let mut responses = Vec::with_capacity(pairs.len());
+    for (head, search) in pairs {
+        let index = match head.get("index") {
+            Some(Value::String(s)) => Some(s.clone()),
+            // `{"index": ["a", "b"]}` is Elasticsearch asking for one search
+            // over several indices, which Kaus does not do -- the same
+            // refusal `/_search` gives, in the slot it belongs to.
+            Some(Value::Array(_)) => {
+                responses.push(kaus_es::response::error(
+                    400,
+                    "illegal_argument_exception",
+                    "Kaus searches one index at a time, so a list of indices in \
+                     an _msearch header is not supported. Give one index per \
+                     header line.",
+                ));
+                continue;
+            }
+            _ => None,
+        };
+        let name = match index.or_else(|| path_index.clone()) {
+            Some(n) => n,
+            None => {
+                responses.push(kaus_es::response::error(
+                    400,
+                    "illegal_argument_exception",
+                    "this _msearch header names no index, and the request was not \
+                     sent to /{index}/_msearch",
+                ));
+                continue;
+            }
+        };
+        // The guard checked the path, not this header's index.
+        if let Err(e) = authorize_index(
+            &state,
+            caller.as_ref(),
+            kaus_auth::Action::Read(name.clone()),
+        ) {
+            let kind = es_error_type(crate::error::error_type(&e.0));
+            responses.push(kaus_es::response::error(
+                e.status().as_u16(),
+                kind,
+                &e.0.to_string(),
+            ));
+            continue;
+        }
+        match search_one(&state, &headers, name, search, &params).await {
+            Ok(mut out) => {
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("status".into(), json!(200));
+                }
+                responses.push(out);
+            }
+            Err(e) => {
+                // The same envelope every other Elasticsearch route gives,
+                // carrying `type` and `reason` -- the two fields the Ruby
+                // client and Searchkick read to tell one kind of failure from
+                // another. The native error body spells it `message`, so
+                // building this slot by hand made _msearch the one route
+                // whose errors a client could not interpret.
+                let status = e.status().as_u16();
+                let kind = es_error_type(crate::error::error_type(&e.0));
+                responses.push(kaus_es::response::error(status, kind, &e.0.to_string()));
+            }
+        }
+    }
+
+    Ok(Json(json!({ "responses": responses })))
 }
 
 /// How long a scroll is held when the caller does not say.
@@ -970,10 +1144,11 @@ pub async fn count(
 pub async fn bulk(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    bulk_inner(state, &headers, None, params, body).await
+    bulk_inner(state, &headers, caller.map(|c| c.0), None, params, body).await
 }
 
 /// `POST /{index}/_bulk` -- actions may leave the index to the path.
@@ -981,10 +1156,19 @@ pub async fn bulk_for_index(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path(index): Path<String>,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
-    bulk_inner(state, &headers, Some(index), params, body).await
+    bulk_inner(
+        state,
+        &headers,
+        caller.map(|c| c.0),
+        Some(index),
+        params,
+        body,
+    )
+    .await
 }
 
 /// Declare every field this batch needs that its index does not have yet.
@@ -1054,9 +1238,43 @@ async fn declare_missing_fields(
     Ok(())
 }
 
+/// Check that this caller may touch an index the *body* named.
+///
+/// A path like `/{index}/_bulk` or `/{index}/_msearch` carries an index, and
+/// the guard checks the caller against that one before the handler runs. But
+/// the path index is only a default: an action line or a search header may
+/// name another, and until this existed nothing checked those. A key granted
+/// `write` on one index could send `{"index":{"_index":"other"}}` to
+/// `/{index}/_bulk` and the document landed in `other`.
+///
+/// Fails closed. If credentials are configured and no identity reached the
+/// handler, that is a bug in the chain rather than permission to proceed, so
+/// it is refused.
+fn authorize_index(
+    state: &AppState,
+    caller: Option<&crate::guard::Caller>,
+    action: kaus_auth::Action,
+) -> ApiResult<()> {
+    if state.auth.is_open() {
+        return Ok(());
+    }
+    let Some(who) = caller else {
+        return Err(ApiError(KausError::Forbidden(
+            "this request names an index in its body and carries no identity \
+             to check against"
+                .to_string(),
+        )));
+    };
+    state
+        .auth
+        .authorize(&who.0, &action)
+        .map_err(|e| ApiError(KausError::Forbidden(e.to_string())))
+}
+
 async fn bulk_inner(
     state: AppState,
     headers: &axum::http::HeaderMap,
+    caller: Option<crate::guard::Caller>,
     default_index: Option<String>,
     params: UrlQuery<RefreshParams>,
     body: Bytes,
@@ -1069,6 +1287,10 @@ async fn bulk_inner(
     let mut items = Vec::with_capacity(ops.len());
     let mut errored = false;
     let mut touched: Vec<String> = Vec::new();
+    // Indices this caller named but may not write to, so the check is paid
+    // once however many lines name them.
+    let mut refused: Vec<String> = Vec::new();
+    let mut refusal: Option<String> = None;
 
     // Dynamic mapping, once for the batch rather than once per document.
     // Adding a field rebuilds the index, so a thousand documents that between
@@ -1082,8 +1304,36 @@ async fn bulk_inner(
             .or_else(|| default_index.clone())
             .ok_or_else(|| bad("a bulk action names no index, and neither did the path"))?;
         let target = state.aliases.resolve_one(&named)?;
-        if !touched.contains(&target) {
-            touched.push(target.clone());
+        if !touched.contains(&target) && !refused.contains(&target) {
+            // First time this batch has named this index: check the caller
+            // may write to it, because the guard only saw the path. A
+            // refusal is this item's error rather than the request's --
+            // earlier lines have already been applied, and bulk reports per
+            // item for exactly that reason.
+            if let Err(e) = authorize_index(
+                &state,
+                caller.as_ref(),
+                kaus_auth::Action::Write(target.clone()),
+            ) {
+                refused.push(target.clone());
+                refusal = Some(e.0.to_string());
+            } else {
+                touched.push(target.clone());
+            }
+        }
+        if refused.contains(&target) {
+            errored = true;
+            items.push(json!({op.action.as_str(): {
+                "_index": named,
+                "_id": op.id,
+                "status": 403,
+                "error": {
+                    "type": "security_exception",
+                    "reason": refusal.clone().unwrap_or_else(
+                        || format!("not permitted to write to {target}")),
+                }
+            }}));
+            continue;
         }
 
         let result = apply_one(&state, headers, &target, &op).await;

@@ -901,3 +901,210 @@ async fn a_repository_retention_is_refused_by_name() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(!message.contains("retain"), "{message}");
 }
+
+// --------------------------------------------------------------- _msearch ---
+
+/// Several searches in one request body. The property that matters is that
+/// one failure does not cost the caller the other answers -- that is the
+/// reason to batch at all.
+mod msearch {
+    use super::*;
+
+    async fn seeded() -> Router {
+        let app = with_index().await;
+        let ndjson = [
+            r#"{"op":"index","doc":{"id":"b1","title":"the long road","lang":"en"}}"#,
+            r#"{"op":"index","doc":{"id":"b2","title":"road to nowhere","lang":"en"}}"#,
+            r#"{"op":"index","doc":{"id":"b3","title":"quiet river","lang":"te"}}"#,
+        ]
+        .join("\n");
+        let (status, _) = raw(
+            &app,
+            "POST",
+            "/v1/indices/posts/_bulk?refresh=true",
+            Some(ndjson),
+            "application/x-ndjson",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        app
+    }
+
+    async fn msearch(app: &Router, uri: &str, lines: &[&str]) -> (StatusCode, Value) {
+        raw(
+            app,
+            "POST",
+            uri,
+            Some(lines.join("\n")),
+            "application/x-ndjson",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn each_search_gets_its_own_answer() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/_msearch",
+            &[
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match":{"title":"road"}}}"#,
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let r = body["responses"].as_array().expect("responses");
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0]["hits"]["total"]["value"], 2);
+        assert_eq!(r[0]["status"], 200);
+        assert_eq!(r[1]["hits"]["total"]["value"], 3);
+    }
+
+    /// The whole point: a bad index in the middle must not take the good
+    /// answers with it, and the request itself still succeeds.
+    #[tokio::test]
+    async fn one_failure_does_not_lose_the_others() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/_msearch",
+            &[
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+                r#"{"index":"no-such-index"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match":{"title":"river"}}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the batch itself succeeded");
+        let r = body["responses"].as_array().expect("responses");
+        assert_eq!(r.len(), 3);
+        assert_eq!(r[0]["hits"]["total"]["value"], 3);
+        assert_eq!(r[1]["status"], 404);
+        assert_eq!(r[2]["hits"]["total"]["value"], 1);
+    }
+
+    /// Clients read `error.type` and `error.reason`; the native envelope
+    /// spells the message `message`, so this is worth pinning.
+    #[tokio::test]
+    async fn a_failed_search_carries_the_elasticsearch_envelope() {
+        let app = seeded().await;
+        let (_, body) = msearch(
+            &app,
+            "/_msearch",
+            &[
+                r#"{"index":"no-such-index"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+            ],
+        )
+        .await;
+        let err = &body["responses"][0]["error"];
+        assert_eq!(err["type"], "index_not_found_exception");
+        assert!(
+            err["reason"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no-such-index"),
+            "reason should name the index: {err}"
+        );
+        assert!(
+            err["root_cause"].is_array(),
+            "root_cause is part of the shape"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_path_supplies_the_index_when_a_header_omits_it() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/posts/_msearch",
+            &[r#"{}"#, r#"{"query":{"match":{"title":"road"}}}"#],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["responses"][0]["hits"]["total"]["value"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_header_with_no_index_and_no_path_is_that_slots_error() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/_msearch",
+            &[r#"{}"#, r#"{"query":{"match_all":{}}}"#],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["responses"][0]["status"], 400);
+    }
+
+    /// A body that is not pairs of lines is wrong as a whole, so it is
+    /// refused as a whole rather than answered with error slots.
+    #[tokio::test]
+    async fn a_dangling_header_refuses_the_request() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/_msearch",
+            &[
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+                r#"{"index":"posts"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("pairs of lines"));
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_not_json_refuses_the_request() {
+        let app = seeded().await;
+        let (status, _) = msearch(
+            &app,
+            "/_msearch",
+            &[r#"{"index":"posts"}"#, r#"not json at all"#],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Kaus searches one index at a time, and says so where the caller can
+    /// see which of their searches it applies to.
+    #[tokio::test]
+    async fn a_list_of_indices_in_a_header_is_refused_in_its_slot() {
+        let app = seeded().await;
+        let (status, body) = msearch(
+            &app,
+            "/_msearch",
+            &[
+                r#"{"index":["posts","other"]}"#,
+                r#"{"query":{"match_all":{}}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["responses"][0]["status"], 400);
+        assert!(body["responses"][0]["error"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("one index at a time"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_answers_with_no_responses() {
+        let app = seeded().await;
+        let (status, body) = msearch(&app, "/_msearch", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["responses"].as_array().expect("responses").len(), 0);
+    }
+}

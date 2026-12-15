@@ -228,6 +228,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{index}/_rollover/{new_index}", post(es::rollover_to))
         .route("/_bulk", post(es::bulk))
         .route("/_search", post(es::search_all).get(es::search_all))
+        .route("/_msearch", post(es::msearch).get(es::msearch))
         // Scrolls. Registered before `/{index}/_search` so `_search` is not
         // read as an index name.
         .route(
@@ -258,6 +259,10 @@ pub fn router(state: AppState) -> Router {
         .route("/{index}/_refresh", post(es::refresh).get(es::refresh))
         .route("/{index}/_flush", post(es::refresh))
         .route("/{index}/_search", post(es::search).get(es::search))
+        .route(
+            "/{index}/_msearch",
+            post(es::msearch_for_index).get(es::msearch_for_index),
+        )
         .route("/{index}/_count", post(es::count).get(es::count))
         .route("/{index}/_bulk", post(es::bulk_for_index))
         .route("/{index}/_delete_by_query", post(es::delete_by_query))

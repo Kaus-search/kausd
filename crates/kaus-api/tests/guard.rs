@@ -732,3 +732,159 @@ async fn the_probes_are_never_rate_limited() {
     let (limited, _, _) = call(&app, "GET", "/v1/indices", Some(&admin), None).await;
     assert_eq!(limited, StatusCode::TOO_MANY_REQUESTS);
 }
+
+// ------------------------------------------- an index named in the body ---
+
+/// A path like `/{index}/_bulk` carries an index and the guard checks the
+/// caller against it -- but that index is only a *default*. An action line
+/// may name another, and nothing used to check those: a key granted `write`
+/// on one index could post `{"index":{"_index":"secrets"}}` to
+/// `/posts/_bulk` and the document landed in `secrets`.
+mod body_named_index {
+    use super::*;
+
+    async fn two_indices() -> (Router, String) {
+        let (app, sec) = secured();
+        let admin = basic("admin", "admin-pw");
+        call(
+            &app,
+            "PUT",
+            "/v1/indices/posts",
+            Some(&admin),
+            Some(schema()),
+        )
+        .await;
+        call(
+            &app,
+            "PUT",
+            "/v1/indices/secrets",
+            Some(&admin),
+            Some(schema()),
+        )
+        .await;
+        (app, sec)
+    }
+
+    async fn ndjson(app: &Router, uri: &str, auth: &str, lines: &[&str]) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/x-ndjson")
+            .header("authorization", auth)
+            .body(Body::from(lines.join("\n")))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_bulk_line_may_not_name_an_index_the_caller_cannot_write() {
+        let (app, sec) = two_indices().await;
+        // `shipper` holds write on `posts` only.
+        let (_, body) = ndjson(
+            &app,
+            "/posts/_bulk?refresh=true",
+            &apikey("shipper", &sec),
+            &[
+                r#"{"index":{"_index":"secrets","_id":"stolen"}}"#,
+                r#"{"id":"stolen","title":"written by someone who may not"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(body["errors"], true);
+        assert_eq!(body["items"][0]["index"]["status"], 403);
+        assert_eq!(
+            body["items"][0]["index"]["error"]["type"],
+            "security_exception"
+        );
+
+        // And it really did not land.
+        let (found, doc, _) = call(
+            &app,
+            "GET",
+            "/secrets/_doc/stolen",
+            Some(&basic("admin", "admin-pw")),
+            None,
+        )
+        .await;
+        assert_eq!(
+            found,
+            StatusCode::NOT_FOUND,
+            "the document was written: {doc}"
+        );
+    }
+
+    /// The refusal is this item's, not the batch's: lines the caller may
+    /// write still apply, which is what per-item status is for.
+    #[tokio::test]
+    async fn the_lines_the_caller_may_write_still_land() {
+        let (app, sec) = two_indices().await;
+        let (_, body) = ndjson(
+            &app,
+            "/posts/_bulk?refresh=true",
+            &apikey("shipper", &sec),
+            &[
+                r#"{"index":{"_index":"posts","_id":"mine"}}"#,
+                r#"{"id":"mine","title":"allowed"}"#,
+                r#"{"index":{"_index":"secrets","_id":"theirs"}}"#,
+                r#"{"id":"theirs","title":"refused"}"#,
+                r#"{"index":{"_index":"posts","_id":"mine2"}}"#,
+                r#"{"id":"mine2","title":"also allowed"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(body["items"][0]["index"]["status"], 201);
+        assert_eq!(body["items"][1]["index"]["status"], 403);
+        assert_eq!(body["items"][2]["index"]["status"], 201);
+    }
+
+    /// Nothing changes for the ordinary case: the path index, which the
+    /// guard already approved.
+    #[tokio::test]
+    async fn the_ordinary_bulk_is_untouched() {
+        let (app, sec) = two_indices().await;
+        let (status, body) = ndjson(
+            &app,
+            "/posts/_bulk?refresh=true",
+            &apikey("shipper", &sec),
+            &[
+                r#"{"index":{"_id":"plain"}}"#,
+                r#"{"id":"plain","title":"no index named at all"}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["errors"], false);
+        assert_eq!(body["items"][0]["index"]["status"], 201);
+    }
+
+    /// `_msearch` header lines have the same shape of hole.
+    #[tokio::test]
+    async fn an_msearch_header_may_not_name_an_index_the_caller_cannot_read() {
+        let (app, _) = two_indices().await;
+        // `reader` holds read on `posts*` only.
+        let (status, body) = ndjson(
+            &app,
+            "/posts/_msearch",
+            &basic("reader", "reader-pw"),
+            &[
+                r#"{"index":"posts"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+                r#"{"index":"secrets"}"#,
+                r#"{"query":{"match_all":{}}}"#,
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["responses"][0]["status"], 200, "{body}");
+        assert_eq!(body["responses"][1]["status"], 403, "{body}");
+        assert_eq!(body["responses"][1]["error"]["type"], "security_exception");
+    }
+}

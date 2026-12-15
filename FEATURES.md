@@ -896,8 +896,9 @@ Caveats:
   should not be able to read the index back, and saying so costs one more grant
   in the file.
 - **A request that may touch indices its path does not name needs a grant over
-  every index.** `/_search` with no index, and `/_bulk` whose lines each name
-  their own, cannot have their index set worked out from the path. Narrowing
+  every index.** `/_search` with no index, and `/_bulk` and `/_msearch` whose
+  lines each name their own, cannot have their index set worked out from the
+  path. Narrowing
   them by reading the body and filtering results is a much larger feature;
   refusing is the answer that cannot leak a document.
 - A path this build does not serve is a 404 rather than a 403, so a prober
@@ -1195,7 +1196,7 @@ There is also an Elasticsearch-compatible surface at the root —
 `/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`,
 `/{index}/_mapping`, `/{index}/_delete_by_query`, `/_aliases`,
 `/_index_template/{name}`, `/{index}/_rollover`, `/_cluster/health`,
-`/_search/scroll` and their kin. It is a translation layer over the same engine,
+`/_msearch`, `/_search/scroll` and their kin. It is a translation layer over the same engine,
 not a second implementation, and [docs/opensearch.md](docs/opensearch.md) says
 where it differs.
 
