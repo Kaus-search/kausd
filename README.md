@@ -20,8 +20,7 @@ python3 scripts/demo.py  # a like reorders the results; no document is rewritten
 **It is not a drop-in replacement for OpenSearch.** A large part of the API is
 there and a differential suite checks 60 query shapes against a real
 OpenSearch, but there is no vector search, no suggesters, no synonyms, no
-date-histogram or percentile aggregations, no cross-index `/_search`, and no
-document- or field-level security. [FEATURES.md](FEATURES.md#not-implemented) is the specific list,
+cross-index `/_search`, and no document- or field-level security. [FEATURES.md](FEATURES.md#not-implemented) is the specific list,
 with the code cited for each.
 
 > **Young.** Version 1.0.0, one author, **no production users**. The version

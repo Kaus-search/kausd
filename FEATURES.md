@@ -449,7 +449,7 @@ Caveats:
 - `stats` over no values returns `{"count": 0, "min": null, "max": null,
   "sum": 0.0, "avg": null}`, matching what the engines people migrate from return.
 - Only `filter` nests. There are no sub-aggregations under `terms` or `range`, no
-  date histogram, no percentiles, no nested/reverse-nested, no pipeline
+  calendar-interval histogram, no percentile ranks, no nested/reverse-nested, no pipeline
   aggregations.
 - Aggregations honour the request deadline; a search cut short returns partial
   aggregation results alongside `timed_out: true`.

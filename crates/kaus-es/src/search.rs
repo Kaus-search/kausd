@@ -322,6 +322,45 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         "min" | "max" | "avg" | "sum" => Ok(Aggregation::Stats {
             field: field(body)?,
         }),
+        "percentiles" => {
+            no_sub("percentiles")?;
+            let percents = match body.get("percents") {
+                Some(v) => {
+                    let arr = v
+                        .as_array()
+                        .ok_or_else(|| bad("`percents` must be an array of numbers"))?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for p in arr {
+                        let p = p
+                            .as_f64()
+                            .ok_or_else(|| bad("`percents` must be an array of numbers"))?;
+                        if !(0.0..=100.0).contains(&p) {
+                            return Err(bad(format!("percentile {p} is outside 0 to 100")));
+                        }
+                        out.push(p);
+                    }
+                    out
+                }
+                None => vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0],
+            };
+            if body.get("hdr").is_some() || body.get("tdigest").is_some() {
+                return Err(bad(
+                    "`hdr` and `tdigest` tune Elasticsearch's own sketches. Kaus uses \
+                     one sketch with a fixed, published error and nothing to tune, so \
+                     accepting these would imply a knob that does not exist"
+                        .to_string(),
+                ));
+            }
+            Ok(Aggregation::Percentiles {
+                field: field(body)?,
+                percents,
+            })
+        }
+        "percentile_ranks" => Err(bad(
+            "`percentile_ranks` asks the inverse question -- which percentile a given \
+             value sits at -- and is not implemented. `percentiles` is"
+                .to_string(),
+        )),
         "date_histogram" | "histogram" => {
             no_sub(kind.as_str())?;
             if body.get("calendar_interval").is_some() {

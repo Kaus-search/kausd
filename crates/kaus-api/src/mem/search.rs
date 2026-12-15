@@ -696,6 +696,26 @@ pub fn aggregate(
     };
     tracing::trace!(agg = name, "computing aggregation");
     Ok(match agg {
+        Aggregation::Percentiles { field, percents } => {
+            // The same sketch the Tantivy engine uses, so the two answer
+            // alike: a test that passes here and fails there would be
+            // measuring the engines rather than the aggregation.
+            let mut sketch = kaus_collect::sketch::Percentiles::default();
+            for v in numeric(field) {
+                sketch.push(v);
+            }
+            let mut values = serde_json::Map::new();
+            for p in percents {
+                values.insert(
+                    format!("{p:.1}"),
+                    match sketch.percentile(*p) {
+                        Some(v) => serde_json::json!(v),
+                        None => serde_json::Value::Null,
+                    },
+                );
+            }
+            serde_json::json!({ "values": serde_json::Value::Object(values) })
+        }
         Aggregation::DateHistogram {
             field,
             interval_ms,

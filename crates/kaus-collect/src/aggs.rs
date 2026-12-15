@@ -165,6 +165,10 @@ enum AggSpec {
     Stats {
         slot: usize,
     },
+    Percentiles {
+        slot: usize,
+        percents: Vec<f64>,
+    },
     DateHistogram {
         slot: usize,
         interval_ms: i64,
@@ -260,6 +264,10 @@ impl AggsPlan {
                         max_buckets: kaus_core::limits::Limits::default().max_agg_buckets,
                     }
                 }
+                Aggregation::Percentiles { field, percents } => AggSpec::Percentiles {
+                    slot: env.fast_slot(field)?,
+                    percents: percents.clone(),
+                },
                 Aggregation::Stats { field } => AggSpec::Stats {
                     slot: env.fast_slot(field)?,
                 },
@@ -298,6 +306,9 @@ impl AggsPlan {
                 AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
                 AggSpec::DateHistogram { .. } => SegAgg::DateHistogram(HashMap::new()),
+                AggSpec::Percentiles { .. } => {
+                    SegAgg::Percentiles(crate::sketch::Percentiles::default())
+                }
                 AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
                 AggSpec::Filter { factory, children } => SegAgg::Filter {
                     pred: factory.for_segment(reader, ff)?,
@@ -487,6 +498,12 @@ impl AggsPlan {
                     fields::has_num_column(ff, *slot)
                 }
                 (SegAgg::Stats(_), AggSpec::Stats { slot }) => fields::has_num_column(ff, *slot),
+                // Unlike `date_histogram`, a percentile is over values and not
+                // over documents: a document holding three values contributes
+                // three, exactly as `stats` does. So this path is safe here.
+                (SegAgg::Percentiles(_), AggSpec::Percentiles { slot, .. }) => {
+                    fields::has_num_column(ff, *slot)
+                }
                 (SegAgg::ValueCount(_), AggSpec::ValueCount { slot }) => {
                     fields::has_any_column(ff, *slot)
                 }
@@ -516,6 +533,9 @@ impl AggsPlan {
                             }
                         }
                     });
+                }
+                (SegAgg::Percentiles(p), AggSpec::Percentiles { slot, .. }) => {
+                    fields::for_each_num_in_range(ff, *slot, docs.clone(), &mut |v| p.push(v));
                 }
                 (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
                     fields::for_each_num_in_range(ff, *slot, docs.clone(), &mut |v| acc.push(v));
@@ -611,6 +631,9 @@ impl AggsPlan {
                         *h.entry(bucket).or_insert(0) += 1;
                     });
                 }
+                (SegAgg::Percentiles(p), AggSpec::Percentiles { slot, .. }) => {
+                    fields::for_each_num(ff, *slot, doc, |v| p.push(v));
+                }
                 (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
                     fields::for_each_num(ff, *slot, doc, |v| acc.push(v));
                 }
@@ -687,6 +710,9 @@ impl AggSpec {
         match self {
             AggSpec::Terms { .. } => AggFruit::Terms(HashMap::new()),
             AggSpec::DateHistogram { .. } => AggFruit::DateHistogram(HashMap::new()),
+            AggSpec::Percentiles { .. } => {
+                AggFruit::Percentiles(crate::sketch::Percentiles::default())
+            }
             AggSpec::Range { ranges, .. } => AggFruit::Range(vec![0; ranges.len()]),
             AggSpec::Cardinality { .. } => AggFruit::Cardinality(HashSet::new()),
             AggSpec::ValueCount { .. } => AggFruit::ValueCount(0),
@@ -815,6 +841,23 @@ impl AggSpec {
             }
             (AggSpec::ValueCount { .. }, AggFruit::ValueCount(n)) => json!({ "value": n }),
             (AggSpec::Stats { .. }, AggFruit::Stats(acc)) => acc.to_json(),
+            (AggSpec::Percentiles { percents, .. }, AggFruit::Percentiles(sketch)) => {
+                // Keyed by percentile, as Elasticsearch answers it. A null
+                // means nothing was counted, which is a different fact from a
+                // zero and is worth keeping apart.
+                let mut values = serde_json::Map::new();
+                for p in percents {
+                    values.insert(
+                        // `50.0` rather than `50`, matching Elasticsearch's keys.
+                        format!("{p:.1}"),
+                        match sketch.percentile(*p) {
+                            Some(v) => json!(v),
+                            None => serde_json::Value::Null,
+                        },
+                    );
+                }
+                json!({ "values": serde_json::Value::Object(values) })
+            }
             (
                 AggSpec::Filter { children, .. },
                 AggFruit::Filter {
@@ -878,6 +921,7 @@ fn range_key(r: &RangeBucket) -> String {
 pub enum AggFruit {
     Terms(HashMap<AggKey, u64>),
     DateHistogram(HashMap<i64, u64>),
+    Percentiles(crate::sketch::Percentiles),
     Range(Vec<u64>),
     Cardinality(HashSet<AggKey>),
     ValueCount(u64),
@@ -893,6 +937,7 @@ pub struct AggFruits(pub Vec<AggFruit>);
 impl AggFruit {
     fn merge(&mut self, other: AggFruit) {
         match (self, other) {
+            (AggFruit::Percentiles(a), AggFruit::Percentiles(b)) => a.merge(&b),
             (AggFruit::DateHistogram(a), AggFruit::DateHistogram(b)) => {
                 for (k, n) in b {
                     *a.entry(k).or_insert(0) += n;
@@ -944,6 +989,7 @@ impl SegAgg {
         match self {
             SegAgg::Terms(_) => "terms",
             SegAgg::DateHistogram(_) => "date_histogram",
+            SegAgg::Percentiles(_) => "percentiles",
             SegAgg::Range(_) => "range",
             SegAgg::Cardinality(_) => "cardinality",
             SegAgg::ValueCount(_) => "value_count",
@@ -1047,6 +1093,7 @@ fn terms_counter(ff: &SegmentFastFields, slot: usize) -> TermCounts {
 enum SegAgg {
     Terms(TermCounts),
     DateHistogram(HashMap<i64, u64>),
+    Percentiles(crate::sketch::Percentiles),
     Range(Vec<u64>),
     Cardinality(SegSet<SegKey>),
     ValueCount(u64),
@@ -1080,6 +1127,9 @@ impl AggsPlan {
                 .into_iter()
                 .zip(self.specs.iter())
                 .map(|(node, (_, spec))| match (node, spec) {
+                    (SegAgg::Percentiles(p), AggSpec::Percentiles { .. }) => {
+                        AggFruit::Percentiles(p)
+                    }
                     (SegAgg::DateHistogram(h), AggSpec::DateHistogram { .. }) => {
                         // Bucket keys are epoch milliseconds, which mean the same
                         // thing in every segment, so unlike a term ordinal there

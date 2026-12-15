@@ -102,6 +102,15 @@ pub enum Aggregation {
     Stats {
         field: String,
     },
+    /// Approximate percentiles. The rank is exact; the value is rounded to
+    /// the bucket it fell in, within a published relative error. Everything
+    /// else here is exact, but an exact percentile needs every value kept
+    /// until the end, which is the unbounded growth this engine avoids.
+    Percentiles {
+        field: String,
+        #[serde(default = "default_percents")]
+        percents: Vec<f64>,
+    },
     /// Counts per fixed-width time bucket, keyed by the bucket's start in
     /// epoch milliseconds.
     ///
@@ -149,6 +158,11 @@ pub struct FilterBucket {
 }
 fn agg_size() -> usize {
     10
+}
+
+/// Elasticsearch's defaults, so a request that names none gets the same set.
+fn default_percents() -> Vec<f64> {
+    vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -53,6 +53,7 @@ pub mod eval;
 pub mod fields;
 pub mod filter;
 pub mod sign;
+pub mod sketch;
 pub mod sort;
 pub mod top_hits;
 

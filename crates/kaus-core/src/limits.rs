@@ -241,7 +241,10 @@ impl Limits {
                 // in the module docs about what this check does not cover.
                 Aggregation::Cardinality { .. }
                 | Aggregation::ValueCount { .. }
-                | Aggregation::Stats { .. } => 1,
+                | Aggregation::Stats { .. }
+                // Bounded by `sketch::MAX_BUCKETS` whatever the data does,
+                // which is why it is not counted against the bucket limit.
+                | Aggregation::Percentiles { .. } => 1,
                 // A histogram's buckets come from the data, not the request,
                 // so the request cannot be read to find how many there will
                 // be. What it can be read for is the shape that makes the
