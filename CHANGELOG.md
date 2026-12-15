@@ -5,6 +5,38 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.1.0 — the result list, and words that are the same word
+
+**Highlighting.** `highlight` on a search returns, per field, the fragment
+that matched with the terms wrapped -- `<em>` by default, `pre_tags` and
+`post_tags` to change it, `fragment_size` for how much context. A search
+returned documents and scores and nothing about *where* the query matched,
+which for anything with a result list in front of a person is the missing
+half.
+
+The document is analysed with the analyser that indexed it and the query with
+the analyser that matched it. Comparing raw strings would mark nothing on a
+stemmed field and show a hit with no visible reason. A `filter` clause is not
+highlighted, because it narrowed the set rather than being what the reader is
+looking for; patterns are not, because a wildcard is not a term. One fragment
+per field: `number_of_fragments` and the rest are refused by name.
+
+**Stemming, in eighteen languages.** `running` finds `run`. A field names a
+language analyzer as Elasticsearch names one -- `"analyzer": "english"` -- and
+every language Snowball covers is registered, so an OpenSearch mapping keeps
+its analyzer instead of being flattened to `standard` with a note.
+
+Elasticsearch's language analyzers also drop stop words and these do not, so
+`the` is a term here and is not there. Matching is the same; scores differ.
+The mapping translator says so rather than leaving it to be found by comparing
+relevance against the cluster being migrated from.
+
+The two compose: a document holding "She was running quickly" matches `run`
+and highlights `running`, the word it actually holds.
+
+**Not in this release:** synonyms, which need a decision between index-time
+and query-time expansion rather than a default, and stop-word removal.
+
 ## 1.0.1 — an index named in a body is checked too
 
 **A write could name an index the caller had no grant for.** `/{index}/_bulk`
