@@ -115,6 +115,67 @@ The practical consequence: **Kaus will not use a big machine for writes to one
 index.** Nothing above about eight cores is doing indexing work unless you give
 it more than one index. Buy cores for query concurrency, not for ingest.
 
+## Under load
+
+Everything above is a node at rest. What decides the size of the machine you
+buy is what happens to it during a burst, because an engine whose memory
+triples at peak has to be bought for the peak, all year.
+
+Reproduce it with `scripts/bench-load.py`, which is what produced this table:
+
+```
+kausd --data-dir /tmp/bench --addr 127.0.0.1:9200 &
+python3 scripts/bench-load.py --docs 200000 --cycles 12
+```
+
+200,000 documents of keyword, date, boolean and `rank_feature` fields -- a
+filter-and-rank workload with no full-text search -- on a 10-core laptop,
+one process, one shard, no replicas:
+
+| phase | threads | q/s | p50 | p99 | peak RSS | errors |
+|---|---:|---:|---:|---:|---:|---:|
+| empty node | | | | | 13.7 MB | |
+| after indexing | | | | | 223.7 MB | |
+| steady | 2 | 123 | 17.6 ms | 23.2 ms | 228.4 MB | 0 |
+| **spike (16x)** | 32 | 349 | 87.3 ms | 239.0 ms | **290.7 MB** | 0 |
+| recovery | 2 | 118 | 18.4 ms | 24.5 ms | 290.8 MB | 0 |
+
+**A 16x spike costs about a quarter more memory, not a multiple.** 228 MB to
+291 MB. Latency rises while it lasts -- p99 23 ms to 239 ms -- and returns to
+24.5 ms as soon as it passes, with nothing shed and no request refused. There
+is no heap to have sized wrong beforehand and no collector to pay afterwards.
+
+### Does it come back?
+
+A single spike cannot tell you. Twelve consecutive spikes with the write path
+saturated -- 28 readers and 4 writers, the writers overwriting existing ids so
+the corpus cannot grow -- can:
+
+| | settled RSS |
+|---|---:|
+| first 3 cycles, average | 377.5 MB |
+| last 3 cycles, average | 259.9 MB |
+| **drift** | **-117.7 MB** |
+| idle, 25 s after the last | 181.2 MB |
+
+Memory rises for four cycles and then falls, which is merges compacting the
+segments the overwrites produced. The drift is negative: it ends lighter than
+it started, and lighter again once idle. Document count at the end was still
+exactly 200,000, which is the check that makes the number mean anything --
+a benchmark that appends while it measures is measuring its own data growth,
+and that looks precisely like a leak.
+
+Run-to-run variation is real: a second run of the same test on the same
+machine gave +34% for the spike and -74 MB of drift. The magnitudes move; the
+signs do not.
+
+### What this does not show
+
+One process, one shard, no replicas, synthetic data, a laptop. Nothing here
+says anything about a node under memory pressure from a corpus larger than
+RAM, which nobody has run. A cluster doing replication and failover is doing
+work this is not.
+
 ## Sizing a machine
 
 A starting point, not a guarantee, for one index of N documents averaging

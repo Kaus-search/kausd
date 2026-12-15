@@ -51,17 +51,25 @@
       live counters and per-request parameters rather than as a scripting
       plugin.</p>
 
+    <p class="sub">It also has <strong>no heap to size and no collector to
+      pause it</strong>. A 16&times; traffic spike costs about a quarter more
+      memory rather than a multiple, and twelve consecutive spikes with the
+      write path saturated end <em>lighter</em> than they began. If you are
+      provisioning for your worst day all year, that is the part worth
+      reading: <a href="https://github.com/Kaus-search/kausd/blob/main/docs/sizing.md#under-load">the
+      measurements, and the script that makes them</a>.</p>
+
 <pre><code><span class="c"># kausd on :8080, demo corpus loaded, dashboard included</span>
 docker compose up</code></pre>
 
-    <p class="meta"><span>v1.0.0</span><span>Apache-2.0</span><span>Rust · Tantivy</span><span>one binary</span></p>
+    <p class="meta"><span>v1.0.1</span><span>Apache-2.0</span><span>Rust · Tantivy</span><span>one binary</span></p>
 
     <div class="note">
       <p><strong>It is not a drop-in replacement for OpenSearch.</strong> A large
         part of the API is there, and a differential suite checks 60 query shapes
         against a real OpenSearch, but there is no vector search, no highlighting,
         no suggesters, no stemming or synonyms, no date-histogram or percentile
-        aggregations, no <code>_reindex</code>, no cross-index <code>/_search</code>,
+        aggregations, no cross-index <code>/_search</code>,
         and no document- or field-level security.
         <a href="#limits">What is not built</a> is the specific list.</p>
       <p class="small"><strong>Early.</strong> This engine is young and has
@@ -259,7 +267,11 @@ GET /v1/q/home_feed?user_id=42</code></pre>
       <div class="stat loss"><span class="n">0.88&times;</span><span class="l">indexing<br>OpenSearch wins</span></div>
     </div>
     <p class="caption">OpenSearch 2.17.1. One machine, 200,000 documents over 16
-      tenants, k6 at 40 virtual users.</p>
+      tenants, k6 at 40 virtual users. <strong>The memory ratio depends on the
+      heap you grant OpenSearch</strong>, which it holds whether it needs it or
+      not: against a 2&nbsp;GB heap it is 5.7&times;, and against the smallest
+      heap that still loads the corpus it is closer to 1.7&times;. The figure
+      that does not move is that Kaus has no heap to choose.</p>
 
     <h3>Change the shard count and the result changes sides</h3>
 
@@ -502,8 +514,12 @@ GET /v1/q/home_feed?user_id=42</code></pre>
           <li><strong>No index lifecycle management.</strong> Nothing stores a
             policy, there are no hot/warm tiers, and nothing deletes an old
             index.</li>
-          <li><strong>No reindex API</strong>, and a field cannot be changed or
-            removed.</li>
+          <li><strong><code>_reindex</code> copies between indices</strong> on
+            one node, synchronously, reading through a scroll; what it does not
+            implement -- a script, <code>max_docs</code>, a remote source -- it
+            refuses by name rather than ignoring. A field still cannot be changed
+            or removed in place, so a mapping change is a copy into a new
+            index.</li>
           <li><strong>Loading an OpenSearch snapshot is not possible and not
             planned.</strong> Those hold Lucene codec files Tantivy cannot read.</li>
           <li><strong>A restore will not restore over an index that already
@@ -614,9 +630,10 @@ docker compose up</code></pre>
       <code>_search/scroll</code>, aliases, <code>_cat</code>,
       <code>_cluster/health</code>, index templates and <code>_rollover</code> are
       all at the same paths. <strong>No third-party Elasticsearch client is tested
-      against Kaus in CI</strong>, and none is claimed as supported. There is no
-      <code>_reindex</code> and no snapshot interchange, so moving data is a scroll
-      out and a bulk in:</p>
+      against Kaus in CI</strong>, and none is claimed as supported.
+      <code>_reindex</code> copies between two Kaus indices, but there is no
+      snapshot interchange and no remote source, so moving data <em>in</em> from
+      OpenSearch is still a scroll out and a bulk in:</p>
 
 <pre><code><span class="c"># 1. Translate the mapping. --strict fails unless it translates exactly.</span>
 curl -s localhost:9200/my-index/_mapping &gt; mapping.json
