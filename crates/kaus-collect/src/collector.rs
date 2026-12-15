@@ -52,6 +52,12 @@ pub struct SearchCollector {
 }
 
 impl SearchCollector {
+    /// The error the aggregation collector raised, if any. See
+    /// [`AggsCollector::take_failure`].
+    pub fn take_agg_failure(&self) -> Option<kaus_core::KausError> {
+        self.aggs.as_ref().and_then(|a| a.take_failure())
+    }
+
     pub fn new(fields: Arc<FieldMap>, deadline: Arc<Deadline>) -> Self {
         SearchCollector {
             fields,
@@ -240,7 +246,12 @@ impl Collector for SearchCollector {
                 let timed_out = agg_fruits.iter().any(|(_, t)| *t);
                 (
                     c.plan()
-                        .merge(agg_fruits.into_iter().map(|(f, _)| f).collect()),
+                        .merge(agg_fruits.into_iter().map(|(f, _)| f).collect())
+                        .map_err(|e| {
+                            let msg = e.to_string();
+                            c.stash_failure(e);
+                            tantivy::TantivyError::InvalidArgument(msg)
+                        })?,
                     timed_out,
                 )
             }

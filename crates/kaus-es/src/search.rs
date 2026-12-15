@@ -322,6 +322,57 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         "min" | "max" | "avg" | "sum" => Ok(Aggregation::Stats {
             field: field(body)?,
         }),
+        "date_histogram" | "histogram" => {
+            no_sub(kind.as_str())?;
+            if body.get("calendar_interval").is_some() {
+                return Err(bad(
+                    "`calendar_interval` is not supported: a calendar month is 28 to 31 \
+                     days and a calendar year is 365 or 366, so honouring it needs a \
+                     civil calendar and a time zone that Kaus does not carry. Use \
+                     `fixed_interval` with an explicit width"
+                        .to_string(),
+                ));
+            }
+            if let Some(tz) = body.get("time_zone").and_then(Value::as_str) {
+                return Err(bad(format!(
+                    "`time_zone` ({tz}) is not supported: buckets are cut on UTC \
+                     boundaries. Shift the keys in the client, where the offset for \
+                     each bucket's own instant is known"
+                )));
+            }
+            let interval_ms = match body.get("fixed_interval").and_then(Value::as_str) {
+                Some(spec) => parse_fixed_interval(spec)?,
+                None => match body.get("interval") {
+                    // `histogram` over a plain number takes a bare numeric
+                    // interval; `date_histogram`'s deprecated `interval` took
+                    // either. Both arrive here as milliseconds.
+                    Some(v) => v
+                        .as_f64()
+                        .map(|f| f as i64)
+                        .or_else(|| v.as_str().and_then(|t| parse_fixed_interval(t).ok()))
+                        .ok_or_else(|| {
+                            bad(format!(
+                                "aggregation `{name}` has an `interval` that is \
+                                         neither a number nor a duration"
+                            ))
+                        })?,
+                    None => {
+                        return Err(bad(format!(
+                            "aggregation `{name}` needs a `fixed_interval`, such as \
+                             \"1h\" or \"7d\""
+                        )))
+                    }
+                },
+            };
+            Ok(Aggregation::DateHistogram {
+                field: field(body)?,
+                interval_ms,
+                min_doc_count: body
+                    .get("min_doc_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            })
+        }
         "range" => {
             let ranges = body
                 .get("ranges")
@@ -521,4 +572,48 @@ pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
             .and_then(Value::as_f64)
             .map(|f| f as f32),
     })
+}
+
+/// `30s`, `5m`, `1h`, `7d` -- Elasticsearch's `fixed_interval` spelling, in
+/// milliseconds.
+///
+/// `w`, `M`, `q` and `y` are absent on purpose. Elasticsearch rejects them in
+/// `fixed_interval` too, because they are calendar units: a month is not a
+/// fixed number of milliseconds, and accepting `1M` as 30 days would answer a
+/// different question from the one asked, without saying so.
+fn parse_fixed_interval(spec: &str) -> Result<i64> {
+    let spec = spec.trim();
+    let split = spec.find(|c: char| !c.is_ascii_digit()).ok_or_else(|| {
+        bad(format!(
+            "interval {spec:?} has no unit; try \"30s\" or \"1h\""
+        ))
+    })?;
+    let (n, unit) = spec.split_at(split);
+    let n: i64 = n
+        .parse()
+        .map_err(|_| bad(format!("interval {spec:?} does not start with a number")))?;
+    if n <= 0 {
+        return Err(bad(format!("interval {spec:?} must be positive")));
+    }
+    let ms = match unit {
+        "ms" => 1,
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" | "M" | "q" | "y" => {
+            return Err(bad(format!(
+                "interval {spec:?} uses a calendar unit. A week is fixed but a month \
+                 and a year are not, and Elasticsearch refuses all of them in \
+                 `fixed_interval` for the same reason. Say it in days or hours"
+            )))
+        }
+        other => {
+            return Err(bad(format!(
+                "interval {spec:?} has an unknown unit {other:?}; use ms, s, m, h or d"
+            )))
+        }
+    };
+    n.checked_mul(ms)
+        .ok_or_else(|| bad(format!("interval {spec:?} overflows")))
 }

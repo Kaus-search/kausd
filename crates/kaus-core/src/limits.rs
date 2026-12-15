@@ -242,6 +242,16 @@ impl Limits {
                 Aggregation::Cardinality { .. }
                 | Aggregation::ValueCount { .. }
                 | Aggregation::Stats { .. } => 1,
+                // A histogram's buckets come from the data, not the request,
+                // so the request cannot be read to find how many there will
+                // be. What it can be read for is the shape that makes the
+                // count explode: a narrow interval over a wide field. The
+                // collector caps the live bucket count against this same
+                // limit and fails the search when it is passed, which is the
+                // check that actually holds; counting one here keeps a
+                // thousand histograms in one request from slipping under a
+                // limit meant to stop ten.
+                Aggregation::DateHistogram { .. } => 1,
                 Aggregation::Filter { query, aggs } => {
                     self.check_query(query)?;
                     1usize.saturating_add(self.count_buckets(aggs, depth + 1)?)

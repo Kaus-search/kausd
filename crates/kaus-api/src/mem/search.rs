@@ -696,6 +696,51 @@ pub fn aggregate(
     };
     tracing::trace!(agg = name, "computing aggregation");
     Ok(match agg {
+        Aggregation::DateHistogram {
+            field,
+            interval_ms,
+            min_doc_count,
+        } => {
+            let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
+            for (d, _) in docs {
+                // One document counts once per bucket, as in the Tantivy
+                // engine: two values that floor together are one document.
+                let mut seen: Vec<i64> = Vec::new();
+                let raw = d.get(field);
+                let raw = if raw.is_null() {
+                    matcher.counters.get(&d.id, field)
+                } else {
+                    raw
+                };
+                for v in raw.iter_values().filter_map(|x| x.as_f64()) {
+                    let b = (v as i64).div_euclid(*interval_ms) * *interval_ms;
+                    if !seen.contains(&b) {
+                        seen.push(b);
+                        *counts.entry(b).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut buckets = Vec::new();
+            if let (Some(&first), Some(&last)) = (counts.keys().next(), counts.keys().next_back()) {
+                if *min_doc_count == 0 {
+                    let mut at = first;
+                    while at <= last {
+                        buckets.push(serde_json::json!({
+                            "key": at,
+                            "doc_count": counts.get(&at).copied().unwrap_or(0),
+                        }));
+                        at += interval_ms;
+                    }
+                } else {
+                    for (k, n) in &counts {
+                        if *n >= *min_doc_count {
+                            buckets.push(serde_json::json!({"key": k, "doc_count": n}));
+                        }
+                    }
+                }
+            }
+            serde_json::json!({ "buckets": buckets })
+        }
         Aggregation::Terms { field, size } => {
             let mut counts: BTreeMap<String, usize> = BTreeMap::new();
             for (d, _) in docs {

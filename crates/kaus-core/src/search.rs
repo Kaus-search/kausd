@@ -102,6 +102,24 @@ pub enum Aggregation {
     Stats {
         field: String,
     },
+    /// Counts per fixed-width time bucket, keyed by the bucket's start in
+    /// epoch milliseconds.
+    ///
+    /// Only fixed widths. A calendar month is 28 to 31 days and a calendar
+    /// year is 365 or 366, so a `calendar_interval` needs a civil calendar and
+    /// a time zone to be correct; Kaus does not have one and refuses the
+    /// request by name rather than quietly rounding a month to 30 days.
+    DateHistogram {
+        field: String,
+        /// Bucket width in milliseconds. Must be positive.
+        interval_ms: i64,
+        /// `0` fills the gaps between the first and last non-empty bucket, as
+        /// Elasticsearch does, because a chart with a missing Tuesday draws a
+        /// line from Monday to Wednesday and hides the outage. `1` returns
+        /// only the buckets that hold something.
+        #[serde(default)]
+        min_doc_count: u64,
+    },
     Filter {
         query: Box<crate::query::Query>,
         #[serde(default)]

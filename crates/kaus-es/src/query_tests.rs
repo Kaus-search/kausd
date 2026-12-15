@@ -562,3 +562,102 @@ fn bad_date_math_is_refused_by_name() {
     .to_string();
     assert!(err.contains('q'), "{err}");
 }
+
+#[cfg(test)]
+mod date_histogram_translation {
+    use crate::search::translate_aggs;
+    use serde_json::json;
+
+    fn one(body: serde_json::Value) -> Result<kaus_core::search::Aggregation, String> {
+        let aggs = json!({"over_time": body});
+        translate_aggs(&aggs, &crate::query::Ctx::default())
+            .map_err(|e| e.to_string())
+            .map(|mut m| m.remove("over_time").expect("named"))
+    }
+
+    #[test]
+    fn fixed_interval_units_are_milliseconds() {
+        use kaus_core::search::Aggregation::DateHistogram;
+        for (spec, want) in [
+            ("1ms", 1i64),
+            ("30s", 30_000),
+            ("5m", 300_000),
+            ("1h", 3_600_000),
+            ("7d", 604_800_000),
+        ] {
+            let got = one(json!({"date_histogram": {"field": "at", "fixed_interval": spec}}))
+                .unwrap_or_else(|e| panic!("{spec}: {e}"));
+            match got {
+                DateHistogram { interval_ms, .. } => assert_eq!(interval_ms, want, "{spec}"),
+                other => panic!("{spec}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn calendar_interval_is_refused_with_the_reason() {
+        let e = one(json!({"date_histogram": {"field": "at", "calendar_interval": "1M"}}))
+            .expect_err("a month is not a fixed width");
+        assert!(e.contains("28 to 31"), "{e}");
+    }
+
+    #[test]
+    fn calendar_units_inside_fixed_interval_are_refused_too() {
+        // Elasticsearch refuses these in `fixed_interval` as well. Silently
+        // treating `1M` as 30 days would answer a different question.
+        for spec in ["1M", "1y", "1q", "1w"] {
+            let e = one(json!({"date_histogram": {"field": "at", "fixed_interval": spec}}))
+                .unwrap_err();
+            assert!(e.contains("calendar unit"), "{spec}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_time_zone_is_refused_rather_than_ignored() {
+        // Ignoring it would shift every bucket boundary silently, which is
+        // the kind of wrong that looks right on a chart.
+        let e = one(json!({
+            "date_histogram": {"field": "at", "fixed_interval": "1d", "time_zone": "+05:30"}
+        }))
+        .expect_err("buckets are cut on UTC boundaries");
+        assert!(e.contains("UTC"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_interval_says_what_to_write() {
+        let e = one(json!({"date_histogram": {"field": "at"}})).unwrap_err();
+        assert!(e.contains("fixed_interval"), "{e}");
+    }
+
+    #[test]
+    fn an_unknown_unit_is_named() {
+        let e =
+            one(json!({"date_histogram": {"field": "at", "fixed_interval": "5x"}})).unwrap_err();
+        assert!(e.contains("unknown unit"), "{e}");
+    }
+
+    #[test]
+    fn a_zero_or_negative_interval_is_refused() {
+        let e =
+            one(json!({"date_histogram": {"field": "at", "fixed_interval": "0s"}})).unwrap_err();
+        assert!(e.contains("positive"), "{e}");
+    }
+
+    #[test]
+    fn min_doc_count_defaults_to_zero_so_gaps_are_filled() {
+        use kaus_core::search::Aggregation::DateHistogram;
+        match one(json!({"date_histogram": {"field": "at", "fixed_interval": "1d"}})).unwrap() {
+            DateHistogram { min_doc_count, .. } => assert_eq!(min_doc_count, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn histogram_takes_a_bare_number() {
+        use kaus_core::search::Aggregation::DateHistogram;
+        match one(json!({"histogram": {"field": "price", "interval": 50}})).unwrap() {
+            DateHistogram { interval_ms, .. } => assert_eq!(interval_ms, 50),
+            other => panic!("{other:?}"),
+        }
+    }
+}

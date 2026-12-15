@@ -51,7 +51,7 @@ use kaus_core::search::{Aggregation, RangeBucket};
 use kaus_core::Result;
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tantivy::collector::{Collector, SegmentCollector};
 use tantivy::query::Weight;
 use tantivy::{SegmentOrdinal, SegmentReader};
@@ -165,6 +165,18 @@ enum AggSpec {
     Stats {
         slot: usize,
     },
+    DateHistogram {
+        slot: usize,
+        interval_ms: i64,
+        min_doc_count: u64,
+        /// The most live buckets one segment may hold before the search is
+        /// failed. A histogram's bucket count comes from the spread of the
+        /// data divided by the interval, so a one-second interval over a
+        /// field holding years of timestamps is tens of millions of buckets
+        /// from a request that looks small. Failing loudly beats answering
+        /// after eating the machine.
+        max_buckets: usize,
+    },
     Filter {
         factory: Arc<dyn PredicateFactory>,
         children: AggsPlan,
@@ -230,6 +242,24 @@ impl AggsPlan {
                 Aggregation::ValueCount { field } => AggSpec::ValueCount {
                     slot: env.fast_slot(field)?,
                 },
+                Aggregation::DateHistogram {
+                    field,
+                    interval_ms,
+                    min_doc_count,
+                } => {
+                    if *interval_ms <= 0 {
+                        return Err(kaus_core::KausError::BadRequest(format!(
+                            "date_histogram on {field:?} asks for an interval of \
+                             {interval_ms}ms; it must be positive"
+                        )));
+                    }
+                    AggSpec::DateHistogram {
+                        slot: env.fast_slot(field)?,
+                        interval_ms: *interval_ms,
+                        min_doc_count: *min_doc_count,
+                        max_buckets: kaus_core::limits::Limits::default().max_agg_buckets,
+                    }
+                }
                 Aggregation::Stats { field } => AggSpec::Stats {
                     slot: env.fast_slot(field)?,
                 },
@@ -267,6 +297,7 @@ impl AggsPlan {
                 AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
                 AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
+                AggSpec::DateHistogram { .. } => SegAgg::DateHistogram(HashMap::new()),
                 AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
                 AggSpec::Filter { factory, children } => SegAgg::Filter {
                     pred: factory.for_segment(reader, ff)?,
@@ -459,6 +490,13 @@ impl AggsPlan {
                 (SegAgg::ValueCount(_), AggSpec::ValueCount { slot }) => {
                     fields::has_any_column(ff, *slot)
                 }
+                // `date_histogram` is deliberately not eligible. This path walks
+                // values over a row range without document boundaries, which is
+                // what makes it fast and is exactly what a histogram cannot use:
+                // a document holding two timestamps in the same bucket has to
+                // count once, and telling that from two documents needs the
+                // boundary this walk does not have. It falls back to the
+                // per-document path and is correct there.
                 _ => false,
             });
         if !eligible {
@@ -549,6 +587,30 @@ impl AggsPlan {
                 (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
                     *n += fields::count_values(ff, *slot, doc);
                 }
+                (
+                    SegAgg::DateHistogram(h),
+                    AggSpec::DateHistogram {
+                        slot, interval_ms, ..
+                    },
+                ) => {
+                    // One document counts once in a bucket even when it holds
+                    // several values that floor to the same one, matching how
+                    // `terms` counts documents rather than values.
+                    let mut last: Option<i64> = None;
+                    fields::for_each_num(ff, *slot, doc, |v| {
+                        let ms = v as i64;
+                        // Floor towards negative infinity, not towards zero:
+                        // Rust's `/` truncates, which would put a timestamp
+                        // before 1970 in the bucket above the one it belongs
+                        // to and leave a gap at the boundary.
+                        let bucket = ms.div_euclid(*interval_ms) * *interval_ms;
+                        if last == Some(bucket) {
+                            return;
+                        }
+                        last = Some(bucket);
+                        *h.entry(bucket).or_insert(0) += 1;
+                    });
+                }
                 (SegAgg::Stats(acc), AggSpec::Stats { slot }) => {
                     fields::for_each_num(ff, *slot, doc, |v| acc.push(v));
                 }
@@ -594,7 +656,7 @@ impl AggsPlan {
     }
 
     /// Merge every segment's fruit into the `aggs` map of a `SearchResponse`.
-    pub fn merge(&self, fruits: Vec<AggFruits>) -> BTreeMap<String, serde_json::Value> {
+    pub fn merge(&self, fruits: Vec<AggFruits>) -> Result<BTreeMap<String, serde_json::Value>> {
         let mut merged: Vec<Option<AggFruit>> = vec![None; self.specs.len()];
         for fruit in fruits {
             for (i, value) in fruit.0.into_iter().enumerate() {
@@ -614,9 +676,9 @@ impl AggsPlan {
         let mut out = BTreeMap::new();
         for ((name, spec), fruit) in self.specs.iter().zip(merged) {
             let fruit = fruit.unwrap_or_else(|| spec.empty_fruit());
-            out.insert(name.clone(), spec.render(fruit));
+            out.insert(name.clone(), spec.render(fruit)?);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -624,6 +686,7 @@ impl AggSpec {
     fn empty_fruit(&self) -> AggFruit {
         match self {
             AggSpec::Terms { .. } => AggFruit::Terms(HashMap::new()),
+            AggSpec::DateHistogram { .. } => AggFruit::DateHistogram(HashMap::new()),
             AggSpec::Range { ranges, .. } => AggFruit::Range(vec![0; ranges.len()]),
             AggSpec::Cardinality { .. } => AggFruit::Cardinality(HashSet::new()),
             AggSpec::ValueCount { .. } => AggFruit::ValueCount(0),
@@ -660,8 +723,8 @@ impl AggSpec {
         }
     }
 
-    fn render(&self, fruit: AggFruit) -> serde_json::Value {
-        match (self, fruit) {
+    fn render(&self, fruit: AggFruit) -> Result<serde_json::Value> {
+        Ok(match (self, fruit) {
             (AggSpec::Terms { size, .. }, AggFruit::Terms(counts)) => {
                 let mut buckets: Vec<(AggKey, u64)> = counts.into_iter().collect();
                 // Count descending, then the key ascending: the tie-break is on the
@@ -675,6 +738,65 @@ impl AggSpec {
                         .map(|(k, n)| json!({"key": k.to_json(), "doc_count": n}))
                         .collect::<Vec<_>>()
                 })
+            }
+            (
+                AggSpec::DateHistogram {
+                    interval_ms,
+                    min_doc_count,
+                    max_buckets,
+                    ..
+                },
+                AggFruit::DateHistogram(counts),
+            ) => {
+                let mut keys: Vec<i64> = counts.keys().copied().collect();
+                keys.sort_unstable();
+                let mut buckets = Vec::new();
+                if let (Some(&first), Some(&last)) = (keys.first(), keys.last()) {
+                    if *min_doc_count == 0 {
+                        // Fill the gaps. A chart that silently omits an empty
+                        // Tuesday draws a line from Monday to Wednesday, which
+                        // reads as "nothing happened" rather than "nothing was
+                        // recorded" -- the two look identical and mean opposite
+                        // things during an outage.
+                        //
+                        // The span is finite because it runs between observed
+                        // keys, never to now and never to a bound in the
+                        // request, so an index holding one old document and one
+                        // new one is the worst case and it is capped below.
+                        let span = (last - first) / interval_ms;
+                        let n = span.saturating_add(1).max(0) as usize;
+                        if n > *max_buckets {
+                            // Fail the search rather than answer with fewer
+                            // buckets than were asked for. A truncated
+                            // histogram is a chart that is wrong without
+                            // looking wrong, and the client has no way to tell
+                            // from the response that the tail is missing.
+                            return Err(kaus_core::KausError::TooCostly(format!(
+                                "date_histogram would fill {n} buckets between \
+                                 {first} and {last} at {interval_ms}ms, over the limit \
+                                 of {max_buckets}. Widen the interval, or set \
+                                 min_doc_count to 1 to return only the buckets that \
+                                 hold something"
+                            )));
+                        }
+                        let mut at = first;
+                        while at <= last {
+                            buckets.push(json!({
+                                "key": at,
+                                "doc_count": counts.get(&at).copied().unwrap_or(0),
+                            }));
+                            at += interval_ms;
+                        }
+                    } else {
+                        for k in keys {
+                            let n = counts[&k];
+                            if n >= *min_doc_count {
+                                buckets.push(json!({"key": k, "doc_count": n}));
+                            }
+                        }
+                    }
+                }
+                json!({ "buckets": buckets })
             }
             (AggSpec::Range { ranges, .. }, AggFruit::Range(counts)) => json!({
                 "buckets": ranges
@@ -702,7 +824,7 @@ impl AggSpec {
             ) => {
                 let mut obj = serde_json::Map::new();
                 obj.insert("doc_count".into(), json!(doc_count));
-                for (name, value) in children.merge(vec![child_fruits]) {
+                for (name, value) in children.merge(vec![child_fruits])? {
                     obj.insert(name, value);
                 }
                 serde_json::Value::Object(obj)
@@ -715,30 +837,31 @@ impl AggSpec {
                 },
                 AggFruit::Filters(per_bucket),
             ) => {
-                let one = |(count, fruits): &(u64, AggFruits)| {
+                let one = |(count, fruits): &(u64, AggFruits)| -> Result<serde_json::Value> {
                     let mut obj = serde_json::Map::new();
                     obj.insert("doc_count".into(), json!(count));
-                    for (name, value) in children.merge(vec![fruits.clone()]) {
+                    for (name, value) in children.merge(vec![fruits.clone()])? {
                         obj.insert(name, value);
                     }
-                    serde_json::Value::Object(obj)
+                    Ok(serde_json::Value::Object(obj))
                 };
                 // The anonymous form is answered as a list, in the order the
                 // filters were given, because that position is the only name
                 // the client has for them.
                 if *anonymous {
-                    json!({ "buckets": per_bucket.iter().map(one).collect::<Vec<_>>() })
+                    let rendered: Result<Vec<_>> = per_bucket.iter().map(one).collect();
+                    json!({ "buckets": rendered? })
                 } else {
                     let mut map = serde_json::Map::new();
                     for ((key, _), fruit) in buckets.iter().zip(per_bucket.iter()) {
-                        map.insert(key.clone(), one(fruit));
+                        map.insert(key.clone(), one(fruit)?);
                     }
                     json!({ "buckets": serde_json::Value::Object(map) })
                 }
             }
             // Unreachable: fruits are built from this very plan.
             _ => serde_json::Value::Null,
-        }
+        })
     }
 }
 
@@ -754,6 +877,7 @@ fn range_key(r: &RangeBucket) -> String {
 #[derive(Debug, Clone)]
 pub enum AggFruit {
     Terms(HashMap<AggKey, u64>),
+    DateHistogram(HashMap<i64, u64>),
     Range(Vec<u64>),
     Cardinality(HashSet<AggKey>),
     ValueCount(u64),
@@ -769,6 +893,11 @@ pub struct AggFruits(pub Vec<AggFruit>);
 impl AggFruit {
     fn merge(&mut self, other: AggFruit) {
         match (self, other) {
+            (AggFruit::DateHistogram(a), AggFruit::DateHistogram(b)) => {
+                for (k, n) in b {
+                    *a.entry(k).or_insert(0) += n;
+                }
+            }
             (AggFruit::Terms(a), AggFruit::Terms(b)) => {
                 for (k, n) in b {
                     *a.entry(k).or_insert(0) += n;
@@ -814,6 +943,7 @@ impl SegAgg {
     fn kind(&self) -> &'static str {
         match self {
             SegAgg::Terms(_) => "terms",
+            SegAgg::DateHistogram(_) => "date_histogram",
             SegAgg::Range(_) => "range",
             SegAgg::Cardinality(_) => "cardinality",
             SegAgg::ValueCount(_) => "value_count",
@@ -916,6 +1046,7 @@ fn terms_counter(ff: &SegmentFastFields, slot: usize) -> TermCounts {
 
 enum SegAgg {
     Terms(TermCounts),
+    DateHistogram(HashMap<i64, u64>),
     Range(Vec<u64>),
     Cardinality(SegSet<SegKey>),
     ValueCount(u64),
@@ -949,6 +1080,12 @@ impl AggsPlan {
                 .into_iter()
                 .zip(self.specs.iter())
                 .map(|(node, (_, spec))| match (node, spec) {
+                    (SegAgg::DateHistogram(h), AggSpec::DateHistogram { .. }) => {
+                        // Bucket keys are epoch milliseconds, which mean the same
+                        // thing in every segment, so unlike a term ordinal there
+                        // is nothing to resolve.
+                        AggFruit::DateHistogram(h)
+                    }
                     (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
                         let mut out: HashMap<AggKey, u64> = HashMap::with_capacity(counts.len());
                         for (k, n) in counts.drain() {
@@ -1014,6 +1151,16 @@ pub struct AggsCollector {
     /// half of what lets a segment be counted straight from its columns; the
     /// other half, that the segment has no deletes, is checked per segment.
     matches_every_doc: bool,
+    /// Where `merge_fruits` leaves a `KausError` on its way out.
+    ///
+    /// Tantivy's collector trait returns `tantivy::Result`, so an error
+    /// raised while merging can only leave as a `TantivyError`, and the one
+    /// place that converts those calls every one of them internal. A request
+    /// asking for more buckets than the limit allows is the caller's mistake
+    /// and deserves a 400, not a 500 blaming the server; stashing the real
+    /// error keeps its status instead of recovering it by matching on the
+    /// text of a message.
+    failure: Arc<Mutex<Option<kaus_core::KausError>>>,
 }
 
 impl AggsCollector {
@@ -1023,7 +1170,22 @@ impl AggsCollector {
             env,
             deadline,
             matches_every_doc: false,
+            failure: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Record an error raised while merging, so the caller can answer with
+    /// its real status. See [`AggsCollector::take_failure`].
+    pub fn stash_failure(&self, e: kaus_core::KausError) {
+        *self.failure.lock().unwrap() = Some(e);
+    }
+
+    /// The error `merge_fruits` raised, if it raised one.
+    ///
+    /// The caller reads this after a failed search to answer with the real
+    /// status rather than a blanket 500.
+    pub fn take_failure(&self) -> Option<kaus_core::KausError> {
+        self.failure.lock().unwrap().take()
     }
 
     /// Declare that the query matches every document in the index.
@@ -1174,7 +1336,12 @@ impl Collector for AggsCollector {
         let timed_out = fruits.iter().any(|(_, t)| *t);
         let merged = self
             .plan
-            .merge(fruits.into_iter().map(|(f, _)| f).collect());
+            .merge(fruits.into_iter().map(|(f, _)| f).collect())
+            .map_err(|e| {
+                let msg = e.to_string();
+                *self.failure.lock().unwrap() = Some(e);
+                tantivy::TantivyError::InvalidArgument(msg)
+            })?;
         Ok((merged, timed_out))
     }
 }

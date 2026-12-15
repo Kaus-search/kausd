@@ -272,7 +272,16 @@ pub fn search_with(
         }
         None => reader.searcher().search(query, &collector),
     }
-    .map_err(|e| KausError::Internal(format!("collection failed: {e}")))?;
+    .map_err(|e| {
+        // An aggregation that refused the request raised a `KausError` with
+        // its own status; the collector trait could only carry it out as a
+        // `TantivyError`, so take the original back rather than calling a
+        // bad request an internal failure.
+        if let Some(inner) = collector.take_agg_failure() {
+            return inner;
+        }
+        KausError::Internal(format!("collection failed: {e}"))
+    })?;
 
     let total = collected.total();
     let mut last: Option<Candidate> = None;
