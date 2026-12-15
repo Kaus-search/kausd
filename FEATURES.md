@@ -901,6 +901,15 @@ Caveats:
   path. Narrowing
   them by reading the body and filtering results is a much larger feature;
   refusing is the answer that cannot leak a document.
+- **An index named in the body is checked too, not just the one in the path.**
+  On `/{index}/_bulk` and `/{index}/_msearch` the path index is only a
+  default: an action line or a search header may name another, and the grant
+  the guard checked was for the path. Each index a body actually names is
+  checked before it is touched -- including by the dynamic-mapping pass, which
+  runs first and would otherwise declare fields on an index the caller may not
+  write. In a bulk the refusal is that item's 403 rather than the request's,
+  because the lines before it have already been applied. Before Kaus 1.0.1
+  this was not checked, and a grant to write one index wrote to any of them.
 - A path this build does not serve is a 404 rather than a 403, so a prober
   cannot read "forbidden" as "that route exists".
 - There is **no document-level or field-level security** and no OIDC. The

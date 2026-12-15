@@ -888,3 +888,94 @@ mod body_named_index {
         assert_eq!(body["responses"][1]["error"]["type"], "security_exception");
     }
 }
+
+/// Dynamic mapping runs over the whole batch before any line is applied.
+/// Refusing the write was not enough on its own: this pass declared the
+/// document's new fields first, so a caller could add fields to -- and so
+/// rebuild -- an index they may not write to, which is a way to make an
+/// index they cannot touch do expensive work on demand.
+#[tokio::test]
+async fn dynamic_mapping_does_not_touch_an_index_the_caller_cannot_write() {
+    let (app, sec) = secured();
+    let admin = basic("admin", "admin-pw");
+    call(
+        &app,
+        "PUT",
+        "/v1/indices/posts",
+        Some(&admin),
+        Some(schema()),
+    )
+    .await;
+    call(
+        &app,
+        "PUT",
+        "/v1/indices/secrets",
+        Some(&admin),
+        Some(schema()),
+    )
+    .await;
+
+    let lines = [
+        r#"{"index":{"_index":"secrets","_id":"x"}}"#,
+        r#"{"id":"x","title":"t","smuggled_field":"should not appear"}"#,
+    ]
+    .join("\n");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/posts/_bulk?refresh=true")
+        .header("content-type", "application/x-ndjson")
+        .header("authorization", apikey("shipper", &sec))
+        .body(Body::from(lines))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let _ = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+
+    let (_, mapping, _) = call(&app, "GET", "/secrets/_mapping", Some(&admin), None).await;
+    let props = &mapping["secrets"]["mappings"]["properties"];
+    assert!(
+        props.get("smuggled_field").is_none(),
+        "a field was declared on an index the caller may not write: {mapping}"
+    );
+}
+
+/// And the same pass still does its job where the caller is allowed.
+#[tokio::test]
+async fn dynamic_mapping_still_declares_fields_on_a_permitted_index() {
+    let (app, sec) = secured();
+    let admin = basic("admin", "admin-pw");
+    call(
+        &app,
+        "PUT",
+        "/v1/indices/posts",
+        Some(&admin),
+        Some(schema()),
+    )
+    .await;
+
+    let lines = [
+        r#"{"index":{"_index":"posts","_id":"x"}}"#,
+        r#"{"id":"x","title":"t","a_new_field":"declared on the way in"}"#,
+    ]
+    .join("\n");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/posts/_bulk?refresh=true")
+        .header("content-type", "application/x-ndjson")
+        .header("authorization", apikey("shipper", &sec))
+        .body(Body::from(lines))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let _ = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+
+    let (_, mapping, _) = call(&app, "GET", "/posts/_mapping", Some(&admin), None).await;
+    assert!(
+        mapping["posts"]["mappings"]["properties"]
+            .get("a_new_field")
+            .is_some(),
+        "dynamic mapping should still work for a caller who may write: {mapping}"
+    );
+}

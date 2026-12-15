@@ -1181,6 +1181,7 @@ pub async fn bulk_for_index(
 async fn declare_missing_fields(
     state: &AppState,
     headers: &axum::http::HeaderMap,
+    caller: Option<&crate::guard::Caller>,
     default_index: &Option<String>,
     ops: &[kaus_es::bulk::BulkOp],
 ) -> ApiResult<()> {
@@ -1194,6 +1195,14 @@ async fn declare_missing_fields(
         let Ok(target) = state.aliases.resolve_one(&named) else {
             continue;
         };
+        // Declaring a field changes an index and rebuilds it, so it needs
+        // the same grant the write does. Skipped rather than refused: the
+        // write loop gives this line its own 403, and a caller who may not
+        // touch the index should not learn from this pass whether a field
+        // was missing from it.
+        if authorize_index(state, caller, kaus_auth::Action::Write(target.clone())).is_err() {
+            continue;
+        }
         if let Some(obj) = op.doc.as_ref().and_then(|d| d.as_object()) {
             by_index.entry(target).or_default().push(obj);
         }
@@ -1295,7 +1304,7 @@ async fn bulk_inner(
     // Dynamic mapping, once for the batch rather than once per document.
     // Adding a field rebuilds the index, so a thousand documents that between
     // them introduce thirty fields should cost one rebuild, not thirty.
-    declare_missing_fields(&state, headers, &default_index, &ops).await?;
+    declare_missing_fields(&state, headers, caller.as_ref(), &default_index, &ops).await?;
 
     for op in ops {
         let named = op
