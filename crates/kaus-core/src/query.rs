@@ -225,3 +225,173 @@ impl Fuzziness {
         }
     }
 }
+
+impl Query {
+    /// The text this query looks for in `field`, for highlighting.
+    ///
+    /// Highlighting marks what the user searched for, so this gathers the
+    /// *text-bearing* clauses -- the ones a person typed -- and nothing else.
+    /// Three kinds are deliberately left out:
+    ///
+    /// - `filter` and `must_not` clauses of a [`Query::Bool`]. A filter
+    ///   narrows the set; it is not what the user is looking at. Elasticsearch
+    ///   highlights `must_not` terms in some configurations, which marks text
+    ///   as matching because it was excluded, and that reads as a bug.
+    /// - Patterns: `Regexp` and `Wildcard`. The pattern is not a term and
+    ///   expanding it here would mean running the automaton twice.
+    /// - Non-text clauses: `Range`, `Exists`, `Term` on a non-string value.
+    ///
+    /// The result is raw text, not tokens. The caller analyses it with the
+    /// field's own analyser, so that highlighting agrees with matching.
+    pub fn highlight_text(&self, field: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_highlight_text(field, &mut out);
+        out
+    }
+
+    fn collect_highlight_text(&self, field: &str, out: &mut Vec<String>) {
+        let mut push = |f: &str, t: &str| {
+            if f == field && !t.is_empty() {
+                out.push(t.to_string());
+            }
+        };
+        match self {
+            Query::Match { field: f, text, .. }
+            | Query::Phrase { field: f, text, .. }
+            | Query::PhrasePrefix { field: f, text, .. }
+            | Query::MatchBoolPrefix { field: f, text, .. } => push(f, text),
+            Query::Prefix {
+                field: f, value, ..
+            }
+            | Query::Fuzzy {
+                field: f, value, ..
+            } => push(f, value),
+            Query::Term { field: f, value } => {
+                if let Some(s) = value.as_str() {
+                    push(f, s);
+                }
+            }
+            Query::Terms { field: f, values } => {
+                for v in values {
+                    if let Some(s) = v.as_str() {
+                        push(f, s);
+                    }
+                }
+            }
+            Query::MultiMatch { fields, text, .. } => {
+                if fields.iter().any(|fb| fb.field == field) {
+                    out.push(text.clone());
+                }
+            }
+            // Only the scoring clauses: see the doc comment.
+            Query::Bool { must, should, .. } => {
+                for q in must.iter().chain(should) {
+                    q.collect_highlight_text(field, out);
+                }
+            }
+            Query::DisMax { queries, .. } => {
+                for q in queries {
+                    q.collect_highlight_text(field, out);
+                }
+            }
+            Query::ConstScore { query, .. }
+            | Query::Boost { query, .. }
+            | Query::ScriptScore { query, .. }
+            | Query::ScriptFilter { query, .. } => query.collect_highlight_text(field, out),
+            Query::MatchAll
+            | Query::MatchNone
+            | Query::Range { .. }
+            | Query::Exists { .. }
+            | Query::Regexp { .. }
+            | Query::Wildcard { .. } => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod highlight_text_tests {
+    use super::*;
+
+    fn m(field: &str, text: &str) -> Query {
+        Query::Match {
+            field: field.to_string(),
+            text: text.to_string(),
+            operator: None,
+            fuzziness: None,
+            boost: None,
+        }
+    }
+
+    #[test]
+    fn a_match_on_the_field_contributes_its_text() {
+        assert_eq!(
+            m("title", "red shoes").highlight_text("title"),
+            ["red shoes"]
+        );
+    }
+
+    #[test]
+    fn a_match_on_another_field_does_not() {
+        assert!(m("body", "red shoes").highlight_text("title").is_empty());
+    }
+
+    #[test]
+    fn must_and_should_contribute_but_filter_and_must_not_do_not() {
+        let q = Query::Bool {
+            must: vec![m("title", "red")],
+            should: vec![m("title", "bright")],
+            filter: vec![m("title", "filtered")],
+            must_not: vec![m("title", "excluded")],
+            minimum_should_match: None,
+        };
+        let got = q.highlight_text("title");
+        assert_eq!(
+            got,
+            ["red", "bright"],
+            "a filter is not what the user is looking at"
+        );
+    }
+
+    #[test]
+    fn a_script_score_does_not_hide_the_query_underneath_it() {
+        let q = Query::ScriptScore {
+            query: Box::new(m("title", "red")),
+            expr: "views".to_string(),
+            mode: ScoreMode::Replace,
+            min_score: None,
+        };
+        assert_eq!(q.highlight_text("title"), ["red"]);
+    }
+
+    #[test]
+    fn patterns_contribute_nothing_because_a_pattern_is_not_a_term() {
+        let q = Query::Wildcard {
+            field: "title".to_string(),
+            pattern: "re*".to_string(),
+            case_insensitive: false,
+        };
+        assert!(q.highlight_text("title").is_empty());
+    }
+
+    #[test]
+    fn a_multi_match_counts_when_it_names_the_field() {
+        let q = Query::MultiMatch {
+            fields: vec![
+                FieldBoost {
+                    field: "title".into(),
+                    boost: 1.0,
+                },
+                FieldBoost {
+                    field: "body".into(),
+                    boost: 1.0,
+                },
+            ],
+            text: "red shoes".to_string(),
+            operator: None,
+            fuzziness: None,
+            tie_breaker: None,
+        };
+        assert_eq!(q.highlight_text("body"), ["red shoes"]);
+        assert!(q.highlight_text("other").is_empty());
+    }
+}

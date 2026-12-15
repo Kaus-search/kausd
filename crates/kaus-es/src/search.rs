@@ -80,6 +80,8 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         _ => false,
     };
 
+    let highlight = translate_highlight(body.get("highlight"))?;
+
     Ok(SearchRequest {
         index: index.to_string(),
         query,
@@ -96,7 +98,91 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         // OpenSearch carries `routing` in the query string rather than the
         // body, so it is attached by the route layer that can see it.
         routing: None,
+        highlight,
     })
+}
+
+/// Elasticsearch's `highlight` block.
+///
+/// What is accepted is `fields`, `pre_tags`, `post_tags` and `fragment_size`.
+/// Everything else Elasticsearch understands -- `number_of_fragments`,
+/// `type`, `fragmenter`, `require_field_match`, `highlight_query`, the
+/// matrix of boundary options -- is **refused by name**. Accepting and
+/// ignoring them is the worse failure: a caller who asks for five fragments
+/// and gets one has a bug in their result list and no way to find it from
+/// here.
+fn translate_highlight(v: Option<&Value>) -> Result<Option<kaus_core::search::Highlight>> {
+    use kaus_core::search::{Highlight, HighlightField};
+
+    let Some(v) = v else { return Ok(None) };
+    let obj = v
+        .as_object()
+        .ok_or_else(|| bad("`highlight` must be an object".to_string()))?;
+
+    let mut out = Highlight::default();
+    for (k, val) in obj {
+        match k.as_str() {
+            "fields" => {}
+            "pre_tags" | "post_tags" => {
+                // Elasticsearch takes a list, and cycles it per fragment. One
+                // tag is the only form that means one thing.
+                let tag = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Array(a) if a.len() == 1 => a[0]
+                        .as_str()
+                        .ok_or_else(|| bad(format!("`{k}` must hold a string")))?
+                        .to_string(),
+                    Value::Array(_) => {
+                        return Err(bad(format!(
+                            "`{k}` with several tags is not supported: Elasticsearch cycles them per fragment, and Kaus returns one tag pair for every match"
+                        )))
+                    }
+                    other => return Err(bad(format!("`{k}` cannot be {other}"))),
+                };
+                if k == "pre_tags" {
+                    out.pre_tag = tag;
+                } else {
+                    out.post_tag = tag;
+                }
+            }
+            other => {
+                return Err(bad(format!(
+                    "`highlight.{other}` is not supported. Kaus understands `fields`, `pre_tags`, `post_tags`, and `fragment_size` within a field"
+                )))
+            }
+        }
+    }
+
+    let fields = obj
+        .get("fields")
+        .and_then(Value::as_object)
+        .ok_or_else(|| bad("`highlight` needs a `fields` object".to_string()))?;
+    if fields.is_empty() {
+        return Err(bad(
+            "`highlight.fields` is empty, so nothing would be highlighted".to_string(),
+        ));
+    }
+    for (name, settings) in fields {
+        let mut f = HighlightField::default();
+        if let Some(o) = settings.as_object() {
+            for (k, val) in o {
+                match k.as_str() {
+                    "fragment_size" => {
+                        f.fragment_size = Some(val.as_u64().ok_or_else(|| {
+                            bad(format!("`fragment_size` on `{name}` must be a number"))
+                        })? as usize)
+                    }
+                    other => {
+                        return Err(bad(format!(
+                            "`highlight.fields.{name}.{other}` is not supported. Kaus understands `fragment_size`"
+                        )))
+                    }
+                }
+            }
+        }
+        out.fields.insert(name.clone(), f);
+    }
+    Ok(Some(out))
 }
 
 /// Elasticsearch time values: `500ms`, `30s`, `5m`, `2h`, `1d`. A bare number
@@ -196,7 +282,7 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             Ok(())
         } else {
             Err(bad(format!(
-                "aggregation `{name}`: Kaus nests sub-aggregations only under                  `filter`, not under `{kind}`"
+                "aggregation `{name}`: Kaus nests sub-aggregations only under `filter`, not under `{kind}`"
             )))
         }
     };

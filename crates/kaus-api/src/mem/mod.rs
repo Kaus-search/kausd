@@ -648,6 +648,7 @@ impl Engine for MemEngine {
                 source: Some(project(doc, &req.source)),
                 sort_values,
                 inner_hits: Vec::new(),
+                highlight: Default::default(),
             });
         }
         hits.sort_by(|a, b| search::compare_hits(a, b, &req.sort));

@@ -1663,3 +1663,197 @@ mod underscore_id {
         assert!(err.to_string().contains("_nope"), "{err}");
     }
 }
+
+mod highlighting {
+    use super::*;
+    use crate::highlight::{highlight, terms_for, DEFAULT_FRAGMENT_SIZE};
+    use std::collections::BTreeSet;
+
+    fn m(field: &str, text: &str) -> Query {
+        Query::Match {
+            field: field.to_string(),
+            text: text.to_string(),
+            operator: None,
+            fuzziness: None,
+            boost: None,
+        }
+    }
+
+    /// Highlight `text` for `query` with the defaults, through the real ctx.
+    fn mark(field: &str, query: &Query, text: &str) -> Option<String> {
+        let f = fixture();
+        let terms = terms_for(&f.ctx, field, query).expect("terms");
+        highlight(
+            &f.ctx,
+            field,
+            &terms,
+            text,
+            DEFAULT_FRAGMENT_SIZE,
+            "<em>",
+            "</em>",
+        )
+        .expect("highlight")
+    }
+
+    #[test]
+    fn the_matching_word_is_wrapped_and_the_rest_is_not() {
+        assert_eq!(
+            mark("title", &m("title", "quick"), "the quick brown fox"),
+            Some("the <em>quick</em> brown fox".to_string())
+        );
+    }
+
+    #[test]
+    fn every_term_of_a_multi_word_query_is_marked() {
+        assert_eq!(
+            mark("title", &m("title", "quick fox"), "the quick brown fox"),
+            Some("the <em>quick</em> brown <em>fox</em>".to_string())
+        );
+    }
+
+    #[test]
+    fn matching_is_case_insensitive_because_the_analyzer_is() {
+        assert_eq!(
+            mark("title", &m("title", "QUICK"), "the Quick brown fox"),
+            Some("the <em>Quick</em> brown fox".to_string()),
+            "the mark must keep the document's own casing, not the query's"
+        );
+    }
+
+    #[test]
+    fn a_field_with_no_match_returns_nothing_rather_than_the_whole_text() {
+        assert_eq!(
+            mark("title", &m("title", "zebra"), "the quick brown fox"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_query_on_another_field_marks_nothing_here() {
+        assert_eq!(
+            mark("title", &m("body", "quick"), "the quick brown fox"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_keyword_field_matches_whole_or_not_at_all() {
+        let f = fixture();
+        let q = m("tag", "red");
+        let terms = terms_for(&f.ctx, "tag", &q).expect("terms");
+        assert_eq!(
+            highlight(&f.ctx, "tag", &terms, "red", 150, "<em>", "</em>").unwrap(),
+            Some("<em>red</em>".to_string())
+        );
+        assert_eq!(
+            highlight(&f.ctx, "tag", &terms, "red shoes", 150, "<em>", "</em>").unwrap(),
+            None,
+            "a keyword is one token: a substring is not a match"
+        );
+    }
+
+    #[test]
+    fn a_long_field_is_cut_to_a_window_around_the_match() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(40);
+        let text = format!("{filler}needle {filler}");
+        let got = mark("title", &m("title", "needle"), &text).expect("a fragment");
+        assert!(
+            got.contains("<em>needle</em>"),
+            "the match must be in the window"
+        );
+        assert!(
+            got.len() < text.len() / 2,
+            "a fragment should be a fragment: got {} of {}",
+            got.len(),
+            text.len()
+        );
+        assert!(
+            got.starts_with('\u{2026}'),
+            "a cut start is marked with an ellipsis"
+        );
+    }
+
+    #[test]
+    fn a_short_field_is_returned_whole_with_no_ellipsis() {
+        let got = mark("title", &m("title", "quick"), "the quick brown fox").unwrap();
+        assert!(!got.contains('\u{2026}'));
+    }
+
+    #[test]
+    fn repeated_terms_are_each_marked() {
+        assert_eq!(
+            mark("title", &m("title", "fox"), "fox and fox"),
+            Some("<em>fox</em> and <em>fox</em>".to_string())
+        );
+    }
+
+    #[test]
+    fn multibyte_text_is_not_split_through_a_character() {
+        // A window boundary landing inside a multi-byte char panics on slice.
+        let filler = "émile dübois naïve café ".repeat(30);
+        let text = format!("{filler}needle {filler}");
+        let got = mark("title", &m("title", "needle"), &text).expect("a fragment");
+        assert!(got.contains("<em>needle</em>"));
+    }
+
+    #[test]
+    fn a_filter_clause_is_not_highlighted() {
+        let q = Query::Bool {
+            must: vec![m("title", "quick")],
+            should: vec![],
+            filter: vec![m("title", "brown")],
+            must_not: vec![],
+            minimum_should_match: None,
+        };
+        assert_eq!(
+            mark("title", &q, "the quick brown fox"),
+            Some("the <em>quick</em> brown fox".to_string()),
+            "`brown` narrowed the set; it is not what the reader is looking for"
+        );
+    }
+
+    #[test]
+    fn terms_are_empty_for_a_match_all_so_nothing_is_marked() {
+        let f = fixture();
+        let terms = terms_for(&f.ctx, "title", &Query::MatchAll).expect("terms");
+        assert!(terms.is_empty());
+        assert_eq!(
+            highlight(
+                &f.ctx,
+                "title",
+                &BTreeSet::new(),
+                "anything",
+                150,
+                "<em>",
+                "</em>"
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_numeric_field_yields_no_terms_rather_than_an_error() {
+        let f = fixture();
+        // Asking to highlight every field in one block includes non-text ones.
+        let terms = terms_for(&f.ctx, "num", &m("title", "quick")).expect("no error");
+        assert!(terms.is_empty());
+    }
+
+    #[test]
+    fn custom_tags_are_used() {
+        let f = fixture();
+        let q = m("title", "quick");
+        let terms = terms_for(&f.ctx, "title", &q).unwrap();
+        assert_eq!(
+            highlight(&f.ctx, "title", &terms, "the quick fox", 150, "[", "]").unwrap(),
+            Some("the [quick] fox".to_string())
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_is_an_error_not_a_silent_empty() {
+        let f = fixture();
+        assert!(terms_for(&f.ctx, "nope", &m("nope", "x")).is_err());
+    }
+}

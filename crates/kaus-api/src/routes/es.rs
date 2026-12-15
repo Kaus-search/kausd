@@ -941,7 +941,7 @@ async fn msearch_inner(
     }
     if header.is_some() {
         return Err(bad(
-            "_msearch ended on a header with no search after it; the body is              pairs of lines, one naming the index and one holding the search"
+            "_msearch ended on a header with no search after it; the body is pairs of lines, one naming the index and one holding the search"
                 .to_string(),
         ));
     }

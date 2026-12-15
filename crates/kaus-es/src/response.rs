@@ -37,6 +37,9 @@ pub fn search(index: &str, resp: &SearchResponse) -> Value {
             if !h.sort_values.is_empty() {
                 o.insert("sort".into(), json!(h.sort_values));
             }
+            if !h.highlight.is_empty() {
+                o.insert("highlight".into(), json!(h.highlight));
+            }
             Value::Object(o)
         })
         .collect();

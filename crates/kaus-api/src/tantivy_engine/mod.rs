@@ -2779,6 +2779,9 @@ impl TantivyEngine {
         // `kaus-collect` does not fetch `_source`: the document store is
         // immediately consistent and the index is not, so it is filled here.
         self.fill_source(ctx, &mut response.hits, &req.source)?;
+        if let Some(h) = &req.highlight {
+            self.fill_highlight(ctx, &qctx, &req.query, h, &mut response.hits)?;
+        }
         Ok(response)
     }
 
@@ -2793,6 +2796,63 @@ impl TantivyEngine {
             .with_params(Arc::new(params.clone()))
             .with_counters(Counters::Snapshot(counters))
             .with_now_ms(now_ms)
+    }
+
+    /// Mark the matching fragment of each highlighted field on every hit.
+    ///
+    /// Reads the field's text from the document store rather than from the
+    /// hit's `_source`, because `_source` may have been projected away by
+    /// `"_source": false` or a field list -- and a caller who asks for a
+    /// highlight and no source wants the fragment, not nothing.
+    ///
+    /// The query is analysed once per field here, not once per hit: the terms
+    /// depend only on the query, and a page of hits would otherwise re-run
+    /// the analyzer for every one of them.
+    fn fill_highlight(
+        &self,
+        ctx: &IndexCtx,
+        qctx: &kaus_query::QueryCtx,
+        query: &kaus_core::Query,
+        spec: &kaus_core::search::Highlight,
+        hits: &mut [Hit],
+    ) -> Result<()> {
+        if hits.is_empty() || spec.fields.is_empty() {
+            return Ok(());
+        }
+        let mut per_field = Vec::with_capacity(spec.fields.len());
+        for (name, f) in &spec.fields {
+            let terms = kaus_query::highlight::terms_for(qctx, name, query)?;
+            if terms.is_empty() {
+                continue;
+            }
+            let size = f.fragment_size.unwrap_or(kaus_query::DEFAULT_FRAGMENT_SIZE);
+            per_field.push((name.clone(), terms, size));
+        }
+        if per_field.is_empty() {
+            return Ok(());
+        }
+
+        let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
+        for (hit, record) in hits.iter_mut().zip(ctx.docs.mget(&ids)?) {
+            let Some((_, json)) = record else { continue };
+            for (name, terms, size) in &per_field {
+                let Some(text) = json.get(name).and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if let Some(frag) = kaus_query::highlight::highlight(
+                    qctx,
+                    name,
+                    terms,
+                    text,
+                    *size,
+                    &spec.pre_tag,
+                    &spec.post_tag,
+                )? {
+                    hit.highlight.insert(name.clone(), vec![frag]);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fill `_source` on every hit, and on inner hits, from the document store.
@@ -2963,7 +3023,7 @@ impl Engine for TantivyEngine {
                 Some(existing) if *existing == f => continue,
                 Some(_) => {
                     return Err(KausError::BadRequest(format!(
-                        "field `{}` already exists in index `{index}` with a                          different definition. Changing what a field means for                          documents already written would be a guess about what                          they hold; create a new index and load it instead",
+                        "field `{}` already exists in index `{index}` with a different definition. Changing what a field means for documents already written would be a guess about what they hold; create a new index and load it instead",
                         f.name
                     )))
                 }
@@ -4579,6 +4639,7 @@ mod fencing_tests {
             track_total_hits: false,
             routing: None,
             cursor: None,
+            highlight: None,
         }
     }
 

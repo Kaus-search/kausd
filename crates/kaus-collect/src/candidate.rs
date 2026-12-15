@@ -37,6 +37,7 @@ impl Candidate {
             source: None,
             sort_values: self.sort.iter().map(SortValue::to_value).collect(),
             inner_hits: Vec::new(),
+            highlight: Default::default(),
         }
     }
 }

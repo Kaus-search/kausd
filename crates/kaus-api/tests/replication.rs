@@ -136,6 +136,7 @@ fn match_all() -> SearchRequest {
         track_total_hits: true,
         routing: None,
         cursor: None,
+        highlight: None,
     }
 }
 

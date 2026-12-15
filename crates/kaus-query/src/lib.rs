@@ -34,6 +34,7 @@
 mod coerce;
 mod compile;
 mod ctx;
+pub mod highlight;
 mod patterns;
 mod script;
 mod sloppy_phrase;
@@ -45,6 +46,7 @@ mod tests;
 
 pub use compile::compile;
 pub use ctx::{Counters, QueryCtx};
+pub use highlight::DEFAULT_FRAGMENT_SIZE;
 // Field resolution is owned by kaus-index; re-exported so callers of `compile`
 // need only one import.
 pub use kaus_index::{FieldMap, MappedField, SubField};

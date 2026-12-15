@@ -63,6 +63,7 @@ fn match_all() -> SearchRequest {
         track_total_hits: false,
         routing: None,
         cursor: None,
+        highlight: None,
     }
 }
 

@@ -44,6 +44,9 @@ pub struct SearchRequest {
     /// Open or continue a point-in-time cursor for deep iteration.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Return the matching fragment of a field, not just the hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Highlight>,
 }
 
 fn match_all() -> Query {
@@ -150,6 +153,55 @@ pub struct Hit {
     pub sort_values: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inner_hits: Vec<Hit>,
+    /// Per field, the fragments that matched, with the matched terms wrapped.
+    /// A field with no fragment is absent rather than present and empty: the
+    /// caller falls back to the source, which is what every client does.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub highlight: BTreeMap<String, Vec<String>>,
+}
+
+/// What to highlight, and how.
+///
+/// Elasticsearch's `highlight` block has a long tail of options. This is the
+/// subset that changes the output rather than the renderer, and anything else
+/// is refused by the translator rather than accepted and ignored -- a
+/// highlight that silently dropped `number_of_fragments` would return one
+/// fragment where the caller asked for five and look like a bug in their code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Highlight {
+    /// Field name to its settings, in request order.
+    pub fields: BTreeMap<String, HighlightField>,
+    /// Opening tag. Elasticsearch's default is `<em>`.
+    #[serde(default = "default_pre_tag")]
+    pub pre_tag: String,
+    #[serde(default = "default_post_tag")]
+    pub post_tag: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HighlightField {
+    /// Longest fragment to return, in characters. Elasticsearch counts this in
+    /// characters too, though it calls it `fragment_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragment_size: Option<usize>,
+}
+
+fn default_pre_tag() -> String {
+    "<em>".to_string()
+}
+
+fn default_post_tag() -> String {
+    "</em>".to_string()
+}
+
+impl Default for Highlight {
+    fn default() -> Self {
+        Highlight {
+            fields: BTreeMap::new(),
+            pre_tag: default_pre_tag(),
+            post_tag: default_post_tag(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
