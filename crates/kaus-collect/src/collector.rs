@@ -25,6 +25,16 @@ pub struct Collected {
     pub top: Option<TopHits>,
     pub collapsed: Option<CollapsedHits>,
     pub aggs: BTreeMap<String, serde_json::Value>,
+    /// The aggregation fruits, unrendered, when the caller asked for them.
+    ///
+    /// One shard's rendered aggregations cannot be merged with another's:
+    /// a `terms` result has already been cut to `size`, and a bucket that
+    /// fell outside one shard's cut may belong in the global answer. The
+    /// fruits have not been cut, so merging *them* is exact. A caller
+    /// fanning a query over several shards takes these instead of `aggs`,
+    /// concatenates them, and renders once -- see
+    /// [`crate::SearchOutcome`].
+    pub agg_parts: Option<(Arc<crate::aggs::AggsPlan>, Vec<AggFruits>)>,
     pub timed_out: bool,
 }
 
@@ -45,6 +55,8 @@ pub struct SearchCollector {
     top: Option<TopHitsCollector>,
     collapse: Option<CollapseCollector>,
     aggs: Option<AggsCollector>,
+    /// Hand back unrendered fruits rather than rendered aggregations.
+    defer_aggs: bool,
     deadline: Arc<Deadline>,
     /// Whether the query matches every document. See
     /// [`SearchCollector::matching_every_doc`].
@@ -64,6 +76,7 @@ impl SearchCollector {
             top: None,
             collapse: None,
             aggs: None,
+            defer_aggs: false,
             deadline,
             matches_every_doc: false,
         }
@@ -91,6 +104,13 @@ impl SearchCollector {
 
     pub fn with_aggs(mut self, aggs: AggsCollector) -> Self {
         self.aggs = Some(aggs);
+        self
+    }
+
+    /// Collect aggregations but do not render them; see
+    /// [`Collected::agg_parts`].
+    pub fn with_deferred_aggs(mut self) -> Self {
+        self.defer_aggs = true;
         self
     }
 }
@@ -241,19 +261,26 @@ impl Collector for SearchCollector {
             Some(c) => Some(c.merge_fruits(collapse_fruits)?),
             None => None,
         };
+        let mut agg_parts = None;
         let (aggs, aggs_timed_out) = match &self.aggs {
             Some(c) => {
                 let timed_out = agg_fruits.iter().any(|(_, t)| *t);
-                (
-                    c.plan()
-                        .merge(agg_fruits.into_iter().map(|(f, _)| f).collect())
-                        .map_err(|e| {
+                let fruits: Vec<AggFruits> = agg_fruits.into_iter().map(|(f, _)| f).collect();
+                if self.defer_aggs {
+                    // The caller is merging across shards and will render
+                    // once, over every shard's fruits together.
+                    agg_parts = Some((Arc::clone(c.plan()), fruits));
+                    (BTreeMap::new(), timed_out)
+                } else {
+                    (
+                        c.plan().merge(fruits).map_err(|e| {
                             let msg = e.to_string();
                             c.stash_failure(e);
                             tantivy::TantivyError::InvalidArgument(msg)
                         })?,
-                    timed_out,
-                )
+                        timed_out,
+                    )
+                }
             }
             None => (BTreeMap::new(), false),
         };
@@ -267,6 +294,7 @@ impl Collector for SearchCollector {
             top,
             collapsed,
             aggs,
+            agg_parts,
             timed_out,
         })
     }

@@ -294,31 +294,74 @@ fn routing_on_a_field_rejects_a_document_without_it() {
 }
 
 /// What cannot be merged correctly must say so rather than answer.
+///
+/// Aggregations used to be on this list and are not any more: a shard now
+/// hands back its uncut fruits and the fan-out merges those, which is exact.
+/// See `tests/sharded_aggs.rs`, which checks that against the one-shard
+/// answer. What is left here genuinely cannot be merged from finished
+/// per-shard results.
 #[test]
 fn what_needs_one_shard_says_so() {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = loaded(dir.path(), 4, None, 100);
 
+    // An aggregation over every shard answers, and counts the whole index.
     let mut req: SearchRequest = serde_json::from_value(serde_json::json!({
         "index": "t",
         "size": 10,
         "aggs": {"by_tenant": {"type": "terms", "field": "tenant"}}
     }))
     .expect("request");
-    let err = engine
+    let across = engine
         .search(&req, None)
-        .expect_err("aggregations cannot be merged across shards");
-    let msg = format!("{err}");
+        .expect("aggregations now merge across shards");
+    assert!(
+        !across.aggs.is_empty(),
+        "the fan-out returned no aggregations"
+    );
+
+    // Routed, it sees one shard, so it must count fewer documents than the
+    // fan-out did. Without this the test would pass on an engine that
+    // quietly answered from shard zero alone.
+    req.routing = Some("t2".to_string());
+    let routed = engine
+        .search(&req, None)
+        .expect("a routed search is a single-index search");
+    let sum = |v: &serde_json::Value| -> u64 {
+        v.get("buckets")
+            .and_then(|b| b.as_array())
+            .map(|b| {
+                b.iter()
+                    .filter_map(|x| x.get("doc_count").and_then(serde_json::Value::as_u64))
+                    .sum()
+            })
+            .unwrap_or(0)
+    };
+    let whole = sum(&across.aggs["by_tenant"]);
+    let one = sum(&routed.aggs["by_tenant"]);
+    assert!(
+        whole > one && one > 0,
+        "the fan-out should cover more documents than one shard: {whole} vs {one}"
+    );
+
+    // A cursor still needs one shard: each shard's cursor marks a place in
+    // its own ordering, and there is no merging those.
+    let cursored: SearchRequest = serde_json::from_value(serde_json::json!({
+        "index": "t",
+        "size": 10,
+        "cursor": "whatever"
+    }))
+    .expect("request");
+    let msg = format!(
+        "{}",
+        engine
+            .search(&cursored, None)
+            .expect_err("a cursor cannot be merged across shards")
+    );
     assert!(
         msg.contains("routing"),
         "the error should say what to do: {msg}"
     );
-
-    // And the same request routed is fine, because it is one shard.
-    req.routing = Some("t2".to_string());
-    engine
-        .search(&req, None)
-        .expect("a routed search is a single-index search");
 }
 
 /// A scroll walks one shard, and it has to be the right one.

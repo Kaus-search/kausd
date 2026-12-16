@@ -62,7 +62,7 @@ mod testfix;
 #[cfg(test)]
 mod tests;
 
-pub use aggs::{AggsCollector, AggsPlan, FilterCompiler};
+pub use aggs::{AggFruits, AggsCollector, AggsPlan, FilterCompiler};
 pub use candidate::Candidate;
 pub use collapse::{CollapseCollector, CollapsedHits, Group};
 pub use collector::{Collected, SearchCollector};
@@ -113,6 +113,13 @@ pub struct SearchCtx<'a> {
     /// `Instant::now` away; lower it to make a deadline bite sooner at the cost of
     /// a clock read per few documents.
     pub deadline_check_every: u32,
+    /// Collect aggregations but hand back the unrendered fruits.
+    ///
+    /// Set by a caller fanning one query over several shards of one index:
+    /// it merges every shard's fruits and renders once, which is exact where
+    /// merging each shard's finished aggregations would not be. See
+    /// [`SearchOutcome::agg_parts`].
+    pub defer_aggs: bool,
 }
 
 impl<'a> SearchCtx<'a> {
@@ -125,7 +132,15 @@ impl<'a> SearchCtx<'a> {
             now_ms: now_ms(),
             deadline_check_every: deadline::DEFAULT_CHECK_EVERY,
             stats: None,
+            defer_aggs: false,
         }
+    }
+
+    /// Collect aggregations without rendering them; see the field.
+    #[must_use]
+    pub fn with_deferred_aggs(mut self) -> Self {
+        self.defer_aggs = true;
+        self
     }
 
     pub fn with_counters(mut self, counters: Arc<dyn CounterView>) -> Self {
@@ -270,6 +285,30 @@ pub fn search_with(
     query: &dyn tantivy::query::Query,
     make_filter: Option<&FilterCompiler>,
 ) -> Result<SearchResponse> {
+    Ok(search_outcome(ctx, req, query, make_filter)?.response)
+}
+
+/// What one search collected: the response, and -- when
+/// [`SearchCtx::defer_aggs`] was set -- the aggregation fruits before
+/// rendering.
+pub struct SearchOutcome {
+    pub response: SearchResponse,
+    /// The plan and the unrendered fruits, when they were asked for.
+    ///
+    /// Every shard of one index compiles the same plan from the same request
+    /// against the same schema, so any shard's plan renders any shard's
+    /// fruits. Concatenate the fruits and call
+    /// [`AggsPlan::merge`] once.
+    pub agg_parts: Option<(Arc<AggsPlan>, Vec<AggFruits>)>,
+}
+
+/// [`search_with`], keeping the unrendered aggregation fruits.
+pub fn search_outcome(
+    ctx: &SearchCtx<'_>,
+    req: &SearchRequest,
+    query: &dyn tantivy::query::Query,
+    make_filter: Option<&FilterCompiler>,
+) -> Result<SearchOutcome> {
     let started = Instant::now();
     let reader = ctx.reader;
     let schema = Arc::new(reader.schema().clone());
@@ -340,6 +379,9 @@ pub fn search_with(
             None => AggsPlan::compile(&req.aggs, &env)?,
         });
         collector = collector.with_aggs(AggsCollector::new(plan, env.clone(), deadline.clone()));
+        if ctx.defer_aggs {
+            collector = collector.with_deferred_aggs();
+        }
     }
 
     let collected = match &ctx.stats {
@@ -402,12 +444,15 @@ pub fn search_with(
         _ => None,
     };
 
-    Ok(SearchResponse {
-        took_ms: started.elapsed().as_millis() as u64,
-        total,
-        timed_out: collected.timed_out,
-        hits,
-        aggs: collected.aggs,
-        cursor: next_cursor,
+    Ok(SearchOutcome {
+        response: SearchResponse {
+            took_ms: started.elapsed().as_millis() as u64,
+            total,
+            timed_out: collected.timed_out,
+            hits,
+            aggs: collected.aggs,
+            cursor: next_cursor,
+        },
+        agg_parts: collected.agg_parts,
     })
 }

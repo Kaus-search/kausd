@@ -458,6 +458,19 @@ Caveats:
   no pipeline aggregations.
 - Aggregations honour the request deadline; a search cut short returns partial
   aggregation results alongside `timed_out: true`.
+- **An index with several shards aggregates over all of them, exactly.** Each
+  shard collects its own fruits, the fan-out merges those and renders once.
+  Merging shards' *finished* results would not be exact: by then a `terms`
+  result has been cut to `size`, and a bucket that missed one shard's cut can
+  still belong in the global answer -- that is the approximation Elasticsearch
+  ships and reports as `doc_count_error_upper_bound`. Kaus does not take it;
+  the fruits it merges are uncut. `crates/kaus-api/tests/sharded_aggs.rs`
+  checks every shape against the one-shard answer, which is exact by
+  construction. The cost is that a shard holds its whole term map until the
+  merge, so memory scales with distinct values, not with `size`.
+- Aggregations and a `routing` key are independent: routing narrows a search to
+  one shard and is faster when a query has a key, but an aggregation over the
+  whole corpus no longer needs one.
 
 ---
 

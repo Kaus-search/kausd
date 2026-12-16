@@ -2637,9 +2637,6 @@ impl TantivyEngine {
                 shards.all().len()
             ))
         };
-        if !req.aggs.is_empty() {
-            return Err(unsupported("aggregations"));
-        }
         if req.collapse.is_some() {
             return Err(unsupported("collapse"));
         }
@@ -2674,13 +2671,41 @@ impl TantivyEngine {
         let mut hits: Vec<Hit> = Vec::new();
         let mut total = 0usize;
         let mut timed_out = false;
+        // Aggregations are collected per shard but rendered once, over every
+        // shard's fruits together. Rendering per shard and merging the JSON
+        // would be wrong: `terms` has been cut to `size` by then, and a
+        // bucket outside one shard's cut can still belong in the global
+        // answer. The fruits are uncut, so merging them is exact -- Kaus
+        // does not trade accuracy for the fan-out here.
+        let want_aggs = !per_shard.aggs.is_empty();
+        let mut plan: Option<Arc<kaus_collect::AggsPlan>> = None;
+        let mut fruits: Vec<kaus_collect::AggFruits> = Vec::new();
         for (ctx, reader) in chosen.iter().zip(&readers) {
-            let got =
-                self.search_on_with(ctx, reader, &per_shard, deadline, Some(Arc::clone(&stats)))?;
-            total += got.total;
-            timed_out |= got.timed_out;
-            hits.extend(got.hits);
+            let got = self.search_on_outcome(
+                ctx,
+                reader,
+                &per_shard,
+                deadline,
+                Some(Arc::clone(&stats)),
+                want_aggs,
+            )?;
+            total += got.response.total;
+            timed_out |= got.response.timed_out;
+            hits.extend(got.response.hits);
+            if let Some((p, f)) = got.agg_parts {
+                plan.get_or_insert(p);
+                fruits.extend(f);
+            }
         }
+
+        let aggs = match (want_aggs, plan) {
+            (false, _) => BTreeMap::new(),
+            (true, Some(plan)) => plan.merge(fruits)?,
+            // Every shard took a path that does not collect fruits -- today
+            // that is a streaming index, which aggregates over the documents
+            // it reads rather than over fast fields.
+            (true, None) => return Err(unsupported("aggregations")),
+        };
 
         // Scores are comparable because every shard used the same statistics.
         // The id breaks ties so that two runs over the same data agree, which
@@ -2698,7 +2723,7 @@ impl TantivyEngine {
             total,
             timed_out,
             hits,
-            aggs: BTreeMap::new(),
+            aggs,
             cursor: None,
         })
     }
@@ -2797,12 +2822,31 @@ impl TantivyEngine {
         deadline: Option<Instant>,
         stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
     ) -> Result<SearchResponse> {
+        Ok(self
+            .search_on_outcome(ctx, reader, req, deadline, stats, false)?
+            .response)
+    }
+
+    /// [`Self::search_on_with`], optionally keeping the aggregation fruits
+    /// unrendered so a caller can merge them across shards.
+    fn search_on_outcome(
+        &self,
+        ctx: &Arc<IndexCtx>,
+        reader: &kaus_index::IndexReader,
+        req: &SearchRequest,
+        deadline: Option<Instant>,
+        stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
+        defer_aggs: bool,
+    ) -> Result<kaus_collect::SearchOutcome> {
         // Before the query is compiled, not after: on a streaming index
         // most fields have no postings, and compiling a clause against one
         // fails with "field is not indexed" -- which is true, and is the
         // whole point, and is not an error here.
         if let Some(key) = ctx.schema.streaming_key() {
-            return self.search_streaming(ctx, req, key, deadline);
+            return Ok(kaus_collect::SearchOutcome {
+                response: self.search_streaming(ctx, req, key, deadline)?,
+                agg_parts: None,
+            });
         }
 
         let counters = ctx.counters.snapshot();
@@ -2826,6 +2870,9 @@ impl TantivyEngine {
             sctx = sctx.with_statistics(stats);
         }
         sctx.now_ms = now;
+        if defer_aggs {
+            sctx = sctx.with_deferred_aggs();
+        }
 
         // `search_with` rather than `search`: a `filter` aggregation's query
         // is compiled through `kaus-query`, which `kaus-collect` cannot reach.
@@ -2837,15 +2884,15 @@ impl TantivyEngine {
                 compiled,
             ))) as Arc<dyn kaus_collect::PredicateFactory>)
         };
-        let mut response =
-            kaus_collect::search_with(&sctx, &req, compiled.as_ref(), Some(&make_filter))?;
+        let mut outcome =
+            kaus_collect::search_outcome(&sctx, &req, compiled.as_ref(), Some(&make_filter))?;
         // `kaus-collect` does not fetch `_source`: the document store is
         // immediately consistent and the index is not, so it is filled here.
-        self.fill_source(ctx, &mut response.hits, &req.source)?;
+        self.fill_source(ctx, &mut outcome.response.hits, &req.source)?;
         if let Some(h) = &req.highlight {
-            self.fill_highlight(ctx, &qctx, &req.query, h, &mut response.hits)?;
+            self.fill_highlight(ctx, &qctx, &req.query, h, &mut outcome.response.hits)?;
         }
-        Ok(response)
+        Ok(outcome)
     }
 
     /// Search a streaming index: find the slice through the one posting list

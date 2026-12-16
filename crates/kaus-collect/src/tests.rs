@@ -54,6 +54,7 @@ fn run(reader: &IndexReader, req: &SearchRequest, q: &dyn tantivy::query::Query)
         cursor_ttl_ms: DEFAULT_TTL_MS,
         now_ms: NOW,
         deadline_check_every: DEFAULT_CHECK_EVERY,
+        defer_aggs: false,
         stats: None,
     };
     search(&ctx, req, q).expect("search")
@@ -1246,6 +1247,7 @@ fn a_cursor_from_another_reader_generation_is_refused() {
         cursor_ttl_ms: DEFAULT_TTL_MS,
         now_ms: NOW,
         deadline_check_every: DEFAULT_CHECK_EVERY,
+        defer_aggs: false,
         stats: None,
     };
     let err = search(&ctx, &req, testfix::all().as_ref()).unwrap_err();
@@ -1270,6 +1272,7 @@ fn an_expired_cursor_is_a_bad_request() {
         cursor_ttl_ms: 1_000,
         now_ms: NOW,
         deadline_check_every: DEFAULT_CHECK_EVERY,
+        defer_aggs: false,
         stats: None,
     };
     let token = search(&ctx, &req, testfix::all().as_ref())
@@ -1299,6 +1302,7 @@ fn a_garbled_cursor_is_a_bad_request() {
         cursor_ttl_ms: DEFAULT_TTL_MS,
         now_ms: NOW,
         deadline_check_every: DEFAULT_CHECK_EVERY,
+        defer_aggs: false,
         stats: None,
     };
     let mut req = request();
@@ -1360,6 +1364,7 @@ fn a_deadline_returns_partial_results_with_timed_out_set() {
         // Read the clock every document, so expiry is deterministic rather than
         // whatever 1024 documents happen to cost on this machine.
         deadline_check_every: 1,
+        defer_aggs: false,
         stats: None,
     };
     let resp = search(&ctx, &req, testfix::all().as_ref()).unwrap();
@@ -1405,6 +1410,7 @@ fn a_deadline_also_cuts_aggregations_short() {
         cursor_ttl_ms: DEFAULT_TTL_MS,
         now_ms: NOW,
         deadline_check_every: 1,
+        defer_aggs: false,
         stats: None,
     };
     let resp = search(&ctx, &req, testfix::all().as_ref()).unwrap();
