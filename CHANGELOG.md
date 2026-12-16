@@ -5,6 +5,43 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.2.0 — things over time, and things at the tail
+
+**`date_histogram`**, and `histogram` over a plain number, which is the same
+thing with a different name for the width. Keyed by the bucket's start in
+epoch milliseconds.
+
+Gaps are filled by default, as Elasticsearch fills them: a chart that omits an
+empty Tuesday draws a line from Monday to Wednesday, and "nothing happened"
+and "nothing was recorded" look identical on screen while meaning the
+opposite during an outage. Filling is also how it gets expensive -- two
+documents ten years apart at a one-second interval is 315 million buckets from
+a request that fits on one line -- so it is capped, and the error names both
+ways out: widen the interval, or ask for `min_doc_count: 1`.
+
+Refused by name rather than approximated: `calendar_interval`, because a month
+is 28 to 31 days and honouring one needs a civil calendar this does not carry;
+the calendar units inside `fixed_interval`, as Elasticsearch refuses them;
+`time_zone`, because ignoring it shifts every boundary silently.
+Sub-aggregations under a histogram are not supported yet.
+
+**`percentiles`.** The first aggregation here that is not exact, and the only
+one with an argument for it: an exact percentile needs every value kept until
+the end, which at a hundred million documents is 800 MB of `f64` for one
+aggregation. So it approximates, with a published bound -- **a reported value
+is within 0.195% of the truth.** The rank is exact; the value is rounded to
+the middle of the bucket it fell in. Buckets are held sparsely and bounded, so
+the memory is sayable in advance whatever the data does.
+
+`hdr` and `tdigest` are refused, because they tune Elasticsearch's own
+sketches and accepting them would imply a knob that does not exist here.
+`percentile_ranks`, the inverse question, is not implemented.
+
+**Fixed:** the two-node tests chose their two ports one after the other,
+releasing each before taking the next, so the operating system could hand back
+the port it had just taken and both nodes would be told to bind the same one.
+It made CI red once. Both listeners are now held until both numbers are known.
+
 ## 1.1.0 — the result list, and words that are the same word
 
 **Highlighting.** `highlight` on a search returns, per field, the fragment

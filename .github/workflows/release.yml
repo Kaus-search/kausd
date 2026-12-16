@@ -119,9 +119,22 @@ jobs:
   # account to create, no credentials to rotate, and the image inherits the
   # repository's own visibility.
   # ---------------------------------------------------------------------
+  # Built on a runner of the image's own architecture, not under QEMU.
+  #
+  # One job used to build both platforms on an x86 runner with
+  # `setup-qemu-action`, which meant compiling the whole Rust workspace for
+  # arm64 through instruction emulation. That took about an hour on its own
+  # and was the entire length of a release: every binary below finishes in
+  # minutes. GitHub offers arm64 runners, the binaries job already uses one,
+  # and there was no reason this did not.
+  #
+  # Each job pushes an image with no tag and reports its digest; `image-index`
+  # below joins them into one multi-architecture tag. That is the shape
+  # `docker/build-push-action` documents for native multi-arch builds, and it
+  # is why the tags are set there rather than here.
   images:
     needs: check-version
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: true
@@ -129,13 +142,75 @@ jobs:
         include:
           - image: kausd
             context: .
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: kausd
+            context: .
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
           - image: kaus-operator
             context: operator
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - image: kaus-operator
+            context: operator
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          platforms: ${{ matrix.platform }}
+          build-args: VERSION=${{ needs.check-version.outputs.version }}
+          # By digest: the tag is applied once, to the index that names both.
+          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          # Scoped per platform, because the two no longer share a builder.
+          cache-from: type=gha,scope=release-${{ matrix.image }}-${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}-${{ matrix.platform }}
+
+      - name: Save the digest
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          # The output carries the `sha256:` prefix and the filename must not,
+          # because the next job puts `@sha256:` in front of whatever it finds.
+          digest='${{ steps.build.outputs.digest }}'
+          touch "/tmp/digests/${digest#sha256:}"
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          # One directory per image, so the next job can tell them apart.
+          name: digest-${{ matrix.image }}-${{ strategy.job-index }}
+          path: /tmp/digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  # The tag that users pull: one index naming both architectures' images.
+  image-index:
+    needs: [check-version, images]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [kausd, kaus-operator]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: /tmp/digests
+          merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -152,22 +227,44 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ needs.check-version.outputs.version }}
-          cache-from: type=gha,scope=release-${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}
+      - name: Join the per-architecture images under each tag
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          # Both architectures must be present. Publishing a tag that names
+          # only one would leave the other pulling an image of the wrong
+          # architecture, which fails at run time rather than here.
+          digests=(*)
+          if [ "${#digests[@]}" -ne 2 ]; then
+            echo "expected 2 digests for ${{ matrix.image }}, found ${#digests[@]}:" >&2
+            printf '  %s\n' "${digests[@]}" >&2
+            exit 1
+          fi
+          refs=()
+          for d in "${digests[@]}"; do
+            refs+=("ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}@sha256:$d")
+          done
+          tags=()
+          while IFS= read -r t; do
+            tags+=(-t "$t")
+          done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+
+      - name: Check the index really names both
+        run: |
+          set -euo pipefail
+          ref="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ needs.check-version.outputs.version }}"
+          got=$(docker buildx imagetools inspect "$ref" --raw \
+                | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
+          echo "$ref -> $got"
+          [ "$got" = "linux/amd64,linux/arm64" ] || {
+            echo "expected linux/amd64,linux/arm64" >&2; exit 1; }
 
   # ---------------------------------------------------------------------
   # Only once everything above is green.
   # ---------------------------------------------------------------------
   publish:
-    needs: [check-version, binaries, images]
+    needs: [check-version, binaries, images, image-index]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
