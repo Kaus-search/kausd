@@ -184,7 +184,7 @@ prints it; what follows is all of it, grouped, with what each one costs.
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | lower = fresher reads, more CPU and segment churn |
+| `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | a floor, not a promise &mdash; see below. Lower = fresher reads, more CPU and segment churn |
 | `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown — and disabling them also means the WAL is never released, because the log is retired at the last published snapshot's offset |
 | `--snapshot-retain` | `KAUS_SNAPSHOT_RETAIN` | `3` | snapshots kept per index locally. Older ones are pruned after each new one. It does **not** prune backups in a repository |
 | `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
@@ -195,6 +195,50 @@ prints it; what follows is all of it, grouped, with what each one costs.
 | `--search-threads` | `KAUS_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets the box's throughput come from answering many at once; higher cuts one query's latency at the expense of cores other queries would have used. `0` = one per core |
 | `--search-timeout-ms` | `KAUS_SEARCH_TIMEOUT_MS` | `5000` | deadline for a search that sets no `timeout_ms` |
 | `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key that search cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors — and two nodes serving one index reject each other's |
+
+
+### The commit interval is a floor
+
+`--commit-interval-ms` says how often the server *may* commit, not how often
+it will. A commit is due when that interval has passed **and** at least four
+times the recent commit cost has passed with it, up to a ceiling of 32 times
+the configured interval. The cost is smoothed, so one commit that was slow
+for reasons of its own --- a loaded machine, a cold cache, a neighbour's
+fsync --- moves the cadence by a fraction of its excess rather than all of
+it, and a slow minute does not become a slow hour.
+
+This matters only once commits become expensive, which means once the index
+is large. A commit's cost grows with index size and segment count; the
+configured interval does not. Left alone, a fixed cadence eventually asks for
+more commits per second than the index can finish, and since a commit holds
+every writer of its shard shut for its whole duration, ingestion gets
+whatever is left. Measured at forty million documents, that was writes
+falling from 19,200 a second to about 66, with the server committing four
+times a second on a machine that was otherwise idle --- 1.1 TB of disk free
+and 147% CPU of a possible 3,200%. See [scale-testing.md](scale-testing.md).
+
+Four parts waiting to one part committing bounds a commit's share of the
+clock at a fifth, up to the point where the ceiling binds; past that the
+cadence stops stretching and the share is allowed to rise, because at that
+extreme what is worth bounding is how long a write waits to become visible.
+Below a few million documents a commit costs far less than a quarter of the
+interval, so the rule does not bind at all and the cadence is exactly what
+you configured.
+
+**This is a partial measure.** It was written against a measured 49% commit
+duty cycle at forty million documents, and taking that to 20% is worth about
+1.6x. The collapse it was found in was 291x, so most of that cause is still
+unidentified --- merge pressure is the open suspect. See
+[#47](https://github.com/Kaus-search/kausd/issues/47).
+
+**What it costs you:** when commits are expensive, writes take longer to
+become searchable, because they are committed less often. That is the trade,
+and it is the right way round --- a slower refresh beats an index that stops
+accepting writes.
+
+**What it does not touch:** an explicit `POST /{index}/_refresh` commits
+immediately, whatever the cadence says. A caller who asks for visibility now
+still gets it.
 
 #### More than one node
 

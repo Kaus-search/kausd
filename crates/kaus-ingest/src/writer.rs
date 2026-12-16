@@ -465,6 +465,52 @@ pub enum ApplyOutcome {
 }
 
 /// The one writer for one index. See the module docs.
+/// How much of the clock a commit may take.
+///
+/// A commit is due when the configured interval has passed *and* at least
+/// this many times the smoothed commit cost has passed with it. One part
+/// committing to four parts not committing bounds the commit's share of the
+/// time at a fifth, and leaves the rest for ingestion. While commits stay
+/// cheap next to the interval -- the ordinary case, and every case below a
+/// few million documents -- the term is smaller than the interval and this
+/// changes nothing.
+const COMMIT_DUTY_DIVISOR: u32 = 4;
+
+/// The most the rule may stretch the configured cadence.
+///
+/// Without a ceiling, one commit that was slow for reasons of its own -- a
+/// loaded machine, a cold cache, a neighbour's fsync -- would push the next
+/// one out proportionally, and a slow minute would become a slow hour. The
+/// cap keeps the worst case a bounded multiple of what was configured, so
+/// visibility stays predictable.
+const COMMIT_DUTY_CEILING: u32 = 32;
+
+/// Weight of a new sample in the smoothed commit cost, as a divisor: a
+/// quarter. The rule should answer to how expensive commits *have become*,
+/// not to whichever one happened last, so a single outlier moves the estimate
+/// by a quarter of its excess rather than all of it.
+const COMMIT_COST_SMOOTHING: u32 = 4;
+
+/// Fold a fresh commit cost into the smoothed estimate.
+fn smooth_commit_cost(previous: Duration, sample: Duration) -> Duration {
+    if previous.is_zero() {
+        return sample;
+    }
+    let keep = previous.saturating_mul(COMMIT_COST_SMOOTHING - 1) / COMMIT_COST_SMOOTHING;
+    let add = sample / COMMIT_COST_SMOOTHING;
+    keep.saturating_add(add)
+}
+
+/// The interval this writer is actually due on: its configured cadence, the
+/// smoothed commit cost times [`COMMIT_DUTY_DIVISOR`], whichever is longer,
+/// and never more than [`COMMIT_DUTY_CEILING`] times the cadence.
+fn due_after(configured: Duration, smoothed_cost: Duration) -> Duration {
+    let ceiling = configured.saturating_mul(COMMIT_DUTY_CEILING);
+    configured
+        .max(smoothed_cost.saturating_mul(COMMIT_DUTY_DIVISOR))
+        .min(ceiling)
+}
+
 pub struct Writer {
     cfg: WriterConfig,
     index: Arc<dyn IndexSink>,
@@ -476,6 +522,16 @@ pub struct Writer {
     /// Newest leadership seen in the log, which is what the fence compares to.
     max_epoch: Mutex<Epoch>,
     last_commit: Mutex<Instant>,
+    /// How long the last commit took. The commit cadence is a floor, not a
+    /// promise: a commit's cost grows with the index while the configured
+    /// interval does not, and past some size a fixed cadence asks for more
+    /// commits per second than the index can finish. Then ingestion gets
+    /// whatever is left, which is close to nothing -- measured at forty
+    /// million documents, where writes fell from 19,200 a second to about 66
+    /// while the server committed four times a second on an otherwise idle
+    /// machine. Holding the last cost lets the next due-check keep commits to
+    /// a bounded share of the time. See docs/scale-testing.md.
+    last_commit_cost: Mutex<Duration>,
     stats: Mutex<WriterStats>,
 }
 
@@ -496,6 +552,7 @@ impl Writer {
             index_dirty: AtomicBool::new(false),
             max_epoch: Mutex::new(Epoch::none()),
             last_commit: Mutex::new(Instant::now()),
+            last_commit_cost: Mutex::new(Duration::ZERO),
             stats: Mutex::new(WriterStats::default()),
             cfg,
         }
@@ -802,7 +859,8 @@ impl Writer {
         }
         // The first writer's clock is the group's clock.
         let mut last = first.last_commit.lock();
-        if last.elapsed() < first.cfg.commit_interval {
+        let due = due_after(first.cfg.commit_interval, *first.last_commit_cost.lock());
+        if last.elapsed() < due {
             return Ok(false);
         }
         Self::commit_group_locked(writers, &mut last)?;
@@ -834,6 +892,7 @@ impl Writer {
             .iter()
             .any(|w| w.index_dirty.swap(false, Ordering::AcqRel));
         if dirty {
+            let started = Instant::now();
             if let Err(e) = first.index.commit() {
                 // Put the flags back: those writes are still uncommitted.
                 for w in writers {
@@ -841,6 +900,10 @@ impl Writer {
                 }
                 return Err(e);
             }
+            // The clock is the first writer's, so the cost belongs beside it.
+            let mut cost = first.last_commit_cost.lock();
+            *cost = smooth_commit_cost(*cost, started.elapsed());
+            drop(cost);
             first.stats.lock().commits += 1;
         }
         drop(guards);
@@ -854,7 +917,8 @@ impl Writer {
 
     pub fn maybe_commit(&self) -> Result<bool> {
         let mut last = self.last_commit.lock();
-        if last.elapsed() < self.cfg.commit_interval {
+        let due = due_after(self.cfg.commit_interval, *self.last_commit_cost.lock());
+        if last.elapsed() < due {
             return Ok(false);
         }
         self.commit_locked(&mut last)?;
@@ -873,11 +937,15 @@ impl Writer {
         let guard = self.gate.lock();
         let applied_next = guard.next_offset();
         if self.index_dirty.swap(false, Ordering::AcqRel) {
+            let started = Instant::now();
             if let Err(e) = self.index.commit() {
                 // Put the flag back: those writes are still uncommitted.
                 self.index_dirty.store(true, Ordering::Release);
                 return Err(e);
             }
+            let mut cost = self.last_commit_cost.lock();
+            *cost = smooth_commit_cost(*cost, started.elapsed());
+            drop(cost);
             self.stats.lock().commits += 1;
         }
         drop(guard);
@@ -997,6 +1065,145 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+
+    // ---- the commit cadence under a commit that has grown expensive ----
+
+    #[test]
+    fn a_cheap_commit_leaves_the_configured_cadence_alone() {
+        // Every ordinary index: the commit costs far less than the interval,
+        // so the duty term is smaller and the configured cadence governs.
+        let interval = Duration::from_millis(1000);
+        for cost in [
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_millis(249),
+        ] {
+            assert_eq!(
+                due_after(interval, cost),
+                interval,
+                "a {cost:?} commit should not move a {interval:?} cadence"
+            );
+        }
+    }
+
+    #[test]
+    fn an_expensive_commit_pushes_the_next_one_out() {
+        // At forty million documents a commit cost about a quarter second
+        // against a one-second cadence. Four times that is a second, so the
+        // cadence is unchanged right up to the point where commits would
+        // start eating more than their share.
+        let interval = Duration::from_millis(1000);
+        assert_eq!(due_after(interval, Duration::from_millis(250)), interval);
+        // Past it, the interval follows the cost rather than the config.
+        assert_eq!(
+            due_after(interval, Duration::from_millis(400)),
+            Duration::from_millis(1600)
+        );
+        assert_eq!(
+            due_after(interval, Duration::from_secs(3)),
+            Duration::from_secs(12)
+        );
+    }
+
+    #[test]
+    fn the_rule_never_stretches_the_cadence_without_bound() {
+        // A commit that was slow for reasons of its own should not turn a
+        // slow minute into a slow hour: the stretch is capped at a multiple
+        // of what was configured, so visibility stays predictable.
+        let interval = Duration::from_millis(1000);
+        let ceiling = interval * COMMIT_DUTY_CEILING;
+        for cost in [
+            Duration::from_secs(10),
+            Duration::from_secs(600),
+            Duration::MAX,
+        ] {
+            assert_eq!(due_after(interval, cost), ceiling, "cost {cost:?}");
+        }
+    }
+
+    #[test]
+    fn one_slow_commit_moves_the_estimate_only_part_of_the_way() {
+        // The rule answers to how expensive commits have become, not to
+        // whichever one happened last. A single outlier on a cheap baseline
+        // must not push the cadence out by its full size -- that was what
+        // made a restart test flake under parallel load.
+        let baseline = Duration::from_millis(4);
+        let outlier = Duration::from_millis(400);
+        let after = smooth_commit_cost(baseline, outlier);
+        assert!(
+            after < outlier / 3,
+            "one 400ms commit took the estimate to {after:?}"
+        );
+        assert!(after > baseline, "the outlier should still count");
+    }
+
+    #[test]
+    fn a_sustained_cost_is_converged_on() {
+        // Smoothing delays the response; it must not prevent it. Commits that
+        // really have become expensive should be reflected before long.
+        let mut cost = Duration::from_millis(1);
+        let sustained = Duration::from_millis(500);
+        for _ in 0..40 {
+            cost = smooth_commit_cost(cost, sustained);
+        }
+        let drift = sustained.abs_diff(cost);
+        assert!(
+            drift < sustained / 10,
+            "settled at {cost:?}, wanted ~{sustained:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_commit_sets_the_estimate_outright() {
+        // There is nothing to smooth against yet; averaging against zero
+        // would halve the first real reading for no reason.
+        let first = Duration::from_millis(37);
+        assert_eq!(smooth_commit_cost(Duration::ZERO, first), first);
+    }
+
+    #[test]
+    fn a_commit_takes_a_fifth_of_the_clock_until_the_ceiling_takes_over() {
+        // Two bounds that cannot both hold, and the order they give way in.
+        //
+        // Up to the ceiling the divisor governs and a commit's share of the
+        // time is at most a fifth, so ingestion always has the rest. Past it
+        // the ceiling governs instead: the cadence stops stretching, so the
+        // share climbs, and what is bounded is how long a write waits to
+        // become visible rather than how much of the clock committing takes.
+        // Bounding latency is the right thing to keep at that extreme -- a
+        // commit costing eight times the configured interval is a broken
+        // index either way, and we would rather it be a slow one than one
+        // nobody can read.
+        let interval = Duration::from_millis(1000);
+        let binds_at = interval * COMMIT_DUTY_CEILING / COMMIT_DUTY_DIVISOR;
+
+        for ms in [1u64, 50, 250, 1_000, 8_000] {
+            let cost = Duration::from_millis(ms);
+            assert!(cost <= binds_at, "{cost:?} should be below the ceiling");
+            let cycle = due_after(interval, cost) + cost;
+            let share = cost.as_secs_f64() / cycle.as_secs_f64();
+            assert!(
+                share <= 0.2 + f64::EPSILON,
+                "a {cost:?} commit took {:.1}% of the cycle",
+                share * 100.0
+            );
+        }
+
+        // And past it, the cadence is pinned and the share is allowed to rise.
+        let cost = Duration::from_secs(10);
+        assert!(cost > binds_at);
+        assert_eq!(due_after(interval, cost), interval * COMMIT_DUTY_CEILING);
+    }
+
+    #[test]
+    fn the_duty_term_cannot_overflow_on_a_pathological_commit() {
+        // saturating_mul, because a commit that somehow took centuries
+        // should stall the cadence, not panic the process.
+        let huge = Duration::new(u64::MAX, 0);
+        let interval = Duration::from_millis(1000);
+        assert_eq!(due_after(interval, huge), interval * COMMIT_DUTY_CEILING);
+    }
+
     use super::*;
     use crate::source::VecSource;
     use crate::testing::{RecordingIndex, TestDocs};
