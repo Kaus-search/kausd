@@ -3025,7 +3025,7 @@ impl TantivyEngine {
         }
 
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
-        for (hit, record) in hits.iter_mut().zip(ctx.docs.mget(&ids)?) {
+        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
             let Some((_, json)) = record else { continue };
             for (name, terms, size) in &per_field {
                 let Some(text) = json.get(name).and_then(|v| v.as_str()) else {
@@ -3053,7 +3053,7 @@ impl TantivyEngine {
             return Ok(());
         }
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
-        for (hit, record) in hits.iter_mut().zip(ctx.docs.mget(&ids)?) {
+        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
             hit.source = record.map(|(_, json)| project(json, fields));
             if !hit.inner_hits.is_empty() {
                 self.fill_source(ctx, &mut hit.inner_hits, fields)?;
@@ -4481,9 +4481,7 @@ impl Engine for TantivyEngine {
         let shards = self.shards(index)?;
         if !shards.is_sharded() {
             let ctx = shards.at(0)?;
-            return Ok(ctx
-                .docs
-                .mget(ids)?
+            return Ok(mget_with_fallback(ctx, ids)?
                 .into_iter()
                 .zip(ids)
                 .map(|(rec, id)| {
@@ -4515,7 +4513,8 @@ impl Engine for TantivyEngine {
                 continue;
             }
             let (slots, want): (Vec<usize>, Vec<DocId>) = bucket.into_iter().unzip();
-            for (slot, rec) in slots.into_iter().zip(shards.at(i)?.docs.mget(&want)?) {
+            let ctx = shards.at(i)?;
+            for (slot, rec) in slots.into_iter().zip(mget_with_fallback(ctx, &want)?) {
                 if let Some((version, source)) = rec {
                     out[slot] = Some(StoredDoc {
                         id: ids[slot].clone(),
@@ -4781,6 +4780,35 @@ const _: fn() = || {
     assert_send_sync::<TantivyEngine>();
 };
 
+/// A batched store read that falls back to the index for what the store has
+/// evicted.
+///
+/// Every caller that reads bodies out of the document store needs this, and
+/// this bug has now been written four separate times -- in `doc_get`, on the
+/// write path, in `doc_mget`, and in the two search paths. They all ask the
+/// same question and a bounded store gives them all the same misleading
+/// answer, so they should all ask through here.
+///
+/// Costs nothing when the store is unbounded: the fallback loop does not run
+/// because there are no misses that are not genuine absences.
+fn mget_with_fallback(
+    ctx: &IndexCtx,
+    ids: &[DocId],
+) -> Result<Vec<Option<(kaus_core::Version, serde_json::Value)>>> {
+    let mut found = ctx.docs.mget(ids)?;
+    if !ctx.docs.is_bounded() {
+        return Ok(found);
+    }
+    for (slot, rec) in found.iter_mut().enumerate() {
+        if rec.is_none() {
+            if let Some(doc) = rebuild_from_index(ctx, &ids[slot])? {
+                *rec = Some((doc.version, doc.source));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Rebuild a document the store no longer holds, from the index.
 ///
 /// Only reached when the store has a cap, because without one a miss
@@ -4790,7 +4818,10 @@ fn rebuild_from_index(ctx: &IndexCtx, id: &DocId) -> Result<Option<StoredDoc>> {
     if !ctx.docs.is_bounded() {
         return Ok(None);
     }
-    let Some((doc, version)) = ctx.index.reader().get_document_versioned(id.as_str())? else {
+    // The reconstructed document is deliberately not used: it is the thing
+    // that comes back with the wrong shape. The verbatim body below is.
+    let Some((_doc, version, source)) = ctx.index.reader().get_document_rebuildable(id.as_str())?
+    else {
         return Ok(None);
     };
     // A document written before the version column existed cannot be
@@ -4805,10 +4836,27 @@ fn rebuild_from_index(ctx: &IndexCtx, id: &DocId) -> Result<Option<StoredDoc>> {
              and cannot be rebuilt: reindex, or run without a cap"
         )));
     };
+    // The verbatim body when the index kept one, which it does whenever the
+    // store may evict. Rebuilding from typed fields instead would return a
+    // one-element array where a scalar went in -- every field imported from
+    // an OpenSearch mapping may hold an array -- so `_source` would change
+    // shape depending on whether the document was still cached.
+    let source = match source {
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            KausError::Storage(format!("stored body for `{id}` is not valid JSON: {e}"))
+        })?,
+        None => {
+            return Err(KausError::Storage(format!(
+                "document `{id}` was evicted but the index holds no body for \
+                 it, so it was written before this index could evict: \
+                 reindex, or run without a cap"
+            )))
+        }
+    };
     Ok(Some(StoredDoc {
         id: id.clone(),
         version,
-        source: crate::mem::source_json(&doc),
+        source,
     }))
 }
 

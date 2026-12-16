@@ -331,3 +331,187 @@ fn a_snapshot_is_still_taken_and_restored_under_a_cap() {
         assert_eq!(got.version, 1, "doc-{i} lost its version across a restart");
     }
 }
+
+#[test]
+fn a_multi_get_of_evicted_documents_returns_them_all() {
+    // `doc_get` was given a fallback to the index and `doc_mget` was not --
+    // the same bug twice, in two methods that answer the same question.
+    // A multi-get is how a client fetches a page of results, so this would
+    // have shown up as nulls scattered through an otherwise fine response.
+    let f = open(Some(256));
+    fill(&f, 4_000);
+
+    let ids: Vec<DocId> = [0usize, 1, 500, 2_000, 3_999]
+        .iter()
+        .map(|i| DocId::from(format!("doc-{i}")))
+        .collect();
+    let got = f.engine.doc_mget("t", &ids).expect("doc_mget");
+
+    assert_eq!(got.len(), ids.len());
+    for (slot, doc) in got.iter().enumerate() {
+        let doc = doc
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} came back null from a multi-get", ids[slot]));
+        assert_eq!(doc.id, ids[slot], "a multi-get reordered its answers");
+    }
+
+    // And an id that does not exist must still be a null, in its own slot.
+    let mixed = vec![
+        DocId::from("doc-7".to_string()),
+        DocId::from("no-such-doc".to_string()),
+        DocId::from("doc-8".to_string()),
+    ];
+    let got = f.engine.doc_mget("t", &mixed).expect("doc_mget");
+    assert!(got[0].is_some(), "doc-7 should be found");
+    assert!(got[1].is_none(), "a missing id must stay missing");
+    assert!(got[2].is_some(), "doc-8 should be found");
+}
+
+/// Search a bounded index and get the hits back with `_source` filled.
+fn search_hits(f: &Fixture, text: &str, size: usize) -> Vec<kaus_core::search::Hit> {
+    f.engine
+        .search(
+            &SearchRequest {
+                index: "t".into(),
+                query: Query::Match {
+                    field: "body".into(),
+                    text: text.into(),
+                    operator: None,
+                    fuzziness: None,
+                    boost: None,
+                },
+                from: 0,
+                size,
+                sort: Vec::new(),
+                collapse: None,
+                aggs: Default::default(),
+                source: Vec::new(),
+                params: Default::default(),
+                rerank: None,
+                timeout_ms: None,
+                track_total_hits: true,
+                routing: None,
+                cursor: None,
+                highlight: None,
+            },
+            None,
+        )
+        .expect("search")
+        .hits
+}
+
+#[test]
+fn search_hits_carry_their_source_after_eviction() {
+    // The fourth place this bug lives. `_source` is filled from the document
+    // store after the index has chosen the hits, so without a fallback a
+    // search over a bounded index returns the right documents with their
+    // bodies missing -- a result that looks like a search bug and is not.
+    let f = open(Some(256));
+    fill(&f, 4_000);
+
+    let hits = search_hits(&f, "document", 20);
+    assert_eq!(hits.len(), 20, "the index still finds them");
+    for hit in &hits {
+        assert!(
+            hit.source.is_some(),
+            "hit {} came back with no _source: the store missed and nothing \
+             rebuilt it from the index",
+            hit.id
+        );
+    }
+}
+
+#[test]
+fn highlights_survive_eviction() {
+    // Same store read, different caller: the highlighter needs the text, and
+    // gets it from the document store rather than the index.
+    let f = open(Some(256));
+    fill(&f, 4_000);
+
+    let hits = f
+        .engine
+        .search(
+            &SearchRequest {
+                index: "t".into(),
+                query: Query::Match {
+                    field: "body".into(),
+                    text: "document".into(),
+                    operator: None,
+                    fuzziness: None,
+                    boost: None,
+                },
+                from: 0,
+                size: 5,
+                sort: Vec::new(),
+                collapse: None,
+                aggs: Default::default(),
+                source: Vec::new(),
+                params: Default::default(),
+                rerank: None,
+                timeout_ms: None,
+                track_total_hits: false,
+                routing: None,
+                cursor: None,
+                highlight: Some(kaus_core::search::Highlight {
+                    fields: [(
+                        "body".to_string(),
+                        kaus_core::search::HighlightField {
+                            fragment_size: None,
+                        },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    pre_tag: "<em>".into(),
+                    post_tag: "</em>".into(),
+                }),
+            },
+            None,
+        )
+        .expect("search")
+        .hits;
+
+    assert!(!hits.is_empty());
+    for hit in &hits {
+        assert!(
+            !hit.highlight.is_empty(),
+            "hit {} came back with no highlight: the highlighter reads the \
+             document store and found nothing there",
+            hit.id
+        );
+    }
+}
+
+#[test]
+fn source_is_byte_identical_whether_or_not_a_document_is_resident() {
+    // The subtlest failure of the lot, and the one a live server found.
+    //
+    // A document rebuilt from the index's typed fields is not the document
+    // that was written. A field that *may* hold an array -- which is every
+    // field in a mapping imported from OpenSearch, because OpenSearch never
+    // says -- comes back as a one-element array when a scalar went in. So
+    // `_source` changed shape depending on whether the document happened to
+    // still be cached: `"body": "..."` resident, `"body": ["..."]` evicted.
+    //
+    // A response that depends on cache state is not an answer, and no client
+    // could be written against it. The index keeps the verbatim body now.
+    let resident = open(None);
+    let evicted = open(Some(128));
+    for f in [&resident, &evicted] {
+        fill(f, 2_000);
+    }
+
+    for i in [0usize, 1, 999, 1_999] {
+        let id = format!("doc-{i}");
+        let a = resident.get(&id).expect("resident").1;
+        let b = evicted.get(&id).expect("evicted").1;
+        assert_eq!(
+            a, b,
+            "doc-{i} came back differently depending on whether it was cached"
+        );
+        assert!(
+            a["body"].is_string(),
+            "a scalar was written and something turned it into {}",
+            a["body"]
+        );
+    }
+}

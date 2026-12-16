@@ -26,6 +26,7 @@ pub(crate) fn doc_to_tantivy(
     fm: &FieldMap,
     doc: &Document,
     version: Option<u64>,
+    source: Option<&str>,
 ) -> Result<TantivyDocument> {
     if doc.id.is_empty() {
         return Err(KausError::BadRequest(
@@ -36,6 +37,9 @@ pub(crate) fn doc_to_tantivy(
     td.add_text(fm.id_field(), &doc.id);
     if let Some(version) = version {
         td.add_u64(fm.version_field(), version);
+    }
+    if let Some(source) = source {
+        td.add_text(fm.source_field(), source);
     }
     if let Some(id_mapped) = fm.get(fm.id_name()) {
         if let Some(lower) = id_mapped.lower {
@@ -242,6 +246,20 @@ pub fn owned_to_value(v: &OwnedValue) -> Value {
 ///
 /// `None` means the document predates the hidden column, which a caller must
 /// treat as "unknown" rather than as version zero.
+/// The verbatim JSON a document was written with, if the index carries it.
+///
+/// `None` means this index does not store bodies -- the engine was not
+/// configured to evict when the document was written -- so a caller that
+/// needs the exact body has to get it from the document store.
+pub(crate) fn source_of(fm: &FieldMap, td: &TantivyDocument) -> Option<String> {
+    td.get_all(fm.source_field())
+        .next()
+        .and_then(|v| match OwnedValue::from(v.as_value()) {
+            OwnedValue::Str(s) => Some(s),
+            _ => None,
+        })
+}
+
 pub(crate) fn version_of(fm: &FieldMap, td: &TantivyDocument) -> Option<u64> {
     td.get_all(fm.version_field())
         .next()

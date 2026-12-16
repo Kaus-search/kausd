@@ -137,6 +137,40 @@ that size is other things. That is the point of the advice below: at this
 scale the cap is not worth setting. It is worth setting where 130 bytes a
 document has become gigabytes.
 
+## The one a live server found, and a unit test could not
+
+Search a capped index and the hits came back with no `_source` and no
+highlights. The documents were right; their bodies were missing. Four separate
+places read bodies out of the document store — `doc_get`, the write path,
+`doc_mget`, and the two search paths — and the fallback had been added to one
+of them. They all go through one function now.
+
+Underneath that was something subtler. A document rebuilt from the index's
+typed fields is **not** the document that was written:
+
+```
+  resident:  {"body": "message number 0 ..."}
+  evicted:   {"body": ["message number 0 ..."]}
+```
+
+A field that *may* hold an array comes back as a one-element array when a
+scalar went in — and every field in a mapping imported from OpenSearch may
+hold an array, because OpenSearch never says which do. So `_source` changed
+shape depending on whether a document happened to still be cached. No client
+can be written against that; it is not a wrong answer so much as no answer.
+
+The index therefore keeps the verbatim body, in a hidden stored-only
+`_kaus_source` column, written only when the engine is configured to evict —
+it is a second copy of every body and nothing else reads it. On 20,000
+documents the two directories came out at 18 MB uncapped and 17 MB capped:
+inside the noise, because what the index stores for a `text` field already
+dominates. Expect it to matter more on a schema that stores little.
+
+A document written before the column existed cannot be rebuilt faithfully, so
+an evicted read refuses loudly and says to reindex. Turning a cap on for an
+existing index therefore needs a reindex — said plainly here because it is the
+kind of thing that is otherwise discovered in production.
+
 ## What a cap costs
 
 **Snapshots skip the document store, and that is fine.** `persist` walks the

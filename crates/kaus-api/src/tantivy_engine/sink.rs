@@ -138,7 +138,17 @@ impl IndexSink for EngineSink {
         // Then the document store, because it is the store that can refuse a
         // compare-and-set, and a failed one must leave the index untouched. It
         // writes exactly once, so the version reported is the version stored.
-        let version = self.docs.put(&doc.id, source_json(doc), if_version)?;
+        let source = source_json(doc);
+        // Kept only when the store may evict, because it is a second copy of
+        // every body on disk and nothing else reads it.
+        let stored_source = if self.docs.is_bounded() {
+            Some(serde_json::to_string(&source).map_err(|e| {
+                kaus_core::KausError::Internal(format!("serialising document body: {e}"))
+            })?)
+        } else {
+            None
+        };
+        let version = self.docs.put(&doc.id, source, if_version)?;
         // Version 1 means the store had no record of this id, so the index has
         // nothing to replace and the tombstone a replace writes is pure cost:
         // Tantivy keeps deletes in a queue belonging to the index that every
@@ -150,10 +160,13 @@ impl IndexSink for EngineSink {
         // record evicted from the resident id map can be rebuilt whole --
         // body and version both -- without which a compare-and-set against
         // an evicted document would have to refuse or guess.
+        let stored_source = stored_source.as_deref();
         if version == 1 && !self.replaying.load(std::sync::atomic::Ordering::Acquire) {
-            self.index().index_doc_new_versioned(doc, version)?;
+            self.index()
+                .index_doc_new_versioned(doc, version, stored_source)?;
         } else {
-            self.index().index_doc_versioned(doc, version)?;
+            self.index()
+                .index_doc_versioned(doc, version, stored_source)?;
         }
         Ok(())
     }

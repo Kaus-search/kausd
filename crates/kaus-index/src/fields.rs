@@ -110,6 +110,22 @@ impl MappedField {
 /// nothing has to keep them.
 pub const VERSION_COLUMN: &str = "_kaus_version";
 
+/// The column a document's original JSON body is written to, when the index
+/// has to be able to rebuild it.
+///
+/// Hidden, stored only, never indexed, never queryable. It exists because a
+/// document reconstructed from typed fields is not the document that was
+/// written: a field that *may* hold an array -- which is every field in a
+/// mapping imported from OpenSearch, because OpenSearch never says -- comes
+/// back as a one-element array when a scalar went in. For a resident record
+/// the store returns the original bytes, so `_source` would change shape
+/// depending on whether a document happened to be cached. A response that
+/// depends on cache state is not an answer.
+///
+/// Only written when the engine is configured to evict, because it is a
+/// second copy of every body and nothing else needs it.
+pub const SOURCE_COLUMN: &str = "_kaus_source";
+
 /// Name -> `tantivy::schema::Field` resolution for one index.
 ///
 /// Built once when the index is opened and shared behind an `Arc`; every query and
@@ -120,6 +136,7 @@ pub struct FieldMap {
     id_field: Field,
     /// See [`VERSION_COLUMN`].
     version_field: Field,
+    source_field: Field,
     id_name: String,
     fields: Vec<MappedField>,
     by_name: HashMap<String, usize>,
@@ -198,6 +215,10 @@ impl FieldMap {
 
         // Added after the declared fields so no user field's slot moves, and
         // outside `fields` so nothing can query it or see it in a response.
+        let source_field = builder.add_text_field(
+            SOURCE_COLUMN,
+            tantivy::schema::TextOptions::default().set_stored(),
+        );
         let version_field = builder.add_u64_field(
             VERSION_COLUMN,
             tantivy::schema::NumericOptions::default()
@@ -211,6 +232,7 @@ impl FieldMap {
             schema: tantivy_schema,
             id_field,
             version_field,
+            source_field,
             id_name: schema.id_field.clone(),
             fields,
             by_name,
@@ -222,6 +244,12 @@ impl FieldMap {
     /// See [`VERSION_COLUMN`].
     pub fn version_field(&self) -> Field {
         self.version_field
+    }
+
+    /// The hidden column holding the document's original JSON. See
+    /// [`SOURCE_COLUMN`].
+    pub fn source_field(&self) -> Field {
+        self.source_field
     }
 
     pub fn tantivy_schema(&self) -> &Schema {

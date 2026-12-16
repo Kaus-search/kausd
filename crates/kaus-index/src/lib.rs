@@ -77,6 +77,12 @@ type PendingShard = Mutex<HashMap<DocId, Option<Document>>>;
 pub const DEFAULT_WRITER_THREADS: usize = 2;
 
 /// Knobs that are not part of the schema.
+/// Everything an evicted document-store record needs to come back: the
+/// document, the version it was written with, and the verbatim JSON body when
+/// the index carries one. The last two are `None` on an index written before
+/// the columns that hold them existed.
+pub type Rebuildable = (Document, Option<u64>, Option<String>);
+
 pub struct IndexOptions {
     pub writer_heap_bytes: usize,
     /// Tantivy indexing threads. See [`DEFAULT_WRITER_THREADS`].
@@ -323,13 +329,13 @@ impl KausIndex {
     /// Conversion is pure, so a caller that must touch another store first can
     /// reject an invalid document before it does.
     pub fn validate_doc(&self, doc: &Document) -> Result<()> {
-        convert::doc_to_tantivy(&self.inner.fields, doc, None)?;
+        convert::doc_to_tantivy(&self.inner.fields, doc, None, None)?;
         Ok(())
     }
 
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
-        self.write_doc(doc, true, None)
+        self.write_doc(doc, true, None, None)
     }
 
     /// [`index_doc`](Self::index_doc) for a document the index is known not to
@@ -347,18 +353,36 @@ impl KausIndex {
     /// takes no `if_version`: there is no version to compare against a
     /// document that does not exist.
     pub fn index_doc_new(&self, doc: &Document) -> Result<()> {
-        self.write_doc(doc, false, None)
+        self.write_doc(doc, false, None, None)
     }
 
-    /// [`index_doc`](Self::index_doc), recording the document store's version
-    /// in the hidden version column so an evicted record can be rebuilt.
-    pub fn index_doc_versioned(&self, doc: &Document, version: u64) -> Result<()> {
-        self.write_doc(doc, true, Some(version))
+    /// [`index_doc`](Self::index_doc), recording what an evicted record would
+    /// need to be rebuilt: the document store's version, and -- when the
+    /// engine is configured to evict -- the verbatim body.
+    ///
+    /// The body is passed rather than derived because a document rebuilt from
+    /// typed fields is not the document that was written: a field that may
+    /// hold an array comes back as a one-element array when a scalar went in,
+    /// and every field imported from an OpenSearch mapping may hold an array.
+    /// Without the original bytes, `_source` would change shape depending on
+    /// whether a document happened to still be cached.
+    pub fn index_doc_versioned(
+        &self,
+        doc: &Document,
+        version: u64,
+        source: Option<&str>,
+    ) -> Result<()> {
+        self.write_doc(doc, true, Some(version), source)
     }
 
-    /// [`index_doc_new`](Self::index_doc_new), recording the version.
-    pub fn index_doc_new_versioned(&self, doc: &Document, version: u64) -> Result<()> {
-        self.write_doc(doc, false, Some(version))
+    /// [`index_doc_new`](Self::index_doc_new), recording the version and body.
+    pub fn index_doc_new_versioned(
+        &self,
+        doc: &Document,
+        version: u64,
+        source: Option<&str>,
+    ) -> Result<()> {
+        self.write_doc(doc, false, Some(version), source)
     }
 
     fn write_doc(
@@ -366,8 +390,9 @@ impl KausIndex {
         doc: &Document,
         replaces_existing: bool,
         version: Option<u64>,
+        source: Option<&str>,
     ) -> Result<()> {
-        let td = convert::doc_to_tantivy(&self.inner.fields, doc, version)?;
+        let td = convert::doc_to_tantivy(&self.inner.fields, doc, version, source)?;
         let writer = self.inner.writer.read();
         if replaces_existing {
             writer.delete_term(self.inner.fields.id_term(&doc.id));
@@ -674,14 +699,30 @@ impl IndexReader {
     /// `None` for the version means the document predates the hidden column,
     /// which a caller must treat as "unknown" rather than as version zero.
     pub fn get_document_versioned(&self, id: &str) -> Result<Option<(Document, Option<u64>)>> {
+        Ok(self
+            .get_document_rebuildable(id)?
+            .map(|(doc, version, _)| (doc, version)))
+    }
+
+    /// The same, plus the verbatim JSON the document was written with, when
+    /// the index carries it.
+    ///
+    /// A caller rebuilding an evicted document-store record wants this, not
+    /// the reconstructed `Document`: a field that may hold an array comes
+    /// back from typed storage as a one-element array when a scalar went in,
+    /// so `_source` would otherwise change shape depending on whether the
+    /// document happened to still be cached.
+    pub fn get_document_rebuildable(&self, id: &str) -> Result<Option<Rebuildable>> {
         let Some(address) = self.doc_address(id)? else {
             return Ok(None);
         };
         let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
         let version = convert::version_of(&self.inner.fields, &td);
+        let source = convert::source_of(&self.inner.fields, &td);
         Ok(Some((
             convert::tantivy_to_doc(&self.inner.fields, &td)?,
             version,
+            source,
         )))
     }
 
@@ -756,12 +797,16 @@ mod tests {
             let index = KausIndex::open(dir.path(), schema()).expect("open");
 
             index
-                .index_doc_new_versioned(&doc("a", 1), 1)
+                .index_doc_new_versioned(&doc("a", 1), 1, None)
                 .expect("write");
-            index.index_doc_versioned(&doc("a", 2), 2).expect("write");
-            index.index_doc_versioned(&doc("a", 3), 3).expect("write");
             index
-                .index_doc_new_versioned(&doc("b", 9), 1)
+                .index_doc_versioned(&doc("a", 2), 2, None)
+                .expect("write");
+            index
+                .index_doc_versioned(&doc("a", 3), 3, None)
+                .expect("write");
+            index
+                .index_doc_new_versioned(&doc("b", 9), 1, None)
                 .expect("write");
             index.commit().expect("commit");
 
@@ -807,7 +852,7 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let index = KausIndex::open(dir.path(), schema()).expect("open");
             index
-                .index_doc_new_versioned(&doc("a", 1), 7)
+                .index_doc_new_versioned(&doc("a", 1), 7, None)
                 .expect("write");
             index.commit().expect("commit");
 
