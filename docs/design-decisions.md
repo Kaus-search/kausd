@@ -71,8 +71,10 @@ library, and Kaus is a Rust process. Listed only because it comes up.
 Tantivy's feature set bounds the engine's, and where it provides a piece the
 cost of using it is wiring rather than invention: highlighting is Tantivy's
 offsets, and the eighteen language analyzers are its Snowball binding. What it
-does not provide, Kaus does not have -- there is no vector or kNN search, and
-no stop words or synonyms in the shipped analysers. Where Kaus goes beyond
+does not provide, Kaus does not have in the index: there are no stop words or
+synonyms in the shipped analysers. Vector search is the one place Kaus went
+past it -- Tantivy has no kNN, so `knn` scores every candidate itself over a
+fast-field column, which is exact and linear. Where Kaus goes beyond
 Tantivy it does so by putting another store next to the index, which is
 exactly what the counter store is, and why a like does not reindex a
 document.

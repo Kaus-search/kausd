@@ -5,6 +5,34 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.3.0 — nearest neighbours, things over time, and things at the tail
+
+**Vector search.** `knn` over a `dense_vector` field, as a query clause and
+not a block beside the query, so a `bool` can narrow what it ranks and a
+`script_score` can wrap it. That is what lets a similarity meet a value that
+changes without reindexing, in one compiled expression:
+
+    knn([1,0,0])                     near 1.0000   mid 0.8536   far 0.0000
+    knn x saturation(likes, 50)      mid  0.7760   near 0.0196  far 0.0000
+
+Nothing was added to the expression language. The vector score arrives through
+`score()` like any other.
+
+It is **exhaustive, not approximate**: every document carrying the field is
+scored. That is linear, and it is deliberate for now -- it is correct by
+construction, and it is the baseline any approximate index has to publish its
+recall against. Cosine, dot product and L2 are all available; cosine is the
+default and is shifted into 0..1 so a score is never negative.
+
+Refused by name: a vector of the wrong length, `num_candidates`,
+`index_options`, `query_vector_builder`, `k` of zero, and a `term` query on a
+vector field. `k` bounds each segment's contribution rather than the whole
+search, as Lucene's does, and says so.
+
+*(1.2.0 was tagged and withdrawn before it published, when the release
+pipeline turned out to build an image reference with a capital letter in it.
+The number is skipped rather than reused.)*
+
 ## 1.2.0 — things over time, and things at the tail
 
 **`date_histogram`**, and `histogram` over a plain number, which is the same

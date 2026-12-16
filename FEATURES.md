@@ -1506,8 +1506,8 @@ What is not there:
 
 ### Other absences, for the avoidance of doubt
 
-No vector or kNN search. No suggesters or "did you mean". No stop words or
-synonyms. Highlighting returns one fragment per field rather than several. No nested documents or parent/child joins. No
+No approximate vector index: `knn` is exhaustive, so it is exact and linear.
+No suggesters or "did you mean". No stop words or synonyms. Highlighting returns one fragment per field rather than several. No nested documents or parent/child joins. No
 percolation. No cross-index search — `/_search` with no index names the indices
 there are and refuses. No component templates — an
 [index template](#index-templates-and-rollover) is whole and cannot be composed

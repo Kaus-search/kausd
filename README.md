@@ -19,8 +19,9 @@ python3 scripts/demo.py  # a like reorders the results; no document is rewritten
 
 **It is not a drop-in replacement for OpenSearch.** A large part of the API is
 there and a differential suite checks 60 query shapes against a real
-OpenSearch, but there is no vector search, no suggesters, no synonyms, no
-cross-index `/_search`, and no document- or field-level security. [FEATURES.md](FEATURES.md#not-implemented) is the specific list,
+OpenSearch, but there are no suggesters, no synonyms, no cross-index
+`/_search`, and no document- or field-level security. Vector search is
+exhaustive rather than approximate. [FEATURES.md](FEATURES.md#not-implemented) is the specific list,
 with the code cited for each.
 
 > **Young.** Version 1.0.0, one author, **no production users**. The version
@@ -110,7 +111,7 @@ own:
 | **You need a cluster that rebalances itself** | Shards can be moved between nodes ([docs/sharding.md](docs/sharding.md)), and a drained node gives its shards up cleanly. But a move is cold — writes to that shard are refused for its duration — placement is still written by hand, and nothing decides on its own that a shard should go somewhere else. |
 | **You need automatic failover outside Kubernetes** | The Kubernetes operator does promote a copy when a leader's pod goes, borrowing etcd's agreement to decide safely. Without it, promotion is an operator calling an API. |
 | **You need fine-grained security** | Users, API keys, roles, TLS, mTLS and an audit log all exist and are off until configured. Granularity stops at the index: no document- or field-level security, no OIDC, and mTLS authenticates the transport without mapping a certificate to a user ([SECURITY.md](SECURITY.md)). |
-| **You need vector search or rich aggregations** | Neither exists. [FEATURES.md](FEATURES.md#not-implemented), and the [retrieval milestone](https://github.com/Kaus-search/kausd/milestone/1) for what is planned. |
+| **You need approximate vector search at scale** | `knn` is exact and linear: right, and not yet fast on millions of vectors. [FEATURES.md](FEATURES.md#not-implemented), and the [retrieval milestone](https://github.com/Kaus-search/kausd/milestone/1) for what is planned. |
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python and Ruby ([Kaus-search/kaus-clients](https://github.com/Kaus-search/kaus-clients)) and nothing else. The source is the documentation. |
 | **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
