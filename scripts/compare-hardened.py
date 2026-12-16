@@ -26,7 +26,7 @@ errors, a document count that does not match what was sent, or a k6 run with
 a single failed request all stop it -- a secured engine that silently
 refused every query would otherwise look extremely fast.
 """
-import base64, json, os, re, ssl, subprocess, sys, time, urllib.request
+import base64, json, os, platform, re, ssl, subprocess, sys, time, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -273,6 +273,48 @@ def opensearch(port, label, secured, shards=SHARDS, routed=True):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
+def machine():
+    """What this ran on.
+
+    A result nobody can place is nearly as useless as no result: the shape of
+    the table depends on core count, memory and whether the disk is an SSD,
+    and a reporter who has to remember to say so usually will not. So the
+    script says it, and the report block below is ready to paste into an
+    issue without editing.
+    """
+    out = {"os": f"{platform.system()} {platform.release()}",
+           "arch": platform.machine(),
+           "python": platform.python_version()}
+    try:
+        if platform.system() == "Darwin":
+            def sysctl(key):
+                return subprocess.run(["sysctl", "-n", key], capture_output=True,
+                                      text=True, check=True).stdout.strip()
+            out["cpu"] = sysctl("machdep.cpu.brand_string")
+            out["cores"] = int(sysctl("hw.ncpu"))
+            out["ram_gb"] = round(int(sysctl("hw.memsize")) / 2**30)
+        else:
+            with open("/proc/cpuinfo") as f:
+                text = f.read()
+            name = re.search(r"model name\s*:\s*(.+)", text)
+            out["cpu"] = name.group(1).strip() if name else "unknown"
+            out["cores"] = os.cpu_count()
+            with open("/proc/meminfo") as f:
+                kb = int(re.search(r"MemTotal:\s*(\d+)", f.read()).group(1))
+            out["ram_gb"] = round(kb / 2**20)
+    except Exception as e:  # a missing file or an odd platform, not a failure
+        out["cpu"] = f"unknown ({e.__class__.__name__})"
+        out.setdefault("cores", os.cpu_count())
+    # Disk type is not reliably knowable from here, and guessing it wrong is
+    # worse than asking. The report block leaves a blank for it.
+    try:
+        out["kausd_version"] = subprocess.run(
+            [sys.argv[1], "--version"], capture_output=True, text=True,
+            timeout=10).stdout.strip() or "unknown"
+    except Exception:
+        out["kausd_version"] = "unknown"
+    return out
+
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         raise SystemExit(__doc__)
@@ -313,6 +355,25 @@ if __name__ == "__main__":
     for r in rows:
         print(f"| {r['label']} | {r['index_s']:,.0f} | {r['qps']:,.0f} | "
               f"{r['p50']:.1f} | {r['p95']:.1f} | {r['rss_mb']:.0f} |")
+    host = machine()
+    shards = os.environ.get("KAUS_BENCH_SHARDS", "4")
     with open(os.path.join(work, "hardened.json"), "w") as f:
-        json.dump(rows, f, indent=2)
+        json.dump({"machine": host, "shards": shards, "rows": rows}, f, indent=2)
+
+    # Ready to paste into https://github.com/Kaus-search/kausd/issues/29
+    print()
+    print("--- copy from here -------------------------------------------")
+    print()
+    print(f"**{host.get('cpu', 'unknown')}**, {host.get('cores', '?')} cores, "
+          f"{host.get('ram_gb', '?')} GB RAM, disk: _(SSD / NVMe / spinning / cloud — "
+          f"please fill in)_")
+    print(f"{host['os']} {host['arch']} · {host['kausd_version']} · {shards} shards")
+    print()
+    print("| | index/s | query/s | p50 ms | p95 ms | memory MB |")
+    print("|---|---:|---:|---:|---:|---:|")
+    for r in rows:
+        print(f"| {r['label']} | {r['index_s']:,.0f} | {r['qps']:,.0f} | "
+              f"{r['p50']:.1f} | {r['p95']:.1f} | {r['rss_mb']:.0f} |")
+    print()
+    print("--- to here --------------------------------------------------")
     print(f"\nwritten to {os.path.join(work, 'hardened.json')}")

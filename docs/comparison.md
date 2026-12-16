@@ -95,6 +95,8 @@ has cached, which is the number that decides what you have to pay for.
 
 16 shards on both sides, routed:
 
+> Every number below comes from one laptop. [comparison-results.md](comparison-results.md) collects runs from other people's hardware, and a result that disagrees with this table is the most useful kind — see [#29](https://github.com/Kaus-search/kausd/issues/29).
+
 | | index/s | query/s | p50 ms | p95 ms | memory MB |
 |---|---:|---:|---:|---:|---:|
 | OpenSearch, open | 56,944 | 6,850 | 4.6 | 12.7 | 2,575 |
