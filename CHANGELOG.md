@@ -5,6 +5,74 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.5.0 — the index never had to fit in memory, and now the store needn't either
+
+**A bounded document store.** `--doc-cache-entries` (env
+`KAUS_DOC_CACHE_ENTRIES`), `0` meaning unbounded, which is the default and
+what every earlier version did.
+
+The inverted index is memory-mapped and was never required to fit in RAM —
+the kernel's page cache does LRU over it with better information than any
+userspace cache has — and document bodies already spill to a file. What was
+genuinely unbounded was the store's per-document record: 130 bytes each with
+every body already on disk, which is 12.1 GB at a hundred million documents
+and 121 GB at a billion.
+
+Capped, resident memory stops tracking the corpus:
+
+    documents written   records resident   resident
+             304,096             49,984       8 MB
+           1,004,096             49,984       8 MB
+           2,004,096             49,984       8 MB
+
+An evicted record is rebuilt from the index on the next read or write — body
+and version both — so nothing is lost by dropping it.
+
+**What it cost to make safe.** Four things, each of which would have
+corrupted quietly:
+
+- The version used to live only in the store. Evicting a record would have
+  discarded it, and an ordinary write against an evicted document then
+  numbered its fourth version as its first — silently, after which every
+  compare-and-set against that document decided on a fiction. Documents carry
+  a hidden version column now.
+- Removing entries does not free memory. A `HashMap` keeps the buckets it
+  grew to, so the first working version bounded the record count and left
+  resident memory at 43 MB of 58. Shrinking the table took it to 8 MB.
+- `persist` refuses on a cache, and the snapshot path was calling it and
+  propagating the refusal — which abandoned the whole snapshot, index
+  included. A server with a cap set published none at all. A memory setting
+  had become a durability regression.
+- A document rebuilt from typed fields is not the document written: a field
+  that may hold an array comes back as a one-element array when a scalar went
+  in. `_source` changed shape depending on whether a document was still
+  cached. The index keeps the verbatim body now, written only when the engine
+  is configured to evict.
+
+Three of those four were found by running a server and reading what it did,
+not by a test. The tests caught the first.
+
+**What it costs.** A second copy of every body on disk when a cap is set — 18
+MB against 17 MB on 20,000 documents, inside the noise, because what the index
+already stores for a `text` field dominates; expect more on a schema that
+stores little. A miss costs an index lookup rather than a hash lookup.
+Enabling a cap on an existing index needs a reindex, because older documents
+lack the column, and an evicted read of one refuses loudly rather than
+guessing.
+
+**Not worth setting below a few tens of millions of documents per shard.**
+`docs/memory.md` says so with the numbers. Issue #45 lists what the cap still
+is not: a byte budget rather than a record count, per-shard rather than
+per-index, and nothing that adapts.
+
+**Streaming indexes, and the measurement that says not to use one.** Name a
+field and only that field keeps a posting list. The crossover was supposed to
+be measured and published rather than hand-waved; it was, and **there is no
+crossover** — indexed wins at every size tried, because inverting the text is
+not where the write budget goes. `docs/streaming.md` has the table and says
+plainly not to reach for it. The mode is kept because you cannot measure a
+mode that does not exist, and because another corpus might land differently.
+
 ## 1.4.0 — grouping that nests, ranking in two phases, and a graph not switched on
 
 **Sub-aggregations under `terms`.** Group by region, then by rep, then take
