@@ -5,6 +5,58 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## Unreleased
+
+**Aggregations work on a sharded index, and are exact.** They were refused
+outright: the error told you to pass `routing` and narrow the search to one
+shard, because "merging aggregations across shards cannot be done correctly
+from each shard's finished results". That reasoning was right and the
+conclusion was wrong — the answer is not to refuse but to stop *finishing*
+them per shard. Each shard now hands back its uncut fruits and the fan-out
+renders once, over all of them together.
+
+Exact, not approximate. By the time a shard has rendered, a `terms` result has
+been cut to `size`, and a bucket that missed one shard's cut can still belong
+in the global answer; Elasticsearch merges the cut results anyway and reports
+the damage as `doc_count_error_upper_bound`, which `shard_size` shrinks but
+never removes. The fruits Kaus merges were never cut, so there is no error
+term to report and no `shard_size` to tune.
+`crates/kaus-api/tests/sharded_aggs.rs` asserts a four-shard result is
+byte-identical to the one-shard answer, which is exact by construction.
+
+The cost: a shard holds its whole term map until the merge, so memory scales
+with the number of distinct values rather than with `size`. On a
+high-cardinality field over a large match set, that is real memory — the same
+trade `cardinality` already makes to stay exact.
+
+A cursor, a collapse and an explicit sort still need one shard, and still say
+so by name.
+
+**Why now.** On a 32-core machine, one shard indexed ten million documents at
+25,000 a second with a load average of 4. Sharding is how that machine gets
+used, and sharding turned aggregations off — so the two limits compounded for
+exactly the reporting workloads that want both.
+
+**Documentation that was wrong, not merely thin.** Three claims were
+contradicted by the code and by passing tests:
+
+- `docs/migration.md` told anyone moving off OpenSearch that there was no
+  `date_histogram`, no `histogram`, no `percentiles` and no `filters`, and
+  that sub-aggregations nested only under `filter`. All four exist and `terms`
+  carries children. The list is now re-checked against a running server, which
+  is also how the one real gap was found: `range` with a sub-aggregation is
+  refused.
+- The refusal message for a sub-aggregation said Kaus nests them "only under
+  `filter`" while `terms` plainly worked, so anyone who hit it was told to
+  restructure a query that was already fine.
+- `FEATURES.md` said "Nothing moves a shard" and that an index had to be
+  created by hand on every node. Shard relocation has seven tests over real
+  nodes and its endpoint appeared in no markdown file at all; index creation
+  reaches every node the placement names and fails as a whole if one cannot be
+  reached. What is genuinely missing in both cases is the *decision* — nothing
+  watches a cluster and rebalances it — and that is what both sections say
+  now.
+
 ## 1.5.0 — the index never had to fit in memory, and now the store needn't either
 
 **A bounded document store.** `--doc-cache-entries` (env

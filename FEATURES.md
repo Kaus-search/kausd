@@ -1410,11 +1410,25 @@ ships its writes to the nodes holding the other copies
 (`crates/kaus-api/src/replicate.rs`). Roles change at runtime through
 `PUT /v1/_cluster/role`, fenced by epoch.
 
-What is missing in both is schema propagation. Index creation is not an event on
-the log — the schema registry writes `schemas/{name}.json` directly — and
-`PUT /v1/indices/{index}` is not forwarded to peers, so another node does not
-learn about a new index from either path. Create the index on every node, or
-restore a backup that already holds it, before writes to it arrive.
+This paragraph used to say that `PUT /v1/indices/{index}` was not forwarded to
+peers and that an index had to be created by hand on every node. That is no
+longer true, and it contradicted the paragraph above it: every route that
+creates an index — the native one, the Elasticsearch-compatible `PUT
+/{index}`, an index born from a template, and the one a rollover starts —
+goes through `create_index_everywhere` in `crates/kaus-api/src/routes/mod.rs`,
+which tells every node the placement names *before* creating locally, and
+fails the whole call naming the node it could not reach rather than leaving
+an index half-created.
+
+What is still true, and is the part to plan around: creating an index is **not
+an event on the write log**. The schema is a file each node reads at boot, so
+propagation happens once, at the moment of the call, to the nodes named then.
+A node that is unreachable makes the call fail rather than silently falling
+behind — but there is no catch-up. A node restored from a backup older than
+the index, or one brought into a placement by editing a schema file directly
+rather than through the API, will not learn about it on its own. Nodes outside
+the placement do not learn about it either, which is correct: they hold none
+of it.
 
 Automatic failover is also absent: promotion is safe and fenced, but nothing
 decides *when* to promote. That is an operator action or an API call. For a
