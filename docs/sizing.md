@@ -187,9 +187,18 @@ roughly 500 bytes:
 | Disk | 3.5x the index, index ≈ 380 B/document | ~13 GB | ~133 GB |
 | Cores | 4 for ingest, plus your query concurrency | 8 | 8–16 |
 
-The RAM line is the one that will bite. It is a straight extrapolation from
-measurements at 1M and 2M documents, and a straight line through two points is
-the weakest kind of claim in this repository. Measure at your own scale before
+The RAM line is the one that will bite, and it no longer has to. It is a
+straight extrapolation from measurements at 1M and 2M documents, and a
+straight line through two points is the weakest kind of claim in this
+repository.
+
+It also assumes an unbounded document store, which is the default but need not
+be. The ~550 B/document above is with bodies resident; compacted to disk the
+record alone is 130 B; and with a resident cap set it stops being a rate
+altogether — measured flat at 8 MB across corpora of 300 thousand, 1 million
+and 2 million documents. See [memory.md](memory.md), which also explains what
+the cap costs and why it is off by default. The inverted index is
+memory-mapped in every case and was never counted here. Measure at your own scale before
 you buy anything: `cargo run --release -p kaus-docstore --example memcost --
 <documents>` fills the real store and reports jemalloc's own
 `stats.allocated`, which is the only instrument here that compares layouts

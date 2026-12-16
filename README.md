@@ -107,7 +107,7 @@ own:
 
 | | |
 |---|---|
-| **Your index will not fit in memory** | The document store keeps an in-heap entry per document, so resident memory grows with document count whatever the index size. The largest measured run is 2,000,000 documents at about 1,094 MB ([docs/sizing.md](docs/sizing.md)); beyond that the RAM line is a straight extrapolation from two points, and nobody has run Kaus with an index larger than memory. |
+| **You are at a scale nobody has run** | The inverted index is memory-mapped, so it was never required to fit in RAM, and the document store's per-document entry — the part that did grow with document count — can now be capped, measured flat at 8 MB across corpora from 300 thousand to 2 million documents ([docs/memory.md](docs/memory.md)). What remains true is that the largest run anyone has done here is a few million documents on one laptop. The ceiling is no longer memory; it is that nothing above that scale has been tried. |
 | **You need a cluster that rebalances itself** | Shards can be moved between nodes ([docs/sharding.md](docs/sharding.md)), and a drained node gives its shards up cleanly. But a move is cold — writes to that shard are refused for its duration — placement is still written by hand, and nothing decides on its own that a shard should go somewhere else. |
 | **You need automatic failover outside Kubernetes** | The Kubernetes operator does promote a copy when a leader's pod goes, borrowing etcd's agreement to decide safely. Without it, promotion is an operator calling an API. |
 | **You need fine-grained security** | Users, API keys, roles, TLS, mTLS and an audit log all exist and are off until configured. Granularity stops at the index: no document- or field-level security, no OIDC, and mTLS authenticates the transport without mapping a certificate to a user ([SECURITY.md](SECURITY.md)). |
@@ -205,6 +205,10 @@ safe: [docs/migration.md](docs/migration.md).
 | [docs/architecture.md](docs/architecture.md) | The read path and the write path |
 | [docs/comparison.md](docs/comparison.md) | Kaus and OpenSearch, measured the same way, and a correction |
 | [docs/benchmarks.md](docs/benchmarks.md) | How the hot paths were found, including the run that had to be thrown out |
+| [docs/memory.md](docs/memory.md) | What has to be resident, what does not, and the cap that bounds it |
+| [docs/vector-search.md](docs/vector-search.md) | Vector search, with the recall table including its worst case |
+| [docs/ranking-phases.md](docs/ranking-phases.md) | Two-phase ranking, and what the rescoring window costs |
+| [docs/streaming.md](docs/streaming.md) | Streaming indexes, and the measurement that says not to use one |
 | [docs/sharding.md](docs/sharding.md) | What sharding costs, what routing buys, and why they are not the same question |
 | [docs/replication.md](docs/replication.md) | What a copy promises, and what it does not |
 | [docs/deployment.md](docs/deployment.md) | Docker, Helm, the operator, replication, and all 42 flags |

@@ -228,8 +228,14 @@ pub struct IndexSchema {
     ///
     /// **Read time.** The cost moves from write to read, which is the point,
     /// and is also how to get it badly wrong: a slice of a hundred documents
-    /// is nothing and a slice of a million is a scan. See
-    /// `docs/streaming.md` for where the two curves cross, measured.
+    /// is nothing and a slice of a million is a scan.
+    ///
+    /// **The curves do not cross.** Measured on this engine, streaming buys
+    /// about 10% on writes and costs 20x to 200x on reads, at every size
+    /// tried -- because inverting the text is not where the write budget
+    /// goes; the document store, the write-ahead log and the commit are.
+    /// `docs/streaming.md` has the table. Do not reach for this without
+    /// running that measurement against your own corpus first.
     #[serde(default)]
     pub streaming: Option<String>,
     /// Commit cadence in milliseconds. Readers see writes after the next commit.
