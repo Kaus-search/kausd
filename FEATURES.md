@@ -1422,13 +1422,38 @@ shard with copies, the same applies in a different shape: reads fail over on
 their own, and writes to the shard the lost node led are refused until an
 operator changes the placement.
 
-### Nothing moves a shard
+### Nothing *decides* to move a shard
 
-Placement is `shard_nodes` in the index's schema, and changing it is an
-operator editing a schema. Nothing rebalances when a node is added, nothing
-drains a node that is going away, and nothing copies a shard's data to the node
-newly named for it — a node named for a shard it does not have starts with an
-empty one. Growing a cluster is therefore a reindex, not a number going up.
+This section used to say that nothing moves a shard at all, that nothing
+drains a departing node, and that growing a cluster is a reindex. That was
+true once and has not been for some time: a shard moves, with its data, and
+`crates/kaus-api/tests/relocation.rs` holds seven tests over real nodes that
+say so.
+
+```
+POST /v1/indices/{index}/_schema
+{"op": "relocate", "shard": 1, "from": "node-a", "to": "node-b"}
+```
+
+The copy is the part worth trusting, so it is the part that is tested: a
+query is served correctly throughout the move; writes to the moving shard are
+refused by name rather than lost; a move interrupted partway leaves no half
+shard; every node learns the new placement, and the response names any node
+it could not tell; and a move that cannot work is refused before a byte is
+copied. Draining a node works the same way — its last shard leaves and the
+node lets the index go rather than keeping a placement it cannot open.
+
+What is genuinely absent is the **decision**. Nothing watches a cluster and
+rebalances it: no node-added trigger, no disk-usage watermark, no automatic
+drain when a node goes away. Each move is one operator call, or one call from
+whatever controller you put in front of it. That is a smaller gap than it
+sounds for a planned change and a real one for an unplanned failure, where
+OpenSearch would have started reallocating on its own.
+
+Two things relocation does not do. It moves a shard; it does not **split**
+one, so changing `number_of_shards` is still a reindex. And it moves one
+shard per call, so draining a node is a call per shard rather than one
+command.
 
 ### Restore over a live index
 

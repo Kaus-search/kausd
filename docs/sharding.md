@@ -387,6 +387,43 @@ having. A search without a key is now answered rather than refused, but it
 still costs every node a search and the coordinator a merge, which is the
 arithmetic at the top of this page. Building it did not make it cheap.
 
+## Moving a shard between machines
+
+Placement lives in the index's schema as `shard_nodes`, and one call moves a
+shard, with its data, to a node that may never have held the index:
+
+```
+POST /v1/indices/{index}/_schema
+{"op": "relocate", "shard": 1, "from": "node-a", "to": "node-b"}
+```
+
+The response reports `files` and `bytes` copied, and `not_told` -- the nodes
+that could not be reached to be told the new placement, so a partial
+announcement is visible rather than silent.
+
+What is checked, over real nodes, in
+`crates/kaus-api/tests/relocation.rs`:
+
+| Case | What it means for an operator |
+|---|---|
+| `a_shard_moves_to_a_node_that_did_not_have_the_index` | Adding a machine is a move, not a reindex |
+| `draining_a_node_moves_its_last_shard_and_leaves_nothing_behind` | A node can be emptied before it is taken away |
+| `a_query_is_served_correctly_throughout_a_move` | No read downtime, and no half answer |
+| `writes_are_refused_clearly_while_a_shard_is_being_copied` | A write during a move fails loudly, never silently |
+| `a_move_interrupted_partway_leaves_no_half_shard` | A crash mid-copy is recoverable |
+| `every_node_learns_where_the_shard_went` | No node keeps routing to the old placement |
+| `a_move_that_cannot_work_is_refused_before_anything_is_copied` | A bad move costs nothing |
+
+**Nothing triggers a move on its own.** There is no watcher, no disk
+watermark, no automatic drain when a node stops answering. For a planned
+change -- adding a machine, retiring one -- that is a script around a
+documented call. For an unplanned failure it is a page, where OpenSearch
+would have begun reallocating by itself. Deciding *when* is the piece that
+does not exist.
+
+Relocation also moves a shard rather than splitting one, so changing
+`number_of_shards` is still a reindex, and it moves one shard per call.
+
 ## What has not been measured
 
 Everything involving an actual second machine. The round-trip figures here are
