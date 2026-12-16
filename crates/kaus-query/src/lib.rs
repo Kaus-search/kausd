@@ -35,6 +35,7 @@ mod coerce;
 mod compile;
 mod ctx;
 pub mod highlight;
+pub mod knn;
 mod patterns;
 mod script;
 mod sloppy_phrase;

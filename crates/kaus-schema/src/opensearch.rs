@@ -326,6 +326,58 @@ fn walk(
                 positions: true,
             })
         }
+        // Elasticsearch calls it `dense_vector`; OpenSearch calls the same
+        // thing `knn_vector` and puts the length in `dimension`. Both are
+        // taken, because a mapping exported from either should load here.
+        "dense_vector" | "knn_vector" => {
+            let dims = spec
+                .get("dims")
+                .or_else(|| spec.get("dimension"))
+                .and_then(Value::as_u64);
+            if dims.is_none() {
+                unsupported.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: ty.into(),
+                    reason: "a vector field must say how many dimensions it holds \
+                             (`dims`), and this one does not"
+                        .into(),
+                });
+            }
+            let similarity = spec
+                .get("similarity")
+                .and_then(Value::as_str)
+                .unwrap_or("cosine");
+            let similarity = match similarity {
+                "cosine" => kaus_core::schema::Similarity::Cosine,
+                "dot_product" => kaus_core::schema::Similarity::DotProduct,
+                "l2_norm" | "euclidean" => kaus_core::schema::Similarity::L2,
+                other => {
+                    approximations.push(Unsupported {
+                        field: path.to_string(),
+                        source_type: format!("{ty}, similarity `{other}`"),
+                        reason: format!(
+                            "`{other}` has no Kaus equivalent; cosine is used, so \
+                             scores will differ"
+                        ),
+                    });
+                    kaus_core::schema::Similarity::Cosine
+                }
+            };
+            if spec.get("index_options").is_some() {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: ty.into(),
+                    reason: "`index_options` tunes an approximate index (HNSW). Kaus \
+                             searches exhaustively, so every neighbour is the true \
+                             nearest and there is nothing to tune"
+                        .into(),
+                });
+            }
+            dims.map(|d| FieldType::DenseVector {
+                dims: d as usize,
+                similarity,
+            })
+        }
         "long" | "integer" | "short" | "byte" | "integer_range" => {
             if ty == "integer_range" {
                 unsupported.push(Unsupported {

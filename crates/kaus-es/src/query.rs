@@ -56,6 +56,7 @@ pub fn translate_query_at(v: &Value, ctx: &Ctx) -> Result<Query> {
         "match_none" => Ok(Query::MatchNone),
         "term" => term(body),
         "terms" => terms(body),
+        "knn" => knn(body, ctx),
         "range" => range(body, ctx),
         "exists" => exists(body),
         "match" => match_query(body),
@@ -83,7 +84,6 @@ pub fn translate_query_at(v: &Value, ctx: &Ctx) -> Result<Query> {
             "`{kind}` needs geospatial support, which Kaus does not have"
         ))),
         "more_like_this" => Err(bad("`more_like_this` is not implemented")),
-        "knn" => Err(bad("`knn` needs vector search, which Kaus does not have")),
         "span_near" | "span_term" | "span_or" | "span_not" | "span_first" => Err(bad(format!(
             "`{kind}` is not implemented; `match_phrase` with `slop` covers the \
              common case of terms near each other"
@@ -607,5 +607,80 @@ fn boost_wrap(q: Query, boost: Option<f32>) -> Query {
             boost: b,
         },
         _ => q,
+    }
+}
+
+/// `{"knn": {"field": "embedding", "query_vector": [...], "k": 10}}`
+///
+/// Elasticsearch also takes a top-level `knn` beside `query`. Kaus implements
+/// the clause only: a top-level block cannot sit inside a `bool` or be wrapped
+/// by `script_score`, and those are the two places a filtered, counter-aware
+/// vector search has to be. See `docs/adr/0004-vector-search.md`.
+fn knn(body: &Value, ctx: &Ctx) -> Result<Query> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| bad("`knn` takes an object"))?;
+    let field = obj
+        .get("field")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| bad("`knn` needs a `field`"))?
+        .to_string();
+    let raw = obj
+        .get("query_vector")
+        .or_else(|| obj.get("vector"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| bad("`knn` needs a `query_vector` array"))?;
+    let mut vector = Vec::with_capacity(raw.len());
+    for (i, x) in raw.iter().enumerate() {
+        let n = x
+            .as_f64()
+            .ok_or_else(|| bad(format!("`query_vector` has a non-number at position {i}")))?;
+        vector.push(n as f32);
+    }
+    // `k` and `num_candidates` are two knobs on an approximate search: how
+    // many to return, and how hard to look. This search is exhaustive, so
+    // there is nothing for the second to tune and accepting it would imply a
+    // control that does nothing.
+    if obj.contains_key("num_candidates") {
+        return Err(bad(
+            "`num_candidates` tunes how hard an approximate search looks. Kaus \
+             searches exhaustively, so every neighbour it returns is the true \
+             nearest and there is nothing to tune"
+                .to_string(),
+        ));
+    }
+    if obj.contains_key("query_vector_builder") {
+        return Err(bad(
+            "`query_vector_builder` asks the server to call a model to make the \
+             vector. Kaus does not run models; send the vector"
+                .to_string(),
+        ));
+    }
+    let k = obj
+        .get("k")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(10)
+        .min(10_000) as usize;
+    let knn = Query::Knn { field, vector, k };
+    // `filter` inside the ES clause means "rank only these", which is a
+    // `bool` with the filter beside the knn.
+    match obj.get("filter") {
+        None => Ok(knn),
+        Some(f) => {
+            let filters = match f {
+                Value::Array(a) => a
+                    .iter()
+                    .map(|q| translate_query_at(q, ctx))
+                    .collect::<Result<Vec<_>>>()?,
+                other => vec![translate_query_at(other, ctx)?],
+            };
+            Ok(Query::Bool {
+                must: vec![knn],
+                should: vec![],
+                must_not: vec![],
+                filter: filters,
+                minimum_should_match: None,
+            })
+        }
     }
 }

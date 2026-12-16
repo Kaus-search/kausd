@@ -31,6 +31,13 @@ pub fn value_for(schema: &IndexSchema, field: &str, v: &Value) -> Result<KValue>
         return Ok(KValue::from(v.clone()));
     };
 
+    // A vector arrives as an array and is one value, not a list of values, so
+    // it is checked whole: the length is part of what makes it valid, and
+    // element-by-element coercion cannot see a length.
+    if let FieldType::DenseVector { .. } = &def.ftype {
+        return one(&def.ftype, field, v);
+    }
+
     // An array is coerced element by element.
     if let Value::Array(items) = v {
         let out: Result<Vec<KValue>> = items
@@ -48,6 +55,36 @@ fn one(ftype: &FieldType, field: &str, v: &Value) -> Result<KValue> {
         return Ok(KValue::Null);
     }
     match ftype {
+        FieldType::DenseVector { dims, .. } => {
+            let arr = v.as_array().ok_or_else(|| {
+                bad(format!(
+                    "field `{field}` is a dense_vector and takes an array"
+                ))
+            })?;
+            if arr.len() != *dims {
+                return Err(bad(format!(
+                    "field `{field}` takes {dims} dimensions and was given {}. A \
+                     similarity between vectors of different lengths is a different \
+                     question, not a weaker answer, so this is refused rather than \
+                     padded or cut",
+                    arr.len()
+                )));
+            }
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, x) in arr.iter().enumerate() {
+                let n = x.as_f64().ok_or_else(|| {
+                    bad(format!("field `{field}` has a non-number at position {i}"))
+                })?;
+                if !n.is_finite() {
+                    return Err(bad(format!(
+                        "field `{field}` has a non-finite value at position {i}; a \
+                         distance involving it would be meaningless"
+                    )));
+                }
+                out.push(KValue::F64(n));
+            }
+            Ok(KValue::Arr(out))
+        }
         FieldType::Text { .. } | FieldType::Keyword { .. } => Ok(KValue::Str(as_text(v, field)?)),
         FieldType::I64 => as_i64(v, field).map(KValue::I64),
         FieldType::U64 => as_i64(v, field).and_then(|i| {

@@ -178,6 +178,18 @@ impl Matcher<'_> {
         Ok(match q {
             Query::MatchAll => Some(1.0),
             Query::MatchNone => None,
+            // This engine scores one document at a time, with no view of the
+            // others. `knn` keeps the best k, which is a statement about the
+            // set and cannot be decided per document. Refused rather than
+            // answered with every document that has a vector, which would be
+            // a different query wearing the same name.
+            Query::Knn { .. } => {
+                return Err(kaus_core::KausError::Query(
+                    "`knn` needs the Tantivy engine: this one scores a document at a \
+                     time and cannot keep the best k"
+                        .into(),
+                ))
+            }
             Query::Term { field, value } => {
                 let v = doc.get(field);
                 v.iter_values()
@@ -569,6 +581,7 @@ fn query_kind(q: &Query) -> &'static str {
     match q {
         Query::MatchAll => "match_all",
         Query::MatchNone => "match_none",
+        Query::Knn { .. } => "knn",
         Query::Term { .. } => "term",
         Query::Terms { .. } => "terms",
         Query::Range { .. } => "range",

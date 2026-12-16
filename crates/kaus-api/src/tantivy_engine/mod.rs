@@ -2912,6 +2912,7 @@ fn query_kind(q: &Query) -> &'static str {
     match q {
         Query::MatchAll => "match_all",
         Query::MatchNone => "match_none",
+        Query::Knn { .. } => "knn",
         Query::Term { .. } => "term",
         Query::Terms { .. } => "terms",
         Query::Range { .. } => "range",

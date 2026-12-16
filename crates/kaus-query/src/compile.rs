@@ -43,6 +43,36 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
 
         Query::Terms { field, values } => compile_terms(ctx, field, values),
 
+        Query::Knn { field, vector, k } => {
+            let (_, def) = ctx.resolve(field)?;
+            let kaus_core::FieldType::DenseVector { dims, similarity } = &def.ftype else {
+                return Err(kaus_core::KausError::Query(format!(
+                    "field {field:?} is not a dense_vector, and a `knn` query needs \
+                     one: it ranks by distance in a space a scalar field does not have"
+                )));
+            };
+            if *k == 0 {
+                return Err(kaus_core::KausError::Query(format!(
+                    "`knn` on {field:?} asks for 0 neighbours, which matches nothing. \
+                     Use `match_none` if that is the intent"
+                )));
+            }
+            let v = crate::knn::query_vector(field, vector, *dims)?;
+            let slot = ctx.fields.fast_slot(field).ok_or_else(|| {
+                kaus_core::KausError::Query(format!(
+                    "field {field:?} is a dense_vector but is not fast in this index, \
+                     so its values cannot be read while scoring"
+                ))
+            })?;
+            Ok(Box::new(crate::knn::KnnQuery::new(
+                ctx.fields.clone(),
+                slot,
+                v,
+                *similarity,
+                *k,
+            )))
+        }
+
         Query::Range {
             field,
             gte,

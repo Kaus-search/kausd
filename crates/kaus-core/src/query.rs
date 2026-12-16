@@ -14,6 +14,20 @@ pub enum Query {
         field: String,
         value: Value,
     },
+    /// Nearest neighbours of `vector` on a `dense_vector` field.
+    ///
+    /// This is a query clause rather than a block beside the query, so that
+    /// it composes: a `bool` can narrow what it ranks, and a `script_score`
+    /// can wrap it and read its similarity through `score()` -- which is how
+    /// a vector score meets a live counter in one expression. See
+    /// `docs/adr/0004-vector-search.md`.
+    Knn {
+        field: String,
+        vector: Vec<f32>,
+        /// How many neighbours to keep. The clause matches at most this many
+        /// documents, so a `bool` that filters *after* it can return fewer.
+        k: usize,
+    },
     /// Any of the values. An empty list matches nothing.
     Terms {
         field: String,
@@ -303,6 +317,9 @@ impl Query {
             | Query::Range { .. }
             | Query::Exists { .. }
             | Query::Regexp { .. }
+            // A neighbour is near in a space nobody reads; there are no words
+            // in it to mark.
+            | Query::Knn { .. }
             | Query::Wildcard { .. } => {}
         }
     }

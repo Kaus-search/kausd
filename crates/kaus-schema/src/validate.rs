@@ -258,6 +258,34 @@ fn validate_field(field: &FieldDef) -> Result<()> {
     }
 
     match &field.ftype {
+        FieldType::DenseVector { dims, .. } => {
+            if *dims == 0 {
+                return Err(schema_err(format!(
+                    "field {:?} is a dense_vector of zero dimensions, which can hold \
+                     nothing and match nothing",
+                    field.name
+                )));
+            }
+            // A ceiling, so that a typo in a mapping is caught when the index
+            // is created rather than when the first document is 4 GB. The
+            // largest embeddings in common use are a few thousand wide.
+            const MAX_DIMS: usize = 8192;
+            if *dims > MAX_DIMS {
+                return Err(schema_err(format!(
+                    "field {:?} asks for {dims} dimensions, over the limit of \
+                     {MAX_DIMS}",
+                    field.name
+                )));
+            }
+            if !field.fast {
+                return Err(schema_err(format!(
+                    "field {:?} is a dense_vector and must be `fast`: the values are \
+                     read per candidate document while scoring, which is what a fast \
+                     field is",
+                    field.name
+                )));
+            }
+        }
         FieldType::Text {
             analyzer,
             search_as_you_type,
@@ -477,6 +505,7 @@ fn type_name(ftype: &FieldType) -> &'static str {
         FieldType::Bool => "bool",
         FieldType::Date => "date",
         FieldType::Json => "json",
+        FieldType::DenseVector { .. } => "dense_vector",
     }
 }
 

@@ -60,6 +60,15 @@ fn kaus_schema() -> IndexSchema {
             field("tag", FieldType::Keyword { lowercase: true }, true),
             field("sku", FieldType::Keyword { lowercase: false }, false),
             field("num", FieldType::I64, true),
+            // Two dimensions, so the right answer can be worked out by hand.
+            field(
+                "vec",
+                FieldType::DenseVector {
+                    dims: 2,
+                    similarity: kaus_core::schema::Similarity::Cosine,
+                },
+                true,
+            ),
             // Declared multi-valued, but every document puts one number in it.
             // This is the shape a translated Elasticsearch mapping always takes,
             // because a mapping never says a field holds only one value.
@@ -231,6 +240,21 @@ fn fixture_with(tune: impl FnOnce(QueryCtx) -> QueryCtx) -> Fixture {
             .with("tag", Value::Str(row.tag.into()))
             .with("sku", Value::Str(row.sku.into()))
             .with("num", Value::I64(row.num))
+            // Rotating away from [1, 0] as `num` grows, so the nearest
+            // neighbours of [1, 0] are the lowest `num`s, in order.
+            //
+            // The multiplier keeps every angle inside a quarter turn. An
+            // earlier version used 0.12, which took `num: 60` past pi and
+            // made the cosine rise again -- the ranking was right and the
+            // fixture's premise was wrong, which cost three failing tests to
+            // notice.
+            .with(
+                "vec",
+                Value::Arr(vec![
+                    Value::F64((row.num as f64 * 0.01).cos()),
+                    Value::F64((row.num as f64 * 0.01).sin()),
+                ]),
+            )
             .with("scores", Value::I64(row.num))
             .with(
                 "many",
@@ -305,6 +329,12 @@ impl Fixture {
                 (doc.id, score)
             })
             .collect()
+    }
+
+    /// As `scored`, but hands back a compile error instead of panicking on
+    /// one: a query that must be refused is a result, not a broken test.
+    fn try_scored(&self, query: &Query) -> kaus_core::Result<Vec<(String, f32)>> {
+        Ok(self.hits(&self.compile(query)?))
     }
 
     fn scored(&self, query: &Query) -> Vec<(String, f32)> {
@@ -1855,5 +1885,166 @@ mod highlighting {
     fn an_unknown_field_is_an_error_not_a_silent_empty() {
         let f = fixture();
         assert!(terms_for(&f.ctx, "nope", &m("nope", "x")).is_err());
+    }
+}
+
+mod knn {
+    use super::*;
+
+    /// `[1, 0]`, which every row's vector is rotated away from as `num` grows.
+    const AT_ZERO: [f32; 2] = [1.0, 0.0];
+
+    fn knn(k: usize) -> Query {
+        Query::Knn {
+            field: "vec".into(),
+            vector: AT_ZERO.to_vec(),
+            k,
+        }
+    }
+
+    fn ids_in_score_order(f: &Fixture, q: &Query) -> Vec<String> {
+        let mut scored = f.scored(q);
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.into_iter().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn the_nearest_come_back_in_order() {
+        // Row `num` rises 10, 20, 30... and the vector rotates with it, so the
+        // nearest to [1, 0] is the smallest `num` and the order is the row
+        // order. Worked out from the fixture, not read off the implementation.
+        let f = fixture();
+        assert_eq!(
+            ids_in_score_order(&f, &knn(6)),
+            ["1", "2", "3", "4", "5", "6"]
+        );
+    }
+
+    #[test]
+    fn k_is_per_segment_and_the_best_k_are_still_the_best_k() {
+        // `k` bounds each *segment's* contribution, not the whole result, so
+        // a two-segment index can hand back more than `k` rows and the
+        // search's own top-k makes the final cut. Lucene's kNN behaves the
+        // same way and for the same reason: a `Weight` is asked for a scorer
+        // one segment at a time and cannot see the others.
+        //
+        // What must hold is the part that matters -- the union always
+        // contains the true best `k`, because no segment withholds a document
+        // better than one it kept.
+        let f = fixture();
+        let all = ids_in_score_order(&f, &knn(ROWS.len()));
+        for k in 1..=ROWS.len() {
+            let got = ids_in_score_order(&f, &knn(k));
+            assert!(got.len() >= k.min(ROWS.len()), "k={k} returned {got:?}");
+            assert_eq!(got[..k], all[..k], "k={k} does not start with the best {k}");
+        }
+        // More than there are is not an error; there are simply fewer.
+        assert_eq!(f.scored(&knn(100)).len(), ROWS.len());
+    }
+
+    #[test]
+    fn it_is_exhaustive_so_the_ranking_is_exact() {
+        // The guarantee that makes this the baseline an approximate index
+        // gets measured against: these are the true nearest, computed against
+        // every document rather than a graph walk.
+        let f = fixture();
+        let mut by_hand: Vec<(&str, f32)> = ROWS
+            .iter()
+            .map(|r| {
+                let a = r.num as f32 * 0.01;
+                // cos of the angle between [1,0] and [cos a, sin a], shifted
+                // into 0..1 exactly as `Similarity::Cosine` does.
+                (r.id, (1.0 + a.cos()) / 2.0)
+            })
+            .collect();
+        by_hand.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let want: Vec<String> = by_hand.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(ids_in_score_order(&f, &knn(ROWS.len())), want);
+    }
+
+    #[test]
+    fn a_filter_narrows_what_is_ranked() {
+        // `bool.filter` beside a knn is how a filtered vector search is
+        // spelled, and the ADR's reason for making knn a clause.
+        let f = fixture();
+        let q = Query::Bool {
+            must: vec![knn(6)],
+            should: vec![],
+            must_not: vec![],
+            filter: vec![Query::Term {
+                field: "tag".into(),
+                value: Value::Str("alpha".into()),
+            }],
+            minimum_should_match: None,
+        };
+        let got = ids_in_score_order(&f, &q);
+        assert!(!got.is_empty(), "the filter removed everything");
+        for id in &got {
+            let row = ROWS.iter().find(|r| r.id == id).expect("a fixture row");
+            assert_eq!(row.tag.to_lowercase(), "alpha", "{id} is not in the filter");
+        }
+    }
+
+    #[test]
+    fn a_counter_can_reorder_a_vector_search() {
+        // The claim ADR 0004 is built on: a vector score reaches an
+        // expression through `score()`, so it can be combined with a value
+        // that changes without reindexing. If this fails, the architecture
+        // argument in that record is wrong.
+        let f = fixture();
+        let plain = ids_in_score_order(&f, &knn(6));
+
+        // `num` stands in for the counter here -- the point is that a second
+        // signal, read per document at query time, changes the order.
+        let combined = Query::ScriptScore {
+            query: Box::new(knn(6)),
+            expr: "score() * num".into(),
+            mode: ScoreMode::Replace,
+            min_score: None,
+        };
+        let reordered = ids_in_score_order(&f, &combined);
+        assert_ne!(
+            plain, reordered,
+            "the second signal changed nothing, so it was not read"
+        );
+        // `num` rises far faster than the similarity falls over this range,
+        // so the largest `num` wins -- which is the whole point: a document
+        // that is not the nearest can still rank first once a second signal
+        // is read.
+        assert_eq!(reordered.first().map(String::as_str), Some("6"));
+    }
+
+    #[test]
+    fn a_vector_of_the_wrong_length_is_refused_not_padded() {
+        let f = fixture();
+        let err = f
+            .try_scored(&Query::Knn {
+                field: "vec".into(),
+                vector: vec![1.0, 0.0, 0.0],
+                k: 3,
+            })
+            .expect_err("three dimensions against a two-dimension field");
+        let msg = err.to_string();
+        assert!(msg.contains("different question"), "{msg}");
+    }
+
+    #[test]
+    fn knn_on_a_field_that_is_not_a_vector_says_so() {
+        let f = fixture();
+        let err = f
+            .try_scored(&Query::Knn {
+                field: "num".into(),
+                vector: vec![1.0, 0.0],
+                k: 3,
+            })
+            .expect_err("num is an integer");
+        assert!(err.to_string().contains("dense_vector"), "{err}");
+    }
+
+    #[test]
+    fn zero_neighbours_is_refused_rather_than_silently_empty() {
+        let f = fixture();
+        let err = f.try_scored(&knn(0)).expect_err("k=0 matches nothing");
+        assert!(err.to_string().contains("match_none"), "{err}");
     }
 }

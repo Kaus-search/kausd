@@ -410,6 +410,7 @@ fn es_type(def: &kaus_core::FieldDef) -> &'static str {
         FieldType::Bool => "boolean",
         FieldType::Date => "date",
         FieldType::Json => "object",
+        FieldType::DenseVector { .. } => "dense_vector",
     }
 }
 

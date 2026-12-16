@@ -643,6 +643,13 @@ pub fn opensearch_index_body(schema: &IndexSchema) -> Value {
     for f in &schema.fields {
         let mut m = Map::new();
         match &f.ftype {
+            // The differential suite compares against OpenSearch, which calls
+            // this `dense_vector` with `dims` too; the queries over it are not
+            // in the shared suite yet, so the mapping is enough.
+            FieldType::DenseVector { dims, .. } => {
+                m.insert("type".into(), json!("dense_vector"));
+                m.insert("dims".into(), json!(dims));
+            }
             FieldType::Text {
                 analyzer,
                 positions,

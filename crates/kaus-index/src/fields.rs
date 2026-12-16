@@ -379,6 +379,15 @@ fn add_field(builder: &mut tantivy::schema::SchemaBuilder, def: &FieldDef) -> Re
             mapped.kind = ValueKind::F64;
             mapped.field = builder.add_f64_field(&def.name, numeric_options(def));
         }
+        // A vector is a multi-valued `f64` column. Tantivy already stores,
+        // snapshots and recovers those, and reading one back per candidate
+        // document is exactly what a fast field is for. The dimensions are
+        // the schema's business, not the column's: Tantivy sees a row of
+        // numbers and the schema says how many there must be.
+        FieldType::DenseVector { .. } => {
+            mapped.kind = ValueKind::F64;
+            mapped.field = builder.add_f64_field(&def.name, numeric_options(def));
+        }
         FieldType::Bool => {
             mapped.kind = ValueKind::Bool;
             mapped.field = builder.add_bool_field(&def.name, numeric_options(def));

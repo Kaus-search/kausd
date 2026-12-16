@@ -33,6 +33,71 @@ pub enum FieldType {
     Date,
     /// Stored, not indexed.
     Json,
+    /// A fixed-length vector of `f32`, for similarity search.
+    ///
+    /// Held as a multi-valued fast field, so it persists, snapshots and
+    /// recovers through the machinery every other fast field uses. See
+    /// `docs/adr/0004-vector-search.md`, including the reasoning that record
+    /// retracts.
+    DenseVector {
+        /// Length. Every document's vector must have exactly this many
+        /// values, and a query's must too -- a similarity between vectors of
+        /// different lengths is not a weaker answer, it is a different
+        /// question.
+        dims: usize,
+        #[serde(default)]
+        similarity: Similarity,
+    },
+}
+
+/// How close two vectors are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Similarity {
+    /// Angle only, ignoring length. The usual choice for text embeddings,
+    /// and the default for that reason.
+    #[default]
+    Cosine,
+    /// Straight dot product. Right when the vectors are already normalised
+    /// and the caller wants length to count.
+    DotProduct,
+    /// Straight-line distance, turned into a score so that nearer is higher.
+    L2,
+}
+
+impl Similarity {
+    /// Higher is nearer, for every variant, because that is what a score has
+    /// to mean when it is combined with other scores.
+    pub fn score(self, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            Similarity::Cosine => {
+                let (mut dot, mut na, mut nb) = (0.0f32, 0.0f32, 0.0f32);
+                for (x, y) in a.iter().zip(b) {
+                    dot += x * y;
+                    na += x * x;
+                    nb += y * y;
+                }
+                let denom = na.sqrt() * nb.sqrt();
+                if denom == 0.0 {
+                    // A zero vector has no direction, so it has no angle to
+                    // anything. Zero rather than NaN: a NaN would poison any
+                    // expression that multiplied by it.
+                    return 0.0;
+                }
+                // Shifted into 0..1, as Elasticsearch reports it, so a score
+                // is never negative and never reorders a `script_score` that
+                // multiplies by it.
+                (1.0 + dot / denom) / 2.0
+            }
+            Similarity::DotProduct => a.iter().zip(b).map(|(x, y)| x * y).sum(),
+            Similarity::L2 => {
+                let d2: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+                // Nearer must score higher, and the reciprocal keeps it
+                // positive and finite: identical vectors score 1.
+                1.0 / (1.0 + d2.sqrt())
+            }
+        }
+    }
 }
 
 fn default_analyzer() -> String {
@@ -82,6 +147,17 @@ pub enum CounterType {
     /// A bounded set of i64, supporting append-if-absent and remove. Intended for
     /// small sets (viewer ids, recent timestamps), not unbounded growth.
     I64Set,
+}
+
+impl FieldDef {
+    /// Whether this field may hold several values per document.
+    ///
+    /// A `dense_vector` always may: it *is* a row of numbers, and asking a
+    /// mapping to say `multi: true` beside `dims: 768` would be asking it to
+    /// repeat itself and to be wrong in one place when somebody forgets.
+    pub fn is_multi(&self) -> bool {
+        self.multi || matches!(self.ftype, FieldType::DenseVector { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

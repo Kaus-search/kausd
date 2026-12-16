@@ -50,17 +50,30 @@ to be, and cannot be wrapped by `script_score`, which is the point above.
 
 It composes: `bool.filter` narrows, `knn` scores, `script_score` combines.
 
-**2. Vectors live in their own store, beside the index -- as counters do.**
+**2. A vector is a Tantivy fast field. (Corrected: see below.)**
 
-A `dense_vector` field is not a Tantivy field. It goes in a store keyed by
-document id, like `kaus-counters` and `kaus-docstore`, for one decisive
-reason: **a counter update must not touch the vector.** If the vector lived
-in the Tantivy document, a like would mean reindexing the document, which is
-the cost this engine exists to avoid. Issue #34 asks what happens to vectors
-on an in-place counter update; the answer has to be "nothing", and that
-requires separation.
+The first version of this record said a `dense_vector` had to live in its own
+store beside the index, "because a counter update must not touch the vector".
+**That reasoning was wrong and is retracted.** Counters are already a separate
+store -- `kaus-counters` does not reference Tantivy anywhere -- so a counter
+update does not touch the Tantivy document whether the vector sits in it or
+not. The answer to issue #34's question about in-place counter updates is
+still "nothing happens to the vector", and it was already true without a new
+store.
 
-The HNSW graph is built over that store and persists beside it.
+What a separate store would actually buy is cheaper *vector* updates: with the
+vector in the document, changing it reindexes the document. That is a real
+cost and a much weaker argument, because an embedding changes when the text it
+embeds changes, which means reindexing anyway.
+
+So the vector is a multi-valued fast field. It persists, snapshots and
+recovers through machinery that exists and is already tested, which is worth
+more here than saving a reindex on an update that is rare. The HNSW graph,
+when it arrives, is built over those columns.
+
+This is left visible rather than quietly rewritten: a decision record that
+argues from a premise nobody checked is worse than no record, and this premise
+was checkable in one grep.
 
 **3. Sharding: a routed kNN searches one shard; an unrouted one fans out.**
 

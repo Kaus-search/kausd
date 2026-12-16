@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      owner: ${{ steps.v.outputs.owner }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,6 +55,11 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # A registry repository name must be lowercase and this owner is
+          # not. `docker/metadata-action` lowercases it on the way through,
+          # which is why nothing noticed until a reference was built by hand.
+          echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" \
+            >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------
   # One binary per platform people actually run this on. Each is a single
@@ -174,7 +180,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: VERSION=${{ needs.check-version.outputs.version }}
           # By digest: the tag is applied once, to the index that names both.
-          outputs: type=image,name=ghcr.io/${{ github.repository_owner }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
+          outputs: type=image,name=ghcr.io/${{ needs.check-version.outputs.owner }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           # Scoped per platform, because the two no longer share a builder.
           cache-from: type=gha,scope=release-${{ matrix.image }}-${{ matrix.platform }}
           cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}-${{ matrix.platform }}
@@ -221,7 +227,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+          images: ghcr.io/${{ needs.check-version.outputs.owner }}/${{ matrix.image }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
@@ -242,7 +248,7 @@ jobs:
           fi
           refs=()
           for d in "${digests[@]}"; do
-            refs+=("ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}@sha256:$d")
+            refs+=("ghcr.io/${{ needs.check-version.outputs.owner }}/${{ matrix.image }}@sha256:$d")
           done
           tags=()
           while IFS= read -r t; do
@@ -253,7 +259,7 @@ jobs:
       - name: Check the index really names both
         run: |
           set -euo pipefail
-          ref="ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}:${{ needs.check-version.outputs.version }}"
+          ref="ghcr.io/${{ needs.check-version.outputs.owner }}/${{ matrix.image }}:${{ needs.check-version.outputs.version }}"
           got=$(docker buildx imagetools inspect "$ref" --raw \
                 | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | join(",")')
           echo "$ref -> $got"
@@ -294,7 +300,7 @@ jobs:
             **Docker**
 
             ```bash
-            docker run -p 8080:8080 ghcr.io/${{ github.repository_owner }}/kausd:${{ needs.check-version.outputs.version }}
+            docker run -p 8080:8080 ghcr.io/${{ needs.check-version.outputs.owner }}/kausd:${{ needs.check-version.outputs.version }}
             ```
 
             **Binary** — pick your platform below, then:

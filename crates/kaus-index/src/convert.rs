@@ -59,7 +59,7 @@ fn add_field_value(td: &mut TantivyDocument, mapped: &MappedField, value: &Value
     match value {
         Value::Null => Ok(()),
         Value::Arr(items) => {
-            if !mapped.def.multi && mapped.kind != ValueKind::Json {
+            if !mapped.def.is_multi() && mapped.kind != ValueKind::Json {
                 return Err(KausError::BadRequest(format!(
                     "field `{}` is not multi-valued but got an array",
                     mapped.name
@@ -192,7 +192,7 @@ pub(crate) fn tantivy_to_doc(fm: &FieldMap, td: &TantivyDocument) -> Result<Docu
         if values.is_empty() {
             continue;
         }
-        let value = if mapped.def.multi {
+        let value = if mapped.def.is_multi() {
             Value::Arr(values)
         } else {
             values.swap_remove(0)

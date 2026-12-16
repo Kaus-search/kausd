@@ -105,6 +105,14 @@ pub(crate) fn term_for(field: Field, def: &FieldDef, v: &Value) -> Result<Term> 
         FieldType::Text { .. } | FieldType::Keyword { .. } => {
             Ok(Term::from_field_text(field, &to_keyword(v)?))
         }
+        // There is no term to look up. A vector is matched by distance, not
+        // by equality, and a `term` query over one is asking the wrong
+        // question rather than asking a hard one -- so it is named as such.
+        FieldType::DenseVector { .. } => Err(KausError::Query(format!(
+            "field {:?} is a dense_vector: it has no terms to match. Use a `knn` \
+             query, which ranks by distance",
+            def.name
+        ))),
         FieldType::I64 => Ok(Term::from_field_i64(field, to_i64(v)?)),
         FieldType::U64 => Ok(Term::from_field_u64(field, to_u64(v)?)),
         FieldType::F64 => Ok(Term::from_field_f64(field, to_f64(v)?)),
