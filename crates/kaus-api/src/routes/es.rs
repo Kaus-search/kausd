@@ -333,7 +333,7 @@ pub async fn get_index(
             json!({
                 "aliases": aliases,
                 "mappings": mappings_of(&info.schema),
-                "settings": settings_of(&index),
+                "settings": settings_of(&index, &info.schema),
             }),
         );
     }
@@ -368,18 +368,35 @@ pub async fn get_settings(
 ) -> ApiResult<Json<Value>> {
     let mut out = serde_json::Map::new();
     for index in state.aliases.resolve(&name) {
-        // Asked for before a reindex, to copy the old index's settings onto the
-        // new one. Kaus has no shards or replicas, but the numbers must be there
-        // and must be honest: one of each, because there is one machine.
-        out.insert(index.clone(), json!({"settings": settings_of(&index)}));
+        // Asked for before a reindex, to copy the old index's settings onto
+        // the new one -- so the shard count has to be the real one. It used to
+        // be the literal "1", under a comment saying Kaus had no shards, and
+        // it stayed that way after shards arrived: an index created through
+        // `PUT /{index}` with `number_of_shards: 8` got its eight shards and
+        // then reported one, so anyone checking their migration here would
+        // conclude sharding had not worked.
+        let engine = std::sync::Arc::clone(&state.engine);
+        let target = index.clone();
+        let info = blocking(move || engine.index_info(&target)).await?;
+        out.insert(
+            index.clone(),
+            json!({"settings": settings_of(&index, &info.schema)}),
+        );
+    }
+    if out.is_empty() {
+        return Err(not_found(&name));
     }
     Ok(Json(Value::Object(out)))
 }
 
-fn settings_of(index: &str) -> Value {
+fn settings_of(index: &str, schema: &kaus_core::IndexSchema) -> Value {
     json!({
         "index": {
-            "number_of_shards": "1",
+            // A string, as Elasticsearch sends it: clients parse it either way,
+            // and one of them compares it to "1".
+            "number_of_shards": schema.shards.max(1).to_string(),
+            // Replication in Kaus is `shard_nodes` or a shared log, not a
+            // number, so there is no honest value here but zero.
             "number_of_replicas": "0",
             "provided_name": index,
         }

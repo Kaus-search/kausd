@@ -700,3 +700,56 @@ async fn a_template_with_an_alias_rolls_over_end_to_end() {
     let (_, count) = call(&app, "POST", "/logs-000002/_count", Some(json!({}))).await;
     assert_eq!(count["count"], json!(1));
 }
+
+/// `GET /{index}/_settings` must report the shard count the index actually
+/// has.
+///
+/// It used to answer the literal "1" for every index, under a comment saying
+/// Kaus had no shards, and it kept answering "1" after shards arrived. The
+/// failure is quiet and lands exactly on someone migrating: they create an
+/// index with `number_of_shards: 8`, get their eight shards, read the
+/// settings back to check, see one, and conclude the setting was ignored.
+/// A template that sets the shard count is the same story one step removed.
+#[tokio::test]
+async fn settings_report_the_shard_count_the_index_really_has() {
+    let app = app();
+
+    for n in [1u64, 4, 8] {
+        let index = format!("shards{n}");
+        let (status, _) = call(
+            &app,
+            "PUT",
+            &format!("/{index}"),
+            Some(json!({
+                "settings": {"index": {"number_of_shards": n}},
+                "mappings": {"properties": {"id": {"type": "keyword"}}}
+            })),
+        )
+        .await;
+        assert_eq!(status, 200, "creating {index}");
+
+        let (status, body) = call(&app, "GET", &format!("/{index}/_settings"), None).await;
+        assert_eq!(status, 200, "reading settings of {index}");
+        assert_eq!(
+            body[&index]["settings"]["index"]["number_of_shards"],
+            json!(n.to_string()),
+            "{index} reported the wrong shard count: {body}"
+        );
+    }
+
+    // And a template that carries the setting reaches the index it creates.
+    // The body has to be empty: a request that declares its own mappings is
+    // used as sent, because the request in front of the server is more
+    // specific than a pattern. That is deliberate, and differs from
+    // Elasticsearch, which merges the two.
+    let (status, _) = call(&app, "PUT", "/_index_template/logs", Some(logs_template())).await;
+    assert_eq!(status, 200, "putting the template");
+    let (status, _) = call(&app, "PUT", "/logs-2026.01.01", Some(json!({}))).await;
+    assert_eq!(status, 200, "creating a templated index");
+    let (_, body) = call(&app, "GET", "/logs-2026.01.01/_settings", None).await;
+    assert_eq!(
+        body["logs-2026.01.01"]["settings"]["index"]["number_of_shards"],
+        json!("4"),
+        "the template's shard count did not reach the index: {body}"
+    );
+}
