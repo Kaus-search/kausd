@@ -65,6 +65,7 @@ fn text(name: &str) -> FieldDef {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        analyzers: Vec::new(),
         name: "fanout".into(),
         id_field: "id".into(),
         fields: vec![keyword("id"), text("title"), text("body")],

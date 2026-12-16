@@ -1507,7 +1507,7 @@ What is not there:
 ### Other absences, for the avoidance of doubt
 
 No approximate vector index: `knn` is exhaustive, so it is exact and linear.
-No suggesters or "did you mean". No stop words or synonyms. Highlighting
+No suggesters or "did you mean". No stop words. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
 index names the indices there are and refuses. No component templates — an

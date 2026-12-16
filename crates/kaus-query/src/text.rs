@@ -30,6 +30,32 @@ pub(crate) struct AnalyzedToken {
 /// Keyword fields are not analysed here: the whole input is one token, which is
 /// what makes `match` on a keyword field behave like `term`.
 pub(crate) fn analyze(ctx: &QueryCtx, def: &FieldDef, text: &str) -> Result<Vec<AnalyzedToken>> {
+    analyze_with(ctx, def, text, Expand::Synonyms)
+}
+
+/// Whether a query's text should pick up the field's synonyms.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Expand {
+    /// The usual: `match`, `term` and the rest expand.
+    Synonyms,
+    /// A phrase does not.
+    ///
+    /// A synonym puts two words at one position, and a phrase is a run of
+    /// positions. Tantivy's `PhraseQuery` takes one term per offset, so an
+    /// expanded phrase would either be silently reinterpreted as a longer
+    /// run of consecutive words -- matching nothing -- or need a position
+    /// graph the analysis chain cannot express. Both of those are worse
+    /// than a phrase meaning the words in it, which is what somebody
+    /// quoting a phrase asked for. Documented in ADR 0005.
+    Never,
+}
+
+pub(crate) fn analyze_with(
+    ctx: &QueryCtx,
+    def: &FieldDef,
+    text: &str,
+    expand: Expand,
+) -> Result<Vec<AnalyzedToken>> {
     match &def.ftype {
         FieldType::Keyword { .. } => {
             if text.is_empty() {
@@ -43,15 +69,29 @@ pub(crate) fn analyze(ctx: &QueryCtx, def: &FieldDef, text: &str) -> Result<Vec<
             }])
         }
         FieldType::Text { analyzer, .. } => {
+            // A query is compiled with the analyzer's *search* chain when it
+            // has one, which is how synonyms reach queries without reaching
+            // the index. An analyzer with no synonyms registers no such
+            // chain, so this falls through to the one that wrote the field
+            // and the two still agree -- which is what highlighting depends
+            // on. See ADR 0005.
+            let search_name = kaus_analysis::registry::search_variant_of(analyzer);
+            let search_name = match expand {
+                Expand::Synonyms => Some(search_name),
+                Expand::Never => None,
+            };
             // Unknown analyzer is an error, never a silent fall back to a
             // default: analysing with the wrong chain shows up months later as
             // missing results.
-            let mut pipeline = ctx.tokenizers.get(analyzer).ok_or_else(|| {
-                KausError::Query(format!(
-                    "analyzer {analyzer:?} is not registered for field {}",
-                    def.name
-                ))
-            })?;
+            let mut pipeline = search_name
+                .and_then(|n| ctx.tokenizers.get(&n))
+                .or_else(|| ctx.tokenizers.get(analyzer))
+                .ok_or_else(|| {
+                    KausError::Query(format!(
+                        "analyzer {analyzer:?} is not registered for field {}",
+                        def.name
+                    ))
+                })?;
             let mut out = Vec::new();
             let mut stream = pipeline.token_stream(text);
             while stream.advance() {
@@ -296,7 +336,7 @@ pub(crate) fn compile_phrase(
     boost: Option<f32>,
 ) -> Result<Box<dyn TQuery>> {
     let (field, def) = ctx.resolve(field_name)?;
-    let tokens = analyze(ctx, def, text)?;
+    let tokens = analyze_with(ctx, def, text, Expand::Never)?;
     let query: Box<dyn TQuery> = match tokens.len() {
         0 => Box::new(EmptyQuery),
         // A one-token phrase is just a term; Tantivy's PhraseQuery requires two.

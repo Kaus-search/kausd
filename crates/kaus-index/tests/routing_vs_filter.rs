@@ -60,6 +60,7 @@ fn text(name: &str) -> FieldDef {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        analyzers: Vec::new(),
         name: "routing".into(),
         id_field: "id".into(),
         fields: vec![

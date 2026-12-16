@@ -68,7 +68,7 @@ docker compose up</code></pre>
       <p><strong>It is not a drop-in replacement for OpenSearch.</strong> A large
         part of the API is there, and a differential suite checks 60 query shapes
         against a real OpenSearch, but there are no suggesters,
-        no synonyms, no cross-index <code>/_search</code>,
+        no cross-index <code>/_search</code>,
         and no document- or field-level security.
         <a href="#limits">What is not built</a> is the specific list.</p>
       <p class="small"><strong>Early.</strong> This engine is young and has
@@ -459,8 +459,10 @@ GET /v1/q/home_feed?user_id=42</code></pre>
             so every neighbour returned is the true nearest -- correct, and
             linear in the index. There is no approximate index yet.
             Highlighting returns one fragment per field, not several, and
-            stemming covers the eighteen Snowball languages -- but there is no
-            stop-word removal, no synonyms and no ASCII folding.</li>
+            stemming covers the eighteen Snowball languages. Synonyms are
+            query-time, so the list changes without a reindex -- but they are
+            single-word only, a quoted phrase does not expand, and there is no
+            stop-word removal or ASCII folding.</li>
           <li><strong>Narrow aggregations.</strong> No
             <code>percentile_ranks</code>, no <code>calendar_interval</code>
             (a month is not a fixed width, so it is refused rather than

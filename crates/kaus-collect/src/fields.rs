@@ -445,6 +445,7 @@ mod tests {
     fn a_field_that_is_not_fast_names_itself_in_the_error() {
         use kaus_core::schema::{FieldDef, FieldType};
         let schema = IndexSchema {
+            analyzers: Vec::new(),
             name: "i".into(),
             id_field: "id".into(),
             fields: vec![
@@ -490,6 +491,7 @@ mod underscore_id_tests {
 
     fn schema() -> IndexSchema {
         IndexSchema {
+            analyzers: Vec::new(),
             name: "t".into(),
             id_field: "doc_key".into(),
             fields: vec![FieldDef {

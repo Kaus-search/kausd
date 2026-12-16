@@ -43,6 +43,7 @@
 
 pub mod filters;
 pub mod registry;
+pub mod synonyms;
 pub mod token;
 pub mod tokenizer;
 

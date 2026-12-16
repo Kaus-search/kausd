@@ -127,11 +127,17 @@ impl QueryCtx {
     }
 
     /// Build from an open reader, which already holds the schema and field map.
-    pub fn from_reader(reader: &kaus_index::IndexReader, tokenizers: TokenizerManager) -> Self {
+    ///
+    /// The analyzers come from the reader too. They used to be passed in,
+    /// and every caller passed the process-wide defaults -- which is right
+    /// until an index defines an analyzer of its own, and then it is a
+    /// query compiled against a chain that does not contain it. There is
+    /// one correct answer here and the reader knows it.
+    pub fn from_reader(reader: &kaus_index::IndexReader) -> Self {
         QueryCtx::new(
             Arc::new(reader.schema().clone()),
             reader.fields().clone(),
-            tokenizers,
+            reader.tokenizers().clone(),
         )
     }
 

@@ -44,6 +44,7 @@ fn text(name: &str) -> FieldDef {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        analyzers: Vec::new(),
         name: "bench".into(),
         id_field: "id".into(),
         fields: vec![keyword("id"), keyword("grp"), text("title"), text("body")],

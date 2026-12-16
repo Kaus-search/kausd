@@ -141,6 +141,11 @@ struct Inner {
     /// of work however many were free.
     writer: RwLock<IndexWriter<TantivyDocument>>,
     tantivy_reader: tantivy::IndexReader,
+    /// The analyzers this index was opened with. An index that defines
+    /// analyzers of its own has its own set, so a query has to be compiled
+    /// against *these* and not the process-wide defaults, or a field naming
+    /// one of them would be analysed with a chain that does not exist here.
+    tokenizers: TokenizerManager,
     current: ArcSwap<ReaderInner>,
     pending: AtomicU64,
     generation: AtomicU64,
@@ -172,6 +177,7 @@ pub struct ReaderInner {
     searcher: Searcher,
     fields: Arc<FieldMap>,
     schema: Arc<IndexSchema>,
+    tokenizers: TokenizerManager,
     generation: u64,
 }
 
@@ -184,7 +190,28 @@ impl KausIndex {
     /// Open or create an index with non-default writer or analyzer settings.
     pub fn open_with(dir: &Path, schema: IndexSchema, options: IndexOptions) -> Result<Self> {
         let fields = Arc::new(FieldMap::build(&schema)?);
-        let tokenizers = options.tokenizers.unwrap_or_else(default_tokenizers);
+        // An index may define analyzers of its own. They are built over the
+        // built-in registry and installed before the tokenizers are handed
+        // to Tantivy, so a field can name one exactly as it names a
+        // built-in. A definition that does not build is an error here, at
+        // open, rather than a field that quietly analyses with the wrong
+        // chain and goes missing from results months later.
+        let tokenizers = match options.tokenizers {
+            Some(t) => t,
+            // The common case: no analyzers of its own, so the shared
+            // registry is used exactly as before.
+            None if schema.analyzers.is_empty() => default_tokenizers(),
+            None => {
+                // A registry of this index's own. The default one is a
+                // process-wide singleton, and two indices defining
+                // `products` with different synonym lists would otherwise
+                // overwrite each other -- whichever opened last deciding
+                // what the other's queries expanded to.
+                let registry = kaus_analysis::registry::AnalyzerRegistry::new();
+                kaus_analysis::registry::register_index_analyzers(&registry, &schema.analyzers)?;
+                registry.tokenizer_manager()
+            }
+        };
 
         std::fs::create_dir_all(dir)?;
         let directory = MmapDirectory::open(dir)
@@ -198,7 +225,7 @@ impl KausIndex {
         // `open_or_create` only installs the tokenizers on the create path, and
         // only the search ones on the open path. Set both, either way.
         index.set_tokenizers(tokenizers.clone());
-        index.set_fast_field_tokenizers(tokenizers);
+        index.set_fast_field_tokenizers(tokenizers.clone());
 
         // `writer_with_num_threads`, not `writer`: the latter picks one thread
         // per core, and each thread seals a segment of its own at every commit.
@@ -238,6 +265,7 @@ impl KausIndex {
             searcher: tantivy_reader.searcher(),
             fields: fields.clone(),
             schema: schema.clone(),
+            tokenizers: tokenizers.clone(),
             generation: 0,
         });
 
@@ -247,6 +275,7 @@ impl KausIndex {
             index,
             writer: RwLock::new(writer),
             tantivy_reader,
+            tokenizers,
             current,
             pending: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -262,6 +291,15 @@ impl KausIndex {
         };
 
         Ok(KausIndex { inner, committer })
+    }
+
+    /// The analyzers this index was opened with.
+    ///
+    /// A query must be compiled against these. An index defining analyzers
+    /// of its own gets its own set, and the process-wide defaults do not
+    /// contain them.
+    pub fn tokenizers(&self) -> &TokenizerManager {
+        &self.inner.tokenizers
     }
 
     pub fn schema(&self) -> &IndexSchema {
@@ -488,6 +526,7 @@ impl Inner {
             searcher: self.tantivy_reader.searcher(),
             fields: self.fields.clone(),
             schema: self.schema.clone(),
+            tokenizers: self.tokenizers.clone(),
             generation,
         }));
         Ok(())
@@ -536,6 +575,11 @@ impl IndexReader {
     /// through this one searcher.
     pub fn searcher(&self) -> &Searcher {
         &self.inner.searcher
+    }
+
+    /// The analyzers the index this reader came from was opened with.
+    pub fn tokenizers(&self) -> &TokenizerManager {
+        &self.inner.tokenizers
     }
 
     pub fn fields(&self) -> &Arc<FieldMap> {
@@ -660,6 +704,7 @@ mod tests {
 
     fn test_schema() -> IndexSchema {
         IndexSchema {
+            analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),
             fields: vec![

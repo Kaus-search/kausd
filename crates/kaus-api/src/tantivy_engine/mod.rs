@@ -2328,7 +2328,17 @@ impl TantivyEngine {
             IndexOptions {
                 writer_heap_bytes: self.opts.writer_heap_bytes,
                 writer_threads,
-                tokenizers: Some(self.tokenizers.clone()),
+                // The engine-wide set, unless this index defines analyzers
+                // of its own -- then it must build its own registry, and
+                // handing it this one would silently leave them out. A
+                // field naming one would then fail to compile any query,
+                // which is how this was found: the unit tests opened the
+                // index with `None` and passed while the server did not.
+                tokenizers: if schema.analyzers.is_empty() {
+                    Some(self.tokenizers.clone())
+                } else {
+                    None
+                },
                 // The writer owns the commit cadence: it holds the apply gate
                 // across a commit, so the committed offset describes exactly the
                 // set of events the commit included.
@@ -2792,7 +2802,7 @@ impl TantivyEngine {
         params: &BTreeMap<String, Value>,
         now_ms: i64,
     ) -> QueryCtx {
-        QueryCtx::from_reader(reader, self.tokenizers.clone())
+        QueryCtx::from_reader(reader)
             .with_params(Arc::new(params.clone()))
             .with_counters(Counters::Snapshot(counters))
             .with_now_ms(now_ms)
@@ -4607,6 +4617,7 @@ mod fencing_tests {
 
     fn schema() -> IndexSchema {
         IndexSchema {
+            analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),
             fields: vec![keyword("id")],

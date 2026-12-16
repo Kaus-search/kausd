@@ -189,8 +189,7 @@ impl IndexSink for KausIndexSink {
     /// context is built from; see `KausIndex::delete_by_query`.
     fn delete_by_query(&self, query: &Query) -> Result<()> {
         let reader = self.index.reader();
-        let ctx = kaus_query::QueryCtx::from_reader(&reader, kaus_index::default_tokenizers())
-            .with_now_ms(now_ms());
+        let ctx = kaus_query::QueryCtx::from_reader(&reader).with_now_ms(now_ms());
         let compiled = kaus_query::compile(query, &ctx)?;
         self.index.delete_by_query(compiled)
     }

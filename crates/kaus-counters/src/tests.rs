@@ -778,6 +778,7 @@ fn duplicate_counter_names_are_rejected() {
 #[test]
 fn from_schema_takes_the_counters_section() {
     let schema = IndexSchema {
+        analyzers: Vec::new(),
         name: "posts".into(),
         id_field: "id".into(),
         fields: vec![],

@@ -470,3 +470,114 @@ mod stemming_tests {
         assert!(doc.contains(&query[0]));
     }
 }
+
+/// The name the query side looks for first: a chain that expands synonyms.
+///
+/// A field names one analyzer, and the writer and the query compiler both
+/// ask for it. Synonyms must reach only the second of those, so a definition
+/// carrying them registers two entries: its own name, which writes the
+/// index, and this one, which compiles queries. `kaus-query` asks for this
+/// and falls back to the plain name, so a field with no synonyms behaves
+/// exactly as it did before synonyms existed.
+///
+/// The separator is a NUL, which no analyzer name can contain, so this can
+/// never collide with a name somebody chose.
+#[must_use]
+pub fn search_variant_of(name: &str) -> String {
+    format!("{name}\u{0}search")
+}
+
+/// A base chain rebuilt with synonym expansion inserted.
+///
+/// Rebuilt rather than wrapped because a [`TextAnalyzer`] is opaque once
+/// built: there is no way to reach inside one and add a filter.
+///
+/// Expansion goes **after** stemming, and the list is stemmed to match.
+/// The first version put it before, reasoning that a list written in stems
+/// (`runn`, not `running`) is unmaintainable -- which is true, and is not
+/// what that ordering bought. A query arrives unstemmed, so `notebooks`
+/// against a list holding `notebook` simply missed, and the synonym never
+/// fired for any inflected word. Stemming the list at build time gives the
+/// same thing the ordering was meant to: the file is written in plain
+/// words, and matching happens in the form the index actually holds.
+fn with_synonyms(base: &str, raw: &[Vec<String>]) -> Result<TextAnalyzer> {
+    let stem = |lang: Language, word: &str| -> String {
+        let mut a = TextAnalyzer::builder(UnicodeWordTokenizer::new())
+            .filter(LowerCaser)
+            .filter(Stemmer::new(lang))
+            .build();
+        let mut out = String::new();
+        let mut stream = a.token_stream(word);
+        while stream.advance() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&stream.token().text);
+        }
+        out
+    };
+
+    if base == STANDARD {
+        let set = crate::synonyms::SynonymSet::new(raw.to_vec())
+            .map_err(|e| KausError::BadRequest(e.to_string()))?;
+        return Ok(TextAnalyzer::builder(UnicodeWordTokenizer::new())
+            .filter(LowerCaser)
+            .filter(crate::synonyms::SynonymFilter::new(set))
+            .build());
+    }
+    if let Some((_, lang)) = STEMMING_ANALYZERS.iter().find(|(n, _)| *n == base) {
+        // Validate the list as written, so a refusal names the word the
+        // user typed and not something a stemmer produced from it.
+        crate::synonyms::SynonymSet::new(raw.to_vec())
+            .map_err(|e| KausError::BadRequest(e.to_string()))?;
+        let stemmed: Vec<Vec<String>> = raw
+            .iter()
+            .map(|group| group.iter().map(|w| stem(*lang, w)).collect())
+            .collect();
+        let set = crate::synonyms::SynonymSet::new(stemmed)
+            .map_err(|e| KausError::BadRequest(e.to_string()))?;
+        return Ok(TextAnalyzer::builder(UnicodeWordTokenizer::new())
+            .filter(LowerCaser)
+            .filter(Stemmer::new(*lang))
+            .filter(crate::synonyms::SynonymFilter::new(set))
+            .build());
+    }
+    Err(KausError::BadRequest(format!(
+        "synonyms cannot be added to `{base}`. They are a text thing, and that \
+         analyzer either does not split text into words or is not one this engine \
+         can rebuild with a filter inserted. Build on `{STANDARD}` or on a language \
+         analyzer"
+    )))
+}
+
+/// Install the analyzers an index defines for itself.
+///
+/// An unknown `base` is an error and never a silent fall back to
+/// `standard`: analysing with the wrong chain shows up months later as
+/// results that are missing for no visible reason.
+pub fn register_index_analyzers(
+    registry: &AnalyzerRegistry,
+    defs: &[kaus_core::schema::AnalyzerDef],
+) -> Result<()> {
+    for def in defs {
+        let base = registry.get(&def.base).ok_or_else(|| {
+            KausError::BadRequest(format!(
+                "analyzer `{}` is built on `{}`, which is not an analyzer this engine has",
+                def.name, def.base
+            ))
+        })?;
+        if def.synonyms.is_empty() {
+            // No synonyms is just an alias. Harmless, and a reasonable thing
+            // to want when a mapping is generated.
+            registry.register(def.name.clone(), base);
+            continue;
+        }
+        let searching = with_synonyms(&def.base, &def.synonyms)
+            .map_err(|e| KausError::BadRequest(format!("analyzer `{}`: {e}", def.name)))?;
+        // Indexing writes with the base chain, untouched. This is the half
+        // that makes the list changeable without a reindex.
+        registry.register(def.name.clone(), base);
+        registry.register(search_variant_of(&def.name), searching);
+    }
+    Ok(())
+}

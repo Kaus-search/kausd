@@ -83,8 +83,7 @@ impl EngineSink {
         // A reader only sees committed documents; see the module docs.
         self.index().wait_for_commit()?;
         let reader = self.index().reader();
-        let ctx = kaus_query::QueryCtx::from_reader(&reader, kaus_index::default_tokenizers())
-            .with_now_ms(kaus_ingest::now_ms());
+        let ctx = kaus_query::QueryCtx::from_reader(&reader).with_now_ms(kaus_ingest::now_ms());
         let compiled = kaus_query::compile(query, &ctx)?;
         let addresses = reader
             .searcher()

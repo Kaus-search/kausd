@@ -65,6 +65,7 @@ impl Fixture {
         .expect("open engine");
         engine
             .create_index(IndexSchema {
+                analyzers: Vec::new(),
                 name: "t".into(),
                 id_field: "id".into(),
                 fields: vec![keyword("id"), text("title")],
@@ -293,6 +294,7 @@ fn the_added_field_survives_a_restart() {
         let engine = TantivyEngine::open(opts()).expect("open");
         engine
             .create_index(IndexSchema {
+                analyzers: Vec::new(),
                 name: "t".into(),
                 id_field: "id".into(),
                 fields: vec![keyword("id"), text("title")],

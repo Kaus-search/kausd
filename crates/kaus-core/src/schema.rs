@@ -160,6 +160,30 @@ impl FieldDef {
     }
 }
 
+/// An analyzer this index defines, built on one that already exists.
+///
+/// A field names this by name exactly as it would name a built-in, and the
+/// index writes with `base`. The synonyms are added only to the chain used
+/// to compile a query, so the list can be changed by updating the mapping
+/// and the documents never have to be rewritten.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzerDef {
+    /// What fields call it.
+    pub name: String,
+    /// The analyzer it is built from: `standard`, `english`, and so on.
+    #[serde(default = "default_analyzer")]
+    pub base: String,
+    /// Groups of interchangeable terms. Every term in a group matches every
+    /// other. Groups that share a term are merged, so the order rules are
+    /// written in cannot change what a query expands to.
+    ///
+    /// Single words only. A term with a space in it is refused when the
+    /// index is created, because the filter emits one token per token and
+    /// cannot make one token occupy the several positions a phrase occupies.
+    #[serde(default)]
+    pub synonyms: Vec<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexSchema {
     pub name: String,
@@ -169,6 +193,16 @@ pub struct IndexSchema {
     pub fields: Vec<FieldDef>,
     #[serde(default)]
     pub counters: Vec<CounterDef>,
+    /// Analyzers this index defines for itself, over the built-in ones.
+    ///
+    /// The only thing one can add today is synonyms, and they are applied
+    /// when searching and not when indexing. See
+    /// [ADR 0005](../../../docs/adr/0005-synonyms.md): expanding at index
+    /// time would make the list unchangeable without a reindex, and would
+    /// skew IDF so that the rarest member of a group scored like the
+    /// commonest.
+    #[serde(default)]
+    pub analyzers: Vec<AnalyzerDef>,
     /// Commit cadence in milliseconds. Readers see writes after the next commit.
     #[serde(default = "default_commit_ms")]
     pub commit_interval_ms: u64,
@@ -391,6 +425,7 @@ mod routing_tests {
 
     fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
         IndexSchema {
+            analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),
             fields: Vec::new(),
