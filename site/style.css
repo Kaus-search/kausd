@@ -261,11 +261,6 @@ tr.hi td { background: var(--accent-bg); font-weight: 600; }
 }
 .not h3 { margin-bottom: 8px; }
 .not p { color: var(--ink-soft); font-size: .9rem; }
-.vespa {
-  margin-top: 26px; padding: 18px; border-radius: var(--r);
-  background: var(--warm-bg); border: 1px solid var(--rule-firm);
-  color: var(--ink-soft); font-size: .95rem; max-width: 56rem;
-}
 
 /* --------------------------------------------------------------- foot --- */
 

@@ -115,9 +115,10 @@ own:
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python and Ruby ([Kaus-search/kaus-clients](https://github.com/Kaus-search/kaus-clients)) and nothing else. The source is the documentation. |
 | **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
-**Vespa** is the honest comparison: it genuinely does all of this at much
-larger scale, and is a much larger system to adopt. If you need Vespa, use
-Vespa.
+The shape this fits: a few million to a few hundred million documents, on
+hardware you would rather not double, answering an API your clients already
+speak. Past that the list above starts to bite, and the first one to bite is
+write throughput.
 
 ---
 
