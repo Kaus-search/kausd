@@ -203,6 +203,35 @@ pub struct IndexSchema {
     /// commonest.
     #[serde(default)]
     pub analyzers: Vec<AnalyzerDef>,
+    /// Names the field a streaming index is sliced by, turning off the
+    /// inverted index for everything else.
+    ///
+    /// An inverted index is built on write and paid for on write. That is the
+    /// right trade when many queries read the same corpus, and the wrong one
+    /// when every query reads one person's documents -- a mailbox, a private
+    /// archive, a per-tenant log -- because the index is being built for
+    /// queries that never come.
+    ///
+    /// With this set, only this field and the id field are inverted. Every
+    /// other field is stored and, where asked for, fast, but has no postings.
+    /// A query must carry a filter on this field; the engine looks that slice
+    /// up through the one posting list it kept, then evaluates the rest of
+    /// the query against each document in it.
+    ///
+    /// # What this costs
+    ///
+    /// **Relevance.** There are no postings for the text, so there is no
+    /// document frequency, so there is no BM25. A matching document scores
+    /// 1.0. Sorting by a fast field, ranking by an expression and
+    /// aggregating all work exactly as they do on a normal index -- it is
+    /// relevance, and only relevance, that goes.
+    ///
+    /// **Read time.** The cost moves from write to read, which is the point,
+    /// and is also how to get it badly wrong: a slice of a hundred documents
+    /// is nothing and a slice of a million is a scan. See
+    /// `docs/streaming.md` for where the two curves cross, measured.
+    #[serde(default)]
+    pub streaming: Option<String>,
     /// Commit cadence in milliseconds. Readers see writes after the next commit.
     #[serde(default = "default_commit_ms")]
     pub commit_interval_ms: u64,
@@ -327,6 +356,30 @@ fn default_shards() -> usize {
 }
 
 impl IndexSchema {
+    /// Turn off the inverted index for every field a streaming index does not
+    /// need it for.
+    ///
+    /// Done here rather than at the Tantivy layer so that what the engine
+    /// builds is exactly what `GET /index` hands back: a schema that claims a
+    /// field is indexed when no postings exist for it would make every
+    /// explanation of a later surprise wrong.
+    pub fn apply_streaming(&mut self) {
+        let Some(key) = self.streaming.clone() else {
+            return;
+        };
+        let id = self.id_field.clone();
+        for field in &mut self.fields {
+            if field.name != key && field.name != id {
+                field.indexed = false;
+            }
+        }
+    }
+
+    /// The streaming key, if this index has one.
+    pub fn streaming_key(&self) -> Option<&str> {
+        self.streaming.as_deref()
+    }
+
     /// Whether this index is split at all. One shard is not a degenerate
     /// sharded index; it is the unsharded path, and nothing routes or merges.
     #[must_use]
@@ -425,6 +478,7 @@ mod routing_tests {
 
     fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
         IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),

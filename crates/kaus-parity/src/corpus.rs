@@ -553,6 +553,7 @@ fn field(name: &str, ftype: FieldType, fast: bool, multi: bool) -> FieldDef {
 /// The Kaus schema the synthetic corpus is loaded into.
 pub fn kaus_schema(index: &str) -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: index.to_string(),
         id_field: "id".to_string(),

@@ -13,6 +13,7 @@ fn schema() -> IndexSchema {
         multi: true,
     };
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),

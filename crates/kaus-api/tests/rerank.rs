@@ -48,6 +48,7 @@ fn corpus_with_shards(shards: usize) -> Fixture {
     .expect("open engine");
     engine
         .create_index(IndexSchema {
+            streaming: None,
             name: "docs".into(),
             id_field: "id".into(),
             fields: vec![

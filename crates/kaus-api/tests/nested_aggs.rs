@@ -56,6 +56,7 @@ fn corpus() -> Fixture {
     .expect("open engine");
     engine
         .create_index(IndexSchema {
+            streaming: None,
             name: "sales".into(),
             id_field: "id".into(),
             fields: vec![

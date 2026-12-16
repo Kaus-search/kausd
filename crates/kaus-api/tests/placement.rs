@@ -50,6 +50,7 @@ fn text(name: &str) -> FieldDef {
 /// Four shards, the first two here and the last two on `b`.
 fn split_schema(me: &str, other: &str) -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),

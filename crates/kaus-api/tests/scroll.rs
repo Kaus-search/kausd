@@ -40,6 +40,7 @@ impl Fixture {
         .expect("open engine");
         engine
             .create_index(IndexSchema {
+                streaming: None,
                 analyzers: Vec::new(),
                 name: "t".into(),
                 id_field: "id".into(),

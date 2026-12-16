@@ -40,6 +40,7 @@ pub fn counter(name: &str, ctype: CounterType) -> CounterDef {
 
 pub fn schema(name: impl Into<String>, fields: Vec<FieldDef>) -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: name.into(),
         id_field: "id".into(),

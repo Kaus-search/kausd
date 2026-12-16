@@ -100,6 +100,16 @@ impl MappedField {
     }
 }
 
+/// The column a document's store version is written to.
+///
+/// Hidden: it is not in the user's schema and cannot be queried. It exists so
+/// that a document evicted from the resident id map can be rebuilt whole --
+/// body *and* version -- from the index alone. Without it, eviction would
+/// lose the version, and a compare-and-set against an evicted document would
+/// have to either refuse or guess. Eight bytes a document, on disk, where
+/// nothing has to keep them.
+pub const VERSION_COLUMN: &str = "_kaus_version";
+
 /// Name -> `tantivy::schema::Field` resolution for one index.
 ///
 /// Built once when the index is opened and shared behind an `Arc`; every query and
@@ -108,6 +118,8 @@ impl MappedField {
 pub struct FieldMap {
     schema: Schema,
     id_field: Field,
+    /// See [`VERSION_COLUMN`].
+    version_field: Field,
     id_name: String,
     fields: Vec<MappedField>,
     by_name: HashMap<String, usize>,
@@ -184,16 +196,32 @@ impl FieldMap {
             fields.push(mapped);
         }
 
+        // Added after the declared fields so no user field's slot moves, and
+        // outside `fields` so nothing can query it or see it in a response.
+        let version_field = builder.add_u64_field(
+            VERSION_COLUMN,
+            tantivy::schema::NumericOptions::default()
+                .set_stored()
+                .set_fast(),
+        );
+
         let tantivy_schema = builder.build();
         let id_field = fields[0].field;
         Ok(FieldMap {
             schema: tantivy_schema,
             id_field,
+            version_field,
             id_name: schema.id_field.clone(),
             fields,
             by_name,
             fast_slots,
         })
+    }
+
+    /// The hidden column a document's store version is written to.
+    /// See [`VERSION_COLUMN`].
+    pub fn version_field(&self) -> Field {
+        self.version_field
     }
 
     pub fn tantivy_schema(&self) -> &Schema {

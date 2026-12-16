@@ -15,6 +15,7 @@
 //! use kaus_schema::{validate, SchemaRegistry};
 //!
 //! let schema = IndexSchema {
+//!     streaming: None,
 //!     name: "posts".into(),
 //!     id_field: "id".into(),
 //!     fields: vec![FieldDef {

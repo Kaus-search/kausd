@@ -323,13 +323,13 @@ impl KausIndex {
     /// Conversion is pure, so a caller that must touch another store first can
     /// reject an invalid document before it does.
     pub fn validate_doc(&self, doc: &Document) -> Result<()> {
-        convert::doc_to_tantivy(&self.inner.fields, doc)?;
+        convert::doc_to_tantivy(&self.inner.fields, doc, None)?;
         Ok(())
     }
 
     /// Replace any document with this id.
     pub fn index_doc(&self, doc: &Document) -> Result<()> {
-        self.write_doc(doc, true)
+        self.write_doc(doc, true, None)
     }
 
     /// [`index_doc`](Self::index_doc) for a document the index is known not to
@@ -347,11 +347,27 @@ impl KausIndex {
     /// takes no `if_version`: there is no version to compare against a
     /// document that does not exist.
     pub fn index_doc_new(&self, doc: &Document) -> Result<()> {
-        self.write_doc(doc, false)
+        self.write_doc(doc, false, None)
     }
 
-    fn write_doc(&self, doc: &Document, replaces_existing: bool) -> Result<()> {
-        let td = convert::doc_to_tantivy(&self.inner.fields, doc)?;
+    /// [`index_doc`](Self::index_doc), recording the document store's version
+    /// in the hidden version column so an evicted record can be rebuilt.
+    pub fn index_doc_versioned(&self, doc: &Document, version: u64) -> Result<()> {
+        self.write_doc(doc, true, Some(version))
+    }
+
+    /// [`index_doc_new`](Self::index_doc_new), recording the version.
+    pub fn index_doc_new_versioned(&self, doc: &Document, version: u64) -> Result<()> {
+        self.write_doc(doc, false, Some(version))
+    }
+
+    fn write_doc(
+        &self,
+        doc: &Document,
+        replaces_existing: bool,
+        version: Option<u64>,
+    ) -> Result<()> {
+        let td = convert::doc_to_tantivy(&self.inner.fields, doc, version)?;
         let writer = self.inner.writer.read();
         if replaces_existing {
             writer.delete_term(self.inner.fields.id_term(&doc.id));
@@ -647,6 +663,28 @@ impl IndexReader {
         Ok(Some(convert::tantivy_to_doc(&self.inner.fields, &td)?))
     }
 
+    /// The document and the store version it was written with.
+    ///
+    /// This is what makes a resident id map evictable: everything the store
+    /// held about a document can be read back from the index, so a record can
+    /// be dropped from memory and rebuilt on demand -- including the version,
+    /// without which a compare-and-set against an evicted document could only
+    /// refuse or guess.
+    ///
+    /// `None` for the version means the document predates the hidden column,
+    /// which a caller must treat as "unknown" rather than as version zero.
+    pub fn get_document_versioned(&self, id: &str) -> Result<Option<(Document, Option<u64>)>> {
+        let Some(address) = self.doc_address(id)? else {
+            return Ok(None);
+        };
+        let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
+        let version = convert::version_of(&self.inner.fields, &td);
+        Ok(Some((
+            convert::tantivy_to_doc(&self.inner.fields, &td)?,
+            version,
+        )))
+    }
+
     /// Same, by address: the collector path, which already has one.
     pub fn document_at(&self, address: DocAddress) -> Result<Document> {
         let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
@@ -662,6 +700,129 @@ fn tv(e: tantivy::TantivyError) -> KausError {
 mod tests {
     use super::*;
     use kaus_core::schema::{FieldDef, FieldType};
+
+    /// The precondition for making the resident id map evictable.
+    ///
+    /// That map costs 130 bytes a document that nothing evicts -- measured
+    /// with every body already spilled to disk -- which is 12 GB at a hundred
+    /// million documents and 121 GB at a billion. Dropping a record is only
+    /// safe if everything the store held about it can be rebuilt from the
+    /// index, **version included**: without the version a compare-and-set
+    /// against an evicted document could only refuse or guess.
+    mod evictable {
+        use super::*;
+
+        fn schema() -> IndexSchema {
+            IndexSchema {
+                name: "t".into(),
+                id_field: "id".into(),
+                fields: vec![
+                    FieldDef {
+                        name: "id".into(),
+                        ftype: FieldType::Keyword { lowercase: false },
+                        stored: true,
+                        indexed: true,
+                        fast: true,
+                        multi: false,
+                    },
+                    FieldDef {
+                        name: "n".into(),
+                        ftype: FieldType::I64,
+                        stored: true,
+                        indexed: true,
+                        fast: true,
+                        multi: false,
+                    },
+                ],
+                counters: Vec::new(),
+                analyzers: Vec::new(),
+                streaming: None,
+                commit_interval_ms: 10,
+                shards: 1,
+                routing_field: None,
+                shard_nodes: None,
+            }
+        }
+
+        fn doc(id: &str, n: i64) -> Document {
+            let mut d = Document::new(id);
+            d.fields.insert("n".into(), kaus_core::Value::I64(n));
+            d
+        }
+
+        #[test]
+        fn the_version_comes_back_with_the_document() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let index = KausIndex::open(dir.path(), schema()).expect("open");
+
+            index
+                .index_doc_new_versioned(&doc("a", 1), 1)
+                .expect("write");
+            index.index_doc_versioned(&doc("a", 2), 2).expect("write");
+            index.index_doc_versioned(&doc("a", 3), 3).expect("write");
+            index
+                .index_doc_new_versioned(&doc("b", 9), 1)
+                .expect("write");
+            index.commit().expect("commit");
+
+            let reader = index.reader();
+            let (d, version) = reader
+                .get_document_versioned("a")
+                .expect("read")
+                .expect("document a");
+            assert_eq!(
+                d.fields.get("n"),
+                Some(&kaus_core::Value::I64(3)),
+                "the latest body"
+            );
+            assert_eq!(version, Some(3), "and the version it was written with");
+
+            let (_, version) = reader
+                .get_document_versioned("b")
+                .expect("read")
+                .expect("document b");
+            assert_eq!(version, Some(1));
+        }
+
+        #[test]
+        fn a_document_written_without_a_version_reports_none_not_zero() {
+            // "Unknown" and "version zero" are different answers, and a
+            // compare-and-set that confused them would compare against a
+            // version no document ever had.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let index = KausIndex::open(dir.path(), schema()).expect("open");
+            index.index_doc(&doc("a", 1)).expect("write");
+            index.commit().expect("commit");
+
+            let (_, version) = index
+                .reader()
+                .get_document_versioned("a")
+                .expect("read")
+                .expect("document");
+            assert_eq!(version, None, "absent, not zero");
+        }
+
+        #[test]
+        fn the_hidden_column_does_not_reach_the_document() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let index = KausIndex::open(dir.path(), schema()).expect("open");
+            index
+                .index_doc_new_versioned(&doc("a", 1), 7)
+                .expect("write");
+            index.commit().expect("commit");
+
+            let (d, _) = index
+                .reader()
+                .get_document_versioned("a")
+                .expect("read")
+                .expect("document");
+            assert!(
+                !d.fields.keys().any(|k| k.starts_with("_kaus")),
+                "internal column leaked into the document: {:?}",
+                d.fields.keys().collect::<Vec<_>>()
+            );
+        }
+    }
     use kaus_core::Value;
     use tempfile::TempDir;
 
@@ -704,6 +865,7 @@ mod tests {
 
     fn test_schema() -> IndexSchema {
         IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),

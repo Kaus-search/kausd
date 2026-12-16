@@ -53,6 +53,7 @@ fn text(name: &str) -> FieldDef {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "idf".into(),
         id_field: "id".into(),

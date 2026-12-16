@@ -55,6 +55,7 @@ fn open(analyzers: Vec<AnalyzerDef>, analyzer: &str) -> Fixture {
     .expect("open engine");
     engine
         .create_index(IndexSchema {
+            streaming: None,
             analyzers,
             name: "t".into(),
             id_field: "id".into(),

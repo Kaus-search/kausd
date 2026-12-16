@@ -40,6 +40,7 @@ fn text(name: &str, analyzer: &str) -> FieldDef {
 
 fn schema(analyzers: Vec<AnalyzerDef>, analyzer: &str) -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers,
         name: "syn".into(),
         id_field: "id".into(),

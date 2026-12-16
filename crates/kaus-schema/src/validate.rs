@@ -79,6 +79,36 @@ pub fn validate(schema: &IndexSchema) -> Result<()> {
         return Err(schema_err("schema declares no fields"));
     }
 
+    if let Some(key) = schema.streaming_key() {
+        // A streaming index keeps one posting list, and this names it. Get
+        // this wrong and there is no way to find a slice at all, so it is
+        // checked here rather than discovered on the first query.
+        let Some(def) = schema.fields.iter().find(|f| f.name == key) else {
+            return Err(schema_err(format!(
+                "`streaming` names field `{key}`, which the schema does not declare"
+            )));
+        };
+        if !matches!(def.ftype, kaus_core::schema::FieldType::Keyword { .. }) {
+            return Err(schema_err(format!(
+                "`streaming` field `{key}` must be a keyword: it is the one field \
+                 that keeps a posting list, and a slice is looked up by exact value"
+            )));
+        }
+        if !def.indexed {
+            return Err(schema_err(format!(
+                "`streaming` field `{key}` must be indexed: it is the only way \
+                 to find a slice without reading every document"
+            )));
+        }
+        if key == schema.id_field {
+            return Err(schema_err(
+                "`streaming` cannot name the id field: every slice would hold \
+                 one document, which is a lookup and not a search"
+                    .to_string(),
+            ));
+        }
+    }
+
     // Field names: shape, uniqueness, reserved words.
     let mut seen: Vec<&str> = Vec::with_capacity(schema.fields.len());
     for field in &schema.fields {

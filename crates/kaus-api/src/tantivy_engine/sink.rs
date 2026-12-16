@@ -115,10 +115,14 @@ impl IndexSink for EngineSink {
         // lock as part of the write that just happened, so there is no second
         // lookup and no window for the answer to go stale -- once the store
         // and the index are in step, which is what `replaying` is about.
+        // The version goes into the index with the document, so that a
+        // record evicted from the resident id map can be rebuilt whole --
+        // body and version both -- without which a compare-and-set against
+        // an evicted document would have to refuse or guess.
         if version == 1 && !self.replaying.load(std::sync::atomic::Ordering::Acquire) {
-            self.index().index_doc_new(doc)?;
+            self.index().index_doc_new_versioned(doc, version)?;
         } else {
-            self.inner.index_doc(doc, None)?;
+            self.index().index_doc_versioned(doc, version)?;
         }
         Ok(())
     }

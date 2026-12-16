@@ -48,6 +48,7 @@ fn text(name: &str) -> FieldDef {
 
 fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),

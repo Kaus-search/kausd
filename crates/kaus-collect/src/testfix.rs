@@ -32,6 +32,7 @@ pub fn keyword(name: &str, fast: bool, multi: bool) -> FieldDef {
 /// The schema every test in this crate uses.
 pub fn test_schema() -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),

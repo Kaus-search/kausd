@@ -104,6 +104,7 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
 
     Ok(Translation {
         schema: IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: name.to_string(),
             id_field: id_field.to_string(),

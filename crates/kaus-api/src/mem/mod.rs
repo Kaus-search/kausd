@@ -10,7 +10,7 @@
 //! `MemCounterStore`, `MemDocStore`, `kaus_query::compile` and `kaus_collect`.
 //! No route handler changes.
 
-mod search;
+pub mod search;
 mod stores;
 
 pub use search::{tokenize, DocCtx};
@@ -847,7 +847,7 @@ impl Engine for MemEngine {
     }
 }
 
-fn project(doc: &Document, source: &[String]) -> BTreeMap<String, Value> {
+pub(crate) fn project(doc: &Document, source: &[String]) -> BTreeMap<String, Value> {
     if source.is_empty() {
         doc.fields.clone()
     } else {

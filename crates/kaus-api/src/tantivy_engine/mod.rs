@@ -821,6 +821,30 @@ pub struct TantivyEngine {
     scrolls: scroll::Scrolls,
 }
 
+/// The part of `query` that names the streaming slice, as a query of its own.
+///
+/// Only a `term` or `terms` on the key counts, and only where it genuinely
+/// constrains every document the query can match: at the top level, or inside
+/// a `bool`'s `must` or `filter`. A clause under `should` does not, because
+/// another `should` could match a document from a different slice, and a
+/// clause under `must_not` constrains the opposite way. Getting that wrong
+/// would silently read the wrong slice and answer confidently from it.
+fn streaming_slice(query: &Query, key: &str) -> Option<Query> {
+    match query {
+        Query::Term { field, .. } | Query::Terms { field, .. } if field == key => {
+            Some(query.clone())
+        }
+        Query::Bool { must, filter, .. } => must
+            .iter()
+            .chain(filter.iter())
+            .find_map(|q| streaming_slice(q, key)),
+        Query::ConstScore { query, .. } | Query::ScriptScore { query, .. } => {
+            streaming_slice(query, key)
+        }
+        _ => None,
+    }
+}
+
 impl TantivyEngine {
     /// Open the data directory: read every declared schema, restore each index's
     /// newest snapshot, replay its WAL tail. Returns not-ready; the caller flips
@@ -2752,6 +2776,14 @@ impl TantivyEngine {
         deadline: Option<Instant>,
         stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
     ) -> Result<SearchResponse> {
+        // Before the query is compiled, not after: on a streaming index
+        // most fields have no postings, and compiling a clause against one
+        // fails with "field is not indexed" -- which is true, and is the
+        // whole point, and is not an error here.
+        if let Some(key) = ctx.schema.streaming_key() {
+            return self.search_streaming(ctx, req, key, deadline);
+        }
+
         let counters = ctx.counters.snapshot();
         let now = now_ms();
         let qctx = self.query_ctx(reader, counters.clone(), &req.params, now);
@@ -2793,6 +2825,135 @@ impl TantivyEngine {
             self.fill_highlight(ctx, &qctx, &req.query, h, &mut response.hits)?;
         }
         Ok(response)
+    }
+
+    /// Search a streaming index: find the slice through the one posting list
+    /// it kept, then read its documents.
+    ///
+    /// The point of a streaming index is that the text was never inverted, so
+    /// the usual path -- compile the query to postings and let Tantivy
+    /// intersect them -- would match nothing and report that as an empty
+    /// result, which is the worst way to be wrong. Instead:
+    ///
+    /// 1. the filter on the streaming key compiles to postings, because that
+    ///    is the one field still indexed, and that is the slice;
+    /// 2. every document in the slice is read and the **whole** query is
+    ///    evaluated against it, by the same matcher the in-memory engine
+    ///    uses, so a query means the same thing in both modes -- which is
+    ///    what keeps this from being a trap;
+    /// 3. sorting, paging and aggregation happen over the survivors, through
+    ///    the same functions, for the same reason.
+    ///
+    /// Scores are 1.0 for a match: there are no postings for the text, so
+    /// there is no document frequency and no BM25. A sort key or a ranking
+    /// expression still works exactly as it does anywhere else.
+    fn search_streaming(
+        &self,
+        ctx: &IndexCtx,
+        req: &SearchRequest,
+        key_field: &str,
+        deadline: Option<Instant>,
+    ) -> Result<SearchResponse> {
+        let started = Instant::now();
+        let schema = &ctx.schema;
+        let key_query = streaming_slice(&req.query, key_field).ok_or_else(|| {
+            KausError::Query(format!(
+                "index `{}` is a streaming index: a query must carry a `term` on \
+                 `{key_field}` so the engine knows which slice to read. Without one \
+                 the only honest answer is to read every document in the index, \
+                 which is the cost streaming mode exists to avoid.",
+                schema.name
+            ))
+        })?;
+
+        let reader = ctx.index.reader();
+        let counters = ctx.counters.snapshot_view();
+        let now = now_ms();
+        let qctx = self.query_ctx(&reader, ctx.counters.snapshot(), &req.params, now);
+        let compiled = kaus_query::compile(&key_query, &qctx)?;
+
+        // Every document of the slice, not the best k of it: the real query
+        // has not been applied yet, so cutting here would cut the wrong ones.
+        let searcher = reader.searcher();
+        let addresses = searcher
+            .search(compiled.as_ref(), &tantivy::collector::DocSetCollector)
+            .map_err(|e| KausError::Internal(format!("streaming slice: {e}")))?;
+
+        // Built exactly as the in-memory engine builds them, from the same
+        // schema, because the whole claim of this path is that a query means
+        // the same thing in both.
+        let defaults: BTreeMap<String, Value> = schema
+            .counters
+            .iter()
+            .filter_map(|c| c.default.map(|d| (c.name.clone(), Value::F64(d))))
+            .collect();
+        let exprs = crate::exprs::KausExprEngine::new();
+        let matcher = crate::mem::search::Matcher {
+            counters: counters.as_ref(),
+            counter_defaults: &defaults,
+            params: &req.params,
+            now_ms: now,
+            exprs: &exprs,
+        };
+
+        let mut timed_out = false;
+        let mut matched: Vec<(kaus_core::doc::Document, f32)> = Vec::new();
+        for (seen, address) in addresses.into_iter().enumerate() {
+            // A slice that turns out to be enormous is this mode's failure
+            // case, so the deadline is checked while reading it rather than
+            // only once it is read.
+            if seen % 64 == 0 {
+                if let Some(d) = deadline {
+                    if Instant::now() >= d {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+            let doc = reader.document_at(address)?;
+            if let Some(score) = matcher.score(&doc, &req.query)? {
+                matched.push((doc, score));
+            }
+        }
+
+        let borrowed: Vec<(&kaus_core::doc::Document, f32)> =
+            matched.iter().map(|(d, s)| (d, *s)).collect();
+        let mut hits: Vec<Hit> = Vec::with_capacity(matched.len());
+        for (doc, score) in &borrowed {
+            let mut sort_values = Vec::with_capacity(req.sort.len());
+            for key in &req.sort {
+                sort_values.push(matcher.sort_value(doc, key, *score)?);
+            }
+            hits.push(Hit {
+                id: doc.id.clone(),
+                score: *score,
+                source: Some(crate::mem::project(doc, &req.source)),
+                sort_values,
+                inner_hits: Vec::new(),
+                highlight: Default::default(),
+            });
+        }
+        hits.sort_by(|a, b| crate::mem::search::compare_hits(a, b, &req.sort));
+
+        let total = hits.len();
+        let page: Vec<Hit> = hits.into_iter().skip(req.from).take(req.size).collect();
+
+        let mut aggs = BTreeMap::new();
+        for (name, agg) in &req.aggs {
+            aggs.insert(
+                name.clone(),
+                crate::mem::search::aggregate(name, agg, &borrowed, &matcher)?,
+            );
+        }
+
+        Ok(SearchResponse {
+            took_ms: started.elapsed().as_millis() as u64,
+            total,
+            timed_out,
+            hits: page,
+            aggs,
+            cursor: None,
+        })
     }
 
     fn query_ctx(
@@ -2987,6 +3148,11 @@ impl Engine for TantivyEngine {
                 )))
             };
         }
+        // A streaming index keeps one posting list; everything else is
+        // stored and not inverted. Applied before the schema is written, so
+        // what `GET /index` hands back is what was actually built.
+        let mut schema = schema;
+        schema.apply_streaming();
         // Validates and writes `schemas/{name}.json`. Index creation is not an
         // event on the log, so the schema is the thing read back at boot.
         let stored = self.schemas.create(schema)?;
@@ -4617,6 +4783,7 @@ mod fencing_tests {
 
     fn schema() -> IndexSchema {
         IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),

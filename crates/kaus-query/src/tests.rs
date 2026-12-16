@@ -39,6 +39,7 @@ fn text(analyzer: &str, sayt: bool) -> FieldType {
 
 fn kaus_schema() -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "fixture".into(),
         id_field: "id".into(),

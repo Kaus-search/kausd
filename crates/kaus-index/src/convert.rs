@@ -18,7 +18,15 @@ fn mismatch(field: &str, want: &str, got: &Value) -> KausError {
 ///
 /// The id is always written from `doc.id`. A field named like the id field in
 /// `doc.fields` must agree with it.
-pub(crate) fn doc_to_tantivy(fm: &FieldMap, doc: &Document) -> Result<TantivyDocument> {
+/// `version` is the document store's version for this document, written to
+/// the hidden [`VERSION_COLUMN`](crate::fields::VERSION_COLUMN) so that a
+/// document evicted from the resident id map can be rebuilt whole. `None`
+/// writes nothing, for the paths that have no store behind them.
+pub(crate) fn doc_to_tantivy(
+    fm: &FieldMap,
+    doc: &Document,
+    version: Option<u64>,
+) -> Result<TantivyDocument> {
     if doc.id.is_empty() {
         return Err(KausError::BadRequest(
             "document id must not be empty".into(),
@@ -26,6 +34,9 @@ pub(crate) fn doc_to_tantivy(fm: &FieldMap, doc: &Document) -> Result<TantivyDoc
     }
     let mut td = TantivyDocument::new();
     td.add_text(fm.id_field(), &doc.id);
+    if let Some(version) = version {
+        td.add_u64(fm.version_field(), version);
+    }
     if let Some(id_mapped) = fm.get(fm.id_name()) {
         if let Some(lower) = id_mapped.lower {
             td.add_text(lower, &doc.id);
@@ -225,4 +236,17 @@ pub fn owned_to_value(v: &OwnedValue) -> Value {
                 .collect(),
         ),
     }
+}
+
+/// The store version recorded on a document, if it carries one.
+///
+/// `None` means the document predates the hidden column, which a caller must
+/// treat as "unknown" rather than as version zero.
+pub(crate) fn version_of(fm: &FieldMap, td: &TantivyDocument) -> Option<u64> {
+    td.get_all(fm.version_field())
+        .next()
+        .and_then(|v| match OwnedValue::from(v.as_value()) {
+            OwnedValue::U64(n) => Some(n),
+            _ => None,
+        })
 }

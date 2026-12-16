@@ -802,6 +802,7 @@ mod tests {
 
     fn schema(nodes: Vec<Vec<&str>>) -> IndexSchema {
         IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),

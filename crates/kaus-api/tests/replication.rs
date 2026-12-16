@@ -62,6 +62,7 @@ fn keyword(name: &str) -> FieldDef {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),

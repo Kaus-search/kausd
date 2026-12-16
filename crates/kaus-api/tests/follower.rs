@@ -35,6 +35,7 @@ fn engine(role: Role) -> (TantivyEngine, tempfile::TempDir) {
     .expect("open engine");
     engine
         .create_index(IndexSchema {
+            streaming: None,
             analyzers: Vec::new(),
             name: "t".into(),
             id_field: "id".into(),
@@ -176,6 +177,7 @@ fn a_single_writer_keeps_its_writes_across_a_restart() {
         let engine = TantivyEngine::open(opts()).expect("open");
         engine
             .create_index(IndexSchema {
+                streaming: None,
                 analyzers: Vec::new(),
                 name: "t".into(),
                 id_field: "id".into(),

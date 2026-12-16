@@ -91,6 +91,7 @@ fn inferred_text_is_not_fast() {
 
 fn schema() -> IndexSchema {
     IndexSchema {
+        streaming: None,
         analyzers: Vec::new(),
         name: "t".into(),
         id_field: "id".into(),
