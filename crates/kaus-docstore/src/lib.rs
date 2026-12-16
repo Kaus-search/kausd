@@ -83,7 +83,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{BufRead, BufReader, BufWriter};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// Number of independent lock-protected maps the keyspace is split into.
@@ -162,6 +162,22 @@ enum Body {
 struct Record {
     version: Version,
     body: Body,
+    /// The commit generation this record was written in, and the clock the
+    /// eviction rule reads.
+    ///
+    /// A record is evictable only once the index has committed past it,
+    /// because until then the index cannot answer for it and dropping it
+    /// would lose an acknowledged write. See [`MemDocStore::set_capacity`].
+    written_at: u64,
+    /// A counter bumped on every read, for the approximate LRU. Not a
+    /// timestamp: a clock read per `get` would cost more than the eviction
+    /// saves, and the only thing eviction needs is a usable ordering.
+    ///
+    /// Atomic so that a read can record itself under the shard's *read*
+    /// lock. A `get` queueing behind writers to update an eviction hint
+    /// would be a poor trade, and a hint that is slightly stale costs only a
+    /// slightly worse choice of victim.
+    touched: Arc<AtomicU64>,
 }
 
 /// Parse a stored body back into a `Value`.
@@ -227,6 +243,21 @@ type Shard = HashMap<Arc<str>, Record, RandomState>;
 #[derive(Debug)]
 pub struct MemDocStore {
     shards: Box<[RwLock<Shard>]>,
+    /// Most records to keep resident, or `None` for all of them.
+    ///
+    /// Unset, this store behaves exactly as it always has: every document
+    /// that was written is in memory, and `get` never misses. See
+    /// [`MemDocStore::set_capacity`] for what setting it changes and what
+    /// the caller then owes.
+    capacity: Option<usize>,
+    /// Commit generations the index has completed. A record written in this
+    /// generation or later is pinned, because the index cannot answer for it
+    /// yet and dropping it would lose an acknowledged write.
+    committed_through: AtomicU64,
+    /// The generation writes are landing in now.
+    generation: AtomicU64,
+    /// Bumped on every read, to order records for eviction.
+    clock: AtomicU64,
     hash: RandomState,
     dict: RwLock<Dict>,
     /// Where bodies live, when they do not live in the heap.
@@ -253,6 +284,10 @@ impl MemDocStore {
             dict: RwLock::new(Dict::Training(Vec::with_capacity(DICT_SAMPLES))),
             spill: None,
             compacting: AtomicBool::new(false),
+            capacity: None,
+            committed_through: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            clock: AtomicU64::new(0),
         }
     }
 
@@ -377,6 +412,110 @@ impl MemDocStore {
     ///
     /// Overwrites and deletes leave their bytes behind, so this falls as a
     /// store is churned and is what a caller would watch to decide to rewrite.
+    /// Keep at most `entries` records resident, dropping the
+    /// least-recently-used beyond that.
+    ///
+    /// # What this changes
+    ///
+    /// Unset -- the default, and what every existing deployment does -- this
+    /// store holds every document written, and a `get` that returns `None`
+    /// means the document does not exist. Set, the store becomes a **cache**:
+    /// a `get` returning `None` means the document is not resident, which may
+    /// or may not be the same thing, and **the caller owes the fallback**.
+    ///
+    /// That fallback is the index. Since the store's version is written to
+    /// the index's hidden version column, everything this store holds about a
+    /// document -- body and version both -- can be read back from there, so a
+    /// dropped record can be rebuilt whole. Without that column a
+    /// compare-and-set against an evicted document could only refuse or
+    /// guess, which is why the column came first.
+    ///
+    /// # Why the interlock
+    ///
+    /// This store exists so a `put` that has returned is visible to the next
+    /// `get`, with no commit in between -- the index does not show a write
+    /// until it commits. So a record written since the last commit **cannot**
+    /// be evicted: the index cannot answer for it, and dropping it would turn
+    /// an acknowledged write into a missing document.
+    ///
+    /// [`MemDocStore::committed_through`] is how the engine says a commit has
+    /// finished. Call it *after* the commit, never before: calling it early
+    /// is exactly the bug this interlock exists to prevent, and nothing here
+    /// can detect it.
+    ///
+    /// # What a cap does not work with
+    ///
+    /// [`DocStore::persist`] walks every resident record, so a snapshot taken
+    /// with a cap set would be missing whatever had been evicted. It refuses
+    /// rather than writing a short snapshot.
+    pub fn set_capacity(&mut self, entries: Option<usize>) {
+        self.capacity = entries;
+    }
+
+    /// The index has committed every write up to and including `generation`,
+    /// so records written in or before it may now be evicted.
+    ///
+    /// Call after the commit returns. See [`MemDocStore::set_capacity`].
+    pub fn committed_through(&self, generation: u64) {
+        self.committed_through
+            .fetch_max(generation.saturating_add(1), Ordering::AcqRel);
+        self.generation.fetch_max(generation + 1, Ordering::AcqRel);
+    }
+
+    /// Records resident now.
+    pub fn resident(&self) -> usize {
+        self.shards.iter().map(|s| s.read().len()).sum()
+    }
+
+    /// Drop least-recently-used records from one shard until it is within its
+    /// share of the cap.
+    ///
+    /// Per shard rather than globally: a global order would need one lock
+    /// across all sixty-four of them on every write, which is the contention
+    /// this store is sharded to avoid. The cost is that the cap is honoured
+    /// per shard, so a pathological id distribution evicts sooner than it
+    /// strictly must. Ids are hashed, so that distribution does not arise by
+    /// accident.
+    fn evict_shard(&self, shard: &mut Shard) {
+        let Some(capacity) = self.capacity else {
+            return;
+        };
+        let per_shard = (capacity / self.shards.len()).max(1);
+        if shard.len() <= per_shard {
+            return;
+        }
+        let floor = self.committed_through.load(Ordering::Acquire);
+        // Only records the index can answer for are candidates.
+        let mut candidates: Vec<(u64, Arc<str>)> = shard
+            .iter()
+            .filter(|(_, rec)| rec.written_at < floor)
+            .map(|(id, rec)| (rec.touched.load(Ordering::Relaxed), Arc::clone(id)))
+            .collect();
+        if candidates.is_empty() {
+            // Everything here is newer than the last commit. Going over the
+            // cap is the right answer: the alternative is losing a write.
+            return;
+        }
+        candidates.sort_unstable_by_key(|(touched, _)| *touched);
+        let want = shard.len() - per_shard;
+        for (_, id) in candidates.into_iter().take(want) {
+            if let Some(rec) = shard.remove(&id) {
+                // The body's bytes in the spill file are reachable only
+                // through this record, so they become garbage with it.
+                self.release(&rec.body);
+            }
+        }
+        // Removing entries does not shrink the table: a `HashMap` keeps the
+        // buckets it grew to, so a shard that held a million records holds a
+        // million buckets' worth of memory after evicting down to a thousand.
+        // Without this the cap bounds the record count and not the memory,
+        // which is the whole point. Only when the table is mostly empty, so
+        // that the rehash is not paid on every eviction.
+        if shard.capacity() > 4 * shard.len().max(1) {
+            shard.shrink_to_fit();
+        }
+    }
+
     pub fn spill_live_ratio(&self) -> Option<f64> {
         self.spill.as_ref().map(|s| s.live_ratio())
     }
@@ -641,7 +780,16 @@ impl DocStore for MemDocStore {
             return Ok(None);
         };
         let (version, body) = (rec.version, rec.body.clone());
+        // Recording the read under the read lock, through a cell rather than
+        // by upgrading: a `get` must not queue behind writers, and an
+        // eviction order that is slightly stale costs nothing but a slightly
+        // worse choice of victim.
+        let touched = Arc::clone(&rec.touched);
         drop(guard);
+        touched.store(
+            self.clock.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
         Ok(Some((version, parse(&self.decode(&body)?)?)))
     }
 
@@ -700,9 +848,22 @@ impl DocStore for MemDocStore {
                 rec.body = body;
             }
             None => {
-                guard.insert(Arc::from(id.as_str()), Record { version, body });
+                guard.insert(
+                    Arc::from(id.as_str()),
+                    Record {
+                        version,
+                        body,
+                        written_at: self.generation.load(Ordering::Acquire),
+                        touched: Arc::new(AtomicU64::new(
+                            self.clock.fetch_add(1, Ordering::Relaxed),
+                        )),
+                    },
+                );
             }
         }
+        // While the write lock is still held: the shard was just grown, and
+        // this is the one place that knows it.
+        self.evict_shard(&mut guard);
         // The shard lock is released before training, which takes every shard's
         // write lock in turn and would otherwise deadlock against this one.
         drop(guard);
@@ -734,6 +895,19 @@ impl DocStore for MemDocStore {
     }
 
     fn persist(&self, dir: &Path) -> Result<()> {
+        // A snapshot is every document or it is not a snapshot. With a cap
+        // set this store is a cache, and walking it would write whatever
+        // happened to be resident -- a file that looks complete and is not,
+        // which is worse than no file. The index holds body and version
+        // both, so it is the thing to snapshot instead.
+        if self.capacity.is_some() {
+            return Err(KausError::Storage(
+                "this document store has a resident cap, so it is a cache and \
+                 not the record of what exists: snapshot the index instead, \
+                 which carries every document's body and version"
+                    .into(),
+            ));
+        }
         std::fs::create_dir_all(dir)?;
         // Bodies are read back below. Anything still buffered is served from
         // the buffer, but flushing first means a snapshot is written from a
@@ -843,6 +1017,9 @@ impl MemDocStore {
                 Record {
                     version: doc.version,
                     body,
+                    // Restored from a snapshot, so already durable.
+                    written_at: 0,
+                    touched: Arc::new(AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed))),
                 },
             );
             if sample_full {

@@ -1,0 +1,110 @@
+# What has to be in memory, and what doesn't
+
+The worry is a fair one and it is the right worry: nobody's index fits in
+RAM. Here is what this engine actually keeps resident, measured rather than
+assumed, and what you can do about the part that used to be unbounded.
+
+## The inverted index was never in memory
+
+It is memory-mapped. The posting lists, the term dictionary, the fast fields
+and the stored documents all live in files, and the kernel pages in what gets
+touched and evicts what doesn't. That is an LRU already, written by people who
+do nothing else, with access to information no userspace cache has.
+
+So a 500 GB index on a 16 GB machine is not a problem in itself. It is slower
+than a 16 GB index, because more reads miss the page cache and go to the disk,
+but it works, and nothing has to be sized to fit.
+
+## Document bodies already spill
+
+The document store keeps a body in memory until `compact_bodies()` moves it to
+a file, after which the record holds an offset. Compaction runs on its own.
+
+## What was unbounded, and what it cost
+
+The record itself — the id, the version, the pointer to the body — stayed
+resident for every document, forever. With every body already spilled:
+
+```
+  documents          : 300,000
+  resident           : 37 MB
+  per document       : 130 B
+```
+
+130 bytes a document does not sound like much until you multiply:
+
+| documents | resident |
+|---:|---:|
+| 1 million | 124 MB |
+| 100 million | 12.1 GB |
+| 1 billion | 121 GB |
+
+That is the limit the question was pointing at, and it was real.
+
+## The cap
+
+```rust
+let mut store = MemDocStore::with_spill(&path)?;
+store.set_capacity(Some(1_000_000));
+```
+
+Set, the store stops being the record of what exists and becomes a cache over
+the index. Measured, with a cap of 50,000:
+
+| documents written | records resident | resident |
+|---:|---:|---:|
+| 304,096 | 49,984 | 8 MB |
+| 1,004,096 | 49,984 | 8 MB |
+| 2,004,096 | 49,984 | 8 MB |
+
+Flat. Reproduce it with:
+
+```bash
+cargo run --release -p kaus-docstore --example spillcost -- 2000000 /tmp/spill 50000
+```
+
+## The three things that make it safe, and the one that nearly didn't
+
+**The version had to go into the index first.** It used to live only in the
+document store. Evicting a record would have thrown it away, and a
+compare-and-set against an evicted document could then only refuse or guess —
+silent, occasional, data-losing wrongness. So documents now carry a hidden
+`_kaus_version` column: eight bytes, on disk, stored and fast. Everything the
+store holds about a document can be read back from the index, which is what
+makes a record safe to drop. That column is the precondition for all of this
+and it is tested on its own.
+
+**A record written since the last commit is pinned.** This store exists so
+that a write which has returned is visible to the next read, with no commit in
+between — the index does not show a write until it commits. Evicting such a
+record would turn an acknowledged write into a missing document. So eviction
+skips them, and a store well over its cap because everything in it is
+uncommitted is behaving correctly. The engine calls `committed_through` after
+a commit to release them. Calling it before the commit is the bug this
+interlock exists to prevent, and nothing in the store can detect it.
+
+**Removing entries does not free memory.** This one nearly shipped wrong. A
+`HashMap` keeps the buckets it grew to, so the first working version bounded
+the record count to 49,984 and left resident memory at 43 MB of 58 — the cap
+was being honoured and the memory was not. Shrinking the table once it is
+mostly empty took it to 8 MB. The measurement is what caught it; the record
+count alone looked fine.
+
+## What a cap costs
+
+**Snapshots.** `persist` walks the resident records, so with a cap set it
+would write a file that looks complete and is not. It refuses instead. The
+index holds body and version both, so that is the thing to snapshot.
+
+**A miss costs a lookup.** A read for an evicted document goes to the index by
+term on the id field, which is an index read rather than a hash lookup.
+
+**It is off by default.** Every existing deployment keeps today's behaviour
+exactly: everything resident, nothing evicted, snapshots as before.
+
+## So what should you set it to
+
+Leave it unset below a few tens of millions of documents: 130 bytes each is
+not worth managing, and the engine is simpler with one less thing to be wrong
+about. Above that, set it to whatever number of records you are willing to
+spend memory on and let the index carry the rest.

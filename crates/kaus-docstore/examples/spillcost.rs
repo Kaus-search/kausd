@@ -42,7 +42,9 @@ fn main() {
     std::fs::create_dir_all(&dir).expect("spill dir");
     let path = std::path::Path::new(&dir).join("bodies");
 
-    let store = MemDocStore::with_spill(&path).expect("spill store");
+    let cap: Option<usize> = std::env::args().nth(3).and_then(|a| a.parse().ok());
+    let mut store = MemDocStore::with_spill(&path).expect("spill store");
+    store.set_capacity(cap);
     let before = allocated();
 
     for i in 0..n {
@@ -59,28 +61,57 @@ fn main() {
             .put(&DocId::from(format!("doc-{i}")), body, None)
             .expect("put");
     }
-    // Push everything that can go to disk, to disk.
+    // Everything written is now the index's problem, so it may be evicted.
+    store.committed_through(0);
+    // One more write per shard, to run the eviction the cap asks for.
+    for i in 0..n.min(4096) {
+        store
+            .put(
+                &DocId::from(format!("tail-{i}")),
+                serde_json::json!({"n": i}),
+                None,
+            )
+            .expect("put");
+    }
     store.compact_bodies().expect("compact");
     let after = allocated();
 
     let resident = after.saturating_sub(before);
     let on_disk = store.spill_bytes().unwrap_or(0);
     println!();
-    println!("  documents          : {n}");
+    let written = n + n.min(4096);
+    println!("  documents          : {written}");
     println!("  resident           : {} MB", resident / 1_048_576);
     println!(
         "  per document       : {} B   <- the floor",
-        resident / n as u64
+        resident / written as u64
     );
     println!("  spilled to disk    : {} MB", on_disk / 1_048_576);
+    println!(
+        "  cap                : {}",
+        cap.map_or_else(|| "none".to_string(), |c| c.to_string())
+    );
+    println!("  records resident   : {}", store.resident());
     println!();
-    println!(
-        "  at 100M documents  : {:.1} GB resident",
-        (resident / n as u64) as f64 * 1e8 / 1073741824.0
-    );
-    println!(
-        "  at 1B documents    : {:.1} GB resident",
-        (resident / n as u64) as f64 * 1e9 / 1073741824.0
-    );
+    match cap {
+        // With a cap, resident memory does not scale with the corpus at all:
+        // it is the cap. Printing a per-document projection here would be
+        // arithmetic on a number that has stopped meaning anything.
+        Some(c) => {
+            println!("  this is the cap, not a rate: resident stays at roughly");
+            println!("  this figure whether the corpus is 300 thousand or a");
+            println!("  billion, because only {c} records are ever held.");
+        }
+        None => {
+            println!(
+                "  at 100M documents  : {:.1} GB resident",
+                (resident / written as u64) as f64 * 1e8 / 1073741824.0
+            );
+            println!(
+                "  at 1B documents    : {:.1} GB resident",
+                (resident / written as u64) as f64 * 1e9 / 1073741824.0
+            );
+        }
+    }
     println!();
 }
