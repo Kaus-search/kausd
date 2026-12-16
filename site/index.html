@@ -276,12 +276,14 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
         </p>
       </div>
       <div class="not">
-        <h3>You are indexing faster than about 20,000 documents a second</h3>
+        <h3>You are writing faster than one machine sustains</h3>
         <p>
-          Measured on a 32-core machine: shard count, writer threads, a
+          On the 32-core box we measured, sustained writes level off near
+          20,000 documents a second, and shard count, writer threads, a
           sixteen-fold larger buffer and doubled client concurrency all failed
-          to move that ceiling, with most cores idle. Memory is no longer the
-          limit at scale; this is.
+          to raise it, with most cores idle. That is one machine's number, not
+          a property of the engine, and we are chasing the cause rather than
+          quoting it as a limit.
           <a href="https://github.com/Kaus-search/kausd/issues/47">Issue #47</a>.
         </p>
       </div>
@@ -295,27 +297,11 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
         </p>
       </div>
       <div class="not">
-        <h3>You need document- or field-level security</h3>
+        <h3>You put many tenants in one index</h3>
         <p>
-          Granularity stops at the index: a role that can read an index reads
-          all of it. No OIDC, and mTLS authenticates the transport without
-          mapping a certificate to a user.
-        </p>
-      </div>
-      <div class="not">
-        <h3>You need a mature ecosystem</h3>
-        <p>
-          No managed service, no Kibana, no Logstash or Beats, no answers
-          waiting on Stack Overflow. Three official clients, and the source is
-          the documentation.
-        </p>
-      </div>
-      <div class="not">
-        <h3>Postgres or SQLite would do</h3>
-        <p>
-          If your search is a <code>WHERE</code> clause with a text match over a
-          few hundred thousand rows, a second datastore buys you a sync problem
-          and a second thing to be paged about.
+          Permissions stop at the index: a role that can read an index reads
+          all of it. An index per tenant works and routes cheaply; a shared
+          index with per-row rules does not. No OIDC either.
         </p>
       </div>
     </div>
