@@ -299,7 +299,17 @@ impl LocalSnapshotter {
         stores.index.commit()?;
         stores.index.persist(&index_dir)?;
         stores.counters.persist(&counters_dir)?;
-        stores.docs.persist(&docs_dir)?;
+        // Skipped when the document store is a cache over the index: the
+        // index is in this same snapshot and carries every document's body
+        // and version, so there is nothing here to lose. Asking anyway would
+        // fail, and failing here would abandon the whole snapshot -- index
+        // included -- which would turn a memory setting into a durability
+        // regression.
+        if stores.docs.needs_snapshot() {
+            stores.docs.persist(&docs_dir)?;
+        } else {
+            tracing::debug!("document store is a cache; snapshotting the index only");
+        }
 
         // (3) The authoritative offsets, read in the same critical section.
         //     One per stream, each under its own source name, so a restore

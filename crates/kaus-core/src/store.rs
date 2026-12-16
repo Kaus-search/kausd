@@ -57,6 +57,25 @@ pub trait DocStore: Send + Sync {
     fn delete(&self, id: &DocId) -> Result<bool>;
     fn count(&self) -> usize;
     fn persist(&self, dir: &std::path::Path) -> Result<()>;
+
+    /// Whether a snapshot needs this store's contents.
+    ///
+    /// `false` means the store is a cache over something else that is being
+    /// snapshotted anyway -- a bounded document store over the index, which
+    /// carries every document's body and version -- so there is nothing here
+    /// that would not be recovered without it.
+    ///
+    /// A snapshot **skips** such a store rather than calling `persist` and
+    /// failing. The distinction matters: `persist` still refuses, because a
+    /// caller that explicitly asks a cache for a complete snapshot is asking
+    /// for a file that will look complete and will not be. But the snapshot
+    /// path is not that caller, and an aborted snapshot would leave the index
+    /// unsnapshotted too -- turning a memory setting into a durability
+    /// regression.
+    fn needs_snapshot(&self) -> bool {
+        true
+    }
+
     fn restore(dir: &std::path::Path) -> Result<Self>
     where
         Self: Sized;

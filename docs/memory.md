@@ -139,9 +139,19 @@ document has become gigabytes.
 
 ## What a cap costs
 
-**Snapshots.** `persist` walks the resident records, so with a cap set it
-would write a file that looks complete and is not. It refuses instead. The
-index holds body and version both, so that is the thing to snapshot.
+**Snapshots skip the document store, and that is fine.** `persist` walks the
+resident records, so with a cap set it would write a file that looks complete
+and is not. It refuses. The snapshot path therefore does not call it: it asks
+whether the store needs snapshotting and, for a cache, writes the index alone.
+The index carries every document's body and version, so a restart rebuilds the
+store from it lazily — verified on a running server and in a test.
+
+That was nearly a serious bug. The first version had the snapshot path call
+`persist` and propagate the refusal, which abandoned the whole snapshot — the
+index included, *after* it had already been written. A server with a cap set
+published no snapshots at all, and a memory setting had quietly become a
+durability regression. Nothing in the unit tests could see it; it showed up as
+one `ERROR` line in a real server's log, found by going to look.
 
 **A miss costs a lookup.** A read for an evicted document goes to the index by
 term on the id field, which is an index read rather than a hash lookup.

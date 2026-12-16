@@ -934,6 +934,13 @@ impl DocStore for MemDocStore {
         self.shards.iter().map(|s| s.read().len()).sum()
     }
 
+    fn needs_snapshot(&self) -> bool {
+        // A bounded store is a cache over the index, which the same snapshot
+        // writes and which carries every document's body and version. There
+        // is nothing here a restore could not rebuild from it.
+        !self.is_bounded()
+    }
+
     fn persist(&self, dir: &Path) -> Result<()> {
         // A snapshot is every document or it is not a snapshot. With a cap
         // set this store is a cache, and walking it would write whatever

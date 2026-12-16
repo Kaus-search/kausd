@@ -30,45 +30,51 @@ struct Fixture {
     _dir: tempfile::TempDir,
 }
 
-fn open(cap: Option<usize>) -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let engine = TantivyEngine::open(EngineOptions {
-        data_dir: dir.path().to_path_buf(),
+fn schema() -> IndexSchema {
+    IndexSchema {
+        name: "t".into(),
+        id_field: "id".into(),
+        fields: vec![
+            field("id", FieldType::Keyword { lowercase: false }),
+            field("n", FieldType::I64),
+            FieldDef {
+                name: "body".into(),
+                ftype: FieldType::Text {
+                    analyzer: "standard".into(),
+                    positions: true,
+                    search_as_you_type: false,
+                },
+                stored: true,
+                indexed: true,
+                // Analysed text cannot be fast, and the engine says so.
+                fast: false,
+                multi: false,
+            },
+        ],
+        counters: Vec::new(),
+        analyzers: Vec::new(),
+        streaming: None,
+        commit_interval_ms: 10,
+        shards: 1,
+        routing_field: None,
+        shard_nodes: None,
+    }
+}
+
+fn engine_at(path: &std::path::Path, cap: Option<usize>) -> TantivyEngine {
+    TantivyEngine::open(EngineOptions {
+        data_dir: path.to_path_buf(),
         doc_cache_entries: cap,
         snapshot_interval: None,
         ..Default::default()
     })
-    .expect("open engine");
-    engine
-        .create_index(IndexSchema {
-            name: "t".into(),
-            id_field: "id".into(),
-            fields: vec![
-                field("id", FieldType::Keyword { lowercase: false }),
-                field("n", FieldType::I64),
-                FieldDef {
-                    name: "body".into(),
-                    ftype: FieldType::Text {
-                        analyzer: "standard".into(),
-                        positions: true,
-                        search_as_you_type: false,
-                    },
-                    stored: true,
-                    indexed: true,
-                    // Analysed text cannot be fast, and the engine says so.
-                    fast: false,
-                    multi: false,
-                },
-            ],
-            counters: Vec::new(),
-            analyzers: Vec::new(),
-            streaming: None,
-            commit_interval_ms: 10,
-            shards: 1,
-            routing_field: None,
-            shard_nodes: None,
-        })
-        .expect("create index");
+    .expect("open engine")
+}
+
+fn open(cap: Option<usize>) -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = engine_at(dir.path(), cap);
+    engine.create_index(schema()).expect("create index");
     Fixture { engine, _dir: dir }
 }
 
@@ -287,4 +293,41 @@ fn a_deleted_document_stays_deleted_after_eviction_pressure() {
         f.get("gone").is_none(),
         "a deleted document came back from the index through the miss path"
     );
+}
+
+#[test]
+fn a_snapshot_is_still_taken_and_restored_under_a_cap() {
+    // The gap a live server found, not a unit test.
+    //
+    // `persist` refusing on a bounded store is right, but the snapshot path
+    // was calling it and propagating the error -- which abandoned the whole
+    // snapshot, index included, *after* the index had already been written.
+    // A memory setting had quietly become a durability regression: a server
+    // with a cap set published no snapshots at all. The snapshot path now
+    // asks whether the store needs snapshotting and skips it when it is a
+    // cache over the index that the same snapshot is writing.
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let f = Fixture {
+            engine: engine_at(dir.path(), Some(256)),
+            _dir: tempfile::tempdir().expect("placeholder; this test owns its own dir"),
+        };
+        f.engine.create_index(schema()).expect("create index");
+        fill(&f, 3_000);
+        // The snapshot a server takes on shutdown.
+        f.engine
+            .snapshot()
+            .expect("a snapshot must still succeed under a cap");
+    }
+
+    // Reopen from it, with the document store starting empty.
+    let engine = engine_at(dir.path(), Some(256));
+    for i in [0usize, 1, 1_500, 2_999] {
+        let got = engine
+            .doc_get("t", &DocId::from(format!("doc-{i}")))
+            .expect("doc_get")
+            .unwrap_or_else(|| panic!("doc-{i} did not survive snapshot and restart"));
+        assert_eq!(got.source["n"], i as i64, "doc-{i} came back wrong");
+        assert_eq!(got.version, 1, "doc-{i} lost its version across a restart");
+    }
 }
