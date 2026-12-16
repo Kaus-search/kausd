@@ -275,15 +275,17 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         .map(|a| translate_aggs(a, ctx))
         .transpose()?
         .unwrap_or_default();
-    // Only `filter` carries sub-aggregations in Kaus. Saying so is better than
-    // dropping them, which would return buckets that silently lack their inner
-    // numbers.
+    // `terms`, `filter` and `filters` carry sub-aggregations; the rest do not.
+    // Saying which is better than dropping them, which would return buckets
+    // that silently lack their inner numbers.
     let no_sub = |kind: &str| -> Result<()> {
         if sub.is_empty() {
             Ok(())
         } else {
             Err(bad(format!(
-                "aggregation `{name}`: Kaus nests sub-aggregations only under `filter`, not under `{kind}`"
+                "aggregation `{name}`: Kaus nests sub-aggregations under `terms`, `filter` \
+                 and `filters`, not under `{kind}`. Put the `{kind}` inside a `terms` \
+                 bucket instead, or ask for it alongside as a second aggregation"
             )))
         }
     };

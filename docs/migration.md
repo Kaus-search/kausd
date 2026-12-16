@@ -100,13 +100,43 @@ difference:
 
 ### Aggregations with no equivalent
 
-No `date_histogram`, no `histogram`, no `percentiles`, no `filters` (plural —
-there is a suggested workaround in the error). Sub-aggregations nest **only**
-under `filter`; `terms`, `range` and `cardinality` refuse them.
+This section said the opposite until 1.6.0, and said it long after it stopped
+being true: it claimed there was no `date_histogram`, no `histogram`, no
+`percentiles` and no `filters`, and that sub-aggregations nested only under
+`filter`. All four exist, and `terms` carries sub-aggregations. The list below
+was re-checked against a running server rather than read off the source.
 
-Date histograms are the one most migrations trip over. There is no substitute
-short of computing the buckets in the caller or pre-bucketing at index time
-into a keyword field and running a `terms` aggregation over it.
+**What transfers:** `terms`, `date_histogram`, `histogram`, `range`, `filter`,
+`filters`, `stats`, `sum`, `avg`, `min`, `max`, `value_count`, `cardinality`,
+`percentiles`, `percentile_ranks`.
+
+**Sub-aggregations** nest under `terms`, `filter` and `filters` — so
+"revenue per category", or a `date_histogram` inside each `terms` bucket,
+translate directly. `range`, `date_histogram` and the metric aggregations do
+not take children, and say so by name rather than dropping them.
+
+**What is refused, by name:** `top_hits`, `composite`, `date_range`,
+`extended_stats`, `missing`, `significant_terms`, the geo aggregations,
+`nested` / `reverse_nested`, and every pipeline aggregation.
+
+**Two shapes that need editing rather than replacing:**
+
+- `calendar_interval` is refused; use `fixed_interval` with an explicit width.
+  A calendar month is 28 to 31 days and a calendar year 365 or 366, so
+  honouring it needs a civil calendar and a time zone that Kaus does not
+  carry. `time_zone` is refused for the same reason.
+- `cardinality` is exact, not a HyperLogLog sketch, so it does not take
+  `precision_threshold` and never reports an approximate count. The cost is
+  memory proportional to the distinct values seen.
+
+**One thing Kaus does that OpenSearch does not.** An aggregation over a
+sharded index is **exact**. OpenSearch merges each shard's finished `terms`
+result, which has already been cut to `size`, and reports the resulting
+inaccuracy as `doc_count_error_upper_bound`; tuning `shard_size` makes it
+smaller, never zero. Kaus merges the shards' uncut fruits and cuts once, so
+there is no error term to report and no `shard_size` to tune.
+`crates/kaus-api/tests/sharded_aggs.rs` checks a four-shard result against
+the one-shard answer, which is exact by construction.
 
 ### Field types with no equivalent
 
