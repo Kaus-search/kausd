@@ -117,7 +117,16 @@ pub(crate) async fn run_search_from(
     // nodes and merge. A forwarded request is never scattered -- the node
     // that sent it is the coordinator, and two coordinators for one search
     // would ask every node twice.
-    if forwarded_by.is_none() && state.engine.is_distributed(&req.index) {
+    //
+    // A search that *does* carry a routing key and got this far is one whose
+    // shard is on this node, so it is answered here and the other nodes are
+    // left out of it. Scattering it anyway would have made every search in
+    // the cluster fail whenever any node was down.
+    if forwarded_by.is_none()
+        && state
+            .engine
+            .must_scatter(&req.index, req.routing.as_deref())
+    {
         let response = scatter(state, &req, authorization.as_deref(), opts).await?;
         obs::record_search(&req.index, response.took_ms, response.timed_out);
         return Ok(Json(response));

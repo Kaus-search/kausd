@@ -1360,3 +1360,124 @@ async fn promoting_twice_changes_nothing_the_second_time() {
 
     let _ = b.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_routed_search_is_answered_without_the_other_node() {
+    // A routing key names one shard. When that shard is here, the answer is
+    // here, and the other node has nothing to add.
+    //
+    // This used to scatter anyway: the handler asked only whether the index
+    // was distributed and never whether the request named a shard, so every
+    // search in a cluster failed whenever any node was down -- including the
+    // ones whose data was entirely on the node that was asked. The comment
+    // above the condition said "no routing key" while the condition itself
+    // did not test for one.
+    let c = Cluster::start(["a", "a", "b", "b"]).await;
+    c.fill(|_, _| "a post".to_string()).await;
+
+    let mine = c.by_node["a"].clone();
+    let theirs = c.by_node["b"].clone();
+    assert!(
+        !mine.is_empty() && !theirs.is_empty(),
+        "the placement must straddle both nodes, or this proves nothing"
+    );
+
+    let _ = c.b.shutdown().await;
+
+    // Node b is gone. A search routed to a tenant on a is answerable.
+    for tenant in &mine {
+        let (status, body) = post(
+            &c.a_url,
+            &format!("/v1/indices/posts/_search?routing={tenant}"),
+            json!({"query": {"type": "match_all"}, "size": 20}),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "routed to `{tenant}`, whose shard is on the node we asked: {body}"
+        );
+        let hits = body["hits"].as_array().map(Vec::len).unwrap_or(0);
+        assert!(
+            hits > 0,
+            "routed search for `{tenant}` found nothing: {body}"
+        );
+    }
+
+    // One routed to the node that is gone still refuses, because its
+    // documents really are unreachable. Answering 200 with nothing would be
+    // the lie this whole engine is built not to tell.
+    let gone = &theirs[0];
+    let (status, _) = post(
+        &c.a_url,
+        &format!("/v1/indices/posts/_search?routing={gone}"),
+        json!({"query": {"type": "match_all"}, "size": 20}),
+    )
+    .await;
+    assert_eq!(
+        status, 500,
+        "a search for a shard on the stopped node must not look fine"
+    );
+
+    let _ = c.a.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_elasticsearch_bulk_is_split_across_nodes_like_the_native_one() {
+    // The native `_bulk` sorted a batch by owning node; this one refused,
+    // per item, with "forwarding between nodes is not built yet". A sharded
+    // index therefore worked through one API and appeared broken through
+    // the other -- and the other is the one people arrive on, because it is
+    // the Elasticsearch-compatible surface that makes migrating possible.
+    let c = Cluster::start(["a", "a", "b", "b"]).await;
+
+    let on_a = c.by_node["a"].clone();
+    let on_b = c.by_node["b"].clone();
+    assert!(!on_a.is_empty() && !on_b.is_empty(), "need both nodes used");
+
+    // One batch, sent to node a, carrying documents for both nodes.
+    let mut ndjson = String::new();
+    let everything: Vec<String> = on_a.iter().chain(on_b.iter()).cloned().collect();
+    for tenant in &everything {
+        ndjson.push_str(&format!(
+            "{}\n{}\n",
+            json!({"index": {"_index": "posts", "_id": tenant}}),
+            json!({"id": tenant, "tenant": tenant, "title": "written in one batch"})
+        ));
+    }
+    let res = reqwest::Client::new()
+        .post(format!("{}/posts/_bulk?refresh=true", c.a_url))
+        .header("content-type", "application/x-ndjson")
+        .body(ndjson)
+        .send()
+        .await
+        .expect("the bulk request");
+    assert_eq!(res.status().as_u16(), 200);
+    let body: Value = res.json().await.expect("a bulk response");
+    assert_eq!(
+        body["errors"], false,
+        "every line should have reached a node that could apply it: {body}"
+    );
+    assert_eq!(
+        body["items"].as_array().map(Vec::len),
+        Some(everything.len())
+    );
+
+    // Each document is really on the node that owns its shard, which a
+    // routed search proves because a routed search asks exactly one node.
+    for tenant in &everything {
+        let (status, found) = post(
+            &c.a_url,
+            &format!("/v1/indices/posts/_search?routing={tenant}"),
+            json!({"query": {"type": "term", "field": "id", "value": tenant}, "size": 1}),
+        )
+        .await;
+        assert_eq!(status, 200, "looking for `{tenant}`: {found}");
+        assert_eq!(
+            found["hits"].as_array().map(Vec::len),
+            Some(1),
+            "`{tenant}` was accepted by the batch but is not on its shard: {found}"
+        );
+    }
+
+    c.stop().await;
+}

@@ -1,0 +1,95 @@
+# Three kausd nodes, one index, four shards spread across them.
+#
+#     docker compose up -d && ./setup.sh
+#
+# The single-node `docker-compose.yml` at the repository root is the right
+# shape for a laptop and shows none of this: sharding, replication, routing
+# and failover all need more than one node, so none of them can be tried
+# there. This file exists so the most interesting part of the engine is also
+# the part you can run in one command.
+#
+# What makes a cluster a cluster here is two settings and nothing else:
+#
+#   KAUS_NODE_ID   what this node calls itself. The names in an index's
+#                  `shard_nodes` are matched against it.
+#   KAUS_PEERS     where the others are. Every node named by an index's
+#                  placement must appear, and that is checked when the index
+#                  opens rather than at the first request that needs it --
+#                  a placement pointing at a node nobody configured is a
+#                  deployment mistake, and boot is a cheaper place to find
+#                  it than traffic.
+#
+# There is no discovery protocol, no gossip and no membership list to join.
+# A node learns the cluster from its flags. That is a deliberate smaller
+# thing than Elasticsearch's cluster state, and it is why a node can start
+# alone and be useful.
+
+name: kaus-cluster
+
+x-node: &node
+  build:
+    context: ../..
+    dockerfile: Dockerfile
+  image: kaus:dev
+  restart: unless-stopped
+  environment: &env
+    KAUS_DATA_DIR: /var/lib/kaus
+    KAUS_ADDR: 0.0.0.0:8080
+    KAUS_LOG_FORMAT: json
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/kausd", "--version"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
+services:
+  kaus-a:
+    <<: *node
+    container_name: kaus-a
+    environment:
+      <<: *env
+      KAUS_NODE_ID: a
+      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      # itself, because nothing filters the local node out of a fan-out and
+      # it would end up sending itself the writes it already owns.
+      KAUS_PEERS: "b=http://kaus-b:8080,c=http://kaus-c:8080"
+    ports:
+      - "8080:8080"
+    volumes:
+      - data-a:/var/lib/kaus
+
+  kaus-b:
+    <<: *node
+    container_name: kaus-b
+    environment:
+      <<: *env
+      KAUS_NODE_ID: b
+      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      # itself, because nothing filters the local node out of a fan-out and
+      # it would end up sending itself the writes it already owns.
+      KAUS_PEERS: "a=http://kaus-a:8080,c=http://kaus-c:8080"
+    ports:
+      - "8081:8080"
+    volumes:
+      - data-b:/var/lib/kaus
+
+  kaus-c:
+    <<: *node
+    container_name: kaus-c
+    environment:
+      <<: *env
+      KAUS_NODE_ID: c
+      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      # itself, because nothing filters the local node out of a fan-out and
+      # it would end up sending itself the writes it already owns.
+      KAUS_PEERS: "a=http://kaus-a:8080,b=http://kaus-b:8080"
+    ports:
+      - "8082:8080"
+    volumes:
+      - data-c:/var/lib/kaus
+
+volumes:
+  data-a:
+  data-b:
+  data-c:

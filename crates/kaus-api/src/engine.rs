@@ -422,6 +422,19 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
+    /// Whether answering this search needs other nodes.
+    ///
+    /// A routing key names exactly one shard. When that shard is on this
+    /// node the whole answer is here, and asking every node for it is not
+    /// just wasted work -- it lets an unrelated node being down fail a
+    /// search this one could have answered alone. `route_to_peer` has
+    /// already sent the request away if the shard is somewhere else, so a
+    /// routing key still here means the shard is here.
+    fn must_scatter(&self, index: &str, routing: Option<&str>) -> bool {
+        let _ = routing;
+        self.is_distributed(index)
+    }
+
     /// The collection statistics of this node's shards of `index`, for the
     /// terms in `req`.
     ///

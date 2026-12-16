@@ -1508,6 +1508,50 @@ fn authorize_index(
         .map_err(|e| ApiError(KausError::Forbidden(e.to_string())))
 }
 
+/// The routing key a bulk line would be placed by.
+///
+/// The same rule the engine uses: the index's routing field if the document
+/// carries one, and the document's id otherwise.
+fn routing_key_of(
+    schema: Option<&kaus_core::schema::IndexSchema>,
+    op: &kaus_es::bulk::BulkOp,
+) -> Option<String> {
+    let field = schema?.routing_key_field().to_string();
+    op.doc
+        .as_ref()
+        .and_then(|d| d.get(&field))
+        .and_then(|v| match v {
+            Value::String(t) => Some(t.clone()),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
+        .or_else(|| op.id.clone())
+}
+
+/// Re-encode chosen lines of a batch as Elasticsearch ndjson.
+///
+/// A forwarded line has to arrive naming its own index, because the node
+/// receiving it was given no path to default to.
+fn reencode(ops: &[kaus_es::bulk::BulkOp], which: &[usize], index: &str) -> String {
+    let mut out = String::new();
+    for &i in which {
+        let op = &ops[i];
+        let mut action = serde_json::Map::new();
+        action.insert("_index".into(), json!(index));
+        if let Some(id) = &op.id {
+            action.insert("_id".into(), json!(id));
+        }
+        out.push_str(&json!({op.action.as_str(): Value::Object(action)}).to_string());
+        out.push('\n');
+        if op.action != kaus_es::bulk::Action::Delete {
+            let doc = op.doc.clone().unwrap_or(Value::Object(Default::default()));
+            out.push_str(&doc.to_string());
+            out.push('\n');
+        }
+    }
+    out
+}
+
 async fn bulk_inner(
     state: AppState,
     headers: &axum::http::HeaderMap,
@@ -1534,7 +1578,115 @@ async fn bulk_inner(
     // them introduce thirty fields should cost one rebuild, not thirty.
     declare_missing_fields(&state, headers, caller.as_ref(), &default_index, &ops).await?;
 
-    for op in ops {
+    // An index whose shards are not all here needs its lines sorted by the
+    // node that can apply them. Sorted and sent on in one request per node,
+    // not one per document: a batch spanning three nodes costs three
+    // requests however many documents it carries.
+    //
+    // Without this, a sharded index worked through the native `_bulk` and
+    // refused through this one, per item, with "forwarding between nodes is
+    // not built yet" -- which is the surface most people arrive on.
+    //
+    // A batch that is already a forward is never forwarded again. The node
+    // that sent it placed every line in it, so a second placement here
+    // would mean the two disagree, and bouncing it back is the one outcome
+    // guaranteed not to converge.
+    let mut forwarded: Vec<Option<Value>> = vec![None; ops.len()];
+    if crate::forward::Peers::already_forwarded(headers).is_none() {
+        use std::collections::BTreeMap;
+        let mut remote: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+        let mut schemas: BTreeMap<String, Option<kaus_core::schema::IndexSchema>> = BTreeMap::new();
+        for (i, op) in ops.iter().enumerate() {
+            let Some(named) = op.index.clone().or_else(|| default_index.clone()) else {
+                continue;
+            };
+            let Ok(target) = state.aliases.resolve_one(&named) else {
+                continue;
+            };
+            if !state.engine.is_distributed(&target) {
+                continue;
+            }
+            if !schemas.contains_key(&target) {
+                let engine = state.engine.clone();
+                let t = target.clone();
+                schemas.insert(
+                    target.clone(),
+                    blocking(move || engine.schema_of(&t)).await.ok(),
+                );
+            }
+            let key = routing_key_of(schemas[&target].as_ref(), op);
+            if let Ok(Some(url)) = state.engine.route_to_peer(&target, key.as_deref()) {
+                remote.entry((url, target)).or_default().push(i);
+            }
+        }
+
+        for ((url, target), which) in remote {
+            let body = reencode(&ops, &which, &target);
+            let path = format!("/{target}/_bulk");
+            let auth = crate::forward::Peers::authorization(headers);
+            // `refresh` travels with the batch. Without it the caller who
+            // asked for a refresh got one on this node and not on the nodes
+            // the rest of their documents went to, so a read straight after
+            // the write found some of them -- which is worse than not
+            // refreshing at all, because it looks like it worked.
+            let query = params.refresh.as_deref().map(|r| format!("refresh={r}"));
+            let sent = state
+                .peers
+                .forward(
+                    &url,
+                    &path,
+                    query.as_deref(),
+                    axum::body::Bytes::from(body),
+                    "application/x-ndjson",
+                    auth.as_deref(),
+                )
+                .await;
+            // One failure fails only the lines that were going there. The
+            // rest of the batch is applied and reported, because that is
+            // what per-item reporting is for.
+            let answer: Option<Vec<Value>> = match sent {
+                Ok((status, bytes)) if status.is_success() => {
+                    serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+                }
+                _ => None,
+            };
+            for (n, &i) in which.iter().enumerate() {
+                forwarded[i] = Some(match answer.as_ref().and_then(|a| a.get(n)) {
+                    Some(item) => item.clone(),
+                    None => json!({ops[i].action.as_str(): {
+                        "_index": target,
+                        "_id": ops[i].id,
+                        "status": 503,
+                        "error": {
+                            "type": "unavailable_shards_exception",
+                            "reason": format!(
+                                "this line belongs to a shard on node at {url}, which did \
+                                 not apply it. The other lines in this batch were applied."),
+                        }
+                    }}),
+                });
+            }
+        }
+    }
+
+    for (position, op) in ops.iter().enumerate() {
+        // Applied by the node that owns its shard; its answer is this
+        // line's answer.
+        if let Some(item) = forwarded[position].take() {
+            if item
+                .as_object()
+                .and_then(|o| o.values().next())
+                .and_then(|v| v.get("error"))
+                .is_some()
+            {
+                errored = true;
+            }
+            items.push(item);
+            continue;
+        }
+        let op = op.clone();
         let named = op
             .index
             .clone()

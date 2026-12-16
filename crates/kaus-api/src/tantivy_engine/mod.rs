@@ -4068,6 +4068,21 @@ impl Engine for TantivyEngine {
             .unwrap_or(false)
     }
 
+    fn must_scatter(&self, index: &str, routing: Option<&str>) -> bool {
+        let Ok(shards) = self.shards(index) else {
+            return false;
+        };
+        if shards.primary_for_whole_index(&self.opts.node_id) {
+            return false;
+        }
+        match routing {
+            // One shard, and `route_to_peer` would have forwarded the
+            // request already if that shard were not here.
+            Some(key) => shards.at(shards.schema.shard_of(key)).is_err(),
+            None => true,
+        }
+    }
+
     fn route_op_to_peer(&self, index: &str, op: &WriteOp) -> Result<Option<String>> {
         let shards = self.shards(index)?;
         if shards.primary_for_whole_index(&self.opts.node_id) {
