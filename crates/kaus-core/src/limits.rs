@@ -298,6 +298,7 @@ mod tests {
 
     fn req() -> SearchRequest {
         SearchRequest {
+            rerank: None,
             index: "i".into(),
             query: Query::MatchAll,
             from: 0,

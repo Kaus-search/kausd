@@ -18,6 +18,7 @@ const NOW: i64 = 1_700_000_000_000;
 
 fn request() -> SearchRequest {
     SearchRequest {
+        rerank: None,
         index: "t".into(),
         query: Query::MatchAll,
         from: 0,

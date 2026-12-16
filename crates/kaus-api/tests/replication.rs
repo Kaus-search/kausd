@@ -124,6 +124,7 @@ fn index(id: &str) -> WriteOp {
 
 fn match_all() -> SearchRequest {
     SearchRequest {
+        rerank: None,
         index: "t".into(),
         query: Query::MatchAll,
         from: 0,

@@ -91,6 +91,7 @@ impl Fixture {
 
     fn hits(&self, query: Query) -> Vec<String> {
         let req = SearchRequest {
+            rerank: None,
             index: "t".into(),
             query,
             from: 0,

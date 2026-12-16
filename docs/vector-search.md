@@ -30,6 +30,8 @@ five hundred times more liked, and the expression puts it first.
 dimensions takes about 1.9 ms, and 256 dimensions about 6.9 ms. Multiply by
 your query rate. At thousands of vectors this is free; at millions it is not.
 
+Pair it with [two-phase ranking](ranking-phases.md) and the expensive part moves off the match set: a cheap first phase cuts the field, and the vector expression is paid for on `window` documents rather than on every one.
+
 ## What is built but not switched on: the HNSW graph
 
 `crates/kaus-query/src/hnsw.rs`. Written here rather than taken from a crate

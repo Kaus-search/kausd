@@ -27,6 +27,9 @@ pub struct SearchRequest {
     /// Parameters visible to ranking and filter expressions.
     #[serde(default)]
     pub params: BTreeMap<String, Value>,
+    /// A second ranking phase over the survivors of the first.
+    #[serde(default)]
+    pub rerank: Option<Rerank>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
@@ -182,6 +185,42 @@ pub struct RangeBucket {
     pub from: Option<f64>,
     #[serde(default)]
     pub to: Option<f64>,
+}
+
+/// A second ranking pass over the top of the first.
+///
+/// Ranking is otherwise one pass: every matching document pays the full cost
+/// of the ranking expression, whether or not it could plausibly win. A
+/// `rerank` block splits that -- the query ranks everything cheaply, the top
+/// `window` of those are re-scored with `expr`, and the requested page is cut
+/// from the result.
+///
+/// # What this does not do
+///
+/// **The second phase cannot recover a document the first phase discarded.**
+/// If the document that `expr` would have ranked first did not make the first
+/// phase's `window`, it is not in the answer and nothing says so. That is the
+/// trade the phase split is: an exact ranking over the whole match set costs
+/// the expensive expression on every match, which is the cost this exists to
+/// avoid. A `window` well above `from + size` buys back most of the risk; a
+/// `window` equal to it buys none, because then the first phase has already
+/// chosen the page.
+///
+/// It is a per-shard phase. On a sharded index each shard reranks its own
+/// window and the coordinator merges the results; there is no third phase
+/// over the merged set, so an expression whose value depends on documents
+/// from other shards is not supported.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rerank {
+    /// The expression that re-scores a survivor. `score()` is the first
+    /// phase's score, so `score() * saturation(counter("likes"), 50.0)`
+    /// refines rather than replaces.
+    pub expr: String,
+    /// How many documents the first phase passes to the second, per shard.
+    ///
+    /// Clamped up to `from + size`, because a window smaller than the page
+    /// would mean the second phase could not fill it.
+    pub window: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

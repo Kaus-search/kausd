@@ -73,6 +73,10 @@ pub use filter::{FastFieldPredicate, PredicateFactory, TantivyQueryPredicate};
 pub use sort::{CompiledSort, SortKeySpec, SortValue};
 pub use top_hits::{TopHits, TopHitsCollector};
 
+use crate::eval::SegmentEval;
+use crate::fields::SegmentFastFields;
+use std::collections::HashMap;
+
 use kaus_core::store::CounterView;
 use kaus_core::{Hit, KausError, Result, SearchRequest, SearchResponse};
 use kaus_index::IndexReader;
@@ -165,6 +169,78 @@ pub fn now_ms() -> i64 {
 ///
 /// A cursor is returned for as long as the page is full. An empty page ends the
 /// iteration and returns no cursor, so a caller can loop until it stops getting one.
+/// The second ranking phase: re-score the first phase's window, reorder it,
+/// and cut the requested page from the result.
+///
+/// This runs after the segments have been merged, so the window it sees is
+/// this shard's genuine top `window` rather than a per-segment one -- a
+/// document that lost its own segment but would have won the shard is still
+/// here. What it cannot see is a document the first phase dropped, which is
+/// the trade [`Rerank`](kaus_core::search::Rerank) documents.
+///
+/// Survivors are grouped by segment so each segment's columns are opened
+/// once rather than once per document. The expression is compiled once for
+/// the whole phase.
+fn rescore(
+    hits: &mut Vec<Candidate>,
+    rerank: &kaus_core::search::Rerank,
+    env: &Arc<EvalEnv>,
+    reader: &IndexReader,
+    from: usize,
+    size: usize,
+) -> Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let expr = kaus_expr::Expr::compile(&rerank.expr)?;
+
+    // Group by segment, keeping each hit's place so the scores can be put
+    // back where they came from.
+    let mut by_segment: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (i, hit) in hits.iter().enumerate() {
+        by_segment.entry(hit.segment).or_default().push(i);
+    }
+
+    let searcher = reader.searcher();
+    for (segment, positions) in by_segment {
+        let Some(seg_reader) = searcher.segment_readers().get(segment as usize) else {
+            // The segment went away between collection and now: a merge
+            // committed under us. Leaving the first phase's score is the
+            // honest answer -- better than dropping the document.
+            continue;
+        };
+        let ff = Arc::new(SegmentFastFields::open(&env.fields, seg_reader)?);
+        let eval = SegmentEval::new(env.clone(), ff);
+        for i in positions {
+            eval.position(hits[i].doc, hits[i].score);
+            // A document the expression cannot score keeps the first
+            // phase's score rather than becoming zero, which would bury it
+            // for a reason the caller never asked for.
+            if let Some(score) = expr.score(&eval) {
+                hits[i].score = score as f32;
+            }
+        }
+    }
+
+    // Reorder by the new score, tie-broken on the document id so two runs
+    // over the same data agree.
+    hits.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.id_ord.cmp(&b.id_ord))
+            .then_with(|| a.doc.cmp(&b.doc))
+    });
+
+    // And cut the page the caller actually asked for.
+    if from >= hits.len() {
+        hits.clear();
+    } else {
+        hits.drain(..from);
+        hits.truncate(size);
+    }
+    Ok(())
+}
+
 pub fn search(
     ctx: &SearchCtx<'_>,
     req: &SearchRequest,
@@ -243,13 +319,14 @@ pub fn search_with(
             collector = collector.with_collapse(c);
         }
         None => {
-            let mut c = TopHitsCollector::new(
-                sort.clone(),
-                env.clone(),
-                req.from,
-                req.size,
-                deadline.clone(),
-            )?;
+            // With a second phase, the first collects the window rather
+            // than the page: the page is cut after `expr` has reordered it.
+            let (from, size) = match &req.rerank {
+                Some(r) => (0, r.window.max(req.from + req.size)),
+                None => (req.from, req.size),
+            };
+            let mut c =
+                TopHitsCollector::new(sort.clone(), env.clone(), from, size, deadline.clone())?;
             if let Some(after) = &after {
                 c = c.after(after.clone());
             }
@@ -285,6 +362,14 @@ pub fn search_with(
     })?;
 
     let total = collected.total();
+    #[allow(unused_mut)]
+    let mut collected = collected;
+    if let Some(rerank) = &req.rerank {
+        if let Some(top) = collected.top.as_mut() {
+            rescore(&mut top.hits, rerank, &env, reader, req.from, req.size)?;
+        }
+    }
+    let collected = collected;
     let mut last: Option<Candidate> = None;
     let hits: Vec<Hit> = match (collected.top, collected.collapsed) {
         (Some(top), _) => {

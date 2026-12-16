@@ -119,6 +119,7 @@ impl Fixture {
         aggs: BTreeMap<String, Aggregation>,
     ) -> kaus_core::Result<BTreeMap<String, Json>> {
         let req = SearchRequest {
+            rerank: None,
             index: "sales".into(),
             query: Query::MatchAll,
             from: 0,

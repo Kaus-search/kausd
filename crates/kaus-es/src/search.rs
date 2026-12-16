@@ -83,6 +83,7 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
     let highlight = translate_highlight(body.get("highlight"))?;
 
     Ok(SearchRequest {
+        rerank: None,
         index: index.to_string(),
         query,
         from,
