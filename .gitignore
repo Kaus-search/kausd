@@ -12,3 +12,8 @@ target/
 # directory. One was committed before this line existed.
 __pycache__/
 *.pyc
+
+# Claude Code conversation exports. `/export` writes these into the working
+# tree, and `git add -A` would put a whole transcript into a public repository.
+*-continue-from-where-you-left-off.txt
+claude-export-*.txt

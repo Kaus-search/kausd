@@ -958,15 +958,46 @@ impl TantivyEngine {
             .cloned()
             .collect();
         for shards in indices {
-            let mut committed = false;
-            for ctx in shards.all() {
-                match ctx.tick() {
-                    Ok(did) => committed |= did,
+            let parts = shards.all();
+            // Shards commit at the same time, because a commit is a disk-bound
+            // serialize-and-fsync that holds every writer of its own shard shut
+            // for its whole duration, and each shard is a separate Tantivy
+            // index that knows nothing of its siblings. Walking them in a loop
+            // made one tick cost the sum of eight commits on one core while the
+            // other thirty-one idled, which is why adding shards never bought
+            // any write throughput. The release below still waits for all of
+            // them: it needs the minimum over every shard, so it cannot run
+            // until each has reported.
+            let committed = if parts.len() < 2 {
+                parts.first().is_some_and(|ctx| match ctx.tick() {
+                    Ok(did) => did,
                     Err(e) => {
-                        tracing::warn!(index = %ctx.name, error = %e, "commit tick failed")
+                        tracing::warn!(index = %ctx.name, error = %e, "commit tick failed");
+                        false
                     }
-                }
-            }
+                })
+            } else {
+                std::thread::scope(|scope| {
+                    let running: Vec<_> = parts
+                        .iter()
+                        .map(|ctx| scope.spawn(move || (ctx.name.clone(), ctx.tick())))
+                        .collect();
+                    let mut any = false;
+                    for handle in running {
+                        match handle.join() {
+                            Ok((_, Ok(did))) => any |= did,
+                            Ok((name, Err(e))) => {
+                                tracing::warn!(index = %name, error = %e, "commit tick failed")
+                            }
+                            Err(_) => tracing::warn!(
+                                index = %shards.schema.name,
+                                "a shard's commit panicked"
+                            ),
+                        }
+                    }
+                    any
+                })
+            };
             if !committed {
                 continue;
             }
