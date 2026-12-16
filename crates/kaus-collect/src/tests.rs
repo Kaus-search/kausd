@@ -726,6 +726,7 @@ fn terms_aggregation_counts_every_value_of_a_multi_valued_field() {
             (
                 "by_group",
                 Aggregation::Terms {
+                    aggs: Default::default(),
                     field: "group".into(),
                     size: 10,
                 },
@@ -733,6 +734,7 @@ fn terms_aggregation_counts_every_value_of_a_multi_valued_field() {
             (
                 "by_tag",
                 Aggregation::Terms {
+                    aggs: Default::default(),
                     field: "tags".into(),
                     size: 10,
                 },
@@ -768,6 +770,7 @@ fn terms_aggregation_honours_size_with_a_deterministic_cut() {
         vec![(
             "top",
             Aggregation::Terms {
+                aggs: Default::default(),
                 field: "tags".into(),
                 size: 1,
             },
@@ -907,6 +910,7 @@ fn aggregations_merge_across_segments() {
                 (
                     "tags",
                     Aggregation::Terms {
+                        aggs: Default::default(),
                         field: "tags".into(),
                         size: 10,
                     },
@@ -943,6 +947,7 @@ fn aggregations_merge_across_segments() {
             (
                 "tags",
                 Aggregation::Terms {
+                    aggs: Default::default(),
                     field: "tags".into(),
                     size: 10,
                 },
@@ -1152,6 +1157,7 @@ fn aggregating_on_a_field_that_is_not_fast_is_a_clear_error() {
     req.aggs = [(
         "x".to_string(),
         Aggregation::Terms {
+            aggs: Default::default(),
             field: "slow".into(),
             size: 5,
         },
@@ -1418,6 +1424,7 @@ fn an_empty_index_is_an_empty_response_not_an_error() {
     req.aggs = [(
         "t".to_string(),
         Aggregation::Terms {
+            aggs: Default::default(),
             field: "group".into(),
             size: 5,
         },
@@ -1468,6 +1475,7 @@ fn collapse_and_aggregations_share_one_pass() {
         (
             "tags".to_string(),
             Aggregation::Terms {
+                aggs: Default::default(),
                 field: "tags".into(),
                 size: 10,
             },
@@ -1575,6 +1583,7 @@ mod whole_segment_scan {
         [(
             "by".to_string(),
             Aggregation::Terms {
+                aggs: Default::default(),
                 field: field.into(),
                 size: 50,
             },
@@ -1812,6 +1821,7 @@ mod whole_segment_scan {
             (
                 "by".to_string(),
                 Aggregation::Terms {
+                    aggs: Default::default(),
                     field: "group".into(),
                     size: 50,
                 },

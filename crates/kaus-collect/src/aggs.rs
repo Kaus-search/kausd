@@ -48,7 +48,7 @@ use crate::eval::{EvalEnv, SegmentEval};
 use crate::fields::{self, AggKey, FastColumn, SegKey, SegmentFastFields};
 use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
 use kaus_core::search::{Aggregation, RangeBucket};
-use kaus_core::Result;
+use kaus_core::{KausError, Result};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -133,6 +133,17 @@ type SegSet<K> = HashSet<K, ahash::RandomState>;
 
 /// One compiled aggregation. Field names are already resolved to fast slots.
 enum AggSpec {
+    /// `terms` with sub-aggregations under each bucket.
+    ///
+    /// Separate from [`AggSpec::Terms`] rather than an option on it, so the
+    /// plain case keeps the whole-segment fast path untouched: that path
+    /// counts terms straight off the column without visiting a document,
+    /// and sub-aggregations need the documents.
+    TermsNested {
+        slot: usize,
+        size: usize,
+        children: AggsPlan,
+    },
     Terms {
         slot: usize,
         size: usize,
@@ -230,11 +241,20 @@ impl AggsPlan {
         let mut specs = Vec::with_capacity(aggs.len());
         for (name, agg) in aggs {
             let spec = match agg {
-                Aggregation::Terms { field, size } => AggSpec::Terms {
+                Aggregation::Terms { field, size, aggs } if aggs.is_empty() => AggSpec::Terms {
                     slot: env.fast_slot(field)?,
                     size: *size,
                     dictionary: term_dictionary_field(env, field),
                 },
+                Aggregation::Terms { field, size, aggs } => {
+                    let children = AggsPlan::compile_with(aggs, env, make_filter)?;
+                    children.refuse_under_terms(name)?;
+                    AggSpec::TermsNested {
+                        slot: env.fast_slot(field)?,
+                        size: *size,
+                        children,
+                    }
+                }
                 Aggregation::Range { field, ranges } => AggSpec::Range {
                     slot: env.fast_slot(field)?,
                     ranges: ranges.clone(),
@@ -297,11 +317,71 @@ impl AggsPlan {
         self.specs.is_empty()
     }
 
+    /// Refuse the sub-aggregations a `terms` bucket cannot hold.
+    ///
+    /// Every aggregation here needs one accumulator per bucket, and buckets
+    /// are discovered while reading documents, long after the segment reader
+    /// has gone. All of them can be built from the fast fields alone -- bar
+    /// `filter` and `filters`, whose predicates are compiled against the
+    /// reader. Rather than keep a reader alive for the length of a
+    /// collection, those two are refused by name, here, where the message can
+    /// say which aggregation and why.
+    fn refuse_under_terms(&self, parent: &str) -> Result<()> {
+        for (name, spec) in &self.specs {
+            let kind = match spec {
+                AggSpec::Filter { .. } => "filter",
+                AggSpec::Filters { .. } => "filters",
+                _ => continue,
+            };
+            return Err(KausError::BadRequest(format!(
+                "aggregation `{parent}` cannot hold `{name}`: a `{kind}` inside \
+                 a `terms` bucket is not supported. Invert it -- put the \
+                 `terms` inside the `{kind}` -- or ask for the `{kind}` \
+                 alongside."
+            )));
+        }
+        Ok(())
+    }
+
+    /// One bucket's accumulators. Buckets appear as documents are read, so
+    /// this takes no reader: see [`AggsPlan::refuse_under_terms`].
+    fn fresh_bucket(&self, ff: &Arc<SegmentFastFields>) -> SegAggs {
+        SegAggs {
+            nodes: self
+                .specs
+                .iter()
+                .map(|(_, spec)| match spec {
+                    AggSpec::Terms { slot, .. } => SegAgg::Terms(terms_counter(ff, *slot)),
+                    AggSpec::TermsNested { .. } => SegAgg::TermsNested {
+                        ff: Arc::clone(ff),
+                        buckets: HashMap::new(),
+                        overflow: false,
+                    },
+                    AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
+                    AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
+                    AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
+                    AggSpec::DateHistogram { .. } => SegAgg::DateHistogram(HashMap::new()),
+                    AggSpec::Percentiles { .. } => {
+                        SegAgg::Percentiles(crate::sketch::Percentiles::default())
+                    }
+                    AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
+                    // Refused at compile time by `refuse_under_terms`.
+                    AggSpec::Filter { .. } | AggSpec::Filters { .. } => SegAgg::ValueCount(0),
+                })
+                .collect(),
+        }
+    }
+
     fn for_segment(&self, reader: &SegmentReader, ff: &Arc<SegmentFastFields>) -> Result<SegAggs> {
         let mut nodes = Vec::with_capacity(self.specs.len());
         for (_, spec) in &self.specs {
             nodes.push(match spec {
                 AggSpec::Terms { slot, .. } => SegAgg::Terms(terms_counter(ff, *slot)),
+                AggSpec::TermsNested { .. } => SegAgg::TermsNested {
+                    ff: Arc::clone(ff),
+                    buckets: HashMap::new(),
+                    overflow: false,
+                },
                 AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
                 AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
@@ -672,6 +752,39 @@ impl AggsPlan {
                         child_plan.collect(children, doc, ff, eval);
                     }
                 }
+                (
+                    SegAgg::TermsNested {
+                        ff: own_ff,
+                        buckets,
+                        overflow,
+                    },
+                    AggSpec::TermsNested { slot, children, .. },
+                ) => {
+                    // One count per distinct value, as the plain `terms`
+                    // path does it: a document holding the same value twice
+                    // belongs to that bucket once.
+                    let mut last: Option<SegKey> = None;
+                    let mut distinct: Vec<SegKey> = Vec::new();
+                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
+                        if last.as_ref() == Some(&k) {
+                            return;
+                        }
+                        last = Some(k.clone());
+                        distinct.push(k);
+                    });
+                    for key in distinct {
+                        if !buckets.contains_key(&key) && buckets.len() >= MAX_NESTED_TERMS_BUCKETS
+                        {
+                            *overflow = true;
+                            continue;
+                        }
+                        let bucket = buckets
+                            .entry(key)
+                            .or_insert_with(|| (0, children.fresh_bucket(own_ff)));
+                        bucket.0 += 1;
+                        children.collect(&mut bucket.1, doc, ff, eval);
+                    }
+                }
                 // Unreachable: state is built from this very plan.
                 _ => {}
             }
@@ -709,6 +822,10 @@ impl AggSpec {
     fn empty_fruit(&self) -> AggFruit {
         match self {
             AggSpec::Terms { .. } => AggFruit::Terms(HashMap::new()),
+            AggSpec::TermsNested { .. } => AggFruit::TermsNested {
+                buckets: HashMap::new(),
+                overflow: false,
+            },
             AggSpec::DateHistogram { .. } => AggFruit::DateHistogram(HashMap::new()),
             AggSpec::Percentiles { .. } => {
                 AggFruit::Percentiles(crate::sketch::Percentiles::default())
@@ -751,6 +868,37 @@ impl AggSpec {
 
     fn render(&self, fruit: AggFruit) -> Result<serde_json::Value> {
         Ok(match (self, fruit) {
+            (
+                AggSpec::TermsNested { size, children, .. },
+                AggFruit::TermsNested { buckets, overflow },
+            ) => {
+                if overflow {
+                    return Err(KausError::BadRequest(format!(
+                        "a `terms` aggregation with sub-aggregations opened more \
+                         than {MAX_NESTED_TERMS_BUCKETS} buckets. Each bucket \
+                         carries its own accumulators, so a high-cardinality \
+                         field costs memory per distinct value. Narrow the \
+                         query, or aggregate on a field with fewer values."
+                    )));
+                }
+                let mut ordered: Vec<(AggKey, (u64, AggFruits))> = buckets.into_iter().collect();
+                // Count descending, key ascending, exactly as the plain
+                // `terms` path orders it: two runs over the same data must
+                // agree on which of several equally common terms made the cut.
+                ordered.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+                ordered.truncate(*size);
+                let mut rendered = Vec::with_capacity(ordered.len());
+                for (key, (count, fruits)) in ordered {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("key".into(), key.to_json());
+                    obj.insert("doc_count".into(), json!(count));
+                    for (name, value) in children.merge(vec![fruits])? {
+                        obj.insert(name, value);
+                    }
+                    rendered.push(serde_json::Value::Object(obj));
+                }
+                json!({ "buckets": rendered })
+            }
             (AggSpec::Terms { size, .. }, AggFruit::Terms(counts)) => {
                 let mut buckets: Vec<(AggKey, u64)> = counts.into_iter().collect();
                 // Count descending, then the key ascending: the tie-break is on the
@@ -926,8 +1074,15 @@ pub enum AggFruit {
     Cardinality(HashSet<AggKey>),
     ValueCount(u64),
     Stats(StatsAcc),
-    Filter { doc_count: u64, children: AggFruits },
+    Filter {
+        doc_count: u64,
+        children: AggFruits,
+    },
     Filters(Vec<(u64, AggFruits)>),
+    TermsNested {
+        buckets: HashMap<AggKey, (u64, AggFruits)>,
+        overflow: bool,
+    },
 }
 
 /// One segment's results for a whole aggregation level, in plan order.
@@ -971,6 +1126,31 @@ impl AggFruit {
                     slot.merge(value);
                 }
             }
+            (
+                AggFruit::TermsNested {
+                    buckets: a,
+                    overflow,
+                },
+                AggFruit::TermsNested {
+                    buckets: b,
+                    overflow: b_overflow,
+                },
+            ) => {
+                *overflow |= b_overflow;
+                for (key, (count, fruits)) in b {
+                    match a.get_mut(&key) {
+                        Some((have, child)) => {
+                            *have += count;
+                            for (slot, value) in child.0.iter_mut().zip(fruits.0) {
+                                slot.merge(value);
+                            }
+                        }
+                        None => {
+                            a.insert(key, (count, fruits));
+                        }
+                    }
+                }
+            }
             (AggFruit::Filters(a), AggFruit::Filters(b)) => {
                 for ((count, children), (b_count, b_children)) in a.iter_mut().zip(b) {
                     *count += b_count;
@@ -996,6 +1176,7 @@ impl SegAgg {
             SegAgg::Stats(_) => "stats",
             SegAgg::Filter { .. } => "filter",
             SegAgg::Filters(_) => "filters",
+            SegAgg::TermsNested { .. } => "terms",
         }
     }
 }
@@ -1104,7 +1285,33 @@ enum SegAgg {
         children: Box<SegAggs>,
     },
     Filters(Vec<(Box<dyn DocPredicate>, u64, Box<SegAggs>)>),
+    /// A bucket per distinct value, each with its own sub-aggregation state.
+    ///
+    /// Keyed by the segment's own representation and resolved to a real value
+    /// at harvest, the same way the keyed `terms` path does it, because two
+    /// segments number their terms differently and only the resolved key can
+    /// say two buckets are the same bucket.
+    TermsNested {
+        /// The fast fields this segment's buckets are built from. `collect`
+        /// is handed a borrow, and a new bucket's accumulators need the
+        /// shared handle, so the state keeps it.
+        ff: Arc<SegmentFastFields>,
+        buckets: HashMap<SegKey, (u64, SegAggs)>,
+        /// Set when the bucket ceiling was reached. Carried rather than
+        /// acted on here, because `collect` cannot fail: a half-counted
+        /// answer must not be returned as a whole one.
+        overflow: bool,
+    },
 }
+
+/// How many distinct buckets one `terms`-with-sub-aggregations may open in a
+/// segment before the request is refused.
+///
+/// Plain `terms` keeps a counter per value, which is cheap enough to let run.
+/// Sub-aggregations keep a whole accumulator set per value, so a high
+/// cardinality field turns into memory fast. Refusing is better than an
+/// out-of-memory kill, and saying the number is better than refusing quietly.
+const MAX_NESTED_TERMS_BUCKETS: usize = 65_536;
 
 /// One segment's aggregation state.
 pub struct SegAggs {
@@ -1175,6 +1382,39 @@ impl AggsPlan {
                                 })
                                 .collect(),
                         )
+                    }
+                    (
+                        SegAgg::TermsNested {
+                            buckets, overflow, ..
+                        },
+                        AggSpec::TermsNested { slot, children, .. },
+                    ) => {
+                        // Two segments number the same value differently, so
+                        // the key has to become the value itself before the
+                        // segments can be merged.
+                        let mut out: HashMap<AggKey, (u64, AggFruits)> =
+                            HashMap::with_capacity(buckets.len());
+                        for (key, (count, state)) in buckets {
+                            let Some(key) = key.resolve(ff, *slot) else {
+                                continue;
+                            };
+                            let fruits = children.harvest_segment(state, ff);
+                            match out.get_mut(&key) {
+                                Some((have, child)) => {
+                                    *have += count;
+                                    for (slot, value) in child.0.iter_mut().zip(fruits.0) {
+                                        slot.merge(value);
+                                    }
+                                }
+                                None => {
+                                    out.insert(key, (count, fruits));
+                                }
+                            }
+                        }
+                        AggFruit::TermsNested {
+                            buckets: out,
+                            overflow,
+                        }
                     }
                     // `for_segment` builds one node per spec, in order, so the pairs
                     // above are exhaustive in practice.

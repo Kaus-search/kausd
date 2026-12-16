@@ -448,9 +448,14 @@ Caveats:
   aggregation is still one — that counts documents.
 - `stats` over no values returns `{"count": 0, "min": null, "max": null,
   "sum": 0.0, "avg": null}`, matching what the engines people migrate from return.
-- Only `filter` nests. There are no sub-aggregations under `terms` or `range`, no
-  calendar-interval histogram, no percentile ranks, no nested/reverse-nested, no pipeline
-  aggregations.
+- `terms`, `filter` and `filters` nest; `range` and `date_histogram` do not. A
+  `filter` inside a `terms` bucket is refused by name, because a bucket's
+  accumulators are built after the segment reader is gone and a `filter`'s
+  predicate is compiled against it -- invert it, or ask alongside. A `terms`
+  with sub-aggregations opens at most 65,536 buckets a segment and refuses
+  past that, rather than running the process out of memory quietly.
+- No calendar-interval histogram, no percentile ranks, no nested/reverse-nested,
+  no pipeline aggregations.
 - Aggregations honour the request deadline; a search cut short returns partial
   aggregation results alongside `timed_out: true`.
 
@@ -1513,5 +1518,5 @@ parent/child joins. No percolation. No cross-index search — `/_search` with no
 index names the indices there are and refuses. No component templates — an
 [index template](#index-templates-and-rollover) is whole and cannot be composed
 from pieces. No `calendar_interval` on a histogram, no `percentile_ranks`, and
-no sub-aggregations other than under `filter` and `filters`. No distributed
+no sub-aggregations other than under `terms`, `filter` and `filters`. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).

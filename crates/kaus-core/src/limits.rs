@@ -485,6 +485,7 @@ mod tests {
         r.aggs.insert(
             "big".into(),
             Aggregation::Terms {
+                aggs: Default::default(),
                 field: "f".into(),
                 size: 1_000_000,
             },
@@ -545,6 +546,7 @@ mod tests {
             r.aggs.insert(
                 format!("a{i}"),
                 Aggregation::Terms {
+                    aggs: Default::default(),
                     field: "f".into(),
                     size: 10_000,
                 },

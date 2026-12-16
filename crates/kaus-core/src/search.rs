@@ -86,6 +86,15 @@ pub enum Aggregation {
         field: String,
         #[serde(default = "agg_size")]
         size: usize,
+        /// Aggregations run over the documents in each bucket.
+        ///
+        /// Empty -- the usual case -- keeps the whole-segment fast path,
+        /// which counts terms off the column without visiting documents.
+        /// Sub-aggregations need the documents, so declaring any turns that
+        /// path off for this aggregation, and the cost is visible in the
+        /// shape of the request rather than hidden.
+        #[serde(default)]
+        aggs: BTreeMap<String, Aggregation>,
     },
     Range {
         field: String,

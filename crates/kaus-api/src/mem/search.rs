@@ -774,21 +774,31 @@ pub fn aggregate(
             }
             serde_json::json!({ "buckets": buckets })
         }
-        Aggregation::Terms { field, size } => {
-            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-            for (d, _) in docs {
+        Aggregation::Terms { field, size, aggs } => {
+            // The documents of each bucket are kept, not just a count, so
+            // sub-aggregations can be run over them. `BTreeMap` keeps the
+            // keys ordered, which makes the tie-break below deterministic.
+            let mut grouped: BTreeMap<String, Vec<(&Document, f32)>> = BTreeMap::new();
+            for (d, s) in docs {
                 for k in keyword_of(&d.get(field)) {
-                    *counts.entry(k).or_insert(0) += 1;
+                    grouped.entry(k).or_default().push((*d, *s));
                 }
             }
-            let mut buckets: Vec<_> = counts.into_iter().collect();
-            buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut buckets: Vec<_> = grouped.into_iter().collect();
+            // Count descending, key ascending, matching the real engine.
+            buckets.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
             buckets.truncate(*size);
-            serde_json::json!({
-                "buckets": buckets.into_iter()
-                    .map(|(k, c)| serde_json::json!({"key": k, "doc_count": c}))
-                    .collect::<Vec<_>>()
-            })
+            let mut out = Vec::with_capacity(buckets.len());
+            for (key, members) in buckets {
+                let mut obj = serde_json::Map::new();
+                obj.insert("doc_count".into(), serde_json::json!(members.len()));
+                obj.insert("key".into(), serde_json::json!(key));
+                for (n, a) in aggs {
+                    obj.insert(n.clone(), aggregate(n, a, &members, matcher)?);
+                }
+                out.push(serde_json::Value::Object(obj));
+            }
+            serde_json::json!({ "buckets": out })
         }
         Aggregation::Range { field, ranges } => {
             let vals = numeric(field);

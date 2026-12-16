@@ -192,7 +192,7 @@ delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
 `case_insensitive`.
 
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
-`min`/`max`/`avg`/`sum`, and `filter` with sub-aggregations.
+`min`/`max`/`avg`/`sum`, and `terms`, `filter` and `filters` with sub-aggregations.
 
 **Dynamic mapping** — a field Kaus has never heard of is added to the schema
 from the value the document carries, the first time one arrives, exactly as

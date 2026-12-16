@@ -300,13 +300,11 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
     };
 
     match kind.as_str() {
-        "terms" => {
-            no_sub("terms")?;
-            Ok(Aggregation::Terms {
-                field: field(body)?,
-                size: body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize,
-            })
-        }
+        "terms" => Ok(Aggregation::Terms {
+            field: field(body)?,
+            size: body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize,
+            aggs: sub,
+        }),
         "cardinality" => {
             no_sub("cardinality")?;
             Ok(Aggregation::Cardinality {
