@@ -1506,7 +1506,7 @@ What is not there:
 
 ### Other absences, for the avoidance of doubt
 
-No approximate vector index: `knn` is exhaustive, so it is exact and linear.
+No approximate vector index *in the query path*: `knn` is exhaustive, so it is exact and linear. An HNSW graph is built, tested and measured in `crates/kaus-query/src/hnsw.rs`; it is not switched on because it builds at 1,500 vectors a second, which has to become a build-time-and-persist step first. See [docs/vector-search.md](docs/vector-search.md).
 No suggesters or "did you mean". No stop words. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
