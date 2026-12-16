@@ -90,7 +90,7 @@ difference:
 | Refused | Why, and what to do |
 |---|---|
 | `nested` | Nested documents match independently of their parent. Index them as their own index and join in the caller. |
-| `knn` | No vector search. |
+| `knn` | Supported as a query clause, exhaustively: every neighbour returned is the true nearest, and the cost is linear in the index. `num_candidates` is refused, because there is no approximate search to tune. |
 | `more_like_this` | Not implemented. |
 | `span_near`, `span_term`, `span_or`, `span_not`, `span_first` | Not implemented. |
 | `geo_distance`, `geo_bounding_box`, `geo_shape`, `geo_polygon` | No geo types. |

@@ -410,7 +410,7 @@ kausctl index create my-index schema.json
 | `nested` | Nested documents match independently of their parent. Flattening would change which documents match, silently. |
 | `geo_point`, `geo_shape` | No geospatial support. |
 | `ip` | No IP type; a `keyword` would not give you range or CIDR matching. |
-| `dense_vector`, `knn_vector` | No vector search. |
+| `dense_vector`, `knn_vector` | Supported. `dims` or `dimension` carries over, as does `similarity` (cosine, dot_product, l2_norm). `index_options` is reported as an approximation: search here is exhaustive and has nothing to tune. |
 | `*_range` | Range fields hold an interval per document; Kaus holds a value. |
 | `completion` | Kaus does search-as-you-type with `search_as_you_type` on a text field instead, which you declare yourself. |
 

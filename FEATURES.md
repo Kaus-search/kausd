@@ -1500,17 +1500,18 @@ What is not there:
   together, recoverably. Until then a sharded index is refused.
 - **There is no native `/v1` route for it**, only the Elasticsearch-compatible
   one.
-- **No reindex API.** Moving to a schema that is not a pure addition is still
-  create-and-reload, though [index aliases](#api-surface) now make the cutover
-  invisible to clients.
+- **`_reindex` copies between two Kaus indices**, so moving to a schema that
+  is not a pure addition no longer means reloading from the source of truth.
+  There is no remote source: it will not read from another cluster.
 
 ### Other absences, for the avoidance of doubt
 
 No approximate vector index: `knn` is exhaustive, so it is exact and linear.
-No suggesters or "did you mean". No stop words or synonyms. Highlighting returns one fragment per field rather than several. No nested documents or parent/child joins. No
-percolation. No cross-index search — `/_search` with no index names the indices
-there are and refuses. No component templates — an
+No suggesters or "did you mean". No stop words or synonyms. Highlighting
+returns one fragment per field rather than several. No nested documents or
+parent/child joins. No percolation. No cross-index search — `/_search` with no
+index names the indices there are and refuses. No component templates — an
 [index template](#index-templates-and-rollover) is whole and cannot be composed
-from pieces. No reindex API. No date-histogram,
-percentile, or sub-aggregations other than under `filter`. No distributed
+from pieces. No `calendar_interval` on a histogram, no `percentile_ranks`, and
+no sub-aggregations other than under `filter` and `filters`. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).
