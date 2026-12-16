@@ -117,6 +117,26 @@ an index gets wrong: a document that never existed must still be absent, and a
 *deleted* document must not be resurrected by the miss path, since the index
 still holds it until the segment merges.
 
+## On a running server
+
+```bash
+kausd --data-dir ./data --doc-cache-entries 1000000
+```
+
+Two servers, the same 200,000-document corpus loaded into each over HTTP:
+
+| | documents | RSS | `GET /mail/_doc/doc-0` |
+|---|---:|---:|---|
+| no cap | 200,000 | 172 MB | found |
+| `--doc-cache-entries 20000` | 200,000 | 134 MB | found |
+
+The first document written is long past the cap and still comes back whole,
+which is the part that had to be true. The 38 MB is real but small, because
+200,000 records is only about 26 MB and most of a server's resident set at
+that size is other things. That is the point of the advice below: at this
+scale the cap is not worth setting. It is worth setting where 130 bytes a
+document has become gigabytes.
+
 ## What a cap costs
 
 **Snapshots.** `persist` walks the resident records, so with a cap set it

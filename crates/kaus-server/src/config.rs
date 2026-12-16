@@ -192,6 +192,26 @@ pub struct Config {
     #[arg(long, env = "KAUS_WRITER_HEAP_MB", default_value_t = 0)]
     pub writer_heap_mb: usize,
 
+    /// Most document-store records to keep in memory per shard. `0` keeps
+    /// every one of them, which is the default and what earlier versions did.
+    ///
+    /// The document store holds one small entry per document -- about 130
+    /// bytes once bodies have been compacted to disk -- and that is the only
+    /// part of this engine whose memory grows with document count. The
+    /// inverted index is memory-mapped and was never required to fit.
+    ///
+    /// Set, the store becomes a cache over the index: an evicted record is
+    /// rebuilt from the index on the next read or write, body and version
+    /// both. Resident memory then stops tracking the corpus -- measured flat
+    /// at 8 MB from 300 thousand to 2 million documents. It also stops
+    /// document-store snapshots working, because a snapshot of a cache is a
+    /// file that looks complete and is not; the index is what to back up.
+    ///
+    /// Not worth setting below a few tens of millions of documents per
+    /// shard. See `docs/memory.md`.
+    #[arg(long, env = "KAUS_DOC_CACHE_ENTRIES", default_value_t = 0)]
+    pub doc_cache_entries: usize,
+
     /// Write streams per index.
     ///
     /// A stream is one write-ahead log, one writer and one apply gate. A write
@@ -665,6 +685,8 @@ impl Config {
             search_threads: 1,
             writer_threads: 2,
             writer_heap_mb: 0,
+            // Unbounded: hold every record, as before.
+            doc_cache_entries: 0,
             write_streams: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             kafka_brokers: None,
