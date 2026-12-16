@@ -390,7 +390,7 @@ impl MemEngine {
     }
 }
 
-fn source_json(doc: &Document) -> serde_json::Value {
+pub(crate) fn source_json(doc: &Document) -> serde_json::Value {
     serde_json::to_value(doc).unwrap_or(serde_json::Value::Null)
 }
 

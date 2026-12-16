@@ -90,6 +90,33 @@ was being honoured and the memory was not. Shrinking the table once it is
 mostly empty took it to 8 MB. The measurement is what caught it; the record
 count alone looked fine.
 
+## The bug the end-to-end test found
+
+The store evicts correctly. The version round-trips through the index
+correctly. Both have unit tests and both passed. The two were still wired
+together wrongly, and only a test that went through the whole engine showed
+it.
+
+The **read** path was taught to rebuild an evicted record from the index. The
+**write** path was not, and `put` derives a document's next version from what
+the store currently holds. Against an evicted record that is nothing, so:
+
+- a compare-and-set compared against version zero and refused — loud, visible,
+  annoying;
+- an ordinary write numbered the fourth version of a document as its first —
+  **silent**, and every later compare-and-set against that document would then
+  have been deciding on a fiction.
+
+The second is the one that matters. Nothing would have reported it. The fix is
+that a bounded store is given the record back from the index before it is
+written to, and both cases now have tests — including the quiet one, which is
+the test worth having.
+
+Two other end-to-end cases are tested because they are the ones a cache over
+an index gets wrong: a document that never existed must still be absent, and a
+*deleted* document must not be resurrected by the miss path, since the index
+still holds it until the segment merges.
+
 ## What a cap costs
 
 **Snapshots.** `persist` walks the resident records, so with a cap set it

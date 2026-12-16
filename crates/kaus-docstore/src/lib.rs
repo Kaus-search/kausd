@@ -462,6 +462,46 @@ impl MemDocStore {
         self.generation.fetch_max(generation + 1, Ordering::AcqRel);
     }
 
+    /// Put an evicted record back, if it is still absent.
+    ///
+    /// Needed on the **write** path, not just the read path. `put` derives
+    /// the next version from what it holds, so against an evicted record it
+    /// would see no version at all: a compare-and-set would compare against
+    /// zero and refuse, and an unconditional write would reset the version
+    /// to one. The second is silent, and rewinding a version is exactly the
+    /// corruption the index's version column exists to prevent -- so a
+    /// bounded store must be given the record back before it is written to.
+    ///
+    /// Does nothing if the record is already resident, so a concurrent
+    /// writer that got there first is not overwritten with a stale read.
+    ///
+    /// Returns whether it inserted.
+    pub fn hydrate(&self, id: &DocId, version: Version, value: serde_json::Value) -> Result<bool> {
+        let mut guard = self.shards[self.shard_of(id)].write();
+        if guard.contains_key(id.as_str()) {
+            return Ok(false);
+        }
+        let (body, _) = self.encode(serde_json::to_vec(&value)?)?;
+        guard.insert(
+            Arc::from(id.as_str()),
+            Record {
+                version,
+                body,
+                // It came from the index, so the index can answer for it:
+                // evictable again straight away.
+                written_at: 0,
+                touched: Arc::new(AtomicU64::new(self.clock.fetch_add(1, Ordering::Relaxed))),
+            },
+        );
+        Ok(true)
+    }
+
+    /// Whether this store has a cap, and is therefore a cache whose misses
+    /// a caller must answer from the index rather than treat as absence.
+    pub fn is_bounded(&self) -> bool {
+        self.capacity.is_some()
+    }
+
     /// Records resident now.
     pub fn resident(&self) -> usize {
         self.shards.iter().map(|s| s.read().len()).sum()

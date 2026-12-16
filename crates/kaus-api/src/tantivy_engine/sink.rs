@@ -95,6 +95,30 @@ impl EngineSink {
         }
         Ok(ids)
     }
+
+    /// Give an evicted record back to the store before writing to it.
+    ///
+    /// Cheap and skipped entirely when the store is unbounded, which is the
+    /// default: there, a miss means the document does not exist and an index
+    /// lookup on every first write of an id would be pure cost.
+    fn hydrate_for_write(&self, id: &DocId) -> Result<()> {
+        if !self.docs.is_bounded() || self.docs.get(id)?.is_some() {
+            return Ok(());
+        }
+        let Some((doc, Some(version))) =
+            self.index().reader().get_document_versioned(id.as_str())?
+        else {
+            // Either the document genuinely does not exist, or it predates
+            // the version column. In the first case there is nothing to
+            // hydrate and `put` is right to start at version one. In the
+            // second, `doc_get` refuses loudly rather than guessing, and the
+            // same reasoning applies here: without the version there is
+            // nothing faithful to restore.
+            return Ok(());
+        };
+        self.docs.hydrate(id, version, source_json(&doc))?;
+        Ok(())
+    }
 }
 
 impl IndexSink for EngineSink {
@@ -104,6 +128,13 @@ impl IndexSink for EngineSink {
         // written -- otherwise a schema error would leave a document-store
         // record for a document that was never indexed.
         self.index().validate_doc(doc)?;
+        // If the store is a bounded cache, a record it does not hold may
+        // simply have been evicted, and `put` derives the next version from
+        // what it holds. Against an evicted record a compare-and-set would
+        // compare against nothing and refuse, and an unconditional write
+        // would reset the version to one -- silently, which is worse. So
+        // give the record back first, from the index, which has it.
+        self.hydrate_for_write(&doc.id)?;
         // Then the document store, because it is the store that can refuse a
         // compare-and-set, and a failed one must leave the index untouched. It
         // writes exactly once, so the version reported is the version stored.
@@ -151,7 +182,15 @@ impl IndexSink for EngineSink {
     }
 
     fn commit(&self) -> Result<()> {
-        self.inner.commit()
+        self.inner.commit()?;
+        // The index can now answer for everything written before this point,
+        // so the document store may evict those records if it has a cap.
+        // After the commit, never before: releasing a record the index
+        // cannot yet serve would turn an acknowledged write into a missing
+        // document, and nothing downstream can detect that.
+        self.docs
+            .committed_through(self.index().generation().saturating_sub(1));
+        Ok(())
     }
 
     fn persist(&self, dir: &Path) -> Result<()> {

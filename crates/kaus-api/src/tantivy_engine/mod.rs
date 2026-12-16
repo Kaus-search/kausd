@@ -110,6 +110,20 @@ pub struct EngineOptions {
     /// Size at which the log rolls to a new segment, and so the granularity at
     /// which a checkpoint can give log space back.
     pub wal_segment_bytes: u64,
+    /// Most document-store records to keep resident per shard, or `None` to
+    /// keep every one of them -- the default, and what every deployment did
+    /// before this existed.
+    ///
+    /// Set, the document store becomes a bounded cache over the index: a
+    /// record evicted from it is rebuilt from the index on the next read,
+    /// body and version both. That bounds resident memory, which otherwise
+    /// grows with document count whatever the index size. It also makes
+    /// `persist` refuse, because a snapshot of a cache is a file that looks
+    /// complete and is not. See `docs/memory.md` for the measurements and
+    /// for what the cap costs.
+    ///
+    /// Not worth setting below a few tens of millions of documents.
+    pub doc_cache_entries: Option<usize>,
     /// Tantivy writer heap, per index.
     pub writer_heap_bytes: usize,
     /// Tantivy indexing threads per index. See `kaus_index::DEFAULT_WRITER_THREADS`.
@@ -193,6 +207,8 @@ impl Default for EngineOptions {
             object_replication: None,
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
+            // Unbounded: today's behaviour, unchanged.
+            doc_cache_entries: None,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
             peers: BTreeMap::new(),
             writer_threads: kaus_index::DEFAULT_WRITER_THREADS,
@@ -2341,10 +2357,15 @@ impl TantivyEngine {
         // It is rebuilt on open either way, from the snapshot and the log, so
         // whatever a previous run left there is not state.
         let bodies = dir.join("bodies.dat");
-        let docs = Arc::new(if has_files(&live.docs) {
-            MemDocStore::restore_with_spill(&live.docs, &bodies)?
-        } else {
-            MemDocStore::with_spill(&bodies)?
+        let docs = Arc::new({
+            let mut docs = if has_files(&live.docs) {
+                MemDocStore::restore_with_spill(&live.docs, &bodies)?
+            } else {
+                MemDocStore::with_spill(&bodies)?
+            };
+            // The cap is per shard, because each shard has its own store.
+            docs.set_capacity(self.opts.doc_cache_entries);
+            docs
         });
         let index = Arc::new(KausIndex::open_with(
             &live.index,
@@ -4446,6 +4467,12 @@ impl Engine for TantivyEngine {
                     source,
                 }));
             }
+            // A miss in the store is not an answer when the store is a
+            // bounded cache: the record may simply have been evicted. The
+            // index carries body and version both, so it can rebuild it.
+            if let Some(doc) = rebuild_from_index(ctx, id)? {
+                return Ok(Some(doc));
+            }
         }
         Ok(None)
     }
@@ -4753,6 +4780,37 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<TantivyEngine>();
 };
+
+/// Rebuild a document the store no longer holds, from the index.
+///
+/// Only reached when the store has a cap, because without one a miss
+/// means the document does not exist and this would be a wasted index
+/// lookup on every 404.
+fn rebuild_from_index(ctx: &IndexCtx, id: &DocId) -> Result<Option<StoredDoc>> {
+    if !ctx.docs.is_bounded() {
+        return Ok(None);
+    }
+    let Some((doc, version)) = ctx.index.reader().get_document_versioned(id.as_str())? else {
+        return Ok(None);
+    };
+    // A document written before the version column existed cannot be
+    // rebuilt faithfully: reporting a version it never had would let a
+    // compare-and-set succeed against a guess. Refusing is the only
+    // honest answer, and it cannot happen on an index written by a
+    // version of Kaus that has a cap to set.
+    let Some(version) = version else {
+        return Err(KausError::Storage(format!(
+            "document `{id}` was evicted from the store and the index \
+             holds no version for it, so it predates the version column \
+             and cannot be rebuilt: reindex, or run without a cap"
+        )));
+    };
+    Ok(Some(StoredDoc {
+        id: id.clone(),
+        version,
+        source: crate::mem::source_json(&doc),
+    }))
+}
 
 /// What happens to a write a deposed leader accepts.
 ///
