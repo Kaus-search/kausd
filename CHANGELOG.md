@@ -5,6 +5,79 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## 1.4.0 — grouping that nests, ranking in two phases, and a graph not switched on
+
+**Sub-aggregations under `terms`.** Group by region, then by rep, then take
+the statistics of each, in one request rather than N+1:
+
+    north  n=3
+        ada   n=2 sum=400.0
+        bob   n=1 sum=200.0
+    east   n=1
+        dee   n=1 sum=1000.0
+
+A plain `terms` keeps its whole-segment fast path, which counts straight off
+the column without visiting a document; declaring sub-aggregations turns that
+off, so the cost is visible in the shape of the request. A `filter` inside a
+`terms` bucket is **refused by name** — a bucket's accumulators are built
+after the segment reader is gone, and a `filter`'s predicate is compiled
+against it — and the message says to invert it. At most 65,536 buckets a
+segment, because each carries a whole accumulator set; past that the request
+is refused rather than the process being killed.
+
+**Two-phase ranking.** A `rerank` block re-scores the best `window` of the
+first phase, so an expensive ranking function costs `window` documents rather
+than every match. `score()` inside the expression is the first phase's score,
+so it refines rather than replaces.
+
+What it costs, measured — twenty documents whose relevance runs exactly
+opposite to a `quality` field, top three:
+
+    no rerank                        0, 1, 2
+    rerank on quality, window 20    19, 18, 17
+    rerank on quality, window 5      4, 3, 2
+
+**Read the third line.** A window of five means the second phase never saw
+document 19, so it cannot come back, and nothing in the response says so.
+That is the trade the split is, and it is in the docs, the type and a test
+named for it rather than left to be discovered. Per shard; there is no third
+phase over the merged set.
+
+**An HNSW graph, built and measured and not switched on.** Reproducible —
+a node's level comes from hashing its document id, not an RNG, so the graph
+does not depend on insertion order or a seed, and a test builds the same
+points forwards and backwards and compares every edge. Recall against brute
+force, published including the row that looks worst:
+
+    uniform 10,000 x 64    ef=128  0.983
+    uniform 50,000 x 64    ef=128  0.872
+    uniform 50,000 x 256   ef=128  0.376
+    clustered 20,000 x 64  ef=128  0.980
+
+It builds at about 1,500 vectors a second where hnswlib manages 20,000 to
+50,000, so a graph built lazily on first use would mean an eleven-minute
+first query on a million vectors. Switching it on needs the graph built when
+a segment is written and persisted beside it, which is work on the segment
+lifecycle rather than on the graph. Until then exhaustive `knn` is both
+correct and the faster thing to ship.
+
+### Still not there
+
+No third ranking phase on the coordinator. No sub-aggregations under `range`
+or `date_histogram`, no grouping over a computed expression, no top-N by
+score inside a bucket. No approximate vector index in the query path. No
+quantisation: a 768-dimension `f32` vector is 3 KB a document.
+
+### Also
+
+A `terms` aggregation and a benchmark both got more honest. The comparison
+script now records the CPU, core count, RAM and version it ran on and prints
+a block ready to paste into an issue, and `docs/comparison-results.md` says
+plainly that no one outside has run it yet. It also states, in the same size
+of type as the wins, that OpenSearch indexes faster than Kaus with both left
+open — 57,736 against 42,572 — and that what differs is the cost of securing
+it.
+
 ## 1.3.0 — nearest neighbours, things over time, and things at the tail
 
 **Vector search.** `knn` over a `dense_vector` field, as a query clause and
