@@ -179,14 +179,23 @@ pub struct Config {
     #[arg(long, env = "KAUS_WRITER_THREADS", default_value_t = 2)]
     pub writer_threads: usize,
 
-    /// Megabytes of indexing buffer per index, divided across the indexing
-    /// threads.
+    /// Megabytes of indexing buffer **per shard**, divided across that
+    /// shard's indexing threads.
+    ///
+    /// Note the asymmetry with `--writer-threads`, which is a budget for the
+    /// whole index and is divided between its shards. This is not: an index
+    /// with eight shards and `--writer-heap-mb 2048` holds 16 GB of
+    /// indexing buffer, not 2 GB. Plan memory from the product, not the
+    /// number typed here.
     ///
     /// A thread seals a segment when its share fills, so this and
     /// `--writer-threads` together decide how large a segment gets and how
     /// much there is to merge afterwards. Tantivy refuses less than about
-    /// 15 MB a thread; a value too small for the thread count is raised to
-    /// meet it rather than failing to start, and the raise is logged.
+    /// 15 MB a thread and more than 4 GB a thread; too small for the thread
+    /// count is raised to meet it rather than failing to start, and the raise
+    /// is logged. Too large is refused when the index is created, naming the
+    /// arena -- eight shards, sixteen threads and 8192 MB gives two threads a
+    /// shard with 4096 MB each, which is over that ceiling.
     ///
     /// `0` keeps the built-in default of 128 MB.
     #[arg(long, env = "KAUS_WRITER_HEAP_MB", default_value_t = 0)]
