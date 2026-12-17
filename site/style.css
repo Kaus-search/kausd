@@ -45,8 +45,11 @@
   --mono: "Geist Mono", ui-monospace, "SF Mono", SFMono-Regular,
           "JetBrains Mono", Menlo, Consolas, monospace;
 
-  --wrap: 75rem;
-  --gut: clamp(1.1rem, 4vw, 2.25rem);
+  /* Nest's own container runs to 1920px and keeps the *text* narrow inside
+     it, rather than keeping the container narrow. Same here: the shell is
+     wide, and the things that must stay readable carry their own measure. */
+  --wrap: 1920px;   /* their container's own cap */
+  --gut: clamp(1.1rem, 3.5vw, 3.5rem);
   --r: 14px;
   --r-sm: 9px;
 }
@@ -78,7 +81,8 @@ body {
 
 h1, h2, h3, h4 { font-weight: 800; letter-spacing: -.035em; line-height: 1.08; margin: 0; }
 
-h1 { font-size: clamp(2.3rem, 4.6vw, 3.5rem); text-wrap: balance; }
+h1 { font-size: clamp(2.3rem, 4.6vw, 3.5rem); text-wrap: balance;
+     margin-bottom: 1.6rem; }
 h2 { font-size: clamp(1.9rem, 4vw, 2.9rem); letter-spacing: -.032em; }
 h3 { font-size: 1.0625rem; font-weight: 700; letter-spacing: -.016em; line-height: 1.35; }
 
@@ -120,13 +124,14 @@ code {
 }
 
 .lede {
-  font-size: clamp(1.05rem, 1.75vw, 1.28rem);
+  font-size: clamp(1.05rem, 1.75vw, 1.3rem);
   line-height: 1.6;
   color: var(--text-2);
-  max-width: 40rem;
+  max-width: 42rem;
 }
 
-.sub { font-size: 1.05rem; color: var(--text-2); max-width: 44rem; }
+.sub { font-size: 1.05rem; color: var(--text-2); max-width: 46rem; }
+section > .wrap > h2 { max-width: 20ch; }
 
 .fine { font-size: .9rem; color: var(--text-3); }
 
@@ -223,8 +228,9 @@ section h2 { margin-bottom: 1.15rem; }
 
 .hero-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr);
-  gap: clamp(2rem, 4.5vw, 3.75rem);
+  grid-template-columns: minmax(0, 42rem) minmax(0, 48rem);
+  justify-content: space-between;
+  gap: clamp(2rem, 4.5vw, 4.5rem);
   align-items: center;
 }
 .hero-grid > * { min-width: 0; }
@@ -327,6 +333,9 @@ tr.hi td:first-child { color: var(--accent); font-weight: 600; box-shadow: inset
 
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
          gap: 1rem; margin-top: 2.8rem; }
+/* Six of them, so three across divides evenly and a wide screen does not
+   leave one card alone on a second row. */
+@media (min-width: 72rem) { .cards { grid-template-columns: repeat(3, 1fr); } }
 
 .card {
   background: linear-gradient(180deg, var(--surface-2), var(--surface));
@@ -351,8 +360,9 @@ tr.hi td:first-child { color: var(--accent); font-weight: 600; box-shadow: inset
 
 /* ---- split ------------------------------------------------------------- */
 
-.split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-         gap: clamp(2rem, 5vw, 4rem); align-items: center; }
+.split { display: grid; grid-template-columns: minmax(0, 42rem) minmax(0, 48rem);
+         justify-content: space-between;
+         gap: clamp(2rem, 5vw, 4.5rem); align-items: center; }
 .split > * { min-width: 0; }
 @media (max-width: 64rem) { .split { grid-template-columns: 1fr; align-items: start; } }
 
@@ -411,15 +421,23 @@ tr.hi td:first-child { color: var(--accent); font-weight: 600; box-shadow: inset
 
 .docs {
   display: grid;
-  grid-template-columns: 16.5rem minmax(0, 1fr) 13.5rem;
-  gap: clamp(1.5rem, 3.5vw, 3.25rem);
+  /* The middle column is capped rather than fluid: on a wide monitor the
+     shell should get wider and the line length should not. The spare width
+     goes into the gaps, which puts the menu near the left edge and the
+     on-this-page rail near the right, as docs.nestjs.com does. */
+  grid-template-columns: 17rem minmax(0, 51rem) 15rem;
+  justify-content: space-between;
+  gap: clamp(1.5rem, 3vw, 3.5rem);
   align-items: start;
-  width: min(84rem, 100% - var(--gut) * 2);
+  width: min(var(--wrap), 100% - var(--gut) * 2);
   margin-inline: auto;
   padding-block: 2.75rem 5rem;
 }
 
-@media (max-width: 78rem) { .docs { grid-template-columns: 15rem minmax(0, 1fr); } .toc { display: none; } }
+@media (max-width: 82rem) {
+  .docs { grid-template-columns: 16rem minmax(0, 1fr); justify-content: stretch; }
+  .toc { display: none; }
+}
 @media (max-width: 58rem) { .docs { grid-template-columns: 1fr; } }
 
 /* ---- sidebar ---- */
