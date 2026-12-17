@@ -823,6 +823,201 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    // ---- the helpers the subcommands are built out of -------------------
+    //
+    // These are pure and were untested: every existing test drove clap or a
+    // validator, so the formatting and encoding the user actually sees was
+    // only ever exercised by running the binary.
+
+    #[test]
+    fn urlencode_leaves_the_unreserved_set_alone_and_escapes_the_rest() {
+        // RFC 3986 unreserved: these must survive untouched, or a perfectly
+        // ordinary index name comes back percent-mangled.
+        let keep = "AZaz09-_.~";
+        assert_eq!(urlencode(keep), keep);
+
+        assert_eq!(urlencode("a b"), "a%20b");
+        assert_eq!(urlencode("a&b=c"), "a%26b%3Dc");
+        assert_eq!(urlencode("a/b?c#d"), "a%2Fb%3Fc%23d");
+        assert_eq!(urlencode("+"), "%2B");
+        assert_eq!(urlencode("%"), "%25");
+    }
+
+    #[test]
+    fn urlencode_escapes_every_byte_of_a_multibyte_character() {
+        // Telugu is the case this project exists to get right. The encoding is
+        // per byte of UTF-8, upper-case hex, and must round-trip.
+        let enc = urlencode("ర");
+        assert_eq!(enc, "%E0%B0%B0");
+        assert!(
+            !enc.contains(|c: char| c.is_ascii_lowercase()),
+            "hex digits must be upper case: {enc}"
+        );
+    }
+
+    #[test]
+    fn compact_counts_characters_not_bytes() {
+        // The truncation is `chars().take(93)`, deliberately: counting bytes
+        // would cut a Telugu character in half and produce invalid UTF-8 in
+        // the middle of a terminal line.
+        let long = Value::String("అ".repeat(200));
+        let out = compact(&long);
+        assert!(out.ends_with("..."), "expected a truncation, got {out}");
+        assert_eq!(out.chars().count(), 96, "93 kept plus the ellipsis");
+        // And it is still valid text, not a split character.
+        assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn compact_leaves_a_short_value_exactly_as_it_was() {
+        let v = serde_json::json!({"a": 1});
+        assert_eq!(compact(&v), v.to_string());
+        assert!(!compact(&v).ends_with("..."));
+
+        // Exactly at the boundary: 96 characters is short enough to keep.
+        let edge = Value::String("x".repeat(94)); // 94 + 2 quotes = 96
+        assert_eq!(compact(&edge).chars().count(), 96);
+        assert!(!compact(&edge).ends_with("..."));
+    }
+
+    #[test]
+    fn read_input_tells_inline_json_from_a_path() {
+        // Inline, both shapes, and with leading space -- the check trims.
+        assert_eq!(read_input(r#"{"a":1}"#).unwrap(), r#"{"a":1}"#);
+        assert_eq!(read_input("  [1,2]").unwrap(), "  [1,2]");
+
+        // A path that does not exist is an error naming the path, not a
+        // silent fallback to treating the argument as a document.
+        let err = read_input("/no/such/file.json").unwrap_err().to_string();
+        assert!(err.contains("/no/such/file.json"), "error was: {err}");
+    }
+
+    #[test]
+    fn read_input_reads_a_real_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("body.json");
+        std::fs::write(&f, r#"{"query":{"match_all":{}}}"#).unwrap();
+        let text = read_input(f.to_str().unwrap()).unwrap();
+        assert!(text.contains("match_all"));
+    }
+
+    #[test]
+    fn read_json_names_the_argument_when_the_json_is_bad() {
+        let err = read_json("{not json}").unwrap_err().to_string();
+        assert!(
+            err.contains("{not json}"),
+            "the message should quote what was given: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_schema_fills_in_the_name_from_the_command_line() {
+        // The schema body need not repeat the index name; the CLI supplies it.
+        // `fields` is a list, not a map -- a map is the mistake people make,
+        // and it has to be caught here rather than by the server.
+        let body = serde_json::json!({
+            "fields": [{"name": "t", "type": "text"}]
+        });
+        validate_schema("books", &body).expect("a body without a name is fine");
+
+        // A name already present is not overwritten into an error.
+        let named = serde_json::json!({
+            "name": "books",
+            "fields": [{"name": "t", "type": "text"}]
+        });
+        validate_schema("books", &named).unwrap();
+
+        // And the common mistake is refused locally, before any round trip.
+        let as_map = serde_json::json!({"fields": {"t": {"type": "text"}}});
+        let err = validate_schema("books", &as_map).unwrap_err().to_string();
+        assert!(err.contains("not a valid index schema"), "error was: {err}");
+    }
+
+    #[test]
+    fn validate_search_rejects_a_body_that_is_not_an_object() {
+        let err = validate_search("books", &serde_json::json!([1, 2, 3]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a JSON object"), "error was: {err}");
+    }
+
+    #[test]
+    fn check_renders_the_servers_error_envelope_when_there_is_one() {
+        let ctx = Ctx {
+            client: Client::new(),
+            base: "http://127.0.0.1:8080".into(),
+            json: false,
+        };
+
+        // The shape kausd actually returns.
+        let body = serde_json::json!({
+            "error": {"type": "index_not_found_exception", "message": "index not found: books"}
+        });
+        let err = ctx
+            .check(StatusCode::NOT_FOUND, &body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("index_not_found_exception"), "{err}");
+        assert!(err.contains("404"), "{err}");
+        assert!(err.contains("index not found: books"), "{err}");
+    }
+
+    #[test]
+    fn check_falls_back_to_the_whole_body_when_the_envelope_is_missing() {
+        let ctx = Ctx {
+            client: Client::new(),
+            base: "http://127.0.0.1:8080".into(),
+            json: false,
+        };
+
+        // A proxy or a load balancer can answer with something that is not the
+        // server's envelope at all. That must still surface, not be swallowed.
+        let body = serde_json::json!({"oops": true});
+        let err = ctx
+            .check(StatusCode::BAD_GATEWAY, &body)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("502"), "{err}");
+        assert!(err.contains("oops"), "{err}");
+
+        // Success is never an error, whatever the body looks like.
+        ctx.check(StatusCode::OK, &body).unwrap();
+        ctx.check(StatusCode::CREATED, &serde_json::json!(null))
+            .unwrap();
+    }
+
+    #[test]
+    fn raw_decides_whether_the_human_branch_runs() {
+        let mk = |json| Ctx {
+            client: Client::new(),
+            base: "http://127.0.0.1:8080".into(),
+            json,
+        };
+        // --json prints the JSON and suppresses the formatted output.
+        assert!(!mk(true).raw(&serde_json::json!({"a": 1})));
+        // Without it, nothing is printed here and the caller formats.
+        assert!(mk(false).raw(&serde_json::json!({"a": 1})));
+    }
+
+    #[test]
+    fn print_hits_survives_every_field_being_absent() {
+        // Every lookup in print_hits has a default. This asserts they are
+        // really all defaulted: a response missing `hits`, `total`, `took_ms`
+        // and the rest must print something rather than panic.
+        print_hits(&serde_json::json!({}));
+        print_hits(&serde_json::json!({"hits": []}));
+        print_hits(&serde_json::json!({
+            "total": 2, "took_ms": 7, "timed_out": true,
+            "hits": [
+                {"id": "a", "score": 1.5, "source": {"t": "x"},
+                 "inner_hits": [{"id": "a1", "score": 0.5, "source": {}}]},
+                {}
+            ],
+            "aggs": {"byTag": {"buckets": []}},
+            "cursor": "abc"
+        }));
+    }
+
     #[test]
     fn cli_is_well_formed() {
         Cli::command().debug_assert();

@@ -148,6 +148,11 @@ ENV KAUS_DASHBOARD_DIR=/usr/share/kaus/dashboard \
     KAUS_LOG_LEVEL=info \
     RUST_BACKTRACE=1
 
+# The healthcheck, as a script: it has to read /proc/1/cmdline, which does not
+# fit in a Dockerfile string.
+COPY docker/healthcheck.sh /usr/local/bin/kaus-healthcheck
+RUN chmod 0755 /usr/local/bin/kaus-healthcheck
+
 # Index segments, the write-ahead log and snapshot staging all live here. A
 # replica that loses this directory is not broken — it restores a snapshot and
 # replays — but it is slow to come back, so give it a real volume.
@@ -161,10 +166,13 @@ EXPOSE 8080
 # would mark a perfectly healthy, still-replaying container unhealthy.
 #
 # `start-period` still gives a slow start some grace before failures count.
-# The port is read back out of KAUS_ADDR so overriding the address keeps this
-# check pointing at the right place.
+#
+# The port is resolved by docker/healthcheck.sh rather than inline, because
+# inline it was wrong: `--addr` wins over `KAUS_ADDR`, so expanding the env
+# var probed 8080 on any container started with `--addr`, forever, while the
+# server answered perfectly on the port it was actually given.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=60s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${KAUS_ADDR##*:}/healthz" || exit 1
+    CMD ["/usr/local/bin/kaus-healthcheck"]
 
 USER 65532:65532
 WORKDIR /var/lib/kaus

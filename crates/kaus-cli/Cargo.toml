@@ -19,3 +19,8 @@ tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+# Only for the helper tests: read_input has a real-file branch, and a real
+# file is the only way to exercise it.
+tempfile.workspace = true
