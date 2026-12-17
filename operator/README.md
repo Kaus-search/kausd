@@ -735,7 +735,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/kaus-search/kaus-operator:0.1.0 operator/
+docker build -t ghcr.io/kaus-search/kaus-operator:1.6.0 operator/
 ```
 
 ## Dependencies

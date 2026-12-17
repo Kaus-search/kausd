@@ -118,6 +118,13 @@ jobs:
       - run: cargo build
       - run: cargo test
 
+      # The Deployment pins the operator image by tag, and nothing rewrites
+      # that pin at release time. It drifted to 0.1.0 -- a tag never published
+      # -- so `kubectl apply -k operator` gave ImagePullBackOff with "manifest
+      # unknown" to anyone following the install instructions.
+      - name: the operator image pin matches the version that will be published
+        run: ../scripts/check-operator-image-tag.sh
+
       # The CRD in operator/crds/ is generated from the Rust types. If someone
       # changes `spec` without regenerating, a cluster gets a schema that does
       # not match the controller. Fail here rather than in production.
