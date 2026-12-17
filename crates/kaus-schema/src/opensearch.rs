@@ -420,9 +420,11 @@ fn walk(
             approximations.push(Unsupported {
                 field: path.to_string(),
                 source_type: format!("date, format `{fmt}`"),
-                reason: "Kaus dates are epoch milliseconds only. Convert this field \
-                         as the documents are migrated; an ISO 8601 string will be \
-                         rejected"
+                reason: "stored as epoch milliseconds. An ISO 8601 string is \
+                         accepted on the way in and converted, so documents do \
+                         not have to be rewritten, but it is what comes back out: \
+                         a client that compares the returned value to the string \
+                         it sent will not match"
                     .into(),
             });
             Some(FieldType::Date)
@@ -490,6 +492,43 @@ fn walk(
             // reverse would reject documents the source cluster accepted.
             multi: !is_json,
         });
+    }
+}
+
+#[cfg(test)]
+mod date_note_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The note on a date field used to say an ISO 8601 string "will be
+    /// rejected". It is not: `kaus-es`'s coercion turns one into epoch
+    /// milliseconds, and `an_iso_date_becomes_epoch_milliseconds` has
+    /// asserted so for as long as that code has existed. A migrator reading
+    /// the old note would have converted every date in their corpus for
+    /// nothing. This pins the wording to the behaviour.
+    #[test]
+    fn the_date_note_does_not_claim_iso_is_rejected() {
+        let t = translate(
+            "i",
+            "id",
+            &json!({"mappings": {"properties": {"at": {"type": "date"}}}}),
+        )
+        .expect("translates");
+        let note = t
+            .approximations
+            .iter()
+            .find(|u| u.field == "at")
+            .expect("a date field is noted");
+        assert!(
+            !note.reason.contains("rejected"),
+            "the note still says an ISO string is rejected: {}",
+            note.reason
+        );
+        assert!(
+            note.reason.contains("accepted"),
+            "the note should say an ISO string is accepted: {}",
+            note.reason
+        );
     }
 }
 
