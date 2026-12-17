@@ -10,7 +10,7 @@ Run: python3 tools/build-architecture.py
 """
 import os, pathlib, html
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 REPO = "https://github.com/Kaus-search/kausd"
 OUT = pathlib.Path("site/architecture")
 

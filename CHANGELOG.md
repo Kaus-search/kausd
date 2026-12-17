@@ -7,6 +7,48 @@ you.
 
 ## Unreleased
 
+## 1.6.3 — 2026-12-18
+
+One fix, found by the sweep that produced 1.6.2 and worth its own release:
+`_source` was not the document you wrote.
+
+**The same document had two different `_source` values depending on how you
+asked for it.** `GET /{index}/_doc/{id}` returned the stored body whole. A
+search dropped the field called `id` out of it:
+
+```
+GET  /books/_doc/1    _source: {"id": "1", "title": "Red Shoe"}
+POST /books/_search   _source: {"title": "Red Shoe"}
+```
+
+Elasticsearch returns the document you wrote, in both. So `hit._source.id` was
+empty while `get._source.id` was not, and asking for just that field —
+`"_source": ["id"]` — answered `{}`, which is how it was noticed.
+
+On an index keyed on something other than `id` it was worse than inconsistent.
+The filter matched the literal name `id` rather than the schema's `id_field`,
+so an index keyed on `sku` returned `sku` (which is already `_id`) and silently
+swallowed an ordinary field named `id`:
+
+```
+write   {"sku": "SKU-1", "id": "external-42", "name": "Red Shoe"}
+before  _source: {"name": "Red Shoe", "sku": "SKU-1"}
+after   _source: {"id": "external-42", "name": "Red Shoe", "sku": "SKU-1"}
+```
+
+The external id was written, acknowledged and stored whole, then left out of
+every search response with nothing to say so.
+
+Nothing is filtered now. Both engines return the body as written, and the
+in-memory engine — which keeps the id outside its field map — puts it back, so
+the two still agree with each other as well as with the get.
+
+**If you depended on the old shape**, `_source` now carries one more field: the
+one the schema's `id_field` names, holding the same value as `_id`. Narrowing
+with `"_source": [...]` works as before and `"_source": false` is still empty.
+The whole test suite passed unchanged across this fix, which is itself worth
+saying: `_source` content was pinned nowhere. It is now.
+
 ## 1.6.2 — 2026-12-18
 
 A sweep for the kind of bug that does not announce itself: the request is
