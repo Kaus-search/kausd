@@ -227,6 +227,24 @@ index by posting the OpenSearch mapping straight at Kaus and reading the
 choose the id field through that route, add a non-Elasticsearch key to the
 body: `{"kaus": {"id_field": "sku"}}`.
 
+A search response carries the same array for the same reason. Elasticsearch
+refuses a search body with a key it does not know; Kaus answers it, because
+refusing would also refuse every body carrying a field Kaus has not
+implemented yet, and a migration should not stop on a key nothing depends on.
+But a key that is read by nobody and reported by nobody is how a typo becomes
+a wrong answer — `{"quary": {...}}` is one letter from `query` and searches
+the whole index instead:
+
+```json
+{"hits": {...},
+ "kaus_notes": [{"key": "quary", "ignored": true,
+                 "reason": "Kaus does not read `quary` in a search body; it had no effect"}]}
+```
+
+If you are porting queries, read this array. A search that returns more than
+you expected and carries a note is almost always a misspelt key, not a
+difference in scoring.
+
 ### 2. Fix the schema by hand
 
 The translator is deliberately conservative. Three edits are almost always

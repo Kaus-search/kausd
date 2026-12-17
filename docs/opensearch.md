@@ -325,6 +325,28 @@ for something Elasticsearch sends:
                  "reason": "Kaus has no `geo_point` field type"}]}
 ```
 
+## A search body Kaus does not fully read
+
+Elasticsearch refuses a search body carrying a key it does not know. Kaus
+answers it instead, and says what it skipped:
+
+```json
+{"hits": {...},
+ "kaus_notes": [{"key": "collapse", "ignored": true,
+                 "reason": "Kaus does not read `collapse` in a search body; it had no effect"}]}
+```
+
+Refusing would mean refusing every body that carries a field Kaus has not
+implemented yet, which turns each gap in this document into a hard stop for a
+caller that merely sends the field and does not depend on it. Reporting costs
+the caller nothing and closes the hole that matters: a misspelt `query` is one
+letter from searching the whole index, and without the note it looks exactly
+like a search that worked.
+
+The keys Kaus reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
+(or `aggregations`), `timeout`, `highlight` and `track_total_hits`. Anything
+else is listed in the note.
+
 ## Two answers at the root
 
 A browser arriving at `/` wants the dashboard. An Elasticsearch client probing
