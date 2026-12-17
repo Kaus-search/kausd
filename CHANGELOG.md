@@ -7,6 +7,56 @@ you.
 
 ## Unreleased
 
+## 1.6.1 — 2026-12-17
+
+**The operator in 1.6.0 could not start a cluster from its own minimal
+example.** `SchedulingSpec` derived its `Default`, so `topologyKey` defaulted
+to the empty string — and because that field has no `skip_serializing_if`,
+the empty string became the CRD's own structural default. The API server
+stamped `topologyKey: ""` onto every KausCluster that never mentioned
+scheduling, which is every KausCluster anyone would write.
+
+An empty topologyKey is not a weaker scheduling rule. It is invalid, on both
+the anti-affinity term and the spread constraint, and the StatefulSet
+controller refuses to create the pod: *"topologyKey: Required value: can not
+be empty"*. The StatefulSet is created and accepted, the PersistentVolumeClaim
+binds, no pod ever appears, and the KausCluster sits in `Progressing` saying
+"replicas are restoring a snapshot and replaying the write log" — a sentence
+about a pod that does not exist.
+
+Only the operator is affected. `kausd:1.6.0` is sound; a cluster not managed
+by the operator never saw this.
+
+**Upgrading.** The fix is in the CRD as much as in the binary, so applying a
+new operator image alone is not enough:
+
+```sh
+kubectl apply -f operator/crds/kausclusters.kaus.sh.yaml
+kubectl apply -k operator
+```
+
+An existing KausCluster already carries `topologyKey: ""` in its stored spec
+— the API server wrote it there, and re-applying the CRD does not rewrite
+objects. Clear it and let the new default take:
+
+```sh
+kubectl -n <ns> patch kauscluster <name> --type merge \
+  -p '{"spec":{"scheduling":{"topologyKey":"kubernetes.io/hostname"}}}'
+```
+
+**How it got through, which is the part worth writing down.** Every unit test
+passed before the fix, and the CRD-drift check was satisfied — by a CRD that
+faithfully carried the bad default. Nothing that runs without a cluster could
+have caught it: the object is valid, the StatefulSet is valid, and only the
+pod the StatefulSet controller tries to make is not. It surfaced the first
+time `kubectl apply -k operator` met a real API server.
+
+`crd.rs` already carried this warning twice, for `topic_prefix` and for
+`grace_period_seconds`: on a type that becomes a CRD default, a derived
+`Default` is not a default — it is a value the API server writes into every
+object. `SchedulingSpec` was the third, and the only one that made the whole
+operator inoperable. There is now a test that fails on the old code.
+
 ## 1.6.0 — 2026-12-17
 
 **Every `params.x` in a `script_score` read null, and nothing said so.** The

@@ -42,7 +42,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: operator
-          image: ghcr.io/kaus-search/kaus-operator:1.6.0
+          image: ghcr.io/kaus-search/kaus-operator:1.6.1
           imagePullPolicy: IfNotPresent
           args:
             # Add --namespace <ns> to confine the operator to one namespace.
