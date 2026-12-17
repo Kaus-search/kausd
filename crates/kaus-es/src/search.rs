@@ -27,13 +27,35 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
     let empty = Value::Object(Default::default());
     let body = if body.is_null() { &empty } else { body };
 
+    // A search body has to be an object, and saying so here is not pedantry.
+    // Every field below is read with `Value::get`, which answers `None` for
+    // any other kind of value -- so a body wrapped in brackets, which is the
+    // slip people actually make, loses its `query` without a word and comes
+    // back as a match_all over the whole index. The user gets ten documents,
+    // HTTP 200, and no sign that the filter they wrote was dropped.
+    //
+    // Elasticsearch answers that body with a 400 `parsing_exception`, and a
+    // wrong answer is worse than an error.
+    if !body.is_object() {
+        let kind = match body {
+            Value::Array(_) => "an array",
+            Value::String(_) => "a string",
+            Value::Number(_) => "a number",
+            Value::Bool(_) => "a boolean",
+            _ => "not an object",
+        };
+        return Err(bad(format!(
+            "a search body must be an object, found {kind}. A body wrapped in `[` and `]` is the usual cause; send the object itself"
+        )));
+    }
+
     let query = match body.get("query") {
         Some(q) => translate_query_at(q, ctx)?,
         None => Query::MatchAll,
     };
 
-    let from = body.get("from").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let size = body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize;
+    let from = uint_field(body, "from", 0)?;
+    let size = uint_field(body, "size", 10)?;
 
     // `_source` is `false`, a list of fields, or an object of includes.
     let source = match body.get("_source") {
@@ -177,6 +199,33 @@ fn collect_script_params(
 /// ignoring them is the worse failure: a caller who asks for five fragments
 /// and gets one has a bug in their result list and no way to find it from
 /// here.
+/// `from` and `size`: a number, or a string holding one.
+///
+/// Elasticsearch coerces `"size": "20"`, and plenty of clients send it that
+/// way -- a form value or a templated query arrives as a string. Reading it
+/// with `as_u64` alone answers None for the string and falls back to the
+/// default, so the caller silently gets ten results after asking for twenty
+/// and nothing says why. Coerce what Elasticsearch coerces, and refuse the
+/// rest rather than quietly substituting a default.
+fn uint_field(body: &Value, name: &str, default: usize) -> Result<usize> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => n.as_u64().map(|v| v as usize).ok_or_else(|| {
+            bad(format!(
+                "`{name}` must be a non-negative whole number, found {n}"
+            ))
+        }),
+        Some(Value::String(s)) => s.trim().parse::<u64>().map(|v| v as usize).map_err(|_| {
+            bad(format!(
+                "`{name}` must be a non-negative whole number, found the string {s:?}"
+            ))
+        }),
+        Some(other) => Err(bad(format!(
+            "`{name}` must be a non-negative whole number, found {other}"
+        ))),
+    }
+}
+
 fn translate_highlight(v: Option<&Value>) -> Result<Option<kaus_core::search::Highlight>> {
     use kaus_core::search::{Highlight, HighlightField};
 
@@ -721,4 +770,231 @@ fn parse_fixed_interval(spec: &str) -> Result<i64> {
     };
     n.checked_mul(ms)
         .ok_or_else(|| bad(format!("interval {spec:?} overflows")))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    // ---- durations ------------------------------------------------------
+    //
+    // `timeout` and `scroll` both come in as Elasticsearch duration strings,
+    // from a user, in a query body. Every unit and every way of getting it
+    // wrong, because the error is the only thing that tells them which.
+
+    #[test]
+    fn every_duration_unit_converts() {
+        assert_eq!(parse_duration_ms("250ms").unwrap(), 250);
+        assert_eq!(parse_duration_ms("30s").unwrap(), 30_000);
+        assert_eq!(parse_duration_ms("5m").unwrap(), 300_000);
+        assert_eq!(parse_duration_ms("2h").unwrap(), 7_200_000);
+        assert_eq!(parse_duration_ms("1d").unwrap(), 86_400_000);
+    }
+
+    #[test]
+    fn ms_is_tried_before_m_so_milliseconds_are_not_read_as_minutes() {
+        // `strip_suffix("ms")` has to come first: tried the other way round,
+        // "250ms" strips the `s`, leaves "250m", and a 250 millisecond
+        // timeout silently becomes four hours.
+        assert_eq!(parse_duration_ms("250ms").unwrap(), 250);
+        assert_ne!(
+            parse_duration_ms("250ms").unwrap(),
+            parse_duration_ms("250m").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_bare_number_is_milliseconds() {
+        assert_eq!(parse_duration_ms("500").unwrap(), 500);
+        assert_eq!(parse_duration_ms("0").unwrap(), 0);
+    }
+
+    #[test]
+    fn surrounding_space_is_allowed_on_both_sides_of_the_number() {
+        assert_eq!(parse_duration_ms("  30s ").unwrap(), 30_000);
+        assert_eq!(parse_duration_ms(" 42 ").unwrap(), 42);
+    }
+
+    #[test]
+    fn a_duration_that_cannot_be_read_says_so_and_quotes_the_input() {
+        for bad_input in ["", "s", "-5s", "1.5s", "abc", "30 s x", "30y"] {
+            let err = parse_duration_ms(bad_input).unwrap_err().to_string();
+            assert!(
+                err.contains("duration"),
+                "{bad_input:?} gave an unhelpful error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_duration_that_would_overflow_is_refused_rather_than_wrapping() {
+        // u64::MAX days is not a number of milliseconds. `checked_mul` is
+        // what stands between that and a wrapped-around timeout.
+        let err = parse_duration_ms(&format!("{}d", u64::MAX))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duration"), "error was: {err}");
+    }
+
+    // ---- fixed intervals ------------------------------------------------
+
+    #[test]
+    fn every_fixed_interval_unit_converts() {
+        assert_eq!(parse_fixed_interval("90ms").unwrap(), 90);
+        assert_eq!(parse_fixed_interval("30s").unwrap(), 30_000);
+        assert_eq!(parse_fixed_interval("15m").unwrap(), 900_000);
+        assert_eq!(parse_fixed_interval("1h").unwrap(), 3_600_000);
+        assert_eq!(parse_fixed_interval("7d").unwrap(), 604_800_000);
+    }
+
+    #[test]
+    fn a_calendar_unit_is_refused_with_the_reason() {
+        // A month is not a fixed length, so `fixed_interval` cannot take one.
+        // Elasticsearch refuses these too; the error has to explain that
+        // rather than look like a typo.
+        for unit in ["1w", "1M", "1q", "1y"] {
+            let err = parse_fixed_interval(unit).unwrap_err().to_string();
+            assert!(
+                err.contains("calendar"),
+                "{unit:?} should explain itself: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_interval_with_no_unit_is_refused_with_an_example() {
+        // Bare digits are ambiguous here in a way a timeout is not: a bucket
+        // width of "30" could be seconds or milliseconds and the difference
+        // is a thousandfold.
+        let err = parse_fixed_interval("30").unwrap_err().to_string();
+        assert!(err.contains("no unit"), "error was: {err}");
+        assert!(
+            err.contains("30s") || err.contains("1h"),
+            "needs an example: {err}"
+        );
+    }
+
+    #[test]
+    fn a_zero_or_negative_interval_is_refused() {
+        // A zero-width bucket is an infinite loop waiting to happen.
+        let err = parse_fixed_interval("0s").unwrap_err().to_string();
+        assert!(err.contains("positive"), "error was: {err}");
+
+        // "-5s" has a non-digit at position 0, so it is caught as not
+        // starting with a number rather than as non-positive. Either way
+        // it must not parse.
+        assert!(parse_fixed_interval("-5s").is_err());
+    }
+
+    #[test]
+    fn an_unknown_interval_unit_lists_the_ones_that_work() {
+        let err = parse_fixed_interval("5x").unwrap_err().to_string();
+        assert!(err.contains("unknown unit"), "error was: {err}");
+        assert!(err.contains("ms"), "should list the units: {err}");
+    }
+
+    #[test]
+    fn an_interval_that_would_overflow_is_refused() {
+        let err = parse_fixed_interval(&format!("{}d", i64::MAX))
+            .unwrap_err()
+            .to_string();
+        // Either it does not fit in an i64 at all, or the multiply overflows.
+        assert!(
+            err.contains("overflow") || err.contains("number"),
+            "error was: {err}"
+        );
+    }
+
+    // ---- the search body ------------------------------------------------
+
+    #[test]
+    fn an_empty_body_is_a_match_all_search() {
+        let req = translate_search("books", &serde_json::json!({})).unwrap();
+        assert_eq!(req.index, "books");
+    }
+
+    #[test]
+    fn size_and_from_come_through() {
+        let req = translate_search(
+            "books",
+            &serde_json::json!({"size": 25, "from": 50, "query": {"match_all": {}}}),
+        )
+        .unwrap();
+        assert_eq!(req.size, 25);
+        assert_eq!(req.from, 50);
+    }
+
+    #[test]
+    fn a_body_wrapped_in_brackets_is_refused_rather_than_silently_widened() {
+        // This body used to come back as a match_all over the whole index:
+        // `Value::get` answers None on an array, so the query was dropped and
+        // the caller got documents that do not match, with HTTP 200.
+        let wrapped = serde_json::json!([{"query": {"term": {"id": "x"}}}]);
+        let err = translate_search("books", &wrapped).unwrap_err().to_string();
+        assert!(err.contains("must be an object"), "error was: {err}");
+        assert!(err.contains("array"), "say what was found: {err}");
+        assert!(err.contains("`[`"), "name the likely cause: {err}");
+
+        for (body, want) in [
+            (serde_json::json!("search"), "string"),
+            (serde_json::json!(7), "number"),
+            (serde_json::json!(true), "boolean"),
+        ] {
+            let err = translate_search("books", &body).unwrap_err().to_string();
+            assert!(err.contains(want), "{body} gave: {err}");
+        }
+    }
+
+    #[test]
+    fn size_and_from_are_coerced_from_a_string_the_way_elasticsearch_does() {
+        // A form value or a templated query arrives as a string. This used to
+        // fall through `as_u64` to the default, so asking for twenty results
+        // silently returned ten.
+        let req =
+            translate_search("books", &serde_json::json!({"size": "20", "from": "40"})).unwrap();
+        assert_eq!(req.size, 20);
+        assert_eq!(req.from, 40);
+
+        // Surrounding space is tolerated, as it is for durations.
+        let req = translate_search("books", &serde_json::json!({"size": " 7 "})).unwrap();
+        assert_eq!(req.size, 7);
+    }
+
+    #[test]
+    fn a_size_that_is_not_a_whole_number_is_refused_not_defaulted() {
+        // Each of these used to become `size: 10` without a word.
+        for body in [
+            serde_json::json!({"size": "twenty"}),
+            serde_json::json!({"size": -5}),
+            serde_json::json!({"size": 2.5}),
+            serde_json::json!({"size": true}),
+            serde_json::json!({"size": []}),
+        ] {
+            let err = translate_search("books", &body).unwrap_err().to_string();
+            assert!(
+                err.contains("`size`") && err.contains("whole number"),
+                "{body} gave: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn size_and_from_keep_their_defaults_when_absent_or_null() {
+        let req = translate_search("books", &serde_json::json!({})).unwrap();
+        assert_eq!((req.size, req.from), (10, 0));
+
+        let req =
+            translate_search("books", &serde_json::json!({"size": null, "from": null})).unwrap();
+        assert_eq!((req.size, req.from), (10, 0));
+    }
+
+    #[test]
+    fn a_null_body_is_still_a_match_all_and_not_an_error() {
+        // `GET /index/_search` with no body at all arrives as null, and that
+        // is a legitimate search for everything -- the check above must not
+        // catch it.
+        let req = translate_search("books", &Value::Null).unwrap();
+        assert_eq!(req.index, "books");
+        assert_eq!(req.size, 10);
+    }
 }

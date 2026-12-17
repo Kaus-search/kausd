@@ -1371,6 +1371,16 @@ pub async fn count(
     } else {
         serde_json::from_slice(&body)?
     };
+    // The same check `_search` makes, and for the same reason: `Value::get`
+    // answers None on anything that is not an object, so a body wrapped in
+    // brackets loses its `query` silently and this counts the whole index.
+    // A count that is quietly wrong is worse than a 400.
+    if !raw.is_object() {
+        return Err(kaus_core::KausError::Query(
+            "a count body must be an object. A body wrapped in `[` and `]` is the usual cause; send the object itself".to_string(),
+        )
+        .into());
+    }
     let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
         Some(q) => kaus_es::query::translate_query_at(q, &request_ctx())?,
