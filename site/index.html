@@ -276,13 +276,13 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
         </p>
       </div>
       <div class="not">
-        <h3>You write faster than about 30,000 documents a second</h3>
+        <h3>You write faster than one machine takes</h3>
         <p>
-          Sustained ingestion into one index held 29,760 documents a second at
-          forty-seven million on a 32-core machine, with no sign of tailing
-          off. Past roughly that rate you would need a second machine, and
-          Kaus will not shard writes across one for you.
-          <a href="https://github.com/Kaus-search/kausd/blob/main/docs/scale-testing.md">What the runs measured</a>.
+          A 32-core machine sustained 29,760 documents a second at forty-seven
+          million, and sixty million with a bounded store, with no ceiling yet
+          found. Past what one machine takes you would need a second, and Kaus
+          will not shard writes across one for you.
+          <a href="https://github.com/Kaus-search/kausd/blob/main/docs/scale-testing.md">Every number, and how they were measured</a>.
         </p>
       </div>
       <div class="not">

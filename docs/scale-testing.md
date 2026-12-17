@@ -3,10 +3,12 @@
 One machine, one index, written to without pause. Azure `Standard_D32ds_v5`:
 32 vCPU, 125 GB RAM, 1.2 TB NVMe. December 2026, against 1.5.0.
 
-The short version: **one machine sustained 29,760 documents a second at
-forty-seven million, and the run that appeared to collapse was a bug in a
-flag, not a limit of scale.** That bug is fixed. The numbers below are kept
-as they were measured, including the ones I first read wrongly.
+The short version: **one machine sustains around 20,000 to 30,000 documents
+a second with no sign of a ceiling, and the run that collapsed was a bug in
+`--doc-cache-entries`, not a limit of scale.** That bug is found, fixed and
+verified on the same machine class: the same configuration that died at
+forty million now runs clean through sixty. The numbers below are kept as
+they were measured, including the ones I first read wrongly.
 
 ## Ten million documents, one shard, default settings
 
@@ -69,33 +71,40 @@ None of the resources people size for had run out.
 
 ### What it actually was
 
-Not scale. The run above set `--doc-cache-entries 5000000`; the 100-million
-run on the same machine set no flags and was still doing **29,760 documents
-a second at forty-seven million**, which is more documents than the stalled
-run ever reached.
+Not scale. **`--doc-cache-entries` is a per-shard cap**, and the run set it to
+5,000,000 across 8 shards. Eviction therefore began at forty million
+documents, which is where the run died --- at 40,499,016.
 
-The bounded document store chose what to evict by reading every record's
-last-touch in the shard, sorting them, and dropping the single record that
-the current write had pushed over the cap --- a scan, an allocation and
-about 1.3 million comparisons per write, under that shard's write lock. It
-worsened over time because the scan only considers records older than the
-commit floor: early on most were filtered out, and as the floor advanced
-nearly all of them became candidates.
+The bounded store chose what to evict by reading every record's last-touch in
+its shard, sorting them, and dropping the single record that the current
+write had pushed over: a scan, an allocation and about 1.3 million
+comparisons per write, under that shard's write lock. Before forty million
+nothing evicted and nothing was slow. After it, every write paid.
 
-Reproducible in three minutes on a laptop, same corpus and load, one flag:
+### Verified on the same machine class
 
-| | docs/s over time |
-|---|---|
-| no cap | 32,124 → 33,335 → 32,858 → 48,361 → 50,653 |
-| `--doc-cache-entries 500000` | 38,686 → 14,583 → **4,222 → 4,234 → 4,193** |
+A 32 vCPU `Standard_D32ds_v5`, 8 shards, `--doc-cache-entries 5000000`, the
+same flags and corpus as the run above, before the fix and after it.
 
-Fixed: eviction runs in batches and selects rather than sorts.
+| | before the fix | after |
+|---|---|---|
+| minute 30 | 17,790/s | 20,114/s |
+| minute 35 | 18,790/s | 19,697/s |
+| **minute 36** | **9,445/s** | 18,797/s |
+| **minute 37** | **987/s** | 18,486/s |
+| minute 45 | 165/s | 16,294/s |
+| minute 56 | 98/s | **finished: 60,000,000 documents** |
+| minute 75 | 70/s, stopped at 40,098,191 | --- |
 
-The commit and merge counts above are real and two commits came out of
-looking at them --- shards now commit concurrently, and the commit cadence
-backs off as commits grow expensive. Neither was the cause. The arithmetic
-is on [#47](https://github.com/Kaus-search/kausd/issues/47): the commit duty
-cycle was 49%, and fixing it buys 1.6x against a 291x collapse.
+Before the fix the cliff arrives within two minutes of the cap and never
+recovers; the run adds 350,000 documents over its final forty minutes. After
+it, the same configuration runs clean through sixty million, half as many
+again as the original run ever reached, at 14,000 to 21,000 a second
+throughout.
+
+An uncapped control on the same machine held 24,000/s. So a bounded store
+costs roughly a sixth against an unbounded one, steadily --- which is what
+`--doc-cache-entries` should always have cost.
 
 ## Reads were untouched by it
 
@@ -124,10 +133,13 @@ the largest corpus it has been shown on.
 
 ## What was learned, in order of how much it matters
 
-1. **One machine sustains about 30,000 documents a second**, measured at
-   forty-seven million documents with no sign of tailing off. The run that
-   appeared to fall over had a bug in `--doc-cache-entries`, now fixed; the
-   flag made every write past the cap scan its shard.
+1. **One machine sustains 20,000 to 30,000 documents a second** with no sign
+   of a ceiling: 29,760/s at forty-seven million uncapped, and sixty million
+   at 14,000-21,000/s with a bounded store. No run has yet found the point
+   where scale itself is the limit.
+2. **`--doc-cache-entries` is a per-shard cap**, so 5,000,000 across 8 shards
+   begins evicting at forty million documents, not five. That is worth
+   knowing before setting it.
 2. **The bounded document store works.** 7.6 GB resident at forty million
    documents, against the hundreds of gigabytes an unbounded store would have
    needed. The problem that was expected at this scale did not appear.
@@ -136,10 +148,14 @@ the largest corpus it has been shown on.
 4. **Shard commits were serialized** and are no longer, and the commit
    cadence now backs off as commits grow expensive. Both are improvements;
    neither was the cause.
-5. **I read my own measurements backwards once**, and the thing that
-   corrected it was comparing runs by their flags rather than by their size.
-   The uncapped 100-million run had been sitting in the results the whole
-   time, doing 29,760 a second at forty-seven million.
+6. **I read my own measurements backwards once**, and what corrected it was
+   comparing runs by their flags rather than by their size. The uncapped
+   hundred-million run had been sitting in the results the whole time, doing
+   29,760 a second at forty-seven million.
+7. **Benchmarks belong on a quiet machine.** A laptop with 160 MB free of
+   24 GB produced a result that looked like this bug and could not be
+   trusted to be it; the verification above was run on hardware of the same
+   class as the original, which is the only reason it settles anything.
 
 ## Reproducing this
 
