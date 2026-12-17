@@ -52,7 +52,15 @@ jobs:
 
       - uses: actions/configure-pages@v6
 
-      - uses: actions/upload-pages-artifact@v5
+      # Pinned, not floating on @v5. v5.0.1 was released on 2026-12-17 and
+      # from that moment every deploy here failed the same way: the upload
+      # step reports "Finished uploading artifact content to blob storage"
+      # and succeeds, and deploy-pages one second later finds 0 artifacts
+      # named github-pages. The permissions it needs (actions: read) are
+      # present and the log confirms the token carries them, so this is the
+      # new release and not this workflow. Move it back to @v5 once a later
+      # version is out and seen to work.
+      - uses: actions/upload-pages-artifact@v5.0.0
         with:
           path: site
 
