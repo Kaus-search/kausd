@@ -1,12 +1,18 @@
 name: pages
 
-# The project page in site/. Plain HTML and CSS: nothing to build, so the
-# artifact is the directory as it is in the repository.
+# The project page in site/, plus the docs rendered from docs/*.md by
+# tools/build-docs.py. The generated HTML is not committed: it is built here
+# so the published docs cannot drift from the markdown in the tree, and so a
+# change to docs/ is enough to republish them.
 
 on:
   push:
     branches: [main]
-    paths: ['site/**', '.github/workflows/pages.yml']
+    paths:
+      - 'site/**'
+      - 'docs/**'
+      - 'tools/build-docs.py'
+      - '.github/workflows/pages.yml'
   workflow_dispatch:
 
 permissions:
@@ -34,6 +40,15 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Render the docs
+        run: |
+          pip install --quiet 'markdown-it-py>=3,<5'
+          python3 tools/build-docs.py
 
       - uses: actions/configure-pages@v6
 

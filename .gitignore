@@ -17,3 +17,8 @@ __pycache__/
 # tree, and `git add -A` would put a whole transcript into a public repository.
 *-continue-from-where-you-left-off.txt
 claude-export-*.txt
+
+# Rendered documentation. docs/*.md is the source; tools/build-docs.py makes
+# these, and the pages workflow runs it on every deploy. Committing them
+# would mean two copies of every page, one of which is always slightly old.
+site/docs/

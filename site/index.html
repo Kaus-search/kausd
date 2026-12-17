@@ -11,6 +11,9 @@
 <meta property="og:description" content="Elasticsearch-compatible, one binary, no JVM. A fifth of the memory of OpenSearch on the same corpus.">
 <meta property="og:image" content="img/og-card.png">
 <meta property="og:type" content="website">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Geist+Mono:wght@400;500;600&display=swap">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,8 +21,8 @@
 
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="#top">
-      <img src="img/kaus-mark.png" alt="" width="28" height="28">
+    <a class="brand" href="./">
+      <img src="img/kaus-mark.png" alt="" width="26" height="26">
       <span>kausd</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
@@ -27,7 +30,7 @@
       <a href="#numbers">Numbers</a>
       <a href="#feeds">Ranked feeds</a>
       <a href="#start">Quickstart</a>
-      <a href="#fit">When not to</a>
+      <a href="docs/">Docs</a>
     </nav>
     <div class="nav-right">
       <a class="ver" href="https://github.com/Kaus-search/kausd/releases">v1.5.0</a>
@@ -40,9 +43,9 @@
 
 <section class="hero" id="top">
   <div class="wrap hero-grid">
-    <div class="hero-copy">
-      <p class="eyebrow">Search engine · Rust · Apache-2.0</p>
-      <h1>The search engine that stops costing you a JVM.</h1>
+    <div>
+      <p class="eyebrow">Search engine &middot; Rust &middot; Apache-2.0</p>
+      <h1>The search engine that stops costing you <span class="grad">a JVM</span>.</h1>
       <p class="lede">
         Kaus speaks the Elasticsearch HTTP API, so your queries and clients move
         across mostly unchanged. It runs as one binary with no heap to size and
@@ -51,16 +54,16 @@
       </p>
       <div class="cta">
         <a class="btn btn-primary" href="#start">Run it in 30 seconds</a>
-        <a class="btn btn-ghost" href="https://github.com/Kaus-search/kausd/blob/main/docs/migration.md">Migrating from OpenSearch</a>
+        <a class="btn btn-ghost" href="docs/">Read the docs</a>
       </div>
       <p class="hero-note">
-        Young, and honest about it: <strong>no production users yet</strong>.
+        <span>Young, and honest about it: <strong>no production users yet</strong>.
         Every number on this page was measured, and
         <a href="#fit">the cases where you should not use it</a> are listed
-        rather than omitted.
+        rather than omitted.</span>
       </p>
     </div>
-    <div class="hero-code">
+    <div class="code">
       <div class="code-head"><span class="dot"></span>Terminal</div>
 <pre><code><span class="c"># one binary, a demo corpus, a dashboard</span>
 docker compose up
@@ -73,9 +76,10 @@ curl -XPOST localhost:8080/posts/_search \
   </div>
 </section>
 
-<section class="band" id="numbers">
+<section id="numbers">
   <div class="wrap">
-    <h2 data-n="01">Measured, not claimed</h2>
+    <p class="eyebrow">Benchmarks</p>
+    <h2>Measured, not claimed</h2>
     <p class="sub">
       Same corpus, same machine (Apple M5, 10 cores, 4 shards), Kaus against a
       real OpenSearch. The suite that produces these runs in CI and compares 60
@@ -118,103 +122,111 @@ curl -XPOST localhost:8080/posts/_search \
         </tbody>
       </table>
     </div>
-    <p class="fine">
+    <p class="fine" style="margin-top:1.5rem">
       OpenSearch indexes faster than Kaus with both left open, by a quarter.
       That is not a rounding error and it is not in a footnote.
-      <a href="https://github.com/Kaus-search/kausd/blob/main/docs/comparison-results.md">Full results and how to reproduce them</a>.
+      <a href="docs/comparison-results.html">Full results and how to reproduce them</a>.
     </p>
   </div>
 </section>
 
-<section class="wrap" id="why">
-  <h2 data-n="02">What you get for moving</h2>
-  <div class="cards">
-    <article class="card">
-      <h3>No heap, no GC pause</h3>
-      <p>
-        The inverted index is memory-mapped, so the kernel's page cache does the
-        caching with better information than any userspace cache has. There is
-        no heap to size and nothing to tune. A 16&times; traffic spike costs
-        about a quarter more memory rather than a multiple.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/docs/memory.md">How memory behaves</a>
-    </article>
-    <article class="card">
-      <h3>Your queries mostly already work</h3>
-      <p>
-        An Elasticsearch-compatible HTTP surface: <code>_bulk</code>,
-        <code>_search</code>, <code>_msearch</code>, <code>_mget</code>,
-        aggregations, index templates, rollover, aliases, scroll, snapshots.
-        A differential suite checks 60 query shapes against a real OpenSearch
-        for the same answers, not merely a 200.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/docs/migration.md">What transfers, what changes</a>
-    </article>
-    <article class="card">
-      <h3>Security that you can afford to turn on</h3>
-      <p>
-        Users, API keys, roles, TLS, mTLS, query cost limits, rate limiting and
-        an audit log, all off until configured. Switching them on costs about
-        two percent of throughput, against a quarter to a third for the
-        OpenSearch security plugin.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/SECURITY.md">What is there, and what is not</a>
-    </article>
-    <article class="card">
-      <h3>Aggregations that stay exact when you shard</h3>
-      <p>
-        Elasticsearch merges each shard's already-truncated <code>terms</code>
-        result and reports the damage as
-        <code>doc_count_error_upper_bound</code>; <code>shard_size</code>
-        shrinks it but never removes it. Kaus merges the shards' uncut results
-        and truncates once, so there is no error term and nothing to tune.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md#aggregations">How the merge works</a>
-    </article>
-    <article class="card">
-      <h3>One binary to operate</h3>
-      <p>
-        <code>kausd</code> to run it, <code>kausctl</code> to drive it. Sharding,
-        replication, snapshots to object storage, a Kubernetes operator and a
-        Prometheus endpoint, without a separate coordinator, a master election
-        or a JVM to keep fed.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/docs/deployment.md">Deployment and flags</a>
-    </article>
-    <article class="card">
-      <h3>The index need not fit in memory</h3>
-      <p>
-        The one part that grew with document count &mdash; a small per-document
-        record in the document store &mdash; can be capped with
-        <code>--doc-cache-entries</code>. Measured flat at 8 MB across corpora
-        from 300 thousand to two million documents, and evicted documents still
-        read back whole.
-      </p>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/docs/sizing.md">Sizing a box</a>
-    </article>
+<section id="why">
+  <div class="wrap">
+    <p class="eyebrow">What changes</p>
+    <h2>What you get for moving</h2>
+    <div class="cards">
+      <article class="card">
+        <span class="card-n"><b>01</b> / 06</span>
+        <h3>No heap, no GC pause</h3>
+        <p>
+          The inverted index is memory-mapped, so the kernel's page cache does the
+          caching with better information than any userspace cache has. There is
+          no heap to size and nothing to tune. A 16&times; traffic spike costs
+          about a quarter more memory rather than a multiple.
+        </p>
+        <a class="more" href="docs/memory.html">How memory behaves</a>
+      </article>
+      <article class="card">
+        <span class="card-n"><b>02</b> / 06</span>
+        <h3>Your queries mostly already work</h3>
+        <p>
+          An Elasticsearch-compatible HTTP surface: <code>_bulk</code>,
+          <code>_search</code>, <code>_msearch</code>, <code>_mget</code>,
+          aggregations, index templates, rollover, aliases, scroll, snapshots.
+          A differential suite checks 60 query shapes against a real OpenSearch
+          for the same answers, not merely a 200.
+        </p>
+        <a class="more" href="docs/migration.html">What transfers, what changes</a>
+      </article>
+      <article class="card">
+        <span class="card-n"><b>03</b> / 06</span>
+        <h3>Security that you can afford to turn on</h3>
+        <p>
+          Users, API keys, roles, TLS, mTLS, query cost limits, rate limiting and
+          an audit log, all off until configured. Switching them on costs about
+          two percent of throughput, against a quarter to a third for the
+          OpenSearch security plugin.
+        </p>
+        <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/SECURITY.md">What is there, and what is not</a>
+      </article>
+      <article class="card">
+        <span class="card-n"><b>04</b> / 06</span>
+        <h3>Aggregations that stay exact when you shard</h3>
+        <p>
+          Elasticsearch merges each shard's already-truncated <code>terms</code>
+          result and reports the damage as
+          <code>doc_count_error_upper_bound</code>; <code>shard_size</code>
+          shrinks it but never removes it. Kaus merges the shards' uncut results
+          and truncates once, so there is no error term and nothing to tune.
+        </p>
+        <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md#aggregations">How the merge works</a>
+      </article>
+      <article class="card">
+        <span class="card-n"><b>05</b> / 06</span>
+        <h3>One binary to operate</h3>
+        <p>
+          <code>kausd</code> to run it, <code>kausctl</code> to drive it. Sharding,
+          replication, snapshots to object storage, a Kubernetes operator and a
+          Prometheus endpoint, without a separate coordinator, a master election
+          or a JVM to keep fed.
+        </p>
+        <a class="more" href="docs/deployment.html">Deployment and flags</a>
+      </article>
+      <article class="card">
+        <span class="card-n"><b>06</b> / 06</span>
+        <h3>The index need not fit in memory</h3>
+        <p>
+          The one part that grew with document count &mdash; a small per-document
+          record in the document store &mdash; can be capped with
+          <code>--doc-cache-entries</code>. Measured flat at 8 MB across corpora
+          from 300 thousand to two million documents, and evicted documents still
+          read back whole.
+        </p>
+        <a class="more" href="docs/sizing.html">Sizing a box</a>
+      </article>
+    </div>
   </div>
 </section>
 
-<section class="band" id="feeds">
-  <div class="wrap feature-split">
+<section id="feeds">
+  <div class="wrap split">
     <div>
-      <p class="eyebrow">03 &middot; The thing it was built for</p>
+      <p class="eyebrow">The thing it was built for</p>
       <h2>Feeds where the numbers change faster than the documents</h2>
-      <p>
+      <p class="sub">
         A ranked feed re-scores on figures that move every few seconds: likes,
         views, replies, price, stock. In the Elasticsearch family a counter
         change means rewriting the document, and custom ranking means a
         scripting plugin.
       </p>
-      <p>Kaus does both directly:</p>
       <ul class="ticks">
         <li><strong>Counters update in place.</strong> Change a number without reindexing the document it belongs to.</li>
         <li><strong>Ranking is a compiled expression</strong> over fast fields, live counters and per-request parameters &mdash; not a script interpreted per document.</li>
         <li><strong>Two-phase ranking</strong> when the expression is expensive: take a window cheaply, reorder it properly.</li>
       </ul>
-      <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/docs/ranking-phases.md">How ranking is evaluated</a>
+      <a class="more" href="docs/ranking-phases.html">How ranking is evaluated</a>
     </div>
-    <div class="hero-code">
+    <div class="code">
       <div class="code-head"><span class="dot"></span>Ranking, as a request</div>
 <pre><code>{
   "query": { "match": { "body": "settlement" } },
@@ -229,40 +241,44 @@ curl -XPOST localhost:8080/posts/_search \
   </div>
 </section>
 
-<section class="wrap" id="start">
-  <h2 data-n="04">Quickstart</h2>
-  <div class="starts">
-    <div class="start">
-      <h3>Docker</h3>
+<section id="start">
+  <div class="wrap">
+    <p class="eyebrow">Get started</p>
+    <h2>Quickstart</h2>
+    <div class="starts">
+      <div class="start">
+        <h3>Docker</h3>
 <pre><code>git clone https://github.com/Kaus-search/kausd
 cd kausd &amp;&amp; docker compose up</code></pre>
-      <p>Brings up <code>kausd</code> on :8080 with a demo corpus and a dashboard.</p>
-    </div>
-    <div class="start">
-      <h3>A released binary</h3>
+        <p>Brings up <code>kausd</code> on :8080 with a demo corpus and a dashboard.</p>
+      </div>
+      <div class="start">
+        <h3>A released binary</h3>
 <pre><code>curl -L https://github.com/Kaus-search/kausd\
 /releases/latest/download/\
 kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
 ./kausd --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
-      <p>Checksums are published with every release.</p>
-    </div>
-    <div class="start">
-      <h3>Kubernetes</h3>
+        <p>Checksums are published with every release.</p>
+      </div>
+      <div class="start">
+        <h3>Kubernetes</h3>
 <pre><code>kubectl apply -f \
   https://github.com/Kaus-search/kausd/releases/latest\
 /download/operator.yaml</code></pre>
-      <p>The operator promotes a copy when a leader's pod goes, using etcd to decide safely.</p>
+        <p>The operator promotes a copy when a leader's pod goes, using etcd to decide safely.</p>
+      </div>
     </div>
+    <p class="fine" style="margin-top:1.6rem">
+      Official clients for TypeScript, Python and Ruby live in
+      <a href="https://github.com/Kaus-search/kaus-clients">Kaus-search/kaus-clients</a>.
+    </p>
   </div>
-  <p class="fine">
-    Official clients for TypeScript, Python and Ruby live in
-    <a href="https://github.com/Kaus-search/kaus-clients">Kaus-search/kaus-clients</a>.
-  </p>
 </section>
 
-<section class="band band-quiet" id="fit">
+<section id="fit">
   <div class="wrap">
-    <h2 data-n="05">When not to use it</h2>
+    <p class="eyebrow">Honest limits</p>
+    <h2>When not to use it</h2>
     <p class="sub">Each of these is disqualifying on its own. They are here because you will find them anyway, and it is cheaper to find them now.</p>
     <div class="nots">
       <div class="not">
@@ -286,7 +302,7 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
           with the node to send it to. At volume you want <code>_bulk</code>
           anyway &mdash; one 32-core machine took 29,760 documents a second at
           forty-seven million, with no ceiling yet found.
-          <a href="https://github.com/Kaus-search/kausd/blob/main/docs/scale-testing.md">Every number, and how they were measured</a>.
+          <a href="docs/scale-testing.html">Every number, and how they were measured</a>.
         </p>
       </div>
       <div class="not">
@@ -314,12 +330,12 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
 
 <footer class="foot">
   <div class="wrap foot-inner">
-    <img src="img/kaus-lockup.png" alt="Kaus" height="28">
+    <img src="img/kaus-lockup.png" alt="Kaus" height="26">
     <nav class="foot-links" aria-label="Project links">
+      <a href="docs/">Docs</a>
       <a href="https://github.com/Kaus-search/kausd">Source</a>
       <a href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md">Features</a>
       <a href="https://github.com/Kaus-search/kausd/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/Kaus-search/kausd/blob/main/SECURITY.md">Security</a>
       <a href="https://github.com/Kaus-search/kausd/issues">Issues</a>
     </nav>
     <p class="foot-fine">Apache-2.0 &middot; v1.5.0 &middot; Rust and Tantivy</p>
