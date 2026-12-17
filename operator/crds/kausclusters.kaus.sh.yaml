@@ -370,7 +370,7 @@ spec:
               scheduling:
                 default:
                   requireNodeAntiAffinity: false
-                  topologyKey: ""
+                  topologyKey: kubernetes.io/hostname
                 description: Scheduling knobs applied to the generated pod template.
                 properties:
                   nodeSelector:

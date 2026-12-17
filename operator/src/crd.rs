@@ -591,7 +591,7 @@ impl Default for SnapshotSpec {
 }
 
 /// Where the replicas are allowed to land.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SchedulingSpec {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -616,6 +616,33 @@ pub struct SchedulingSpec {
 
 fn default_topology_key() -> String {
     "kubernetes.io/hostname".to_string()
+}
+
+// Written out rather than derived, for the third time in this file and the
+// most expensive of the three. A derived `Default` gives `topology_key` an
+// empty string; `topology_key` has no `skip_serializing_if`, so that empty
+// string becomes the CRD's own structural default, and the API server stamps
+// `topologyKey: ""` onto every cluster that never mentions scheduling --
+// which is every cluster, including the minimal example.
+//
+// An empty topologyKey is not a weaker rule. It is invalid: the StatefulSet
+// controller refuses to create the pod at all, with "topologyKey: Required
+// value: can not be empty". The StatefulSet appears, the PVC binds, and no
+// pod is ever created -- while the KausCluster sits in Progressing saying
+// "replicas are restoring a snapshot and replaying the write log", which is
+// a sentence about a pod that does not exist.
+//
+// So the operator shipped unable to start a single cluster from its own
+// documented example, and said something false about why.
+impl Default for SchedulingSpec {
+    fn default() -> Self {
+        Self {
+            node_selector: BTreeMap::new(),
+            tolerations: Vec::new(),
+            require_node_anti_affinity: false,
+            topology_key: default_topology_key(),
+        }
+    }
 }
 
 /// What the operator's own HTTP client trusts when it dials a kausd pod over

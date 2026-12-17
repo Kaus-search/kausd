@@ -751,7 +751,7 @@ pub fn service_account(cluster: &KausCluster) -> k8s_openapi::api::core::v1::Ser
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::{KausClusterSpec, WalSync};
+    use crate::crd::{KausClusterSpec, SchedulingSpec, WalSync};
 
     fn cluster() -> KausCluster {
         let mut c = KausCluster::new(
@@ -1203,6 +1203,49 @@ mod tests {
             script.contains("exec "),
             "must exec, or signals go to the shell: {script}"
         );
+    }
+
+    // A KausCluster that never mentions scheduling -- which is the minimal
+    // example, and most real ones -- used to reach the API server with
+    // `topologyKey: ""`, because `SchedulingSpec` derived its `Default` and
+    // the empty string became the CRD's structural default. The StatefulSet
+    // was then created and the pod never was: the StatefulSet controller
+    // rejects an empty topologyKey outright. Nothing in the operator noticed;
+    // the cluster reported Progressing forever.
+    //
+    // Both halves are asserted, because fixing either alone leaves it broken:
+    // the default the API server stamps, and the value that reaches the pod
+    // template.
+    #[test]
+    fn a_cluster_that_says_nothing_about_scheduling_still_gets_a_real_topology_key() {
+        assert!(
+            !SchedulingSpec::default().topology_key.is_empty(),
+            "a derived Default here becomes the CRD's structural default, and \
+             an empty topologyKey makes every pod invalid"
+        );
+
+        let sts = stateful_set(&cluster(), "hash");
+        let pod = sts.spec.unwrap().template.spec.unwrap();
+
+        let term = &pod
+            .affinity
+            .unwrap()
+            .pod_anti_affinity
+            .unwrap()
+            .preferred_during_scheduling_ignored_during_execution
+            .unwrap()[0]
+            .pod_affinity_term;
+        assert!(
+            !term.topology_key.is_empty(),
+            "anti-affinity topologyKey is empty"
+        );
+
+        for c in pod.topology_spread_constraints.unwrap() {
+            assert!(
+                !c.topology_key.is_empty(),
+                "spread constraint topologyKey is empty"
+            );
+        }
     }
 
     #[test]
