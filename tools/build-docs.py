@@ -26,7 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "docs"
 OUT = ROOT / "site" / "docs"
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 REPO = "https://github.com/Kaus-search/kausd"
 
 # The sidebar. Order is editorial, so it lives here rather than being

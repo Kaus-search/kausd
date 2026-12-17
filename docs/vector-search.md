@@ -1,8 +1,8 @@
 # Vector search: what is exact, what is approximate, and the numbers
 
 Kaus has two things for vectors. One ships and answers every query exactly.
-The other is built, tested and measured, and is **not wired into the query
-path yet** — the measurements below say why.
+The other is built, tested, measured and can now be saved and loaded, but is
+**not wired into the query path yet** — the measurements below say why.
 
 ## What ships: exhaustive kNN
 
@@ -91,9 +91,21 @@ It builds at about **1,500 vectors per second** (5,000 vectors in 2.5 s;
 
 A graph built lazily on the first query that needs it would mean a first query
 that takes eleven minutes on a million vectors. So turning this on needs the
-graph built when the segment is written and persisted beside it, which is a
-piece of work on the segment lifecycle rather than on the graph — and until
-that exists, exhaustive search is both correct and the faster thing to ship.
+graph built when the segment is written and persisted beside it.
+
+**Half of that now exists.** Since 1.6.0 a graph can be written and read back:
+`Hnsw::save` and `Hnsw::load`, with a magic number and a format version ahead
+of the payload, and a test that a loaded graph returns the same neighbours in
+the same order with bit-identical distances. What is still missing is the
+other half — building it when a segment is sealed, and routing `knn` through
+it with the scan as the fallback for segments that have none. Until that
+exists, exhaustive search is both correct and the faster thing to ship.
+
+One measurement from adding it, because it changes where compression is worth
+spending effort: the edges cost about 160 bytes a node whatever the dimension.
+That is 63% on top of 64-dimension vectors and **5.2% on top of 768-dimension
+ones**. At the sizes real embeddings use, the graph is noise and the vectors
+are the whole file.
 
 [Issue #43](https://github.com/Kaus-search/kausd/issues/43) tracks it.
 

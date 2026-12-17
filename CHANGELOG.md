@@ -7,6 +7,37 @@ you.
 
 ## Unreleased
 
+## 1.6.0 — 2026-12-17
+
+**An HNSW graph can be written beside its segment and read back.** The graph
+has existed and been tested since 1.3.0 without ever reaching disk, which is
+what kept it out of the query path: rebuilding one on open costs about eleven
+minutes a million vectors at the current build rate, and the read path cannot
+pay that. `save`/`load` take a path; `write_to`/`read_from` take a stream, for
+callers with their own file layout.
+
+The payload is bincode, behind a magic number and a format version. bincode
+has neither, and without them a file written by a later layout decodes as
+though it were this one — the mistake then surfaces as a wrong answer rather
+than as a refusal at the open.
+
+What is tested is not the round trip. A loaded graph returns the same
+neighbours, in the same order, with bit-identical distances, across twenty-five
+queries at two `ef` values; a graph that survives a restart but answers
+differently is worse than one that does not survive it. A truncated file and a
+wrong magic are errors, not smaller graphs.
+
+**Still not in the query path.** `knn` remains exhaustive, so it is still exact
+and still linear. Persisting the graph removes the blocker named in #43; the
+remaining work is building it when a segment is sealed and routing `knn`
+through it, with the scan as the fallback for segments that have no graph.
+
+Measured while adding this, and it bears on the quantisation argument in #43:
+the edges cost about 160 bytes a node whatever the dimension. That is 63% on
+top of 64-dimension vectors and 5.2% on top of 768-dimension ones — at the
+sizes real embeddings use, it is the vectors worth compressing, not the graph.
+
+
 **Aggregations work on a sharded index, and are exact.** They were refused
 outright: the error told you to pass `routing` and narrow the search to one
 shard, because "merging aggregations across shards cannot be done correctly
