@@ -605,7 +605,7 @@ short name `kaus`, with a `status` subresource.
 spec:
   replicas: 1                    # full copies. Not shards.
   image: ghcr.io/kaus-search/kausd
-  version: "0.1.0"               # image tag
+  version: "1.6.0"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
     size: 20Gi

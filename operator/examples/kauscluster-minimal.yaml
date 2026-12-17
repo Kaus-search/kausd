@@ -1,5 +1,5 @@
-# The only configuration that is correct for kausd v0.1: one full copy, with a
-# local write-ahead log.
+# The smallest thing that works: one full copy, with a local write-ahead log.
+# `version` is the kausd image tag, and it has to name a published release.
 apiVersion: kaus.sh/v1alpha1
 kind: KausCluster
 metadata:
@@ -8,7 +8,7 @@ metadata:
 spec:
   replicas: 1
   image: ghcr.io/kaus-search/kausd
-  version: "1.0.0"
+  version: "1.6.0"
   storage:
     size: 20Gi
   resources:
