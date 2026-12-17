@@ -325,6 +325,24 @@ for something Elasticsearch sends:
                  "reason": "Kaus has no `geo_point` field type"}]}
 ```
 
+## `_source` does not repeat the id
+
+Elasticsearch returns `_source` as the document you sent, verbatim, with the
+id alongside it in `_id`. Kaus leaves the id field out of `_source`, because
+it is already `_id` on the hit and repeating it is how the two drift apart.
+
+So a document written as `{"id": "A1", "title": "Red Shoe"}` comes back as:
+
+```json
+{"_id": "A1", "_source": {"title": "Red Shoe"}}
+```
+
+A client that reads `hit._source.id` gets nothing. Read `hit._id`.
+
+This applies to whichever field the schema's `id_field` names, not to the
+literal name `id`: on an index keyed on `sku`, `sku` is the one left out and
+an ordinary field called `id` is returned like any other.
+
 ## A search body Kaus does not fully read
 
 Elasticsearch refuses a search body carrying a key it does not know. Kaus
