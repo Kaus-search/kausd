@@ -645,7 +645,11 @@ impl Engine for MemEngine {
             hits.push(Hit {
                 id: doc.id.clone(),
                 score: *score,
-                source: Some(project(doc, &req.source)),
+                source: Some(project(
+                    doc,
+                    &req.source,
+                    &st.schema.read().expect("schema lock").id_field,
+                )),
                 sort_values,
                 inner_hits: Vec::new(),
                 highlight: Default::default(),
@@ -847,13 +851,32 @@ impl Engine for MemEngine {
     }
 }
 
-pub(crate) fn project(doc: &Document, source: &[String]) -> BTreeMap<String, Value> {
+/// `_source` for a hit: the document as it was written, id included.
+///
+/// `Document` keeps the id outside `fields`, so it has to be put back. Leaving
+/// it out made search disagree with `GET /{index}/_doc/{id}`, which returns the
+/// stored body whole -- the same document had two different `_source` values
+/// depending on how it was fetched, and only one of them matched Elasticsearch.
+pub(crate) fn project(
+    doc: &Document,
+    source: &[String],
+    id_field: &str,
+) -> BTreeMap<String, Value> {
+    let id = Value::Str(doc.id.to_string());
     if source.is_empty() {
-        doc.fields.clone()
+        let mut out = doc.fields.clone();
+        out.insert(id_field.to_string(), id);
+        out
     } else {
         source
             .iter()
-            .filter_map(|f| doc.fields.get(f).map(|v| (f.clone(), v.clone())))
+            .filter_map(|f| {
+                if f == id_field {
+                    Some((f.clone(), id.clone()))
+                } else {
+                    doc.fields.get(f).map(|v| (f.clone(), v.clone()))
+                }
+            })
             .collect()
     }
 }

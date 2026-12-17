@@ -3026,7 +3026,7 @@ impl TantivyEngine {
             hits.push(Hit {
                 id: doc.id.clone(),
                 score: *score,
-                source: Some(crate::mem::project(doc, &req.source)),
+                source: Some(crate::mem::project(doc, &req.source, &ctx.schema.id_field)),
                 sort_values,
                 inner_hits: Vec::new(),
                 highlight: Default::default(),
@@ -3132,7 +3132,7 @@ impl TantivyEngine {
         }
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
         for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
-            hit.source = record.map(|(_, json)| project(json, fields, &ctx.schema.id_field));
+            hit.source = record.map(|(_, json)| project(json, fields));
             if !hit.inner_hits.is_empty() {
                 self.fill_source(ctx, &mut hit.inner_hits, fields)?;
             }
@@ -3150,26 +3150,22 @@ fn has_files(dir: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// `_source` projection, matching `MemEngine`: the document's fields, without
-/// the id, narrowed to `fields` when the request named any.
+/// `_source` projection: the stored body, narrowed to `fields` when the
+/// request named any.
 ///
-/// `id_field` is the schema's, and it has to be: this used to filter the
-/// literal `"id"`. `MemEngine` holds the id outside `fields` so it drops the
-/// right one structurally, and this emulated that with a hardcoded name --
-/// which is correct only while the schema's id field is called `id`.
-///
-/// On an index keyed on, say, `sku`, the hardcoded version did both halves
-/// wrong at once: it returned `sku`, and it silently swallowed an ordinary
-/// field called `id`. A document written with `{"sku": "SKU-1", "id":
-/// "external-42"}` was stored whole, acknowledged, and came back from every
-/// search without its `id` -- no error, nothing in the response to suggest a
-/// field had gone missing.
-fn project(json: serde_json::Value, fields: &[String], id_field: &str) -> BTreeMap<String, Value> {
+/// Nothing is filtered out. This used to drop the field literally called
+/// `"id"`, which was wrong twice over. On an index keyed on `sku` it swallowed
+/// an ordinary field named `id` -- written, acknowledged, stored whole, and
+/// then missing from every search response with nothing to say so. And on
+/// every index it made search disagree with `GET /{index}/_doc/{id}`, which
+/// returns the body verbatim: the same document had two different `_source`
+/// values depending on how it was fetched, and the search one matched neither
+/// the get nor Elasticsearch.
+fn project(json: serde_json::Value, fields: &[String]) -> BTreeMap<String, Value> {
     let serde_json::Value::Object(map) = json else {
         return BTreeMap::new();
     };
     map.into_iter()
-        .filter(|(k, _)| k != id_field)
         .filter(|(k, _)| fields.is_empty() || fields.iter().any(|f| f == k))
         .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(Value::Null)))
         .collect()
@@ -3183,50 +3179,46 @@ mod project_tests {
         serde_json::json!({"sku": "SKU-1", "id": "external-42", "name": "Red Shoe"})
     }
 
+    fn keys(m: &BTreeMap<String, Value>) -> Vec<&str> {
+        m.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn the_stored_body_comes_back_whole() {
+        // Including the id field. `GET /{index}/_doc/{id}` has always returned
+        // the body verbatim; search dropped a field and so answered a
+        // different `_source` for the same document.
+        let out = project(doc(), &[]);
+        assert_eq!(keys(&out), vec!["id", "name", "sku"]);
+    }
+
     #[test]
     fn an_ordinary_field_called_id_survives_on_an_index_keyed_on_something_else() {
-        // The regression. `id` here is not the document id -- `sku` is -- so
-        // it is an ordinary field carrying an external identifier, and it
-        // used to vanish from every search result without a word.
-        let out = project(doc(), &[], "sku");
+        // The regression this started from: `id` here is not the document id
+        // -- `sku` is -- so it is an ordinary field carrying an external
+        // identifier, and it used to vanish from every search result.
+        let out = project(doc(), &[]);
         assert_eq!(
-            out.get("id").map(|v| format!("{v:?}")),
-            Some(format!("{:?}", Value::Str("external-42".into()))),
+            out.get("id"),
+            Some(&Value::Str("external-42".into())),
             "the external id was swallowed: {out:?}"
         );
-        // And the real id field is the one left out, since it is already
-        // `_id` on the hit.
-        assert!(
-            !out.contains_key("sku"),
-            "the id field should not repeat: {out:?}"
-        );
-        assert!(out.contains_key("name"));
     }
 
     #[test]
-    fn the_ordinary_case_is_unchanged() {
-        // id_field is `id` for almost every index, and that behaviour is the
-        // one `MemEngine` has: the id is not repeated inside `_source`.
-        let out = project(doc(), &[], "id");
-        assert!(!out.contains_key("id"), "{out:?}");
-        assert!(out.contains_key("sku"), "{out:?}");
-        assert!(out.contains_key("name"), "{out:?}");
-    }
+    fn a_named_field_list_narrows_to_exactly_what_was_asked_for() {
+        let out = project(doc(), &["name".to_string(), "sku".to_string()]);
+        assert_eq!(keys(&out), vec!["name", "sku"]);
 
-    #[test]
-    fn a_named_field_list_narrows_without_resurrecting_the_id() {
-        let out = project(doc(), &["name".to_string(), "sku".to_string()], "sku");
-        assert_eq!(out.keys().collect::<Vec<_>>(), vec!["name"]);
-
-        // Asking for the id field by name does not bring it back: it is `_id`.
-        let out = project(doc(), &["sku".to_string()], "sku");
-        assert!(out.is_empty(), "{out:?}");
+        // A field the document does not have is simply absent, not null.
+        let out = project(doc(), &["name".to_string(), "nope".to_string()]);
+        assert_eq!(keys(&out), vec!["name"]);
     }
 
     #[test]
     fn a_stored_body_that_is_not_an_object_projects_to_nothing_rather_than_panicking() {
-        assert!(project(serde_json::json!([1, 2]), &[], "id").is_empty());
-        assert!(project(serde_json::Value::Null, &[], "id").is_empty());
+        assert!(project(serde_json::json!([1, 2]), &[]).is_empty());
+        assert!(project(serde_json::Value::Null, &[]).is_empty());
     }
 }
 
