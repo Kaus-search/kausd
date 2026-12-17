@@ -69,7 +69,17 @@ jobs:
   binaries:
     needs: check-version
     strategy:
-      fail-fast: true
+      # One leg failing must not cancel the other three. v1.6.0 is why: the
+      # macOS runner never started, sat queued for fifteen minutes and was
+      # cancelled, which cancelled its three healthy siblings and skipped
+      # `publish` -- while `images` had already pushed to the registry. The
+      # result was a version whose container images existed and whose GitHub
+      # release did not, which is a worse state than either outright failure.
+      #
+      # `publish` still needs every leg to succeed, so an incomplete set of
+      # binaries is never released. This only means a re-run has one target
+      # to redo instead of four.
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -143,7 +153,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
-      fail-fast: true
+      # Same reasoning as `binaries` above: a stuck runner on one architecture
+      # should not throw away the other's finished build.
+      fail-fast: false
       matrix:
         include:
           - image: kausd
