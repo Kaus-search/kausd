@@ -225,11 +225,13 @@ Below a few million documents a commit costs far less than a quarter of the
 interval, so the rule does not bind at all and the cadence is exactly what
 you configured.
 
-**This is a partial measure.** It was written against a measured 49% commit
-duty cycle at forty million documents, and taking that to 20% is worth about
-1.6x. The collapse it was found in was 291x, so most of that cause is still
-unidentified --- merge pressure is the open suspect. See
-[#47](https://github.com/Kaus-search/kausd/issues/47).
+**This is worth having on its own, and it was not the stall.** It was
+written against a measured 49% commit duty cycle, and taking that to 20% is
+worth about 1.6x. The collapse it was found in was 291x, and its cause turned
+out to be the bounded document store scanning a shard on every write past its
+cap --- fixed separately. See
+[#47](https://github.com/Kaus-search/kausd/issues/47) and
+[scale-testing.md](scale-testing.md).
 
 **What it costs you:** when commits are expensive, writes take longer to
 become searchable, because they are committed less often. That is the trade,

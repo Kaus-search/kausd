@@ -276,16 +276,13 @@ kaus-1.5.0-aarch64-apple-darwin.tar.gz | tar xz
         </p>
       </div>
       <div class="not">
-        <h3>You write to one index without pause</h3>
+        <h3>You write faster than about 30,000 documents a second</h3>
         <p>
-          Loading a single index continuously, ingestion fell from 19,200
-          documents a second to about 66 somewhere near forty million, on a
-          32-core machine with 1.1&nbsp;TB free and 7.6&nbsp;GB resident. The
-          engine was committing four times a second and merging, and indexing
-          with what was left. Queries stayed fast and aggregations stayed exact
-          the whole time, so it is the write path, and we are fixing it in the
-          open.
-          <a href="https://github.com/Kaus-search/kausd/issues/47">Issue #47</a>.
+          Sustained ingestion into one index held 29,760 documents a second at
+          forty-seven million on a 32-core machine, with no sign of tailing
+          off. Past roughly that rate you would need a second machine, and
+          Kaus will not shard writes across one for you.
+          <a href="https://github.com/Kaus-search/kausd/blob/main/docs/scale-testing.md">What the runs measured</a>.
         </p>
       </div>
       <div class="not">

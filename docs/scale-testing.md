@@ -3,9 +3,10 @@
 One machine, one index, written to without pause. Azure `Standard_D32ds_v5`:
 32 vCPU, 125 GB RAM, 1.2 TB NVMe. December 2026, against 1.5.0.
 
-The short version: **memory is not the limit, and write throughput is.**
-Ingestion into a single index collapsed near forty million documents while
-queries over that same index stayed fast and stayed exact.
+The short version: **one machine sustained 29,760 documents a second at
+forty-seven million, and the run that appeared to collapse was a bug in a
+flag, not a limit of scale.** That bug is fixed. The numbers below are kept
+as they were measured, including the ones I first read wrongly.
 
 ## Ten million documents, one shard, default settings
 
@@ -49,7 +50,7 @@ A second loader did not raise the aggregate, which rules out the client.
 Neither shard count, nor writer threads, nor a sixteen-fold larger buffer
 moved it, with most of the machine asleep throughout.
 
-## The billion-document run, which stalled at forty million
+## The billion-document run, which hit a bug in `--doc-cache-entries`
 
 8 shards, `--writer-threads 16 --writer-heap-mb 2048 --doc-cache-entries 5000000`.
 
@@ -66,16 +67,35 @@ The machine was idle while it happened: **147% CPU of a possible 3,200%**,
 load average 1.85, **1.1 TB of 1.2 TB disk free**, 7.6 GB resident of 125 GB.
 None of the resources people size for had run out.
 
-Four minutes of server log, 17:01:14 to 17:05:12:
+### What it actually was
 
-- 971 commits
-- 1,211 garbage collections
-- 480 merge operations
+Not scale. The run above set `--doc-cache-entries 5000000`; the 100-million
+run on the same machine set no flags and was still doing **29,760 documents
+a second at forty-seven million**, which is more documents than the stalled
+run ever reached.
 
-About four commits a second. Commit cost grows with index size and segment
-count; the commit cadence does not. Past some size the cadence asks for more
-commits per second than the index can finish, and ingestion receives what is
-left over. See [#47](https://github.com/Kaus-search/kausd/issues/47).
+The bounded document store chose what to evict by reading every record's
+last-touch in the shard, sorting them, and dropping the single record that
+the current write had pushed over the cap --- a scan, an allocation and
+about 1.3 million comparisons per write, under that shard's write lock. It
+worsened over time because the scan only considers records older than the
+commit floor: early on most were filtered out, and as the floor advanced
+nearly all of them became candidates.
+
+Reproducible in three minutes on a laptop, same corpus and load, one flag:
+
+| | docs/s over time |
+|---|---|
+| no cap | 32,124 → 33,335 → 32,858 → 48,361 → 50,653 |
+| `--doc-cache-entries 500000` | 38,686 → 14,583 → **4,222 → 4,234 → 4,193** |
+
+Fixed: eviction runs in batches and selects rather than sorts.
+
+The commit and merge counts above are real and two commits came out of
+looking at them --- shards now commit concurrently, and the commit cadence
+backs off as commits grow expensive. Neither was the cause. The arithmetic
+is on [#47](https://github.com/Kaus-search/kausd/issues/47): the commit duty
+cycle was 49%, and fixing it buys 1.6x against a 291x collapse.
 
 ## Reads were untouched by it
 
@@ -104,15 +124,22 @@ the largest corpus it has been shown on.
 
 ## What was learned, in order of how much it matters
 
-1. **Sustained writes to one index fall over around forty million documents**,
-   for reasons that have nothing to do with memory, disk or CPU headroom.
+1. **One machine sustains about 30,000 documents a second**, measured at
+   forty-seven million documents with no sign of tailing off. The run that
+   appeared to fall over had a bug in `--doc-cache-entries`, now fixed; the
+   flag made every write past the cap scan its shard.
 2. **The bounded document store works.** 7.6 GB resident at forty million
    documents, against the hundreds of gigabytes an unbounded store would have
    needed. The problem that was expected at this scale did not appear.
 3. **Reads and aggregations are unaffected** by a stalled write path, and stay
    exact across shards.
-4. **Shard commits were serialized** and are no longer, which removed a
-   serialization that could not have been helping but did not fix the stall.
+4. **Shard commits were serialized** and are no longer, and the commit
+   cadence now backs off as commits grow expensive. Both are improvements;
+   neither was the cause.
+5. **I read my own measurements backwards once**, and the thing that
+   corrected it was comparing runs by their flags rather than by their size.
+   The uncapped 100-million run had been sitting in the results the whole
+   time, doing 29,760 a second at forty-seven million.
 
 ## Reproducing this
 
