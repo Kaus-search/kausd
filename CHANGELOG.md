@@ -7,6 +7,82 @@ you.
 
 ## Unreleased
 
+## 1.6.2 — 2026-12-18
+
+A sweep for the kind of bug that does not announce itself: the request is
+answered, the status is 200, and the answer is wrong. Four were found and
+fixed, three of them in the search path.
+
+**A query wrapped in brackets came back as a match_all.** The search body was
+read entirely through `Value::get`, which answers `None` for anything that is
+not an object. So this body:
+
+```
+POST /books/_search
+[{"query": {"match": {"title": "nothing matches this"}}}]
+```
+
+lost its `query` without a word and became a match_all over the whole index —
+HTTP 200, ten documents, none of them matching what was asked for. Wrapping a
+body in `[` and `]` is a slip people make; Elasticsearch answers it with a 400
+`parsing_exception`, and so does Kaus now. `_count` had the same hole on its
+own code path, where the damage is the count of the whole index presented as
+the count of the matches.
+
+**`"size": "20"` silently returned ten results.** `size` and `from` were read
+with `as_u64`, which answers `None` for a string, and fell through to the
+default. A form value or a templated query sends a number as a string, and
+Elasticsearch coerces it. Kaus now coerces what Elasticsearch coerces, and
+refuses anything that is not a whole number rather than quietly substituting a
+default.
+
+**A misspelt top-level key was a match_all nobody was told about.**
+`{"quary": ...}` is one letter wrong and the result looks like a successful
+search. Elasticsearch refuses an unknown key; Kaus does not, because that
+would also refuse every body carrying a field Kaus has not implemented yet.
+Instead the response now carries `kaus_notes`, the same shape `PUT /{index}`
+uses for a mapping field it could not represent, naming each key that had no
+effect. Nothing that worked before now fails; what was silent is now said.
+
+**The container called itself unhealthy while answering every request.**
+`--addr` wins over `KAUS_ADDR` in clap, and the `HEALTHCHECK` expanded the
+environment variable — so a container started with `--addr 0.0.0.0:9200` kept
+`KAUS_ADDR` at the image default and probed 8080 forever, while the server
+answered perfectly on 9200. Measured on the published 1.6.1 image:
+
+```
+healthcheck: curl: (7) Failed to connect to 127.0.0.1 port 8080
+the server:  HTTP 200 on 127.0.0.1:9200
+```
+
+Docker reported the container unhealthy, and an orchestrator that believes a
+healthcheck takes a working node out of service on the strength of it. The
+port is now resolved the way the server resolves it — argv, then the
+environment, then the compiled-in default — by `docker/healthcheck.sh`, since
+that does not fit in a Dockerfile string.
+
+There is no migration for any of these. The three search fixes change answers
+that were wrong into errors or into the same answer with a note; a body that
+was correct before is answered identically.
+
+**Tests.** 1,560 now pass, up from 1,517. Coverage was measured rather than
+estimated: the shipped engine and operator are at **81.32%** of lines, the
+whole workspace at 77.27%. The workspace figure is held down by `kaus-parity`,
+the OpenSearch comparison harness, which only runs against a live OpenSearch
+and is not shipped in the server. The largest gains were where the gaps were
+worst — `kausctl` 13.6% → 40.1%, the dashboard 57.4% → 88.0%, the Elasticsearch
+search translation 51.8% → 65.3% — and the dashboard now has an end-to-end test
+at last, which matters because it owns the root fallback: a mistake in its path
+handling does not break the dashboard, it quietly starts answering `_search`
+with HTML.
+
+**One thing looked at and found not to be a bug.** A `double` holding epoch
+milliseconds appeared to lose precision through a script. It does not: the
+value reaches the script exact and arithmetic on it is exact. Only a score
+*returned* from a script is `f32`, which is what Lucene and Elasticsearch both
+do. Returning an epoch millisecond value as a score will lose about 45 seconds
+of it, there and in Elasticsearch alike; sort on the field instead.
+
 ## 1.6.1 — 2026-12-17
 
 **The operator in 1.6.0 could not start a cluster from its own minimal

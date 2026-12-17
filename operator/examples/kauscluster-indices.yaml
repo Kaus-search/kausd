@@ -16,7 +16,7 @@ metadata:
   namespace: search
 spec:
   replicas: 1
-  version: "1.6.1"
+  version: "1.6.2"
   storage:
     size: 100Gi
     className: gp3
