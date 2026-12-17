@@ -82,6 +82,23 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
 
     let highlight = translate_highlight(body.get("highlight"))?;
 
+    // `script.params` live inside the clause that declares them; a Kaus
+    // request carries one flat map. Gather them before the request is built,
+    // or every `params.x` in a script reads null.
+    let mut script_params: BTreeMap<String, kaus_core::Value> = BTreeMap::new();
+    let mut collisions = Vec::new();
+    collect_script_params(body, &mut script_params, &mut collisions);
+    if !collisions.is_empty() {
+        collisions.sort();
+        collisions.dedup();
+        return Err(bad(format!(
+            "two scripts in this request give different values for {}. Kaus \
+             compiles one expression for the whole request, so a parameter \
+             name means one thing in it; rename one of them",
+            collisions.join(", ")
+        )));
+    }
+
     Ok(SearchRequest {
         rerank: None,
         index: index.to_string(),
@@ -92,7 +109,7 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         collapse: None,
         aggs,
         source,
-        params: BTreeMap::new(),
+        params: script_params,
         timeout_ms,
         track_total_hits,
         cursor: None,
@@ -101,6 +118,54 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         routing: None,
         highlight,
     })
+}
+
+/// Collect `script.params` from anywhere in a query body.
+///
+/// Elasticsearch scopes params to the script that declares them. A Kaus
+/// request carries one flat map, because an expression is compiled once for
+/// the whole request and evaluated per document; there is no per-clause scope
+/// to put them in. In practice a search carries one scoring script, so the
+/// difference does not arise -- but when two scripts do name the same key,
+/// the first one wins and the collision is not silent at the point it
+/// matters, because `params_collision` reports it.
+///
+/// Without this, every `params.x` in a Painless script read null: the script
+/// compiled, scored every document the same, and said nothing. A scoring
+/// function that silently returns a constant is the worst failure available
+/// to a search engine, because the results look ordered and are not.
+fn collect_script_params(
+    body: &Value,
+    out: &mut BTreeMap<String, kaus_core::Value>,
+    collisions: &mut Vec<String>,
+) {
+    match body {
+        Value::Object(map) => {
+            if let Some(Value::Object(p)) = map.get("script").and_then(|s| s.get("params")) {
+                for (k, v) in p {
+                    // Kaus has its own Value; a date arrives as epoch
+                    // milliseconds either way, so From does the whole job.
+                    let converted = kaus_core::Value::from(v.clone());
+                    match out.get(k) {
+                        Some(existing) if *existing != converted => collisions.push(k.clone()),
+                        Some(_) => {}
+                        None => {
+                            out.insert(k.clone(), converted);
+                        }
+                    }
+                }
+            }
+            for v in map.values() {
+                collect_script_params(v, out, collisions);
+            }
+        }
+        Value::Array(items) => {
+            for v in items {
+                collect_script_params(v, out, collisions);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Elasticsearch's `highlight` block.

@@ -661,3 +661,87 @@ mod date_histogram_translation {
         }
     }
 }
+
+// --- script params ---------------------------------------------------------
+
+/// `script.params` used to be dropped on the floor: `translate` built a
+/// `SearchRequest` with an empty map, so every `params.x` in a Painless
+/// script read null and scored 0. The script compiled, the search returned
+/// hits, and the order was meaningless.
+#[test]
+fn script_params_reach_the_request() {
+    let body = json!({
+        "query": {"script_score": {
+            "query": {"match_all": {}},
+            "script": {
+                "lang": "painless",
+                "source": "return params.factor;",
+                "params": {"factor": 2.5, "label": "x"}
+            }
+        }}
+    });
+    let req = crate::search::translate_search("i", &body).expect("translates");
+    assert_eq!(
+        req.params.get("factor"),
+        Some(&kaus_core::Value::F64(2.5)),
+        "a numeric param survives the translation"
+    );
+    assert_eq!(
+        req.params.get("label"),
+        Some(&kaus_core::Value::Str("x".into())),
+        "so does a string one"
+    );
+}
+
+/// Params nested inside `function_score`'s function list are found too --
+/// that is where a real scoring query usually puts them.
+#[test]
+fn params_are_found_however_deeply_the_script_is_nested() {
+    let body = json!({
+        "query": {"function_score": {
+            "query": {"bool": {"filter": [{"term": {"active": true}}]}},
+            "functions": [{"script_score": {"script": {
+                "source": "return params.w;",
+                "params": {"w": 7}
+            }}}]
+        }}
+    });
+    let req = crate::search::translate_search("i", &body).expect("translates");
+    assert_eq!(req.params.get("w"), Some(&kaus_core::Value::I64(7)));
+}
+
+/// Elasticsearch scopes params per script; Kaus has one flat map. Two scripts
+/// that disagree about a name is therefore an ambiguity Kaus cannot represent,
+/// and it says so rather than letting one silently win.
+#[test]
+fn two_scripts_disagreeing_about_a_param_is_refused() {
+    let body = json!({
+        "query": {"bool": {"should": [
+            {"script_score": {"query": {"match_all": {}},
+             "script": {"source": "return params.w;", "params": {"w": 1}}}},
+            {"script_score": {"query": {"match_all": {}},
+             "script": {"source": "return params.w;", "params": {"w": 2}}}}
+        ]}}
+    });
+    let err = crate::search::translate_search("i", &body).expect_err("refuses");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("different values for w"),
+        "names the key: {msg}"
+    );
+}
+
+/// The same value twice is not a disagreement.
+#[test]
+fn the_same_param_value_twice_is_fine() {
+    let body = json!({
+        "query": {"bool": {"should": [
+            {"script_score": {"query": {"match_all": {}},
+             "script": {"source": "return params.w;", "params": {"w": 3}}}},
+            {"script_score": {"query": {"match_all": {}},
+             "script": {"source": "return params.w * 2;", "params": {"w": 3}}}}
+        ]}}
+    });
+    let req = crate::search::translate_search("i", &body).expect("translates");
+    assert_eq!(req.params.get("w"), Some(&kaus_core::Value::I64(3)));
+}
