@@ -23,6 +23,44 @@ pub fn translate_search(index: &str, body: &Value) -> Result<SearchRequest> {
 /// Taking the instant once, here, is what stops the two bounds of a range --
 /// or two different ranges in one query -- resolving `now` to different
 /// milliseconds and quietly disagreeing about the window they describe.
+/// Every top-level key `translate_search_at` reads.
+///
+/// Kept beside it, and checked against it by a test that reads this file, so
+/// the two cannot drift apart.
+pub const SEARCH_BODY_KEYS: &[&str] = &[
+    "_source",
+    "aggregations",
+    "aggs",
+    "from",
+    "highlight",
+    "query",
+    "size",
+    "sort",
+    "timeout",
+    "track_total_hits",
+];
+
+/// Top-level keys in a search body that Kaus does not read, in the order given.
+///
+/// Elasticsearch refuses an unknown key outright. Kaus does not, because that
+/// would also refuse every body carrying a field it has not implemented yet,
+/// and a migration should not stop on a key nobody depends on. But silence is
+/// the wrong other extreme: `{"quary": ...}` is a typo that turns a filtered
+/// search into a match_all over the whole index, and the caller sees ten
+/// results and no reason to doubt them.
+///
+/// So the search route reports these under `kaus_notes`, the same way
+/// `PUT /{index}` reports a mapping field it could not represent.
+pub fn unknown_search_keys(body: &Value) -> Vec<String> {
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
+    };
+    obj.keys()
+        .filter(|k| !SEARCH_BODY_KEYS.contains(&k.as_str()))
+        .cloned()
+        .collect()
+}
+
 pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<SearchRequest> {
     let empty = Value::Object(Default::default());
     let body = if body.is_null() { &empty } else { body };
@@ -986,6 +1024,92 @@ mod search_tests {
         let req =
             translate_search("books", &serde_json::json!({"size": null, "from": null})).unwrap();
         assert_eq!((req.size, req.from), (10, 0));
+    }
+
+    #[test]
+    fn the_known_key_list_matches_what_the_translator_actually_reads() {
+        // The list is only useful while it is true. This reads the source of
+        // `translate_search_at` and pulls out every key it looks up, so adding
+        // a `body.get("search_after")` without adding it to SEARCH_BODY_KEYS
+        // fails here instead of producing a false note for every caller who
+        // uses it.
+        let src = include_str!("search.rs");
+        let start = src
+            .find("pub fn translate_search_at")
+            .expect("the function is in this file");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("the function ends");
+        let body = &src[start..end];
+
+        let mut found: Vec<String> = Vec::new();
+        for (pat, open) in [("body.get(\"", '"'), ("uint_field(body, \"", '"')] {
+            let mut rest = body;
+            while let Some(i) = rest.find(pat) {
+                rest = &rest[i + pat.len()..];
+                if let Some(j) = rest.find(open) {
+                    found.push(rest[..j].to_string());
+                }
+            }
+        }
+        found.sort();
+        found.dedup();
+        assert!(!found.is_empty(), "the scan found nothing; it has broken");
+
+        let mut known: Vec<String> = SEARCH_BODY_KEYS.iter().map(|s| s.to_string()).collect();
+        known.sort();
+        assert_eq!(
+            found, known,
+            "SEARCH_BODY_KEYS and the keys translate_search_at reads have drifted"
+        );
+    }
+
+    #[test]
+    fn a_misspelt_top_level_key_is_reported_rather_than_ignored() {
+        // `quary` is not `query`, and without a note this body is a match_all
+        // over the whole index that looks like a successful search.
+        let body = serde_json::json!({"quary": {"term": {"id": "x"}}});
+        assert_eq!(unknown_search_keys(&body), vec!["quary".to_string()]);
+
+        // Several at once, and the known ones stay quiet.
+        let body = serde_json::json!({
+            "query": {"match_all": {}},
+            "size": 5,
+            "aggs": {},
+            "sort": [],
+            "_source": false,
+            "timeout": "1s",
+            "from": 0,
+            "highlight": {},
+            "track_total_hits": true,
+            "aggregations": {},
+            "collapse": {},
+            "search_after": [1]
+        });
+        let mut got = unknown_search_keys(&body);
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["collapse".to_string(), "search_after".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_body_kaus_fully_understands_produces_no_note() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"query": {"match_all": {}}}),
+            serde_json::json!({"size": 1, "from": 2}),
+        ] {
+            assert!(
+                unknown_search_keys(&body).is_empty(),
+                "{body} should produce no note"
+            );
+        }
+        // And a non-object never reaches here, but must not panic if it does.
+        assert!(unknown_search_keys(&Value::Null).is_empty());
+        assert!(unknown_search_keys(&serde_json::json!([1])).is_empty());
     }
 
     #[test]

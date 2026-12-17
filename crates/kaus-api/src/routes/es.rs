@@ -825,6 +825,12 @@ async fn search_one(
     params: &std::collections::HashMap<String, String>,
 ) -> ApiResult<Value> {
     let index = state.aliases.resolve_one(&name)?;
+    // A top-level key Kaus does not read is not refused -- that would refuse
+    // every body carrying a field Kaus has not implemented yet -- but it is
+    // not passed over in silence either. `{"quary": ...}` is a typo that
+    // turns a filtered search into a match_all over the whole index, and
+    // without this the caller sees results and no reason to doubt them.
+    let ignored = kaus_es::search::unknown_search_keys(&raw);
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     if req.timeout_ms.is_none() {
         req.timeout_ms = Some(state.default_timeout_ms);
@@ -850,6 +856,7 @@ async fn search_one(
         let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
         let mut out = kaus_es::response::search(&name, &resp);
         with_scroll_id(&mut out, &id);
+        note_ignored_keys(&mut out, &ignored);
         return Ok(out);
     }
     // Across nodes by the same path the native route takes. Going straight
@@ -872,7 +879,31 @@ async fn search_one(
     let resp = crate::routes::read::run_search_from(state, req, forwarded_by, authorization, opts)
         .await?
         .0;
-    Ok(kaus_es::response::search(&name, &resp))
+    let mut out = kaus_es::response::search(&name, &resp);
+    note_ignored_keys(&mut out, &ignored);
+    Ok(out)
+}
+
+/// Report top-level search keys Kaus did not read, under `kaus_notes`.
+///
+/// The same shape `PUT /{index}` uses for a mapping field it could not
+/// represent: the request is answered, and the caller is told exactly which
+/// part of what it sent had no effect.
+fn note_ignored_keys(out: &mut Value, ignored: &[String]) {
+    if ignored.is_empty() {
+        return;
+    }
+    let notes: Vec<Value> = ignored
+        .iter()
+        .map(|k| {
+            json!({
+                "key": k,
+                "ignored": true,
+                "reason": format!("Kaus does not read `{k}` in a search body; it had no effect"),
+            })
+        })
+        .collect();
+    out["kaus_notes"] = Value::Array(notes);
 }
 
 /// `POST /_msearch` and `POST /{index}/_msearch` -- several searches in one
