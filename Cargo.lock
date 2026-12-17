@@ -1679,6 +1679,7 @@ dependencies = [
 name = "kaus-query"
 version = "1.5.0"
 dependencies = [
+ "bincode",
  "kaus-analysis",
  "kaus-core",
  "kaus-counters",

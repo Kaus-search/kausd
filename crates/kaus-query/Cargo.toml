@@ -19,6 +19,7 @@ kaus-analysis.workspace = true
 kaus-expr.workspace = true
 kaus-index.workspace = true
 kaus-counters.workspace = true
+bincode.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

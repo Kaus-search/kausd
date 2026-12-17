@@ -49,6 +49,7 @@ pub struct Point<'a> {
 }
 
 /// An immutable graph over one segment's vectors.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Hnsw {
     /// Flattened vectors, `dims` apart.
     data: Vec<f32>,
@@ -423,6 +424,98 @@ fn level_of(doc: u32) -> usize {
     (level as usize).min(16)
 }
 
+// ---------------------------------------------------------------------------
+// Persistence
+//
+// A graph is built from a segment and belongs to it: same vectors, same doc
+// ids, immutable once written. Rebuilding it on every open costs about eleven
+// minutes a million vectors at the current build rate, which is a cost the
+// read path should never pay. So it is written beside its segment and read
+// back.
+//
+// The payload is bincode, as `kaus-counters` and `kaus-docstore` already do.
+// Ahead of it sits a magic number and a format version, because bincode has
+// neither: without them a file from a future layout is decoded as though it
+// were this one, and the failure arrives later as a wrong answer rather than
+// at the open as a refusal.
+// ---------------------------------------------------------------------------
+
+/// Marks a file as a Kaus HNSW graph. Checked on read.
+const HNSW_MAGIC: &[u8; 8] = b"KAUSHNSW";
+
+/// The on-disk layout's version. Raise it whenever `Hnsw`'s fields change in
+/// a way that makes an older file decode wrongly rather than fail.
+const HNSW_FORMAT_VERSION: u32 = 1;
+
+/// What can go wrong reading or writing a graph.
+#[derive(Debug, thiserror::Error)]
+pub enum HnswIoError {
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("encoding: {0}")]
+    Codec(#[from] bincode::Error),
+    #[error(
+        "not a Kaus HNSW graph: expected magic {expected:?}, found {found:?}. \
+         The file is something else, or truncated before its header"
+    )]
+    BadMagic { expected: [u8; 8], found: [u8; 8] },
+    #[error(
+        "HNSW graph is format version {found}, and this build reads version \
+         {supported}. Delete it and let the segment rebuild its graph"
+    )]
+    BadVersion { found: u32, supported: u32 },
+}
+
+impl Hnsw {
+    /// Write the graph: magic, version, then the bincode payload.
+    pub fn write_to<W: std::io::Write>(&self, w: &mut W) -> Result<(), HnswIoError> {
+        w.write_all(HNSW_MAGIC)?;
+        w.write_all(&HNSW_FORMAT_VERSION.to_le_bytes())?;
+        bincode::serialize_into(w, self)?;
+        Ok(())
+    }
+
+    /// Read a graph back, refusing anything this build does not understand.
+    pub fn read_from<R: std::io::Read>(r: &mut R) -> Result<Hnsw, HnswIoError> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        if &magic != HNSW_MAGIC {
+            return Err(HnswIoError::BadMagic {
+                expected: *HNSW_MAGIC,
+                found: magic,
+            });
+        }
+        let mut v = [0u8; 4];
+        r.read_exact(&mut v)?;
+        let found = u32::from_le_bytes(v);
+        if found != HNSW_FORMAT_VERSION {
+            return Err(HnswIoError::BadVersion {
+                found,
+                supported: HNSW_FORMAT_VERSION,
+            });
+        }
+        Ok(bincode::deserialize_from(r)?)
+    }
+
+    /// Write the graph to a path, creating or truncating it.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), HnswIoError> {
+        let f = std::fs::File::create(path)?;
+        let mut w = std::io::BufWriter::new(f);
+        self.write_to(&mut w)?;
+        // A graph half-written is a graph that answers wrongly, so the flush
+        // is checked rather than left to the drop.
+        std::io::Write::flush(&mut w)?;
+        Ok(())
+    }
+
+    /// Read a graph from a path.
+    pub fn load(path: impl AsRef<std::path::Path>) -> Result<Hnsw, HnswIoError> {
+        let f = std::fs::File::open(path)?;
+        let mut r = std::io::BufReader::new(f);
+        Hnsw::read_from(&mut r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +719,151 @@ mod tests {
             "level 0 held {at_zero:.3} of nodes, expected about 0.94"
         );
         assert!(counts.len() >= 4, "only {} levels appeared", counts.len());
+    }
+
+    // --- persistence --------------------------------------------------------
+
+    /// Build a small graph with a fixed seed, for the persistence tests.
+    fn a_graph(n: usize, dims: usize) -> Hnsw {
+        let mut state = 0x5EEDu64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / u32::MAX as f32) - 0.5
+        };
+        let vectors: Vec<Vec<f32>> = (0..n)
+            .map(|_| (0..dims).map(|_| next()).collect())
+            .collect();
+        let points: Vec<Point<'_>> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Point {
+                doc: i as u32,
+                vector: v,
+            })
+            .collect();
+        Hnsw::build(points, dims, Similarity::Cosine)
+    }
+
+    /// The property that matters. A graph read back is not merely the same
+    /// bytes: it has to answer the same question the same way, or persisting
+    /// it has changed the search results, which is worse than not persisting
+    /// it at all.
+    #[test]
+    fn a_loaded_graph_answers_exactly_as_the_built_one_did() {
+        let g = a_graph(1_200, 16);
+        let mut buf = Vec::new();
+        g.write_to(&mut buf).expect("writes");
+        let back = Hnsw::read_from(&mut buf.as_slice()).expect("reads");
+
+        assert_eq!(g.len(), back.len(), "same node count");
+
+        let mut state = 0xC0FFEEu64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / u32::MAX as f32) - 0.5
+        };
+        for _ in 0..25 {
+            let q: Vec<f32> = (0..16).map(|_| next()).collect();
+            for &ef in &[16usize, 64] {
+                let a = g.search(&q, 10, ef);
+                let b = back.search(&q, 10, ef);
+                assert_eq!(
+                    a.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+                    b.iter().map(|(d, _)| *d).collect::<Vec<_>>(),
+                    "same neighbours, same order, at ef={ef}"
+                );
+                for ((_, x), (_, y)) in a.iter().zip(&b) {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "identical distances, not merely close"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_graph_round_trips_through_a_file() {
+        let g = a_graph(1_100, 8);
+        let dir = std::env::temp_dir().join(format!("kaus-hnsw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("graph.hnsw");
+        g.save(&path).expect("saves");
+        let back = Hnsw::load(&path).expect("loads");
+        assert_eq!(g.len(), back.len());
+        let q = vec![0.1f32; 8];
+        assert_eq!(
+            g.search(&q, 5, 32)
+                .iter()
+                .map(|(d, _)| *d)
+                .collect::<Vec<_>>(),
+            back.search(&q, 5, 32)
+                .iter()
+                .map(|(d, _)| *d)
+                .collect::<Vec<_>>(),
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A file that is not a graph is refused at the header, not decoded into
+    /// something that answers wrongly.
+    #[test]
+    fn something_that_is_not_a_graph_is_refused() {
+        let mut junk = b"NOTAGRPH\x01\x00\x00\x00rest".to_vec();
+        // The Ok side is never formatted: deriving Debug on a graph would
+        // print every vector and every edge on a failure.
+        match Hnsw::read_from(&mut junk.as_slice()) {
+            Err(HnswIoError::BadMagic { .. }) => {}
+            Err(e) => panic!("expected BadMagic, got {e}"),
+            Ok(_) => panic!("expected BadMagic, got a graph"),
+        }
+        junk.clear();
+        // Right magic, a version this build does not know.
+        let mut future = HNSW_MAGIC.to_vec();
+        future.extend_from_slice(&99u32.to_le_bytes());
+        future.extend_from_slice(b"whatever");
+        match Hnsw::read_from(&mut future.as_slice()) {
+            Err(HnswIoError::BadVersion {
+                found: 99,
+                supported: 1,
+            }) => {}
+            Err(e) => panic!("expected BadVersion, got {e}"),
+            Ok(_) => panic!("expected BadVersion, got a graph"),
+        }
+    }
+
+    /// Truncation is a real failure mode: a half-written file must not decode
+    /// into a graph that is merely smaller.
+    #[test]
+    fn a_truncated_graph_is_an_error_not_a_smaller_graph() {
+        let g = a_graph(1_050, 8);
+        let mut buf = Vec::new();
+        g.write_to(&mut buf).expect("writes");
+        buf.truncate(buf.len() / 2);
+        assert!(
+            Hnsw::read_from(&mut buf.as_slice()).is_err(),
+            "half a graph must not read as a whole one"
+        );
+    }
+
+    /// Not an assertion so much as a measurement, printed with --nocapture.
+    /// Issue #43 argues quantisation from a 3 KB/vector figure; this is what
+    /// the graph adds on top of the vectors themselves.
+    #[test]
+    #[ignore = "measurement, run with --ignored --nocapture"]
+    fn what_a_saved_graph_costs() {
+        for &(n, dims) in &[(5_000usize, 64usize), (5_000, 768), (20_000, 64)] {
+            let g = a_graph(n, dims);
+            let mut buf = Vec::new();
+            g.write_to(&mut buf).expect("writes");
+            let vectors = n * dims * 4;
+            let file_kb = buf.len() / 1024;
+            let vec_kb = vectors / 1024;
+            let overhead = (buf.len() as f64 - vectors as f64) / vectors as f64 * 100.0;
+            println!(
+                "  n={n} dims={dims} file={file_kb} KB vectors={vec_kb} KB overhead={overhead:.1}%"
+            );
+        }
     }
 }
