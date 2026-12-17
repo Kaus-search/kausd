@@ -89,6 +89,15 @@ use std::sync::Arc;
 /// Number of independent lock-protected maps the keyspace is split into.
 pub const SHARDS: usize = 64;
 
+/// How far a shard may drift above its share of the cap before a batch of
+/// evictions brings it back, as a divisor of that share: a sixteenth.
+///
+/// Picking the coldest records costs a scan of the shard. Paying that per
+/// write turns the cap into a cliff; paying it once per batch spreads it over
+/// the whole slice, which is what makes a bounded store cost about the same
+/// per write as an unbounded one.
+const EVICTION_SLACK_DIVISOR: usize = 16;
+
 /// File written by [`DocStore::persist`] inside the given directory.
 pub const DOCS_FILE: &str = "docstore.bin";
 
@@ -521,7 +530,22 @@ impl MemDocStore {
             return;
         };
         let per_shard = (capacity / self.shards.len()).max(1);
-        if shard.len() <= per_shard {
+        // Evict in batches, down to the cap but only once the shard has drifted
+        // a slice above it.
+        //
+        // Choosing the coldest record means reading every record's last-touch,
+        // which is linear in the shard. Doing that per write, to remove the one
+        // record that write pushed over, made the whole store linear per write
+        // and the cap a performance cliff: measured on one laptop shard, 38,686
+        // documents a second before the cap was reached and 4,222 a second
+        // after it, flat, for as long as the load ran. Uncapped on the same
+        // machine and corpus: 50,653 and climbing.
+        //
+        // A batch amortises that scan over the whole slice. The store may sit
+        // this fraction above its cap between batches, which is the price:
+        // --doc-cache-entries buys a bound, not an exact size.
+        let slack = (per_shard / EVICTION_SLACK_DIVISOR).max(1);
+        if shard.len() <= per_shard + slack {
             return;
         }
         let floor = self.committed_through.load(Ordering::Acquire);
@@ -536,8 +560,13 @@ impl MemDocStore {
             // cap is the right answer: the alternative is losing a write.
             return;
         }
-        candidates.sort_unstable_by_key(|(touched, _)| *touched);
-        let want = shard.len() - per_shard;
+        let want = (shard.len() - per_shard).min(candidates.len());
+        // The `want` coldest, not a total order: we never look at the rest, and
+        // selection is linear where a sort is linearithmic.
+        if want < candidates.len() {
+            candidates.select_nth_unstable_by_key(want, |(touched, _)| *touched);
+            candidates.truncate(want);
+        }
         for (_, id) in candidates.into_iter().take(want) {
             if let Some(rec) = shard.remove(&id) {
                 // The body's bytes in the spill file are reachable only

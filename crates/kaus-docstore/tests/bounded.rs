@@ -215,3 +215,61 @@ fn the_bound_holds_as_the_corpus_grows() {
         "{large} records resident under a cap of 2000"
     );
 }
+
+#[test]
+fn the_cap_is_honoured_within_the_eviction_slack() {
+    // Eviction runs in batches, so the store sits a little above its cap
+    // between them rather than exactly on it. That slice is the price of not
+    // scanning the shard on every write, and it is small: the cap is a bound,
+    // not a target, and this pins how loose that bound is allowed to be.
+    let cap = 4_000;
+    let s = store(Some(cap));
+    for round in 0..40 {
+        for i in 0..1_000 {
+            put(&s, &format!("doc-{round}-{i}"), i);
+        }
+        s.committed_through(round as u64 + 1);
+    }
+    let resident = s.resident();
+    assert!(
+        resident <= cap + cap / 4,
+        "cap {cap} but {resident} resident: the slack has grown past a quarter"
+    );
+    assert!(
+        resident >= cap / 2,
+        "cap {cap} but only {resident} resident: evicting far below the cap \
+         wastes the memory the cap was given"
+    );
+}
+
+#[test]
+fn a_bounded_store_keeps_up_with_an_unbounded_one() {
+    // The regression this guards. Choosing what to evict costs a scan of the
+    // shard; doing it per write made the cap a cliff -- measured at 38,686
+    // documents a second before the cap and 4,222 after it, against 50,653
+    // uncommitted on the same machine. Batching spreads that scan over a
+    // slice of writes.
+    //
+    // Timing in a test is a blunt instrument, so the threshold is generous:
+    // this catches a return to per-write scanning, which was an order of
+    // magnitude, and ignores ordinary noise.
+    let corpus = 60_000;
+    let time = |cap: Option<usize>| {
+        let s = store(cap);
+        let started = std::time::Instant::now();
+        for round in 0..(corpus / 1_000) {
+            for i in 0..1_000 {
+                put(&s, &format!("doc-{round}-{i}"), i);
+            }
+            s.committed_through(round as u64 + 1);
+        }
+        started.elapsed()
+    };
+    let unbounded = time(None);
+    let bounded = time(Some(5_000));
+    assert!(
+        bounded < unbounded * 5,
+        "bounded took {bounded:?} against {unbounded:?} unbounded: eviction \
+         is scaling with the shard again"
+    );
+}
