@@ -559,3 +559,14 @@ tr.hi td:first-child { color: var(--accent); font-weight: 600; box-shadow: inset
               margin-bottom: .25rem; }
 .pager b { font-weight: 700; color: var(--text); font-size: .93rem; }
 .pager .next { text-align: right; }
+
+/* ---- cards that are links (the architecture section) --------------------
+   The feature cards above are <article>s with a link inside. These are the
+   link, so the whole card has to carry the affordance itself. */
+
+a.card { display: block; text-decoration: none; color: inherit; }
+a.card h3 { margin: 0 0 .5rem; font-size: 1.02rem; }
+a.card p { margin: 0; }
+a.card:hover h3 { color: var(--accent); }
+
+#architecture .more { margin-top: 1.8rem; }

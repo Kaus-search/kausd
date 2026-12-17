@@ -12,6 +12,7 @@ on:
       - 'site/**'
       - 'docs/**'
       - 'tools/build-docs.py'
+      - 'tools/build-architecture.py'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -49,6 +50,12 @@ jobs:
         run: |
           pip install --quiet 'markdown-it-py>=3,<5'
           python3 tools/build-docs.py
+
+      # The architecture pages have no markdown source -- the generator holds
+      # both the words and the drawings, because a diagram laid out by hand in
+      # SVG does not survive a round trip through markdown.
+      - name: Render the architecture pages
+        run: python3 tools/build-architecture.py
 
       - uses: actions/configure-pages@v6
 

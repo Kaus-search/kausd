@@ -50,8 +50,14 @@ ORDER = [slug for _, slugs in GROUPS for slug in slugs]
 
 
 def slug_of(text: str) -> str:
+    """GitHub's heading slug, which keeps underscores.
+
+    Collapsing `_` to `-` as well looks tidier and breaks every in-page link
+    the markdown already carries: `docs/queries.md` links to `#agg_terms`,
+    and that anchor has to exist on the rendered page too, or the table of
+    contents works on GitHub and silently does nothing on the site."""
     s = re.sub(r"[^\w\s-]", "", text.lower()).strip()
-    return re.sub(r"[\s_]+", "-", s) or "section"
+    return re.sub(r"\s+", "-", s) or "section"
 
 
 def md() -> MarkdownIt:
@@ -76,13 +82,16 @@ def convert(text: str) -> tuple[str, str, list[tuple[int, str, str]]]:
         if level == 1 and not title:
             title = heading
             continue
-        if level in (2, 3):
+        # A page may carry a second h1 -- replication.md splits its two modes
+        # that way -- and the first one has already been taken as the title.
+        # It still needs an id: another page links straight at it.
+        if level in (1, 2, 3):
             base = slug_of(heading)
             n = seen.get(base, 0)
             seen[base] = n + 1
             anchor = base if n == 0 else f"{base}-{n}"
             tok.attrSet("id", anchor)
-            toc.append((level, anchor, heading))
+            toc.append((max(level, 2), anchor, heading))
 
     # Drop the first h1: the layout prints the title itself.
     if title:
@@ -176,7 +185,7 @@ HEAD = """<!DOCTYPE html>
     <nav class="nav-links" aria-label="Sections">
       <a href="{up}#why">Why</a>
       <a href="{up}#numbers">Numbers</a>
-      <a href="{up}#start">Quickstart</a>
+      <a href="{up}architecture/">Architecture</a>
       <a href="{docs}" aria-current="page">Docs</a>
     </nav>
     <div class="nav-right">
@@ -190,6 +199,7 @@ HEAD = """<!DOCTYPE html>
 FOOT = """<footer class="foot">
   <div class="wrap foot-inner">
     <nav class="foot-links" aria-label="Project links">
+      <a href="{up}architecture/">Architecture</a>
       <a href="{docs}">Docs</a>
       <a href="https://github.com/Kaus-search/kausd">Source</a>
       <a href="{edit}">Edit this page</a>

@@ -29,7 +29,7 @@
       <a href="#why">Why</a>
       <a href="#numbers">Numbers</a>
       <a href="#feeds">Ranked feeds</a>
-      <a href="#start">Quickstart</a>
+      <a href="architecture/">Architecture</a>
       <a href="docs/">Docs</a>
     </nav>
     <div class="nav-right">
@@ -241,6 +241,51 @@ curl -XPOST localhost:8080/posts/_search \
   </div>
 </section>
 
+<section id="architecture">
+  <div class="wrap">
+    <p class="eyebrow">Architecture, drawn</p>
+    <h2>How it works, one diagram at a time</h2>
+    <p class="sub">
+      Nine pages built around pictures rather than paragraphs. No prior
+      search-engine knowledge assumed &mdash; the first page starts at what a
+      document is and why a database cannot do this job.
+    </p>
+    <div class="cards">
+      <a class="card" href="architecture/basics.html">
+        <span class="card-n"><b>01</b> / 09</span>
+        <h3>Start here</h3>
+        <p>What a search engine is, and what an inverted index buys you.</p>
+      </a>
+      <a class="card" href="architecture/search.html">
+        <span class="card-n"><b>02</b> / 09</span>
+        <h3>A query, end to end</h3>
+        <p>Seven stages from HTTP request to JSON response, and who owns each.</p>
+      </a>
+      <a class="card" href="architecture/storage.html">
+        <span class="card-n"><b>04</b> / 09</span>
+        <h3>How a document is stored</h3>
+        <p>The same document kept four ways, because four questions need four shapes.</p>
+      </a>
+      <a class="card" href="architecture/algorithms.html">
+        <span class="card-n"><b>07</b> / 09</span>
+        <h3>The algorithms</h3>
+        <p>BM25, HNSW, live counters and exact cross-shard aggregation.</p>
+      </a>
+      <a class="card" href="architecture/compatibility.html">
+        <span class="card-n"><b>08</b> / 09</span>
+        <h3>What it accepts</h3>
+        <p>Every field type, query, aggregation and Painless construct &mdash; and what is refused by name.</p>
+      </a>
+      <a class="card" href="architecture/versus.html">
+        <span class="card-n"><b>09</b> / 09</span>
+        <h3>Versus OpenSearch</h3>
+        <p>What is genuinely different, and what OpenSearch still does that Kaus does not.</p>
+      </a>
+    </div>
+    <a class="more" href="architecture/">All nine pages</a>
+  </div>
+</section>
+
 <section id="start">
   <div class="wrap">
     <p class="eyebrow">Get started</p>
@@ -332,6 +377,7 @@ kaus-1.6.0-aarch64-apple-darwin.tar.gz | tar xz
   <div class="wrap foot-inner">
     <img src="img/kaus-lockup.png" alt="Kaus" height="26">
     <nav class="foot-links" aria-label="Project links">
+      <a href="architecture/">Architecture</a>
       <a href="docs/">Docs</a>
       <a href="https://github.com/Kaus-search/kausd">Source</a>
       <a href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md">Features</a>

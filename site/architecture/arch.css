@@ -1,0 +1,234 @@
+/* ==========================================================================
+   site/architecture/ — the picture-first pages.
+
+   style.css already carries the system (colour, type, nav, cards). This file
+   adds only what a diagram page needs: a readable text measure, figure
+   framing, and the SVG vocabulary the generator draws with.
+
+   Every drawing is currentColor plus one reserved accent, so a figure needs
+   no colours of its own and cannot drift from the page.
+   ========================================================================== */
+
+/* ---- page frame -------------------------------------------------------- */
+
+.arch {
+  max-width: 62rem;
+  margin: 0 auto;
+  padding: 2.2rem var(--gut) 5rem;
+}
+
+.arch-crumb {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-3);
+  margin-bottom: 2.2rem;
+}
+.arch-crumb a { color: var(--text-2); }
+.arch-crumb a:hover { color: var(--accent); }
+.arch-crumb span { padding: 0 .45rem; opacity: .5; }
+
+.arch h1 {
+  font-size: clamp(2rem, 4.4vw, 3rem);
+  line-height: 1.08;
+  letter-spacing: -.02em;
+  margin: 0 0 1rem;
+}
+.arch > .lede { margin: 0 0 2.6rem; }
+
+.arch h2 {
+  font-size: clamp(1.25rem, 2.2vw, 1.6rem);
+  letter-spacing: -.01em;
+  margin: 3.4rem 0 1.1rem;
+  padding-top: 1.6rem;
+  border-top: 1px solid var(--hair);
+}
+.arch h3 { font-size: 1.05rem; margin: 2rem 0 .6rem; }
+.arch p  { color: var(--text-2); line-height: 1.68; max-width: 46rem; }
+.arch p code, .arch td code, .arch li code {
+  font-family: var(--mono); font-size: .86em;
+  background: var(--code-bg); border: 1px solid var(--hair);
+  border-radius: 5px; padding: .08em .34em; color: var(--text);
+}
+.arch strong { color: var(--text); font-weight: 650; }
+.arch a { color: var(--accent); text-decoration: none; }
+.arch a:hover { text-decoration: underline; }
+
+.n-after { font-size: .92rem; margin-top: -.3rem; }
+
+/* A claim the reader should not skim past: the honest caveats live here. */
+.warn-note {
+  border-left: 2px solid var(--warn);
+  background: var(--warn-wash);
+  padding: .95rem 1.1rem;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  font-size: .93rem;
+  max-width: 46rem;
+}
+.warn-note strong { color: var(--warn-soft); }
+
+/* ---- figures ----------------------------------------------------------- */
+
+/* The drawing is the content, so it gets the full measure and the caption
+   stays narrow under it: a caption is read, a diagram is scanned. */
+.dia {
+  margin: 1.8rem 0 2.4rem;
+  padding: 1.5rem 1.4rem 1.2rem;
+  background: var(--surface);
+  border: 1px solid var(--hair);
+  border-radius: var(--r);
+}
+.dia svg { display: block; width: 100%; height: auto; color: var(--text-2); }
+.dia figcaption {
+  margin-top: 1.1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--hair);
+  font-size: .88rem;
+  line-height: 1.62;
+  color: var(--text-3);
+  max-width: 44rem;
+}
+.dia figcaption strong { color: var(--text-2); }
+.dia figcaption code {
+  font-family: var(--mono); font-size: .9em; color: var(--text-2);
+}
+
+/* ---- the SVG vocabulary ------------------------------------------------ */
+
+.bx   { fill: var(--surface-2); stroke: var(--hair-2); stroke-width: 1; }
+.bx.acc { fill: var(--accent-wash); stroke: var(--accent-ring); }
+
+.bt { font-family: var(--sans); font-size: 13px; font-weight: 600; fill: var(--text); }
+.bs { font-family: var(--mono); font-size: 10.5px; fill: var(--text-3); }
+.bv { font-family: var(--mono); font-size: 12px; font-weight: 600; fill: var(--text); }
+
+.ar { stroke: currentColor; stroke-width: 1.4; fill: none; opacity: .75; }
+.al { font-family: var(--mono); font-size: 10.5px; fill: var(--text-3); }
+
+.h  { font-family: var(--sans); font-size: 12.5px; font-weight: 700;
+      fill: var(--text); letter-spacing: .01em; }
+.n  { font-family: var(--sans); font-size: 12px; fill: var(--text-3); }
+.g  { font-family: var(--mono); font-size: 11px; fill: var(--text-3); }
+.mono { font-family: var(--mono); }
+
+.acc-t  { fill: var(--accent); }
+.warn-t { fill: var(--warn); }
+
+.nd { fill: var(--surface-3); stroke: var(--hair-3); stroke-width: 1.2; }
+.nd.acc { fill: var(--accent); stroke: var(--accent); }
+
+.brbg { fill: var(--surface-3); }
+.br   { fill: var(--text-3); }
+.br.acc-f { fill: var(--accent); }
+
+/* ---- tables ------------------------------------------------------------ */
+
+.arch .t {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1.2rem 0 1.6rem;
+  font-size: .9rem;
+}
+.arch .t th {
+  text-align: left;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  padding: 0 .9rem .6rem;
+  border-bottom: 1px solid var(--hair-2);
+}
+.arch .t td {
+  /* style.css right-aligns table cells, which is right for a column of
+     numbers and wrong for every table on these pages: they are all prose. */
+  text-align: left;
+  padding: .72rem .9rem;
+  border-bottom: 1px solid var(--hair);
+  color: var(--text-2);
+  vertical-align: top;
+  line-height: 1.55;
+}
+.arch .t tbody tr:hover td { background: var(--surface); }
+.arch .t td:first-child { color: var(--text); }
+
+/* ---- the map page ------------------------------------------------------ */
+
+.arch .cards { margin-top: 1.6rem; }
+.arch .card { display: block; }
+.arch .card h3 { margin: 0 0 .5rem; font-size: 1.02rem; color: var(--text); }
+.arch .card:hover h3 { color: var(--accent); }
+.arch .card p { margin: 0; max-width: none; }
+.card-tags {
+  display: block;
+  margin-top: 1rem;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+  letter-spacing: .02em;
+}
+
+/* ---- next / prev ------------------------------------------------------- */
+
+.arch-next {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-top: 4rem;
+  padding-top: 1.6rem;
+  border-top: 1px solid var(--hair);
+}
+.nx {
+  font-size: .92rem;
+  font-weight: 600;
+  color: var(--text-2);
+  text-decoration: none;
+}
+.nx:hover { color: var(--accent); }
+.arch-next .nx:only-child { margin-left: auto; }
+
+@media (max-width: 40rem) {
+  .arch { padding-top: 1.4rem; }
+  .dia { padding: 1rem .9rem .9rem; }
+}
+
+/* ---- three short definitions, side by side ----------------------------- */
+
+.cards3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: .9rem;
+  margin: 1.4rem 0 1.8rem;
+}
+.cards3 .c {
+  background: var(--surface);
+  border: 1px solid var(--hair);
+  border-radius: var(--r-sm);
+  padding: 1.1rem 1.1rem 1.2rem;
+}
+.cards3 .c b {
+  display: block;
+  font-size: .82rem;
+  font-family: var(--mono);
+  font-weight: 600;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: .55rem;
+}
+.cards3 .c p { margin: 0; font-size: .9rem; line-height: 1.6; max-width: none; }
+
+/* The crate that owns a stage, printed under it. */
+.cr { font-family: var(--mono); font-size: 10px; fill: var(--text-3); }
+
+/* A number that was measured rather than reasoned about. */
+.meas {
+  font-size: .92rem;
+  border-left: 2px solid var(--accent);
+  background: var(--accent-wash);
+  padding: .9rem 1.1rem;
+  border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  max-width: 46rem;
+}
+.meas b { color: var(--accent-soft); font-weight: 650; }

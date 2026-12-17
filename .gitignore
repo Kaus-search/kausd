@@ -22,3 +22,8 @@ claude-export-*.txt
 # these, and the pages workflow runs it on every deploy. Committing them
 # would mean two copies of every page, one of which is always slightly old.
 site/docs/
+
+# The same rule for the architecture pages: tools/build-architecture.py is
+# the source and the HTML is built on deploy. arch.css is written by hand,
+# so it is not covered by this and stays in the tree.
+site/architecture/*.html
