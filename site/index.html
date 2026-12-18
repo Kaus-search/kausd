@@ -33,7 +33,7 @@
       <a href="docs/">Docs</a>
     </nav>
     <div class="nav-right">
-      <a class="ver" href="https://github.com/Kaus-search/kausd/releases">v1.6.6</a>
+      <a class="ver" href="https://github.com/Kaus-search/kausd/releases">v1.6.7</a>
       <a class="btn btn-ghost" href="https://github.com/Kaus-search/kausd">GitHub</a>
     </div>
   </div>
@@ -301,16 +301,22 @@ cd kausd &amp;&amp; docker compose up</code></pre>
         <h3>A released binary</h3>
 <pre><code>curl -L https://github.com/Kaus-search/kausd\
 /releases/latest/download/\
-kaus-1.6.6-aarch64-apple-darwin.tar.gz | tar xz
+kaus-1.6.7-aarch64-apple-darwin.tar.gz | tar xz
 ./kausd --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
         <p>Checksums are published with every release.</p>
       </div>
       <div class="start">
         <h3>Kubernetes</h3>
-<pre><code>kubectl apply -f \
-  https://github.com/Kaus-search/kausd/releases/latest\
-/download/operator.yaml</code></pre>
-        <p>The operator promotes a copy when a leader's pod goes, using etcd to decide safely.</p>
+<pre><code>kubectl apply -f https://github.com/Kaus-search/kausd\
+/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/Kaus-search/kausd\
+/releases/latest/download/kauscluster-minimal.yaml
+kubectl -n search get kauscluster,sts,svc</code></pre>
+        <p>The first line installs the controller only &mdash; it creates no cluster, so on its own
+        it leaves nothing to call. The second applies a <code>KausCluster</code>, which is what
+        produces the StatefulSet and its two Services; it brings its own <code>search</code>
+        namespace. The operator promotes a copy when a leader's pod goes, using etcd to decide
+        safely.</p>
       </div>
     </div>
     <p class="fine" style="margin-top:1.6rem">
@@ -384,7 +390,7 @@ kaus-1.6.6-aarch64-apple-darwin.tar.gz | tar xz
       <a href="https://github.com/Kaus-search/kausd/blob/main/CHANGELOG.md">Changelog</a>
       <a href="https://github.com/Kaus-search/kausd/issues">Issues</a>
     </nav>
-    <p class="foot-fine">Apache-2.0 &middot; v1.6.6 &middot; Rust and Tantivy</p>
+    <p class="foot-fine">Apache-2.0 &middot; v1.6.7 &middot; Rust and Tantivy</p>
   </div>
 </footer>
 

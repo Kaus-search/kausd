@@ -84,9 +84,22 @@ kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/o
 
 That is one file holding the CRD, the `kaus-system` namespace, the
 ServiceAccount, the RBAC and the Deployment, pinned to that release's image.
-It creates no KausCluster; see `operator/examples/`.
 
-Before 1.6.6 this asset was never built, so the command above -- the one the
+**It creates no KausCluster**, so on its own it leaves a healthy operator
+with nothing to reconcile: no StatefulSet, no Service, nothing to send a
+query to. That is the install working, not failing. The second step is what
+makes a cluster:
+
+```sh
+kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/kauscluster-minimal.yaml
+kubectl -n search get kauscluster,sts,svc
+```
+
+That example is published with each release, pinned to the same version as
+the operator, and it brings its own `search` namespace. The other examples
+in `operator/examples/` do too.
+
+Before 1.6.7 this asset was never built, so the command above -- the one the
 site has always shown -- answered 404 for every release published. CI now
 fails if the site links a release asset the release does not produce.
 
@@ -619,7 +632,7 @@ short name `kaus`, with a `status` subresource.
 spec:
   replicas: 1                    # full copies. Not shards.
   image: ghcr.io/kaus-search/kausd
-  version: "1.6.6"               # image tag
+  version: "1.6.7"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
     size: 20Gi
@@ -749,7 +762,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/kaus-search/kaus-operator:1.6.6 operator/
+docker build -t ghcr.io/kaus-search/kaus-operator:1.6.7 operator/
 ```
 
 ## Dependencies

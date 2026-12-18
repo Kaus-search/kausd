@@ -233,22 +233,15 @@ jobs:
           python3 scripts/check-crd.py /tmp/operator-crds.yaml
           /tmp/kubeconform -strict -summary -ignore-missing-schemas /tmp/operator-deploy.yaml
 
-      - name: the operator's own examples validate against the CRD schema
+      # Was an inline heredoc asserting every document is a KausCluster --
+      # which is precisely what hid #49, since it enforced the one shape that
+      # could not work and would have rejected the fix. The script checks what
+      # actually matters: that an example applies to an empty cluster.
+      - name: the operator's examples apply to an empty cluster
         run: |
           set -euo pipefail
-          for f in operator/examples/*.yaml; do
-            python3 -c "import sys,yaml" 2>/dev/null || pip install --quiet pyyaml
-            python3 - "$f" <<'PY'
-          import sys, yaml
-          docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
-          assert docs, sys.argv[1] + " is empty"
-          for d in docs:
-              assert d.get("kind") == "KausCluster", d.get("kind")
-              assert d.get("apiVersion", "").startswith("kaus.sh/"), d.get("apiVersion")
-              assert "spec" in d, "no spec in " + sys.argv[1]
-          print("ok", sys.argv[1])
-          PY
-          done
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 scripts/check-examples.py operator/examples/*.yaml
 
   # -------------------------------------------------------------------------
   # Both images build. Not pushed: this is a PR gate, not a release.

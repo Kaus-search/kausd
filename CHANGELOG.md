@@ -7,6 +7,69 @@ you.
 
 ## Unreleased
 
+## 1.6.7 — 2026-12-18
+
+Two bugs in the operator install, both reported from a clean kind cluster.
+
+**The quick start stopped halfway** ([#49]). The site showed one command,
+which installs the *controller* and nothing else. Following it left a healthy
+operator with nothing to reconcile — no StatefulSet, no Service, no
+KausCluster — which reads exactly like a failed install:
+
+```console
+$ kubectl get svc -n kaus-system
+No resources found in kaus-system namespace.
+```
+
+And the next step the docs pointed to could not work either, because all
+three examples set `metadata.namespace: search` and nothing created it:
+
+```console
+$ kubectl apply -f operator/examples/kauscluster-minimal.yaml
+Error from server (NotFound): namespaces "search" not found
+```
+
+Fixed on every surface at once. Each example now carries its own `Namespace`
+document, so it applies to an empty cluster unaided.
+`kauscluster-minimal.yaml` is published as a release asset beside
+`operator.yaml`, pinned to the same version, so the quick start can hand you
+a cluster rather than a controller. The site, `docs/deployment.md` and
+`operator/README.md` all show both steps, say plainly that the first creates
+no cluster, and show what a working install looks like — including why there
+are two Services.
+
+The CI check that should have caught this had instead been holding it in
+place: it asserted every document in an example was a `KausCluster`, so a
+file that created its own namespace would have been *rejected*. It now checks
+the thing that matters — that a namespace a document is placed in is created
+by an earlier document in the same file — and `scripts/check-examples.py`
+replaces the inline version. The Rust test alongside it had the same defect
+and the same fix.
+
+**Installing printed two warnings** ([#48]):
+
+```console
+Warning: unrecognized format "uint64"
+Warning: unrecognized format "uint32"
+```
+
+`schemars` writes a `u64` as `format: uint64`; Kubernetes knows `int32` and
+`int64` for integers and nothing else, so the API server warned on every
+apply. Nine fields were affected. Everything was still created, which is why
+this lasted — the damage was that a stranger's first command printed two
+warnings, and anyone running `kubectl --warnings-as-errors`, or a GitOps
+controller that fails on them, was stopped outright.
+
+The CRD generator now rewrites unsigned formats to `int32`/`int64` in one
+pass over the finished schema, so a `u32` added later is covered without
+anyone remembering. `minimum: 0` is kept so dropping the `u` cannot widen a
+field to accept negatives — `schemars` already emits it, and regenerating
+moves exactly nine lines and adds none. `scripts/check-crd.py` fails the
+build on any `format: uint*`, naming each field by path.
+
+[#48]: https://github.com/Kaus-search/kausd/issues/48
+[#49]: https://github.com/Kaus-search/kausd/issues/49
+
 ## 1.6.6 — 2026-12-18
 
 **The Kubernetes install on the front page had never worked.**

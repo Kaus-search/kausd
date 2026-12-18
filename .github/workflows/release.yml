@@ -310,6 +310,19 @@ jobs:
       - name: operator.yaml, the one-file install
         run: bash scripts/build-operator-bundle.sh dist/operator.yaml
 
+      # The example the quick start tells people to apply, pinned to this
+      # release. Before 1.6.7 the site named only the operator, so a reader
+      # installed the controller, saw no Service and no KausCluster, and
+      # concluded the install had failed (#49). The next step needs a
+      # KausCluster, and it should be one whose `version` matches the
+      # operator they just installed rather than whatever main says today.
+      - name: kauscluster-minimal.yaml, the example the quick start applies
+        run: |
+          set -euo pipefail
+          python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
+          python3 scripts/check-examples.py operator/examples/kauscluster-minimal.yaml
+          cp operator/examples/kauscluster-minimal.yaml dist/kauscluster-minimal.yaml
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}

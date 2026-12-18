@@ -24,6 +24,10 @@ ROOT = Path(__file__).resolve().parent.parent
 SITE = ROOT / "site" / "index.html"
 RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 
+# Assets the quick start must link by name. Keeping this list short and
+# explicit is the point: it is what stops the check passing vacuously.
+REQUIRED = ("operator.yaml", "kauscluster-minimal.yaml")
+
 
 def version() -> str:
     text = (ROOT / "Cargo.toml").read_text()
@@ -68,6 +72,22 @@ def main() -> int:
     v = version()
     linked = linked_assets()
     built = built_assets(v)
+    # A floor. This check can only see URLs it can read, so rewriting the
+    # quick start to build them from a shell variable made it pass while
+    # verifying nothing -- which happened once, while fixing #49, and went
+    # unnoticed because the exit code stayed 0. A guard that goes quiet when
+    # the page changes shape is worse than no guard, because it is trusted.
+    for required in REQUIRED:
+        if required not in linked:
+            print(f"  MISSING FROM THE SITE  {required}")
+            print()
+            print(f"The quick start no longer links {required} as a plain URL.")
+            print("Either it was dropped, or the URL is now assembled at runtime")
+            print("(a shell variable, string concatenation) where this check cannot")
+            print("read it. Write the URL out in full: a visitor copying one line at")
+            print("a time needs it whole anyway.")
+            return 1
+
     if not linked:
         print("the site links no release assets; nothing to check")
         return 0

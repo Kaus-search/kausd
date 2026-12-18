@@ -54,6 +54,7 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::ResourceRequirements;
+use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -909,10 +910,78 @@ pub struct KausCondition {
     pub observed_generation: Option<i64>,
 }
 
+/// Rewrite unsigned integer formats into ones Kubernetes recognises.
+///
+/// `schemars` describes a `u64` as `format: uint64` and a `u32` as
+/// `format: uint32`, which are correct JSON Schema and meaningless to the
+/// Kubernetes API server: its OpenAPI dialect knows `int32` and `int64` and
+/// nothing else for integers. Applying a CRD that carries them prints
+///
+/// ```text
+/// Warning: unrecognized format "uint64"
+/// Warning: unrecognized format "uint32"
+/// ```
+///
+/// once per distinct format. The object is still created and everything
+/// works, which is exactly why this lasted: the only damage is that the
+/// first thing a stranger sees when installing Kaus is two warnings, and
+/// anyone running `kubectl --warnings-as-errors`, or a GitOps controller
+/// that treats warnings as failures, is blocked outright.
+///
+/// `minimum: 0` is kept alongside, because dropping the `u` from the format
+/// would otherwise widen every one of these fields to accept negatives, and
+/// a `retain: -1` the API server waves through is a worse bug than the
+/// warning being fixed. In practice `schemars` already emits that `minimum`
+/// for unsigned types -- regenerating the CRD after this change moves nine
+/// lines and adds none -- so the insert below is a guard against a future
+/// `schemars` that stops doing so, not a correction of one that does.
+///
+/// This walks the finished schema rather than annotating each field, so a
+/// `u32` added to the CRD next year is covered without anyone remembering
+/// this function exists.
+fn kubernetes_integer_formats(node: &mut serde_json::Value) {
+    match node {
+        serde_json::Value::Object(map) => {
+            let rewritten = match map.get("format").and_then(serde_json::Value::as_str) {
+                Some("uint64") | Some("uint") | Some("usize") => Some("int64"),
+                Some("uint32") | Some("uint16") | Some("uint8") => Some("int32"),
+                _ => None,
+            };
+            if let Some(k8s) = rewritten {
+                map.insert("format".to_string(), serde_json::Value::from(k8s));
+                map.entry("minimum")
+                    .or_insert_with(|| serde_json::Value::from(0));
+            }
+            for value in map.values_mut() {
+                kubernetes_integer_formats(value);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for value in items {
+                kubernetes_integer_formats(value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `KausCluster` CRD, as Kubernetes should receive it.
+///
+/// Everything that needs the CRD goes through here rather than calling
+/// `KausCluster::crd()` directly, so the format rewrite above cannot be
+/// skipped by a new caller.
+pub fn kaus_cluster_crd() -> anyhow::Result<CustomResourceDefinition> {
+    use kube::CustomResourceExt;
+    let mut doc = serde_json::to_value(KausCluster::crd())
+        .map_err(|e| anyhow::anyhow!("converting the KausCluster CRD to JSON: {e}"))?;
+    kubernetes_integer_formats(&mut doc);
+    serde_json::from_value(doc)
+        .map_err(|e| anyhow::anyhow!("rebuilding the KausCluster CRD after the format fix: {e}"))
+}
+
 /// Render the CRD as a YAML document, for `--emit-crd`.
 pub fn crd_yaml() -> anyhow::Result<String> {
-    use kube::CustomResourceExt;
-    let crd = KausCluster::crd();
+    let crd = kaus_cluster_crd()?;
     let body = serde_saphyr::to_string(&crd)
         .map_err(|e| anyhow::anyhow!("serialising KausCluster CRD to YAML: {e}"))?;
     Ok(format!(
@@ -924,6 +993,132 @@ pub fn crd_yaml() -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use kube::CustomResourceExt;
+
+    /// Issue #48: the API server warns once per unrecognised format, so a
+    /// first install printed two warnings before it printed anything else.
+    #[test]
+    fn the_crd_carries_no_format_kubernetes_cannot_read() {
+        let yaml = crd_yaml().expect("emitting the CRD");
+        assert!(
+            !yaml.contains("format: uint"),
+            "the CRD still has an unsigned format; Kubernetes knows int32 and int64 only"
+        );
+        // Not vacuous: the fields that had them are still integers with a
+        // format, rather than having lost it altogether.
+        assert!(
+            yaml.contains("format: int64"),
+            "no int64 survived the rewrite"
+        );
+        assert!(
+            yaml.contains("format: int32"),
+            "no int32 survived the rewrite"
+        );
+    }
+
+    /// Dropping the `u` must not let a negative through.
+    ///
+    /// Checked against the fields the rewrite actually changes, found by
+    /// diffing the raw schema with the fixed one. An earlier version of this
+    /// test demanded a minimum on every formatted integer and failed on
+    /// `tolerationSeconds` (a Kubernetes core type) and `status.readyReplicas`
+    /// -- both genuinely signed, neither touched here. Asking for a floor on
+    /// a field that may legitimately go negative is not the invariant.
+    #[test]
+    fn every_field_the_rewrite_touches_keeps_its_floor() {
+        use kube::CustomResourceExt;
+
+        fn unsigned_paths(node: &serde_json::Value, path: &str, out: &mut Vec<String>) {
+            match node {
+                serde_json::Value::Object(map) => {
+                    if map
+                        .get("format")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|f| f.starts_with("uint"))
+                    {
+                        out.push(path.to_string());
+                    }
+                    for (k, v) in map {
+                        unsigned_paths(v, &format!("{path}.{k}"), out);
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for (i, v) in items.iter().enumerate() {
+                        unsigned_paths(v, &format!("{path}[{i}]"), out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn at<'a>(doc: &'a serde_json::Value, path: &str) -> &'a serde_json::Value {
+            let mut node = doc;
+            for part in path.split('.').filter(|p| !p.is_empty()) {
+                node = match part.split_once('[') {
+                    Some((name, idx)) => {
+                        let i: usize = idx.trim_end_matches(']').parse().expect("index");
+                        &node[name][i]
+                    }
+                    None => &node[part],
+                };
+            }
+            node
+        }
+
+        let raw = serde_json::to_value(KausCluster::crd()).expect("raw CRD to JSON");
+        let mut unsigned = Vec::new();
+        unsigned_paths(&raw, "", &mut unsigned);
+        assert!(
+            !unsigned.is_empty(),
+            "no unsigned formats in the raw schema -- this test would pass vacuously"
+        );
+
+        let fixed = serde_json::to_value(kaus_cluster_crd().expect("fixed CRD"))
+            .expect("fixed CRD to JSON");
+        for path in &unsigned {
+            let node = at(&fixed, path);
+            let format = node["format"].as_str().unwrap_or("<missing>");
+            assert!(
+                format == "int64" || format == "int32",
+                "{path} is still {format}"
+            );
+            assert!(
+                node.get("minimum").is_some(),
+                "{path} became {format} and lost its floor, so it now accepts negatives"
+            );
+        }
+        println!(
+            "{} unsigned fields rewritten, all still floored",
+            unsigned.len()
+        );
+    }
+
+    /// The rewrite runs over the whole document, so a field added later is
+    /// covered without anyone remembering it exists.
+    #[test]
+    fn the_rewrite_reaches_a_nested_unsigned_format() {
+        let mut doc = serde_json::json!({
+            "spec": {"deep": {"nested": [{"type": "integer", "format": "uint64"}]}},
+            "untouched": {"type": "string", "format": "date-time"}
+        });
+        kubernetes_integer_formats(&mut doc);
+        assert_eq!(doc["spec"]["deep"]["nested"][0]["format"], "int64");
+        assert_eq!(doc["spec"]["deep"]["nested"][0]["minimum"], 0);
+        assert_eq!(
+            doc["untouched"]["format"], "date-time",
+            "a string format was altered"
+        );
+    }
+
+    #[test]
+    fn an_existing_minimum_is_left_alone() {
+        let mut doc = serde_json::json!({"type": "integer", "format": "uint32", "minimum": 1});
+        kubernetes_integer_formats(&mut doc);
+        assert_eq!(doc["format"], "int32");
+        assert_eq!(
+            doc["minimum"], 1,
+            "a floor the schema already set was overwritten"
+        );
+    }
 
     #[test]
     fn crd_has_the_expected_identity() {
@@ -1040,7 +1235,14 @@ mod tests {
     /// operator reconciles — otherwise `kubectl apply` succeeds (the CRD schema
     /// is looser than serde) and the operator then chokes on every pass.
     #[test]
-    fn shipped_examples_parse() {
+    /// Each example parses *and* brings the namespace it puts itself in.
+    ///
+    /// This used to read the whole file as a single `KausCluster`, which is
+    /// why #49 survived: an example that created its own namespace could not
+    /// have passed, so the only shape the test allowed was the broken one.
+    /// Now it reads the documents in order and checks what actually matters,
+    /// which is whether `kubectl apply -f` on an empty cluster would work.
+    fn shipped_examples_parse_and_bring_their_namespace() {
         for file in [
             "kauscluster-minimal.yaml",
             "kauscluster-indices.yaml",
@@ -1048,7 +1250,45 @@ mod tests {
         ] {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/");
             let text = std::fs::read_to_string(format!("{path}{file}")).unwrap();
-            let parsed: KausCluster = serde_saphyr::from_str(&text)
+
+            // Split on a line that is exactly `---`, so a `---` inside a
+            // comment or a string cannot cut a document in half.
+            let mut docs: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for line in text.lines() {
+                if line.trim() == "---" {
+                    docs.push(std::mem::take(&mut current));
+                } else {
+                    current.push_str(line);
+                    current.push('\n');
+                }
+            }
+            docs.push(current);
+            let docs: Vec<String> = docs
+                .into_iter()
+                .filter(|d| {
+                    d.lines()
+                        .any(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+                })
+                .collect();
+
+            assert_eq!(
+                docs.len(),
+                2,
+                "examples/{file}: expected a Namespace then a KausCluster, found {} documents",
+                docs.len()
+            );
+            assert!(
+                docs[0].contains("kind: Namespace") && docs[0].contains("name: search"),
+                "examples/{file}: the first document must create the `search` namespace, \
+                 or applying this to an empty cluster fails with `namespaces \"search\" not found`"
+            );
+
+            let cluster = docs
+                .iter()
+                .find(|d| d.contains("kind: KausCluster"))
+                .unwrap_or_else(|| panic!("examples/{file} has no KausCluster"));
+            let parsed: KausCluster = serde_saphyr::from_str(cluster)
                 .unwrap_or_else(|e| panic!("examples/{file} does not parse: {e}"));
             assert!(parsed.spec.replicas >= 1, "examples/{file}");
         }

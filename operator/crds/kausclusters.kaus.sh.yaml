@@ -59,7 +59,7 @@ spec:
                     description: |-
                       `--commit-interval-ms`: how long a write waits before readers can see
                       it. Lower is fresher and more expensive.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     type: integer
                   extraEnv:
@@ -91,7 +91,7 @@ spec:
                     description: |-
                       `--search-timeout-ms`: deadline applied to a search that does not set
                       `timeout_ms` itself.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     type: integer
                   shutdownGraceMs:
@@ -101,7 +101,7 @@ spec:
                       is in front notices `/readyz` has gone red before the listener closes.
                       This is the in-process half of the drain; the pod's `preStop` sleep is
                       the Kubernetes half, and they stack.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     type: integer
                   snapshotIntervalS:
@@ -110,7 +110,7 @@ spec:
                       `--snapshot-interval-s`: how often all three stores plus log offsets are
                       written out together. This is also your recovery-time knob — a replica
                       restores the last snapshot and replays only what came after it.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     type: integer
                   walSync:
@@ -156,7 +156,7 @@ spec:
                       will move leadership off replica 0 while it restarts. That is safe —
                       the epoch fences the old leader — but it is surprising, and the way to
                       not be surprised is to set this above your replay time.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     type: integer
                 type: object
@@ -445,7 +445,7 @@ spec:
                     description: |-
                       Snapshot period in seconds. Overrides `config.snapshotIntervalS` when
                       set, so the two spellings cannot disagree in the rendered config.
-                    format: uint64
+                    format: int64
                     minimum: 0.0
                     nullable: true
                     type: integer
@@ -456,7 +456,7 @@ spec:
 
                       v0.1: rendered into the config for kausd to act on. The operator does
                       not prune snapshots itself.
-                    format: uint32
+                    format: int32
                     minimum: 0.0
                     type: integer
                 type: object
@@ -726,7 +726,7 @@ spec:
                       description: |-
                         The leadership epoch kausd reported for the promotion. Absent when
                         kausd answered without one.
-                      format: uint64
+                      format: int64
                       minimum: 0.0
                       nullable: true
                       type: integer
@@ -738,7 +738,7 @@ spec:
                       type: string
                     shard:
                       description: Its position in `shard_nodes`, counting from zero.
-                      format: uint32
+                      format: int32
                       minimum: 0.0
                       type: integer
                     to:

@@ -403,11 +403,71 @@ paths are the data PVC and a `tmp` emptyDir.
 See [`operator/README.md`](../operator/README.md) for the full CRD reference,
 install instructions and the list of what the operator does not do yet.
 
+Installing happens in two steps, and both are needed. The first installs the
+**controller** and nothing else — it creates no cluster, so on its own it
+leaves a healthy operator with nothing to reconcile and nothing you can call.
+The second applies a `KausCluster`, which is what makes the StatefulSet and
+its two Services exist.
+
+From a published release:
+
+```sh
+kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/kauscluster-minimal.yaml
+kubectl -n search get kauscluster,sts,svc
+```
+
+Or from a clone, to run what is in your working tree:
+
 ```sh
 kubectl apply -k operator
 kubectl apply -f operator/examples/kauscluster-minimal.yaml
-kubectl -n search get kausclusters
+kubectl -n search get kauscluster,sts,svc
 ```
+
+Each example carries its own `search` namespace, so there is nothing to
+create first. Before 1.6.7 they did not: every example set
+`metadata.namespace: search`, nothing created it, and the second command
+above answered `Error from server (NotFound): namespaces "search" not found`.
+If you are following an older copy of these docs, run
+`kubectl create namespace search` first.
+
+### What you should see
+
+After the first command, the operator is running and the cluster is
+deliberately empty — this is not a failed install:
+
+```console
+$ kubectl -n kaus-system get deploy
+NAME            READY   UP-TO-DATE   AVAILABLE   AGE
+kaus-operator   2/2     2            2           30s
+
+$ kubectl get kausclusters -A
+No resources found
+```
+
+After the second, a cluster appears and settles into `Ready`. Give it a
+moment: the StatefulSet has to pull an image and pass a readiness probe
+before the phase changes.
+
+```console
+$ kubectl -n search get kauscluster,sts,svc
+NAME                            DESIRED   READY   PHASE   AGE
+kauscluster.kaus.sh/demo        1         1       Ready   90s
+
+NAME                    READY   AGE
+statefulset.apps/demo   1/1     85s
+
+NAME                   TYPE        CLUSTER-IP      PORT(S)    AGE
+service/demo           ClusterIP   10.96.142.17    8080/TCP   85s
+service/demo-headless  ClusterIP   None            8080/TCP   85s
+```
+
+Two Services is correct: the ClusterIP one is what you send searches to, and
+the headless one gives each replica a stable DNS name so they can find each
+other. If the phase stays `Pending`, `kubectl -n search describe kauscluster
+demo` carries the conditions saying why, and the usual answer is that no
+PersistentVolume could be bound.
 
 ### Chart or operator?
 

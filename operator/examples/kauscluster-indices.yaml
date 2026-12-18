@@ -9,6 +9,18 @@
 # answers 409 — the schema describes documents already written — and the
 # operator reports that as an IndicesReconciled=False condition rather than
 # deleting and recreating the index. See operator/README.md, "Indices".
+# The namespace this example lives in. It is here so the file applies to an
+# empty cluster on its own: before 1.6.7 every example set
+# `metadata.namespace: search`, nothing created it, and the first command the
+# docs told you to run answered
+#   Error from server (NotFound): namespaces "search" not found
+# Applying a namespace that already exists is a no-op, so this is safe to
+# re-run and safe to apply alongside the other examples.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: search
+---
 apiVersion: kaus.sh/v1alpha1
 kind: KausCluster
 metadata:
@@ -16,7 +28,7 @@ metadata:
   namespace: search
 spec:
   replicas: 1
-  version: "1.6.6"
+  version: "1.6.7"
   storage:
     size: 100Gi
     className: gp3

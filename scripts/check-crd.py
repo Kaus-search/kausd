@@ -46,6 +46,38 @@ for path in sys.argv[1:]:
                 json.dumps(schema)
             except (TypeError, ValueError) as e:
                 bad(f"version {v.get('name')}: schema is not JSON-serialisable: {e}")
+
+            # Kubernetes recognises int32 and int64 for integers and nothing
+            # else. A `format: uint64` from schemars is valid JSON Schema and
+            # meaningless here: the API server prints
+            #   Warning: unrecognized format "uint64"
+            # once per distinct format on every apply. The object is still
+            # created, which is why this went unnoticed through 1.6.6 -- the
+            # only damage was that a first install greeted a stranger with two
+            # warnings, and anyone running --warnings-as-errors, or a GitOps
+            # controller that fails on them, was stopped outright.
+            unsigned = []
+
+            def find_unsigned(node, path):
+                if isinstance(node, dict):
+                    fmt = node.get("format")
+                    if isinstance(fmt, str) and fmt.startswith("uint"):
+                        unsigned.append(f"{path} ({fmt})")
+                    for key, value in node.items():
+                        find_unsigned(value, f"{path}.{key}")
+                elif isinstance(node, list):
+                    for i, value in enumerate(node):
+                        find_unsigned(value, f"{path}[{i}]")
+
+            find_unsigned(schema, v.get("name") or "schema")
+            if unsigned:
+                bad(
+                    "unsigned integer formats Kubernetes cannot read: "
+                    + ", ".join(unsigned[:8])
+                    + (f" and {len(unsigned) - 8} more" if len(unsigned) > 8 else "")
+                    + ". Regenerate with `cargo run -p kaus-operator -- --emit-crd`; "
+                    "operator/src/crd.rs rewrites these to int32/int64."
+                )
         print(f"ok {where}: group={spec.get('group')} scope={spec.get('scope')} "
               f"versions={[v.get('name') for v in spec.get('versions') or []]}")
 sys.exit(0 if ok else 1)
