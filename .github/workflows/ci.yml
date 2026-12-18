@@ -244,6 +244,116 @@ jobs:
           python3 scripts/check-examples.py operator/examples/*.yaml
 
   # -------------------------------------------------------------------------
+  # The documented install, on a real cluster.
+  #
+  # Both #48 and #49 passed every static check we had, because neither is a
+  # malformed manifest: one was a format the API server merely warns about,
+  # the other a namespace nothing created. Only an apply catches those. The
+  # two guards below reproduce exactly what each issue reported:
+  # --warnings-as-errors fails if the CRD warns at all, and applying the
+  # example to an empty cluster fails if nothing creates its namespace.
+  # -------------------------------------------------------------------------
+  install:
+    name: the documented install works on a real cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      # Built here and loaded into the node under their exact release names,
+      # so the bundle and the examples apply VERBATIM -- no patched image, no
+      # test-only override. Both default to imagePullPolicy IfNotPresent
+      # (operator/deploy/deployment.yaml, and resources.rs for the pods the
+      # operator makes), so a loaded image is used and nothing is pulled.
+      # Pulling the real tag would not work anyway: on a pull request the
+      # version in Cargo.toml has not been released yet.
+      - name: build both images under their release names
+        run: |
+          set -euo pipefail
+          V=$(python3 -c "import re;print(re.search(r'^version = \"(.+?)\"', open('Cargo.toml').read(), re.M).group(1))")
+          echo "building $V"
+          docker build -t "ghcr.io/kaus-search/kausd:$V" .
+          docker build -t "ghcr.io/kaus-search/kaus-operator:$V" operator/
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+
+      - name: a cluster
+        run: |
+          set -euo pipefail
+          curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64
+          chmod +x /tmp/kind
+          /tmp/kind create cluster --name kaus-install --wait 120s
+          /tmp/kind load docker-image "ghcr.io/kaus-search/kausd:$VERSION" --name kaus-install
+          /tmp/kind load docker-image "ghcr.io/kaus-search/kaus-operator:$VERSION" --name kaus-install
+
+      - name: step one of the quick start, with no warnings at all
+        run: |
+          set -euo pipefail
+          bash scripts/build-operator-bundle.sh /tmp/operator.yaml
+          # --warnings-as-errors is the whole point. #48 printed
+          #   Warning: unrecognized format "uint64"
+          # on every apply, which stopped anyone using this flag and any
+          # GitOps controller that treats a warning as a failure. A static
+          # check cannot see this: only the API server decides it warns.
+          kubectl apply --warnings-as-errors -f /tmp/operator.yaml
+          kubectl -n kaus-system rollout status deploy/kaus-operator --timeout=300s
+
+      - name: the operator creates no cluster on its own
+        run: |
+          set -euo pipefail
+          # Not a formality. This is the state #49 read as a failed install,
+          # so the docs now promise it, and CI should hold them to it.
+          test -z "$(kubectl get kausclusters -A --no-headers 2>/dev/null)"
+          test -z "$(kubectl get svc -n kaus-system --no-headers 2>/dev/null)"
+
+      - name: every example applies to an empty cluster
+        run: |
+          set -euo pipefail
+          for f in operator/examples/*.yaml; do
+            echo "::group::$f"
+            kubectl delete namespace search --ignore-not-found --wait=true
+            # #49: each example sat in namespace `search` and nothing made
+            # it, so this answered `namespaces "search" not found`.
+            kubectl apply --warnings-as-errors -f "$f"
+            kubectl delete -f "$f" --ignore-not-found --wait=true
+            echo "::endgroup::"
+          done
+
+      - name: step two gives a Ready cluster, a StatefulSet and two Services
+        run: |
+          set -euo pipefail
+          kubectl delete namespace search --ignore-not-found --wait=true
+          kubectl apply -f operator/examples/kauscluster-minimal.yaml
+          if ! kubectl -n search wait --for=jsonpath='{.status.phase}'=Ready kauscluster/demo --timeout=300s; then
+            kubectl -n search get kauscluster demo -o yaml | tail -30
+            kubectl -n search describe statefulset demo | tail -25
+            kubectl -n search get events --sort-by=.lastTimestamp | tail -20
+            exit 1
+          fi
+          kubectl -n search rollout status statefulset/demo --timeout=300s
+          # Two Services is what docs/deployment.md tells people to expect:
+          # the ClusterIP one takes searches, the headless one gives each
+          # replica a stable name. Either one missing is a real regression.
+          test "$(kubectl -n search get svc --no-headers | wc -l)" -eq 2
+          kubectl -n search get kauscluster,sts,svc
+
+      - name: and it answers a search
+        run: |
+          set -euo pipefail
+          kubectl -n search port-forward svc/demo 18099:8080 &
+          for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:18099/healthz && break; sleep 2; done
+          curl -fsS -o /dev/null -XPUT http://127.0.0.1:18099/v1/indices/books \
+            -H 'content-type: application/json' \
+            --data '{"fields":[{"name":"id","type":"keyword"},{"name":"title","type":"text"}]}'
+          curl -fsS -o /dev/null -XPOST "http://127.0.0.1:18099/books/_doc/1?refresh=true" \
+            -H 'content-type: application/json' --data '{"id":"1","title":"the hobbit"}'
+          sleep 2
+          curl -fsS http://127.0.0.1:18099/books/_search \
+            -H 'content-type: application/json' \
+            --data '{"query":{"match":{"title":"hobbit"}}}' > /tmp/hits.json
+          cat /tmp/hits.json
+          python3 -c "import json;d=json.load(open('/tmp/hits.json'));assert d['hits']['hits'],'the deployed cluster returned no hits';print('the documented install serves searches')"
+
+  # -------------------------------------------------------------------------
   # Both images build. Not pushed: this is a PR gate, not a release.
   # -------------------------------------------------------------------------
   docker:

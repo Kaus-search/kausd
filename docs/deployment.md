@@ -440,11 +440,17 @@ deliberately empty — this is not a failed install:
 ```console
 $ kubectl -n kaus-system get deploy
 NAME            READY   UP-TO-DATE   AVAILABLE   AGE
-kaus-operator   2/2     2            2           30s
+kaus-operator   2/2     2            2           10s
 
 $ kubectl get kausclusters -A
 No resources found
+
+$ kubectl get svc -n kaus-system
+No resources found in kaus-system namespace.
 ```
+
+That last line is the one that makes people think the install failed. It is
+correct: the operator does not serve traffic, so it has no Service of its own.
 
 After the second, a cluster appears and settles into `Ready`. Give it a
 moment: the StatefulSet has to pull an image and pass a readiness probe
@@ -452,15 +458,15 @@ before the phase changes.
 
 ```console
 $ kubectl -n search get kauscluster,sts,svc
-NAME                            DESIRED   READY   PHASE   AGE
-kauscluster.kaus.sh/demo        1         1       Ready   90s
+NAME                       DESIRED   READY   PHASE   AGE
+kauscluster.kaus.sh/demo   1         1       Ready   21s
 
 NAME                    READY   AGE
-statefulset.apps/demo   1/1     85s
+statefulset.apps/demo   1/1     20s
 
-NAME                   TYPE        CLUSTER-IP      PORT(S)    AGE
-service/demo           ClusterIP   10.96.142.17    8080/TCP   85s
-service/demo-headless  ClusterIP   None            8080/TCP   85s
+NAME                    TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)    AGE
+service/demo            ClusterIP   10.96.35.219   <none>        8080/TCP   20s
+service/demo-headless   ClusterIP   None           <none>        8080/TCP   20s
 ```
 
 Two Services is correct: the ClusterIP one is what you send searches to, and
