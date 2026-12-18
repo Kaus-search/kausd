@@ -190,7 +190,16 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/build-operator-bundle.sh /tmp/operator.yaml
-          /tmp/kubeconform -strict -summary /tmp/operator.yaml
+          # -ignore-missing-schemas for the same reason as the step below:
+          # kubeconform ships no schema for a CustomResourceDefinition, so
+          # -strict alone errors on the one object this bundle exists to
+          # deliver. It still checks the other five.
+          /tmp/kubeconform -strict -summary -ignore-missing-schemas /tmp/operator.yaml
+          # The schema check cannot see the thing most likely to break here:
+          # the ORDER. kubectl applies a multi-document file top to bottom, so
+          # a CRD or namespace that drifts below the objects needing it turns
+          # a clean install into a race. Assert the shape outright.
+          python3 scripts/check-operator-bundle.py /tmp/operator.yaml
 
       # Every release asset the site links to has to be one the release
       # workflow actually produces. The site advertised operator.yaml from
