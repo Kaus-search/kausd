@@ -302,6 +302,14 @@ jobs:
       - name: one checksum file
         run: cat dist/*.sha256 > dist/SHA256SUMS && rm -f dist/*.sha256
 
+      # The site tells people to install the operator with a single
+      # `kubectl apply -f .../releases/latest/download/operator.yaml`. That
+      # asset was never built, so the documented command answered 404 for
+      # every release up to 1.6.5. It is built here now, from the same
+      # manifests `kubectl apply -k operator` uses.
+      - name: operator.yaml, the one-file install
+        run: bash scripts/build-operator-bundle.sh dist/operator.yaml
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}

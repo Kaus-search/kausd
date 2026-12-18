@@ -186,6 +186,20 @@ jobs:
       - name: rendered chart is accepted by the API machinery
         run: /tmp/kubeconform -strict -summary /tmp/rendered.yaml
 
+      - name: the one-file operator install builds and is valid
+        run: |
+          set -euo pipefail
+          bash scripts/build-operator-bundle.sh /tmp/operator.yaml
+          /tmp/kubeconform -strict -summary /tmp/operator.yaml
+
+      # Every release asset the site links to has to be one the release
+      # workflow actually produces. The site advertised operator.yaml from
+      # 1.0 and nothing ever built it, so the headline Kubernetes install
+      # 404ed for every release ever published. A broken link in a quickstart
+      # is worth failing a build over: it is the first thing anyone runs.
+      - name: the site only promises release assets that exist
+        run: python3 scripts/check-release-assets.py
+
       # Non-default values are where charts break: a value referenced in one
       # branch of an `if` and misspelled in the other renders fine by default.
       - name: helm template with every optional object switched on

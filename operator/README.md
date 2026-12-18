@@ -79,6 +79,20 @@ Be clear about this before deploying anything:
 
 ```sh
 # CRD, namespace, ServiceAccount, RBAC and the operator Deployment.
+kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/operator.yaml
+```
+
+That is one file holding the CRD, the `kaus-system` namespace, the
+ServiceAccount, the RBAC and the Deployment, pinned to that release's image.
+It creates no KausCluster; see `operator/examples/`.
+
+Before 1.6.6 this asset was never built, so the command above -- the one the
+site has always shown -- answered 404 for every release published. CI now
+fails if the site links a release asset the release does not produce.
+
+From a clone, to install what is in your working tree rather than a release:
+
+```bash
 kubectl apply -k operator
 ```
 
@@ -605,7 +619,7 @@ short name `kaus`, with a `status` subresource.
 spec:
   replicas: 1                    # full copies. Not shards.
   image: ghcr.io/kaus-search/kausd
-  version: "1.6.5"               # image tag
+  version: "1.6.6"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
     size: 20Gi
@@ -735,7 +749,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/kaus-search/kaus-operator:1.6.5 operator/
+docker build -t ghcr.io/kaus-search/kaus-operator:1.6.6 operator/
 ```
 
 ## Dependencies

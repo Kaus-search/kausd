@@ -7,6 +7,40 @@ you.
 
 ## Unreleased
 
+## 1.6.6 — 2026-12-18
+
+**The Kubernetes install on the front page had never worked.**
+
+```
+$ kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/operator.yaml
+error: unable to read URL ..., server reported 404 Not Found
+```
+
+The site has shown that command since 1.0. Nothing in the release workflow
+ever built `operator.yaml`, so it 404ed for every release ever published --
+1.6.2, 1.6.3, 1.6.4 and 1.6.5 all shipped five assets and none of them was
+that one. Anyone who tried to install the operator the way the site told
+them to hit a 404 as their first experience of Kaus.
+
+It went unnoticed because the link checker checks pages, and a release asset
+is not a page.
+
+`operator.yaml` is now built by `scripts/build-operator-bundle.sh` and
+published with every release: the CRD, the `kaus-system` namespace, the
+ServiceAccount, the RBAC and the Deployment, concatenated in dependency
+order so `kubectl` applies the CRD and namespace before the objects that
+need them. It is assembled from the same manifests `kubectl apply -k
+operator` uses, and the script refuses to build a bundle whose image tag
+does not match the version being released.
+
+To stop this recurring, `scripts/check-release-assets.py` reads every
+`releases/latest/download/...` URL out of the site and fails CI if the
+release workflow does not produce that asset. Verified non-vacuous: with the
+build step removed it fails and names the URL.
+
+Verified by applying the bundle to a live cluster -- six objects, correct
+order, clean apply.
+
 ## 1.6.5 — 2026-12-18
 
 **Asking for a field to be left out returned it.**
