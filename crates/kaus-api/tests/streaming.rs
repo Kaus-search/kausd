@@ -135,6 +135,7 @@ impl Fixture {
             collapse: None,
             aggs: Default::default(),
             source: Vec::new(),
+            source_exclude: Vec::new(),
             params: Default::default(),
             rerank: None,
             timeout_ms: None,

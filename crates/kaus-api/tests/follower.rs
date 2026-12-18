@@ -61,6 +61,7 @@ fn match_all() -> SearchRequest {
         collapse: None,
         aggs: Default::default(),
         source: Vec::new(),
+        source_exclude: Vec::new(),
         params: Default::default(),
         timeout_ms: None,
         track_total_hits: false,

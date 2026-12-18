@@ -24,6 +24,13 @@ pub struct SearchRequest {
     /// Fields to return. Empty returns the whole stored source.
     #[serde(default)]
     pub source: Vec<String>,
+    /// Fields to leave out, applied after `source`.
+    ///
+    /// Elasticsearch's `_source.excludes`. Separate from `source` rather than
+    /// folded into it because the two compose: `includes` narrows and then
+    /// `excludes` removes, and a field named in both is excluded.
+    #[serde(default)]
+    pub source_exclude: Vec<String>,
     /// Parameters visible to ranking and filter expressions.
     #[serde(default)]
     pub params: BTreeMap<String, Value>,

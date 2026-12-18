@@ -138,6 +138,7 @@ fn query_one_slice(engine: &TantivyEngine, owner: &str, rounds: usize) -> f64 {
         collapse: None,
         aggs: Default::default(),
         source: Vec::new(),
+        source_exclude: Vec::new(),
         params: Default::default(),
         rerank: None,
         timeout_ms: None,

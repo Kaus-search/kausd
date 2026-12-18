@@ -325,6 +325,31 @@ for something Elasticsearch sends:
                  "reason": "Kaus has no `geo_point` field type"}]}
 ```
 
+## `_source` filtering
+
+All four of Elasticsearch's spellings work, and `excludes` is applied after
+`includes`, so a field named in both is left out:
+
+```json
+{"_source": {"includes": ["title", "secret"], "excludes": ["secret"]}}
+```
+
+```
+?_source_includes=title&_source_excludes=secret
+```
+
+The query-string forms take a comma-separated list and work on a search and
+on `GET /{index}/_doc/{id}`.
+
+Before 1.6.5, `excludes` was parsed and discarded and the query-string forms
+were not read at all, so a request that excluded a field was answered with
+that field present. If you are on an earlier version and rely on excluding
+something, check what you are actually receiving.
+
+`_source` filtering decides what a response carries, not what a caller may
+read. It is not an access control in Kaus and it is not one in Elasticsearch
+either; there is no field-level security here, as FEATURES.md says plainly.
+
 ## `_source` is the document you wrote
 
 As in Elasticsearch: every field, including the one the schema's `id_field`

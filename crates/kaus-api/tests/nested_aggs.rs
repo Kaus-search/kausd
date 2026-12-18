@@ -129,6 +129,7 @@ impl Fixture {
             collapse: None,
             aggs,
             source: Vec::new(),
+            source_exclude: Vec::new(),
             params: Default::default(),
             timeout_ms: None,
             track_total_hits: false,

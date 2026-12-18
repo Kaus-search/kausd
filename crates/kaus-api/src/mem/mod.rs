@@ -648,6 +648,7 @@ impl Engine for MemEngine {
                 source: Some(project(
                     doc,
                     &req.source,
+                    &req.source_exclude,
                     &st.schema.read().expect("schema lock").id_field,
                 )),
                 sort_values,
@@ -860,10 +861,11 @@ impl Engine for MemEngine {
 pub(crate) fn project(
     doc: &Document,
     source: &[String],
+    exclude: &[String],
     id_field: &str,
 ) -> BTreeMap<String, Value> {
     let id = Value::Str(doc.id.to_string());
-    if source.is_empty() {
+    let mut out: BTreeMap<String, Value> = if source.is_empty() {
         let mut out = doc.fields.clone();
         out.insert(id_field.to_string(), id);
         out
@@ -878,7 +880,11 @@ pub(crate) fn project(
                 }
             })
             .collect()
-    }
+    };
+    // `excludes` is applied after `includes`, as in Elasticsearch, so a field
+    // named in both is left out.
+    out.retain(|k, _| !exclude.iter().any(|e| e == k));
+    out
 }
 
 fn collapse_hits(hits: Vec<Hit>, docs: &DocMap, field: &str, inner: Option<usize>) -> Vec<Hit> {

@@ -842,6 +842,12 @@ async fn search_one(
         );
     }
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
+    // The query-string spellings, which Elasticsearch accepts alongside the
+    // `_source` object in the body. Ignored here until 1.6.5, so a caller who
+    // excluded a field on the URL was handed it regardless.
+    req.source.extend(source_param(params, "_source_includes"));
+    req.source_exclude
+        .extend(source_param(params, "_source_excludes"));
     if req.timeout_ms.is_none() {
         req.timeout_ms = Some(state.default_timeout_ms);
     }
@@ -2000,24 +2006,62 @@ fn value_as_id(v: &Value) -> Option<String> {
 }
 
 /// `GET /{index}/_doc/{id}`
+/// `_source_includes` / `_source_excludes`: a comma-separated field list.
+///
+/// Elasticsearch accepts these on search and on a get, alongside the `_source`
+/// object in a search body. They used to be ignored here, which meant a caller
+/// that asked for a field to be left out was handed it anyway, with HTTP 200
+/// and nothing to say the instruction had been dropped.
+fn source_param(params: &std::collections::HashMap<String, String>, key: &str) -> Vec<String> {
+    params
+        .get(key)
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Narrow and then remove, as Elasticsearch does: a field named in both lists
+/// is left out.
+fn filter_source(source: &mut Value, includes: &[String], excludes: &[String]) {
+    let Some(map) = source.as_object_mut() else {
+        return;
+    };
+    if !includes.is_empty() {
+        map.retain(|k, _| includes.iter().any(|f| f == k));
+    }
+    map.retain(|k, _| !excludes.iter().any(|f| f == k));
+}
+
 pub async fn get_doc(
     State(state): State<AppState>,
     Path((name, id)): Path<(String, String)>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
     let engine = state.engine.clone();
     let target = index.clone();
     let did = DocId::from(id.clone());
     let found = blocking(move || engine.doc_get(&target, &did)).await?;
+    let includes = source_param(&params, "_source_includes");
+    let excludes = source_param(&params, "_source_excludes");
     Ok(match found {
-        Some(doc) => (
-            StatusCode::OK,
-            Json(json!({
-                "_index": name, "_id": id, "_version": doc.version,
-                "found": true, "_source": doc.source
-            })),
-        )
-            .into_response(),
+        Some(doc) => {
+            let mut source = serde_json::to_value(&doc.source).unwrap_or(Value::Null);
+            filter_source(&mut source, &includes, &excludes);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "_index": name, "_id": id, "_version": doc.version,
+                    "found": true, "_source": source
+                })),
+            )
+                .into_response()
+        }
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"_index": name, "_id": id, "found": false})),

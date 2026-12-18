@@ -2919,7 +2919,12 @@ impl TantivyEngine {
             kaus_collect::search_outcome(&sctx, &req, compiled.as_ref(), Some(&make_filter))?;
         // `kaus-collect` does not fetch `_source`: the document store is
         // immediately consistent and the index is not, so it is filled here.
-        self.fill_source(ctx, &mut outcome.response.hits, &req.source)?;
+        self.fill_source(
+            ctx,
+            &mut outcome.response.hits,
+            &req.source,
+            &req.source_exclude,
+        )?;
         if let Some(h) = &req.highlight {
             self.fill_highlight(ctx, &qctx, &req.query, h, &mut outcome.response.hits)?;
         }
@@ -3026,7 +3031,12 @@ impl TantivyEngine {
             hits.push(Hit {
                 id: doc.id.clone(),
                 score: *score,
-                source: Some(crate::mem::project(doc, &req.source, &ctx.schema.id_field)),
+                source: Some(crate::mem::project(
+                    doc,
+                    &req.source,
+                    &req.source_exclude,
+                    &ctx.schema.id_field,
+                )),
                 sort_values,
                 inner_hits: Vec::new(),
                 highlight: Default::default(),
@@ -3126,15 +3136,21 @@ impl TantivyEngine {
     }
 
     /// Fill `_source` on every hit, and on inner hits, from the document store.
-    fn fill_source(&self, ctx: &IndexCtx, hits: &mut [Hit], fields: &[String]) -> Result<()> {
+    fn fill_source(
+        &self,
+        ctx: &IndexCtx,
+        hits: &mut [Hit],
+        fields: &[String],
+        exclude: &[String],
+    ) -> Result<()> {
         if hits.is_empty() {
             return Ok(());
         }
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
         for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
-            hit.source = record.map(|(_, json)| project(json, fields));
+            hit.source = record.map(|(_, json)| project(json, fields, exclude));
             if !hit.inner_hits.is_empty() {
-                self.fill_source(ctx, &mut hit.inner_hits, fields)?;
+                self.fill_source(ctx, &mut hit.inner_hits, fields, exclude)?;
             }
         }
         Ok(())
@@ -3161,12 +3177,19 @@ fn has_files(dir: &Path) -> bool {
 /// returns the body verbatim: the same document had two different `_source`
 /// values depending on how it was fetched, and the search one matched neither
 /// the get nor Elasticsearch.
-fn project(json: serde_json::Value, fields: &[String]) -> BTreeMap<String, Value> {
+fn project(
+    json: serde_json::Value,
+    fields: &[String],
+    exclude: &[String],
+) -> BTreeMap<String, Value> {
     let serde_json::Value::Object(map) = json else {
         return BTreeMap::new();
     };
     map.into_iter()
         .filter(|(k, _)| fields.is_empty() || fields.iter().any(|f| f == k))
+        // After the narrowing, as in Elasticsearch: a field named in both
+        // `includes` and `excludes` is left out.
+        .filter(|(k, _)| !exclude.iter().any(|e| e == k))
         .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(Value::Null)))
         .collect()
 }
@@ -3188,7 +3211,7 @@ mod project_tests {
         // Including the id field. `GET /{index}/_doc/{id}` has always returned
         // the body verbatim; search dropped a field and so answered a
         // different `_source` for the same document.
-        let out = project(doc(), &[]);
+        let out = project(doc(), &[], &[]);
         assert_eq!(keys(&out), vec!["id", "name", "sku"]);
     }
 
@@ -3197,7 +3220,7 @@ mod project_tests {
         // The regression this started from: `id` here is not the document id
         // -- `sku` is -- so it is an ordinary field carrying an external
         // identifier, and it used to vanish from every search result.
-        let out = project(doc(), &[]);
+        let out = project(doc(), &[], &[]);
         assert_eq!(
             out.get("id"),
             Some(&Value::Str("external-42".into())),
@@ -3207,18 +3230,43 @@ mod project_tests {
 
     #[test]
     fn a_named_field_list_narrows_to_exactly_what_was_asked_for() {
-        let out = project(doc(), &["name".to_string(), "sku".to_string()]);
+        let out = project(doc(), &["name".to_string(), "sku".to_string()], &[]);
         assert_eq!(keys(&out), vec!["name", "sku"]);
 
         // A field the document does not have is simply absent, not null.
-        let out = project(doc(), &["name".to_string(), "nope".to_string()]);
+        let out = project(doc(), &["name".to_string(), "nope".to_string()], &[]);
         assert_eq!(keys(&out), vec!["name"]);
     }
 
     #[test]
+    fn excludes_removes_a_field_that_was_asked_to_be_left_out() {
+        let out = project(doc(), &[], &["id".to_string()]);
+        assert_eq!(keys(&out), vec!["name", "sku"]);
+    }
+
+    #[test]
+    fn excludes_wins_over_includes_for_a_field_named_in_both() {
+        // Elasticsearch narrows first and then removes, so a field in both
+        // lists is left out. Returning it instead would mean a caller who
+        // explicitly excluded something got it anyway.
+        let out = project(
+            doc(),
+            &["name".to_string(), "sku".to_string()],
+            &["sku".to_string()],
+        );
+        assert_eq!(keys(&out), vec!["name"]);
+    }
+
+    #[test]
+    fn excluding_a_field_the_document_does_not_have_changes_nothing() {
+        let out = project(doc(), &[], &["nope".to_string()]);
+        assert_eq!(keys(&out), vec!["id", "name", "sku"]);
+    }
+
+    #[test]
     fn a_stored_body_that_is_not_an_object_projects_to_nothing_rather_than_panicking() {
-        assert!(project(serde_json::json!([1, 2]), &[]).is_empty());
-        assert!(project(serde_json::Value::Null, &[]).is_empty());
+        assert!(project(serde_json::json!([1, 2]), &[], &[]).is_empty());
+        assert!(project(serde_json::Value::Null, &[], &[]).is_empty());
     }
 }
 
@@ -5072,6 +5120,7 @@ mod fencing_tests {
             collapse: None,
             aggs: Default::default(),
             source: Vec::new(),
+            source_exclude: Vec::new(),
             params: Default::default(),
             timeout_ms: None,
             track_total_hits: false,

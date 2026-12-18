@@ -106,17 +106,16 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
-        Some(Value::Object(o)) => o
-            .get("includes")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        Some(Value::Object(o)) => str_list(o.get("includes")),
         Some(other) => return Err(bad(format!("`_source` cannot be {other}"))),
+    };
+
+    // `excludes` used to be parsed and thrown away: a caller that asked for a
+    // field to be left out got it back, with HTTP 200 and nothing to say the
+    // instruction had been dropped.
+    let source_exclude = match body.get("_source") {
+        Some(Value::Object(o)) => str_list(o.get("excludes")),
+        _ => Vec::new(),
     };
 
     let sort = translate_sort(body.get("sort"))?;
@@ -169,6 +168,7 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         collapse: None,
         aggs,
         source,
+        source_exclude,
         params: script_params,
         timeout_ms,
         track_total_hits,
@@ -237,6 +237,18 @@ fn collect_script_params(
 /// ignoring them is the worse failure: a caller who asks for five fragments
 /// and gets one has a bug in their result list and no way to find it from
 /// here.
+/// A list of field names from `_source`'s object form.
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// `from` and `size`: a number, or a string holding one.
 ///
 /// Elasticsearch coerces `"size": "20"`, and plenty of clients send it that
@@ -1539,6 +1551,49 @@ mod search_tests {
         )
         .unwrap();
         assert!(!req.sort[0].desc);
+    }
+
+    #[test]
+    fn source_excludes_is_read_rather_than_parsed_and_dropped() {
+        // It used to be parsed and thrown away: a caller that asked for a
+        // field to be left out got it back, with HTTP 200 and nothing to say
+        // the instruction had been ignored.
+        let req = translate_search(
+            "books",
+            &serde_json::json!({"_source": {"excludes": ["secret"]}}),
+        )
+        .unwrap();
+        assert_eq!(req.source_exclude, vec!["secret".to_string()]);
+        assert!(req.source.is_empty(), "nothing was narrowed, only removed");
+    }
+
+    #[test]
+    fn includes_and_excludes_are_both_carried() {
+        let req = translate_search(
+            "books",
+            &serde_json::json!({"_source": {
+                "includes": ["title", "secret"],
+                "excludes": ["secret"]
+            }}),
+        )
+        .unwrap();
+        assert_eq!(req.source, vec!["title".to_string(), "secret".to_string()]);
+        assert_eq!(req.source_exclude, vec!["secret".to_string()]);
+    }
+
+    #[test]
+    fn the_other_source_spellings_carry_no_exclusions() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"_source": true}),
+            serde_json::json!({"_source": false}),
+            serde_json::json!({"_source": "title"}),
+            serde_json::json!({"_source": ["title"]}),
+            serde_json::json!({"_source": {"includes": ["title"]}}),
+        ] {
+            let req = translate_search("books", &body).unwrap();
+            assert!(req.source_exclude.is_empty(), "{body}");
+        }
     }
 
     #[test]

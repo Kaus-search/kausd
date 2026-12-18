@@ -307,6 +307,7 @@ mod tests {
             collapse: None,
             aggs: BTreeMap::new(),
             source: vec![],
+            source_exclude: Vec::new(),
             params: BTreeMap::new(),
             timeout_ms: None,
             track_total_hits: false,

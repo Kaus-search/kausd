@@ -7,6 +7,47 @@ you.
 
 ## Unreleased
 
+## 1.6.5 — 2026-12-18
+
+**Asking for a field to be left out returned it.**
+
+```
+POST /s/_search  {"_source": {"excludes": ["secret"]}}
+  -> {"id": "1", "public": "ok", "secret": "PRIVATE"}
+```
+
+`excludes` was parsed and then thrown away — only `includes` was read. The
+query-string spellings, `?_source_excludes=` and `?_source_includes=`, were
+not read at all, on a search or on a get. In every case the caller's explicit
+instruction was dropped and the answer came back HTTP 200 with nothing to say
+so.
+
+This is the worst way for this particular thing to fail, because people
+exclude fields they have a reason not to want: credentials, personal data,
+internal scoring columns. Anyone who ported such a query from Elasticsearch
+has been getting those fields back since the first release.
+
+All four spellings now work, and `excludes` is applied after `includes` as
+Elasticsearch does, so a field named in both is left out:
+
+| request | returns |
+|---|---|
+| `{"excludes": ["secret"]}` | `{"id", "public"}` |
+| `{"includes": ["public","secret"], "excludes": ["secret"]}` | `{"public"}` |
+| `?_source_excludes=secret,id` | `{"public"}` |
+| `GET /s/_doc/1?_source_includes=public` | `{"public"}` |
+
+`_source` filtering is **not** an access control: it decides what a response
+carries, not what a caller is allowed to read. Kaus has no field-level
+security and neither does Elasticsearch — see FEATURES.md. What was broken
+here is that the engine did not do what it was told, which is a different
+fault and is now fixed.
+
+Nothing that worked before changes: `_source` absent, `true`, `false`, a
+string, a list, and `{"includes": [...]}` all behave exactly as they did.
+Eight route tests cover every spelling, including that the parameters leave a
+not-found answer untouched.
+
 ## 1.6.4 — 2026-12-18
 
 The rest of the silent-typo family. 1.6.2 caught it at the top of a search
