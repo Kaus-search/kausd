@@ -7,6 +7,59 @@ you.
 
 ## Unreleased
 
+## 1.6.4 — 2026-12-18
+
+The rest of the silent-typo family. 1.6.2 caught it at the top of a search
+body; this catches it everywhere else it occurs, and the sharpest one was not
+at the top.
+
+**A misspelt clause in a `bool` matched the whole index.**
+
+```
+{"query": {"bool": {"mst": [{"term": {"id": "1"}}]}}}
+```
+
+`mst` is one letter from `must`. Every list came out empty, and a `bool` with
+nothing in it matches every document — so this answered HTTP 200 with the
+entire index. `bool`, `dis_max`, `constant_score` and `boosting` now refuse a
+key they do not read, rather than dropping an operand and carrying on.
+
+These are refused and not merely noted, unlike the top-level body: these
+clauses hold their operands under named keys, so an unknown key is a dropped
+operand, and the result of dropping it is a query that matches far more than
+was asked for. `bool` still accepts Elasticsearch's `_name` and
+`adjust_pure_negative`, which a real client does send and neither of which
+changes which documents match.
+
+**A `sort` parameter Kaus does not read was accepted and ignored.** `order`
+was the only one read; `missing` decides where an absent value sorts and
+`mode` which value of a multi-value field is compared. Both change which
+documents come first, and both were silently dropped — in a result list,
+which is exactly where a different order is hardest to notice. They are now
+a 400 that says so. Every spelling of `sort` that worked still works.
+
+**A misspelt aggregation parameter was ignored.** `{"terms": {"field": "cat",
+"siz": 1}}` returned ten buckets instead of one; `{"form": 5}` in place of
+`from` opened a range bucket at the bottom instead of closing it. Neither
+empties the result, so both look like numbers. These are reported through
+`kaus_notes`, named by path:
+
+```json
+{"kaus_notes": [{"key": "aggs.byCat.terms.siz", "ignored": true, ...}]}
+```
+
+Noted rather than refused, for the reason the top-level body is: an
+aggregation parameter Kaus has not implemented should not stop a migration.
+The key lists live beside the translator and two tests read that function out
+of the source to check them, in both directions — a type handled without a
+list, or a key listed that the code no longer reads, fails the tests. Both
+were confirmed to fail when deliberately broken.
+
+**Upgrading.** Three of these turn a wrong answer into a 400, so a query that
+was quietly returning the wrong documents will now say so. If something starts
+failing after this upgrade, the error names the key: it was not doing what it
+appeared to be doing before.
+
 ## 1.6.3 — 2026-12-18
 
 One fix, found by the sweep that produced 1.6.2 and worth its own release:

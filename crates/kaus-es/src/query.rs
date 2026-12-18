@@ -480,7 +480,58 @@ fn clauses(v: Option<&Value>, ctx: &Ctx) -> Result<Vec<Query>> {
     }
 }
 
+/// Refuse a key a compound clause does not read.
+///
+/// These clauses hold their operands under named keys, so an unrecognised key
+/// is not a harmless extra: it is an operand that was dropped. `{"bool":
+/// {"mst": [...]}}` -- one letter from `must` -- used to leave every list
+/// empty, and a `bool` with nothing in it matches every document in the
+/// index. The caller got the whole index back, with HTTP 200.
+///
+/// Refusing rather than noting, as the top-level search body does, because
+/// this layer is already strict: `translate_query_at` insists a clause carry
+/// exactly one key naming its type. A clause whose own parameters were
+/// anything goes would be strict in the place that matters less.
+///
+/// `_name` and `adjust_pure_negative` are listed where Elasticsearch has them
+/// so that a real client is not refused for sending one. Neither changes
+/// which documents match; see FEATURES.md.
+fn only_keys(kind: &str, body: &Value, known: &[&str]) -> Result<()> {
+    let Some(obj) = body.as_object() else {
+        return Ok(());
+    };
+    for key in obj.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(bad(format!(
+                "`{kind}` has no `{key}`. It reads {}. A clause listed under a \
+                 name this does not know is dropped, and a `{kind}` that has \
+                 lost its operands matches far more than it was meant to",
+                known
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn boolean(body: &Value, ctx: &Ctx) -> Result<Query> {
+    only_keys(
+        "bool",
+        body,
+        &[
+            "must",
+            "should",
+            "filter",
+            "must_not",
+            "minimum_should_match",
+            "boost",
+            "_name",
+            "adjust_pure_negative",
+        ],
+    )?;
     let should = clauses(body.get("should"), ctx)?;
     // Resolved here, because this is where the clause count is known.
     let minimum_should_match = minimum_should_match(body, should.len())?;
@@ -495,6 +546,11 @@ fn boolean(body: &Value, ctx: &Ctx) -> Result<Query> {
 }
 
 fn dis_max(body: &Value, ctx: &Ctx) -> Result<Query> {
+    only_keys(
+        "dis_max",
+        body,
+        &["queries", "tie_breaker", "boost", "_name"],
+    )?;
     Ok(Query::DisMax {
         queries: clauses(body.get("queries"), ctx)?,
         tie_breaker: opt_f32(body, "tie_breaker"),
@@ -503,6 +559,7 @@ fn dis_max(body: &Value, ctx: &Ctx) -> Result<Query> {
 }
 
 fn constant_score(body: &Value, ctx: &Ctx) -> Result<Query> {
+    only_keys("constant_score", body, &["filter", "boost", "_name"])?;
     let inner = body
         .get("filter")
         .ok_or_else(|| bad("`constant_score` needs a `filter`"))?;
@@ -520,6 +577,11 @@ fn constant_score(body: &Value, ctx: &Ctx) -> Result<Query> {
 /// the nearest honest arrangement and it is documented as such rather than
 /// presented as exact.
 fn boosting(body: &Value, ctx: &Ctx) -> Result<Query> {
+    only_keys(
+        "boosting",
+        body,
+        &["positive", "negative", "negative_boost", "boost", "_name"],
+    )?;
     let positive = body
         .get("positive")
         .ok_or_else(|| bad("`boosting` needs a `positive` clause"))?;

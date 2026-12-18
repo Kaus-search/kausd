@@ -605,7 +605,7 @@ short name `kaus`, with a `status` subresource.
 spec:
   replicas: 1                    # full copies. Not shards.
   image: ghcr.io/kaus-search/kausd
-  version: "1.6.3"               # image tag
+  version: "1.6.4"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
     size: 20Gi
@@ -735,7 +735,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/kaus-search/kaus-operator:1.6.3 operator/
+docker build -t ghcr.io/kaus-search/kaus-operator:1.6.4 operator/
 ```
 
 ## Dependencies

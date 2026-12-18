@@ -37,7 +37,7 @@ metadata:
   namespace: search
 spec:
   replicas: 1
-  version: "1.6.3"
+  version: "1.6.4"
   storage:
     size: 50Gi
 

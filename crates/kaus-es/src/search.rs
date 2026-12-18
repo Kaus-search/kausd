@@ -382,11 +382,31 @@ fn translate_sort(v: Option<&Value>) -> Result<Vec<SortKey>> {
                 for (field, spec) in o {
                     let desc = match spec {
                         Value::String(s) => s.eq_ignore_ascii_case("desc"),
-                        Value::Object(so) => so
-                            .get("order")
-                            .and_then(Value::as_str)
-                            .map(|s| s.eq_ignore_ascii_case("desc"))
-                            .unwrap_or(false),
+                        Value::Object(so) => {
+                            // `order` is the only key read here, so every
+                            // other one was being dropped in silence. Two of
+                            // Elasticsearch's change which documents come
+                            // back first -- `missing` decides where an absent
+                            // value sorts, `mode` which value of a multi-value
+                            // field is compared -- and accepting them while
+                            // ignoring them answers a different question from
+                            // the one asked, in the same order-sensitive shape
+                            // that makes it hard to notice.
+                            for key in so.keys() {
+                                if key != "order" {
+                                    return Err(bad(format!(
+                                        "sort on `{field}` has no `{key}`. Kaus reads `order` \
+                                         and nothing else: `missing` and `mode` would change \
+                                         which documents come first, so they are refused \
+                                         rather than accepted and ignored"
+                                    )));
+                                }
+                            }
+                            so.get("order")
+                                .and_then(Value::as_str)
+                                .map(|s| s.eq_ignore_ascii_case("desc"))
+                                .unwrap_or(false)
+                        }
                         other => {
                             return Err(bad(format!("cannot read sort direction from {other}")))
                         }
@@ -415,6 +435,128 @@ pub fn translate_aggs(v: &Value, ctx: &Ctx) -> Result<BTreeMap<String, Aggregati
         out.insert(name.clone(), translate_agg(name, spec, ctx)?);
     }
     Ok(out)
+}
+
+/// Every key each aggregation type reads, by type.
+///
+/// Kept beside `translate_agg` and checked against it by a test that reads
+/// this file, so a type added there without a list here fails the build's
+/// tests rather than reporting every one of its keys as unknown.
+///
+/// Some of these keys are read only to refuse them -- `calendar_interval`,
+/// `time_zone`, `hdr`, `tdigest`, `other_bucket` -- and that is the point:
+/// they get a considered error, not a note saying nothing happened.
+///
+/// `filter` is absent on purpose. Its body is a query clause, and
+/// `translate_query_at` already insists on exactly one key naming its type,
+/// so an unknown key there is a hard error before this ever runs.
+pub const AGG_KEYS: &[(&str, &[&str])] = &[
+    ("terms", &["field", "size"]),
+    ("cardinality", &["field"]),
+    ("value_count", &["field"]),
+    ("stats", &["field"]),
+    ("min", &["field"]),
+    ("max", &["field"]),
+    ("avg", &["field"]),
+    ("sum", &["field"]),
+    ("percentiles", &["field", "percents", "hdr", "tdigest"]),
+    (
+        "date_histogram",
+        &[
+            "field",
+            "fixed_interval",
+            "interval",
+            "calendar_interval",
+            "time_zone",
+            "min_doc_count",
+        ],
+    ),
+    (
+        "histogram",
+        &[
+            "field",
+            "fixed_interval",
+            "interval",
+            "calendar_interval",
+            "time_zone",
+            "min_doc_count",
+        ],
+    ),
+    ("range", &["field", "ranges"]),
+    ("filters", &["filters", "other_bucket", "other_bucket_key"]),
+];
+
+/// The keys one entry of a `range` aggregation's `ranges` list is read for.
+const RANGE_BUCKET_KEYS: &[&str] = &["key", "from", "to"];
+
+/// Keys inside an `aggs` block that Kaus does not read, as dotted paths.
+///
+/// The same reasoning as [`unknown_search_keys`], one level down, and the
+/// same bug: `{"terms": {"field": "cat", "siz": 1}}` is answered with every
+/// bucket instead of one, and `{"from": 10}` misspelt `form` becomes a range
+/// open at the bottom. Both look like results rather than mistakes.
+///
+/// A type this does not know is left alone: `translate_agg` will refuse it
+/// with a better message than anything that could be said here.
+pub fn unknown_agg_keys(aggs: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_aggs(aggs, "", &mut out);
+    out
+}
+
+fn walk_aggs(aggs: &Value, prefix: &str, out: &mut Vec<String>) {
+    let Some(block) = aggs.as_object() else {
+        return;
+    };
+    for (name, spec) in block {
+        let Some(spec) = spec.as_object() else {
+            continue;
+        };
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+
+        for (kind, body) in spec {
+            if kind == "aggs" || kind == "aggregations" {
+                walk_aggs(body, &format!("{path}.{kind}"), out);
+                continue;
+            }
+            // `filter` holds a query, which is validated far more strictly
+            // elsewhere; anything else is matched against its type's keys.
+            if kind == "filter" {
+                continue;
+            }
+            let Some(known) = AGG_KEYS.iter().find(|(k, _)| k == kind).map(|(_, v)| *v) else {
+                continue;
+            };
+            let Some(body) = body.as_object() else {
+                continue;
+            };
+            for key in body.keys() {
+                if !known.contains(&key.as_str()) {
+                    out.push(format!("{path}.{kind}.{key}"));
+                }
+            }
+            // One level further for `range`, whose buckets are read field by
+            // field and so can lose a bound to a typo in exactly the same way.
+            if kind == "range" {
+                if let Some(list) = body.get("ranges").and_then(Value::as_array) {
+                    for (i, entry) in list.iter().enumerate() {
+                        let Some(entry) = entry.as_object() else {
+                            continue;
+                        };
+                        for key in entry.keys() {
+                            if !RANGE_BUCKET_KEYS.contains(&key.as_str()) {
+                                out.push(format!("{path}.range.ranges[{i}].{key}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
@@ -1110,6 +1252,293 @@ mod search_tests {
         // And a non-object never reaches here, but must not panic if it does.
         assert!(unknown_search_keys(&Value::Null).is_empty());
         assert!(unknown_search_keys(&serde_json::json!([1])).is_empty());
+    }
+
+    /// The source of `translate_agg`, for the two drift tests below.
+    fn translate_agg_source() -> &'static str {
+        let src = include_str!("search.rs");
+        let start = src
+            .find("fn translate_agg(")
+            .expect("the function is in this file");
+        let end = src[start..]
+            .find("\n}\n")
+            .map(|i| start + i)
+            .expect("the function ends");
+        &src[start..end]
+    }
+
+    #[test]
+    fn every_aggregation_type_translate_agg_handles_has_a_key_list() {
+        // A new type added to the match without a line in AGG_KEYS would have
+        // every one of its keys reported as unknown, on every request that
+        // used it. That is a worse failure than the one this guards against,
+        // so it fails here instead.
+        let body = translate_agg_source();
+        let arms = body
+            .split("match kind.as_str() {")
+            .nth(1)
+            .expect("the match is there");
+
+        let mut handled: Vec<String> = Vec::new();
+        for line in arms.lines() {
+            let line = line.trim();
+            // Arms look like `"terms" => {` or `"min" | "max" | "avg" => {`.
+            let Some(head) = line.split("=>").next() else {
+                continue;
+            };
+            if !head.trim_start().starts_with('"') || !line.contains("=>") {
+                continue;
+            }
+            for part in head.split('|') {
+                let part = part.trim();
+                if let Some(name) = part.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+                    handled.push(name.to_string());
+                }
+            }
+        }
+        handled.sort();
+        handled.dedup();
+        assert!(!handled.is_empty(), "the scan found no arms; it has broken");
+
+        // `filter` carries a query rather than a key set, and
+        // `percentile_ranks` is a refusal with no keys to read.
+        let exempt = ["filter", "percentile_ranks"];
+        let listed: Vec<&str> = AGG_KEYS.iter().map(|(k, _)| *k).collect();
+
+        for kind in &handled {
+            if exempt.contains(&kind.as_str()) {
+                continue;
+            }
+            assert!(
+                listed.contains(&kind.as_str()),
+                "`{kind}` is handled by translate_agg but has no AGG_KEYS entry"
+            );
+        }
+        for kind in &listed {
+            assert!(
+                handled.iter().any(|h| h == kind),
+                "AGG_KEYS lists `{kind}`, which translate_agg does not handle"
+            );
+        }
+    }
+
+    #[test]
+    fn every_key_in_the_list_is_one_the_translator_really_reads() {
+        // Guards the other direction: a key invented here, or left behind
+        // after the code stopped reading it, would silence a real typo.
+        let body = translate_agg_source();
+        for (kind, keys) in AGG_KEYS {
+            for key in *keys {
+                assert!(
+                    body.contains(&format!("\"{key}\"")),
+                    "AGG_KEYS says `{kind}` reads `{key}`, which does not appear in translate_agg"
+                );
+            }
+        }
+        for key in RANGE_BUCKET_KEYS {
+            assert!(
+                body.contains(&format!("\"{key}\"")),
+                "RANGE_BUCKET_KEYS says `{key}` is read, which does not appear in translate_agg"
+            );
+        }
+    }
+
+    #[test]
+    fn a_misspelt_aggregation_parameter_is_reported() {
+        // The bug: this used to answer with every bucket rather than one, and
+        // say nothing about why.
+        let aggs = serde_json::json!({"byCat": {"terms": {"field": "cat", "siz": 1}}});
+        assert_eq!(unknown_agg_keys(&aggs), vec!["byCat.terms.siz".to_string()]);
+
+        // A correct one is silent.
+        let aggs = serde_json::json!({"byCat": {"terms": {"field": "cat", "size": 1}}});
+        assert!(unknown_agg_keys(&aggs).is_empty());
+    }
+
+    #[test]
+    fn a_typo_in_a_range_bound_is_reported_with_its_position() {
+        // `form` is not `from`, and the bucket silently loses its lower bound
+        // -- which widens the bucket rather than emptying it, so the numbers
+        // look plausible.
+        let aggs = serde_json::json!({
+            "prices": {"range": {"field": "n", "ranges": [
+                {"to": 10},
+                {"form": 10, "to": 20}
+            ]}}
+        });
+        assert_eq!(
+            unknown_agg_keys(&aggs),
+            vec!["prices.range.ranges[1].form".to_string()]
+        );
+    }
+
+    #[test]
+    fn sub_aggregations_are_walked_and_named_by_their_path() {
+        let aggs = serde_json::json!({
+            "byCat": {
+                "terms": {"field": "cat"},
+                "aggs": {"total": {"sum": {"feild": "n"}}}
+            }
+        });
+        assert_eq!(
+            unknown_agg_keys(&aggs),
+            vec!["byCat.aggs.total.sum.feild".to_string()]
+        );
+    }
+
+    #[test]
+    fn keys_a_type_reads_only_to_refuse_are_not_called_unknown() {
+        // `hdr`, `calendar_interval` and `other_bucket` each get a considered
+        // error from the translator. Reporting them as "had no effect" would
+        // be the opposite of true.
+        for aggs in [
+            serde_json::json!({"p": {"percentiles": {"field": "n", "hdr": {}}}}),
+            serde_json::json!({"h": {"date_histogram": {"field": "t", "calendar_interval": "1M"}}}),
+            serde_json::json!({"f": {"filters": {"filters": {}, "other_bucket": true}}}),
+        ] {
+            assert!(
+                unknown_agg_keys(&aggs).is_empty(),
+                "{aggs} should be left to the translator's own error"
+            );
+        }
+    }
+
+    #[test]
+    fn a_filter_aggregation_is_left_to_the_query_translator() {
+        // Its body is a query clause, where an unknown key is already a hard
+        // error naming the clause -- a better message than a note.
+        let aggs = serde_json::json!({"hot": {"filter": {"term": {"cat": "a"}}, "aggs": {}}});
+        assert!(unknown_agg_keys(&aggs).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_aggregation_type_is_left_alone_for_the_same_reason() {
+        // `translate_agg` refuses it by name, which says more than a list of
+        // its keys would.
+        let aggs = serde_json::json!({"x": {"nosuchagg": {"whatever": 1}}});
+        assert!(unknown_agg_keys(&aggs).is_empty());
+    }
+
+    #[test]
+    fn a_malformed_aggs_block_produces_no_note_rather_than_panicking() {
+        for aggs in [
+            serde_json::json!([1, 2]),
+            serde_json::json!("terms"),
+            serde_json::Value::Null,
+            serde_json::json!({"x": 5}),
+            serde_json::json!({"x": {"terms": "cat"}}),
+        ] {
+            assert!(unknown_agg_keys(&aggs).is_empty(), "{aggs}");
+        }
+    }
+
+    #[test]
+    fn a_bool_with_a_misspelt_clause_name_is_refused_not_widened() {
+        // `mst` is one letter from `must`. Every list came out empty, and a
+        // `bool` with nothing in it matches the whole index -- so this used
+        // to answer 200 with every document.
+        let body = serde_json::json!({
+            "query": {"bool": {"mst": [{"term": {"id": "1"}}]}}
+        });
+        let err = translate_search("books", &body).unwrap_err().to_string();
+        assert!(err.contains("`bool` has no `mst`"), "error was: {err}");
+        assert!(
+            err.contains("`must`"),
+            "it should list what is accepted: {err}"
+        );
+
+        // The real spellings all still work, together.
+        let body = serde_json::json!({"query": {"bool": {
+            "must": [{"term": {"id": "1"}}],
+            "should": [{"term": {"id": "2"}}],
+            "filter": [{"term": {"id": "1"}}],
+            "must_not": [{"term": {"id": "3"}}],
+            "minimum_should_match": 1,
+            "boost": 2.0
+        }}});
+        translate_search("books", &body).expect("a well-spelled bool");
+    }
+
+    #[test]
+    fn elasticsearchs_own_bool_parameters_are_not_mistaken_for_typos() {
+        // `_name` and `adjust_pure_negative` are real, and a client that
+        // sends one is not making a mistake. Neither changes which documents
+        // match, so they are accepted rather than refused.
+        let body = serde_json::json!({"query": {"bool": {
+            "must": [{"term": {"id": "1"}}],
+            "_name": "by_id",
+            "adjust_pure_negative": true
+        }}});
+        translate_search("books", &body).expect("real Elasticsearch parameters");
+    }
+
+    #[test]
+    fn the_other_compound_clauses_are_equally_strict() {
+        for (body, want) in [
+            (
+                serde_json::json!({"dis_max": {"queries": [], "tie_braker": 0.3}}),
+                "`dis_max` has no `tie_braker`",
+            ),
+            (
+                serde_json::json!({"constant_score": {"fliter": {"match_all": {}}}}),
+                "`constant_score` has no `fliter`",
+            ),
+            (
+                serde_json::json!({"boosting": {"positive": {"match_all": {}},
+                                                "negative": {"match_all": {}},
+                                                "negatve_boost": 0.2}}),
+                "`boosting` has no `negatve_boost`",
+            ),
+        ] {
+            let err = translate_search("books", &serde_json::json!({"query": body}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "wanted {want:?}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn a_sort_parameter_that_would_be_ignored_is_refused() {
+        // `missing` decides where an absent value sorts and `mode` which
+        // value of a multi-value field is compared. Kaus reads neither, and
+        // accepting them would answer a different question in the same
+        // order-sensitive shape -- which is hard to spot in a result list.
+        for key in ["missing", "mode", "unmapped_type", "numeric_type"] {
+            let body = serde_json::json!({"sort": [{"n": {"order": "desc", key: "_first"}}]});
+            let err = translate_search("books", &body).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("has no `{key}`")),
+                "{key} gave: {err}"
+            );
+            assert!(err.contains("which documents come first"), "{err}");
+        }
+    }
+
+    #[test]
+    fn the_sort_forms_that_work_still_work() {
+        for body in [
+            serde_json::json!({"sort": "n"}),
+            serde_json::json!({"sort": ["n", "id"]}),
+            serde_json::json!({"sort": [{"n": "desc"}]}),
+            serde_json::json!({"sort": [{"n": {"order": "desc"}}, {"id": "asc"}]}),
+            serde_json::json!({"sort": [{"n": {}}]}),
+        ] {
+            translate_search("books", &body).unwrap_or_else(|e| panic!("{body} -> {e}"));
+        }
+
+        // And the direction is actually read, not merely tolerated.
+        let req = translate_search(
+            "books",
+            &serde_json::json!({"sort": [{"n": {"order": "desc"}}]}),
+        )
+        .unwrap();
+        assert!(req.sort[0].desc);
+        let req = translate_search(
+            "books",
+            &serde_json::json!({"sort": [{"n": {"order": "asc"}}]}),
+        )
+        .unwrap();
+        assert!(!req.sort[0].desc);
     }
 
     #[test]

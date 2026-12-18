@@ -362,6 +362,39 @@ The keys Kaus reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
 (or `aggregations`), `timeout`, `highlight` and `track_total_hits`. Anything
 else is listed in the note.
 
+The same note covers a key inside an aggregation, named by its path:
+
+```json
+{"kaus_notes": [{"key": "aggs.byCat.terms.siz", "ignored": true, ...}]}
+```
+
+A typo there is the same trap in a smaller place: `siz` leaves the bucket
+count at its default of ten rather than the one that was asked for, and
+`form` in place of `from` opens a range bucket at the bottom instead of
+closing it. Neither empties the result, so both look like numbers.
+
+## A query clause is refused, not noted
+
+Unknown keys inside `bool`, `dis_max`, `constant_score` and `boosting` are an
+error, and so is a `sort` parameter Kaus does not read. These clauses hold
+their operands under named keys, so a misspelt one is not an extra — it is an
+operand that was dropped:
+
+```
+{"bool": {"mst": [...]}}
+```
+
+`mst` is one letter from `must`. Every list comes out empty, and a `bool` with
+nothing in it matches the whole index. Answering that with results and a note
+would mean returning every document you own and calling it a success, so it is
+a 400 instead.
+
+`bool` accepts Elasticsearch's `_name` and `adjust_pure_negative`, which Kaus
+does not act on but which a real client does send; neither changes which
+documents match. `sort` reads `order` and nothing else — `missing` and `mode`
+would change which documents come first, so they are refused rather than
+accepted and ignored.
+
 ## Two answers at the root
 
 A browser arriving at `/` wants the dashboard. An Elasticsearch client probing

@@ -830,7 +830,17 @@ async fn search_one(
     // not passed over in silence either. `{"quary": ...}` is a typo that
     // turns a filtered search into a match_all over the whole index, and
     // without this the caller sees results and no reason to doubt them.
-    let ignored = kaus_es::search::unknown_search_keys(&raw);
+    let mut ignored = kaus_es::search::unknown_search_keys(&raw);
+    // And the same one level down, inside the aggregations, where a typo in
+    // `size` returns every bucket instead of one and a typo in a range bound
+    // widens the bucket rather than emptying it. Both look like results.
+    if let Some(aggs) = raw.get("aggs").or_else(|| raw.get("aggregations")) {
+        ignored.extend(
+            kaus_es::search::unknown_agg_keys(aggs)
+                .into_iter()
+                .map(|path| format!("aggs.{path}")),
+        );
+    }
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     if req.timeout_ms.is_none() {
         req.timeout_ms = Some(state.default_timeout_ms);
