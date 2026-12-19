@@ -651,7 +651,7 @@ impl Engine for MemEngine {
                     doc,
                     &req.source,
                     &req.source_exclude,
-                    &st.schema.read().expect("schema lock").id_field,
+                    &st.schema.read().expect("schema lock"),
                 )),
                 sort_values,
                 inner_hits: Vec::new(),
@@ -688,7 +688,7 @@ impl Engine for MemEngine {
         // about a document's `_source` -- which is the whole reason this
         // engine exists.
         {
-            let id_field = st.schema.read().unwrap().id_field.clone();
+            let schema_for_project = st.schema.read().unwrap().clone();
             let by_id: std::collections::HashMap<String, &Document> =
                 docs.values().map(|d| (d.id.to_string(), d)).collect();
             crate::agg_source::fill_top_hits_source(&mut aggs, &|ids| {
@@ -700,7 +700,7 @@ impl Engine for MemEngine {
                                 d,
                                 &req.source,
                                 &req.source_exclude,
-                                &id_field,
+                                &schema_for_project,
                             ))
                             .ok()
                         })
@@ -804,10 +804,14 @@ impl Engine for MemEngine {
 
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
         let st = self.state(index)?;
-        Ok(st.docs.get(id)?.map(|(version, source)| StoredDoc {
-            id: id.clone(),
-            version,
-            source,
+        let schema = st.schema.read().expect("schema lock").clone();
+        Ok(st.docs.get(id)?.map(|(version, mut source)| {
+            hide_unstored(&schema, &mut source);
+            StoredDoc {
+                id: id.clone(),
+                version,
+                source,
+            }
         }))
     }
 
@@ -842,16 +846,20 @@ impl Engine for MemEngine {
 
     fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
         let st = self.state(index)?;
+        let schema = st.schema.read().expect("schema lock").clone();
         Ok(st
             .docs
             .mget(ids)?
             .into_iter()
             .zip(ids)
             .map(|(rec, id)| {
-                rec.map(|(version, source)| StoredDoc {
-                    id: id.clone(),
-                    version,
-                    source,
+                rec.map(|(version, mut source)| {
+                    hide_unstored(&schema, &mut source);
+                    StoredDoc {
+                        id: id.clone(),
+                        version,
+                        source,
+                    }
                 })
             })
             .collect())
@@ -879,7 +887,26 @@ impl Engine for MemEngine {
     }
 }
 
-/// `_source` for a hit: the document as it was written, id included.
+/// Remove the fields the mapping marks `stored: false`.
+///
+/// The twin of `hide_unstored` in the Tantivy engine, for the same reason:
+/// `stored` is documented as *returned in `_source`* and was deciding
+/// nothing on the read path. Both engines serve the same API and had the
+/// same hole, and a fix in only one of them is a difference in behaviour
+/// between two engines that are supposed to be interchangeable.
+pub(crate) fn hide_unstored(schema: &kaus_core::schema::IndexSchema, json: &mut serde_json::Value) {
+    let Some(map) = json.as_object_mut() else {
+        return;
+    };
+    for f in &schema.fields {
+        if !f.stored && f.name != schema.id_field {
+            map.remove(&f.name);
+        }
+    }
+}
+
+/// `_source` for a hit: the document as it was written, id included, minus
+/// anything the mapping marks `stored: false`.
 ///
 /// `Document` keeps the id outside `fields`, so it has to be put back. Leaving
 /// it out made search disagree with `GET /{index}/_doc/{id}`, which returns the
@@ -889,8 +916,9 @@ pub(crate) fn project(
     doc: &Document,
     source: &[String],
     exclude: &[String],
-    id_field: &str,
+    schema: &kaus_core::schema::IndexSchema,
 ) -> BTreeMap<String, Value> {
+    let id_field = schema.id_field.as_str();
     let id = Value::Str(doc.id.to_string());
     let mut out: BTreeMap<String, Value> = if source.is_empty() {
         let mut out = doc.fields.clone();
@@ -911,6 +939,7 @@ pub(crate) fn project(
     // `excludes` is applied after `includes`, as in Elasticsearch, so a field
     // named in both is left out.
     out.retain(|k, _| !exclude.iter().any(|e| e == k));
+    out.retain(|k, _| k == id_field || !schema.fields.iter().any(|f| &f.name == k && !f.stored));
     out
 }
 

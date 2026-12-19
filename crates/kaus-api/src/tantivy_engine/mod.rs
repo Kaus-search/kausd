@@ -3055,7 +3055,7 @@ impl TantivyEngine {
                     doc,
                     &req.source,
                     &req.source_exclude,
-                    &ctx.schema.id_field,
+                    &ctx.schema,
                 )),
                 sort_values,
                 inner_hits: Vec::new(),
@@ -4669,7 +4669,8 @@ impl Engine for TantivyEngine {
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
         let shards = self.shards(index)?;
         for ctx in shards.lookup_by_id(id)? {
-            if let Some((version, source)) = ctx.docs.get(id)? {
+            if let Some((version, mut source)) = ctx.docs.get(id)? {
+                hide_unstored(ctx, &mut source);
                 return Ok(Some(StoredDoc {
                     id: id.clone(),
                     version,
@@ -4679,7 +4680,8 @@ impl Engine for TantivyEngine {
             // A miss in the store is not an answer when the store is a
             // bounded cache: the record may simply have been evicted. The
             // index carries body and version both, so it can rebuild it.
-            if let Some(doc) = rebuild_from_index(ctx, id)? {
+            if let Some(mut doc) = rebuild_from_index(ctx, id)? {
+                hide_unstored(ctx, &mut doc.source);
                 return Ok(Some(doc));
             }
         }
@@ -5000,20 +5002,51 @@ const _: fn() = || {
 ///
 /// Costs nothing when the store is unbounded: the fallback loop does not run
 /// because there are no misses that are not genuine absences.
+/// Drop the fields the mapping marks `stored: false`.
+///
+/// `stored` is documented as *returned in `_source`*, and for a long time
+/// it was not: the mapping recorded the flag, the document store kept the
+/// body whole, and every read handed that whole body back. A field marked
+/// unstored was searchable, as intended, and also returned, which is the
+/// one thing the flag exists to prevent.
+///
+/// The store keeps the body whole on purpose -- `_update` rebuilds a
+/// document from it, and a partial body would quietly drop fields on the
+/// first update -- so the flag has to be applied on the way out. It is
+/// applied here, where the two read paths meet, rather than at each of
+/// the four places a body is turned into a response.
+///
+/// The id field is never hidden. It is the document's identity, it is
+/// already echoed beside the body, and a caller that marked it unstored
+/// meant "do not duplicate it", not "do not tell me which document this
+/// is".
+fn hide_unstored(ctx: &IndexCtx, json: &mut serde_json::Value) {
+    let Some(map) = json.as_object_mut() else {
+        return;
+    };
+    for f in &ctx.schema.fields {
+        if !f.stored && f.name != ctx.schema.id_field {
+            map.remove(&f.name);
+        }
+    }
+}
+
 fn mget_with_fallback(
     ctx: &IndexCtx,
     ids: &[DocId],
 ) -> Result<Vec<Option<(kaus_core::Version, serde_json::Value)>>> {
     let mut found = ctx.docs.mget(ids)?;
-    if !ctx.docs.is_bounded() {
-        return Ok(found);
-    }
-    for (slot, rec) in found.iter_mut().enumerate() {
-        if rec.is_none() {
-            if let Some(doc) = rebuild_from_index(ctx, &ids[slot])? {
-                *rec = Some((doc.version, doc.source));
+    if ctx.docs.is_bounded() {
+        for (slot, rec) in found.iter_mut().enumerate() {
+            if rec.is_none() {
+                if let Some(doc) = rebuild_from_index(ctx, &ids[slot])? {
+                    *rec = Some((doc.version, doc.source));
+                }
             }
         }
+    }
+    for rec in found.iter_mut().flatten() {
+        hide_unstored(ctx, &mut rec.1);
     }
     Ok(found)
 }

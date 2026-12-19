@@ -112,7 +112,17 @@ pub struct FieldDef {
     pub name: String,
     #[serde(flatten)]
     pub ftype: FieldType,
-    /// Returned in `_source`.
+    /// Returned in `_source`. Defaults to true.
+    ///
+    /// `false` keeps the field searchable and keeps it out of every
+    /// response: the shape for a column that exists to be matched on and
+    /// never to be shown.
+    ///
+    /// **It does not survive `_update`.** A partial update rebuilds the
+    /// document from the fields the index stores, so an unstored field is
+    /// not there to be rebuilt and is dropped -- the update returns 200 and
+    /// the field stops matching. Either store everything in an index you
+    /// update in place, or replace whole documents with `index`.
     #[serde(default = "default_true")]
     pub stored: bool,
     /// Searchable.

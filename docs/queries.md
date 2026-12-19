@@ -2854,6 +2854,42 @@ most indices never read them, which is disk and merge time spent on nothing.
 Kaus makes you say so. The cost of that choice is this error, which is why
 it names the field, the flag and the three things it unlocks.
 
+## `stored` and `indexed`, and what each one costs you
+
+Two more schema flags, both defaulting to `true`, and each worth turning off
+for a different reason.
+
+`"stored": false` keeps a field searchable and keeps it out of every
+response. That is the shape for a column that exists to be matched on and
+never to be shown: a normalised address you query by and return the display
+version of, a blob of imported text, anything you would strip from the
+response in your application layer anyway.
+
+`"indexed": false` is the reverse — no inverted index, so no matching — and
+is worth having beside `"fast": true` for a value you only ever sort,
+aggregate or rank by. A timestamp you bucket but never filter on by term
+does not need posting lists.
+
+```json
+{"fields": [
+  {"name": "id",      "type": "keyword"},
+  {"name": "display", "type": "text"},
+  {"name": "norm",    "type": "text", "stored": false},
+  {"name": "rank",    "type": "i64",  "indexed": false, "fast": true}
+]}
+```
+
+**`stored: false` does not survive `_update`.** A partial update rebuilds the
+document from the fields the index stores, so an unstored field is not there
+to be rebuilt and is dropped: the update returns 200 and the field silently
+stops matching. In an index you update in place, store everything; use
+unstored fields where you replace whole documents with `index`.
+
+> Before 1.6.8 `stored: false` was accepted, recorded in the mapping, echoed
+> back by `GET /v1/indices/{index}` — and ignored on every read path, so the
+> field came back anyway. If you set it on an older build and relied on it,
+> check what your responses actually contained.
+
 ## sort
 
 Explicit ordering, including on a missing field.

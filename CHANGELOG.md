@@ -7,6 +7,42 @@ you.
 
 ## Unreleased
 
+**`stored: false` now does what it says.** The flag has been in the mapping
+since the first release, its documentation has always read *returned in
+`_source`*, and it decided nothing at all on the read path. The server
+accepted it, recorded it, echoed it back from `GET /v1/indices/{index}` —
+and then every read handed back the whole stored body, unstored fields
+included:
+
+```console
+$ curl -XPUT localhost:8080/v1/indices/probe -d '{"id_field":"id","fields":[
+    {"name":"id","type":"keyword"},
+    {"name":"body","type":"text","stored":false}]}'
+
+$ curl localhost:8080/v1/indices/probe/_doc/d1
+{"found":true,"version":1,"source":{"body":"secret text","id":"d1"}}
+```
+
+That is the worst shape this particular bug can take. A field is marked
+unstored precisely so it will not appear in a response — a value kept only
+so it can be matched on — and the server agreed in writing and returned it
+anyway, with nothing in the response to say the instruction had been
+dropped.
+
+The document store keeps bodies whole on purpose, because `_update` rebuilds
+a document from one, so the flag is now applied where bodies become
+responses: search hits, `top_hits`, `GET /_doc` and `_mget`, in both the
+Tantivy and in-memory engines. The field stays searchable, which is the
+whole point of indexing something you do not store.
+
+Two things to know. If you set `stored: false` on an earlier build and
+counted on it, your responses contained the field; check what you were
+serving. And `stored: false` still does not survive `_update` — a partial
+update rebuilds from what the index stores, so an unstored field is dropped
+and silently stops matching. That is unchanged, now documented in
+[docs/queries.md](docs/queries.md), and the reason to store everything in an
+index you update in place.
+
 ## 1.6.7 — 2026-12-18
 
 Two bugs in the operator install, both reported from a clean kind cluster.
