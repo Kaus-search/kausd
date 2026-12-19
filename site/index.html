@@ -110,7 +110,7 @@ curl -XPOST localhost:8080/posts/_search \
 
     <div class="tablewrap">
       <table>
-        <caption>The secured pair is the row that matters, because nobody runs search on an open port.</caption>
+        <caption>The secured pair is the row that matters, because nobody runs search on an open port. Sixteen shards, 50,000 documents, both engines fsyncing per request.</caption>
         <thead>
           <tr><th scope="col">Configuration</th><th scope="col">Index/s</th><th scope="col">Query/s</th><th scope="col">p50</th><th scope="col">p95</th><th scope="col">Memory</th></tr>
         </thead>
@@ -124,7 +124,7 @@ curl -XPOST localhost:8080/posts/_search \
     </div>
     <p class="fine" style="margin-top:1.5rem">
       OpenSearch indexes faster than Kaus with both left open, by a quarter.
-      That is not a rounding error and it is not in a footnote.
+      That is not a rounding error and it is not in a footnote. <strong>It is a shard-count effect, and it goes the other way at one shard</strong>: Kaus indexes 59,355/s against OpenSearch's 31,183/s there, and falls to 42,556/s at sixteen while OpenSearch stays flat. Kaus commits each shard durably to make its documents visible; OpenSearch separates those two jobs, so its indexing does not care how many shards you asked for. That is <a href="https://github.com/Kaus-search/kausd/issues/33">the largest known gap</a>, it is understood, and it is not fixed.
       <a href="docs/comparison-results.html">Full results and how to reproduce them</a>.
     </p>
   </div>
