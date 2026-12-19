@@ -99,6 +99,14 @@ impl SegmentEval {
         self.score.set(score);
     }
 
+    /// The score of the document [`SegmentEval::position`] was last called
+    /// with. `top_hits` orders a bucket by it, and reading it here is what
+    /// keeps the aggregation collect path free of a score parameter it would
+    /// otherwise have to thread through every aggregation that ignores it.
+    pub fn score(&self) -> f32 {
+        self.score.get()
+    }
+
     pub fn env(&self) -> &EvalEnv {
         &self.env
     }

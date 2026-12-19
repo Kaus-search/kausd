@@ -168,6 +168,22 @@ pub enum Aggregation {
         #[serde(default)]
         anonymous: bool,
     },
+    /// The best documents in a bucket, rather than a number about them.
+    ///
+    /// Every other aggregation here reduces documents to a figure. This one
+    /// keeps the documents, which is what "the three newest per category"
+    /// needs and what a second query per bucket does badly: N+1 round trips,
+    /// and the bucket and its documents no longer see the same instant.
+    ///
+    /// Ordered the way a search with no `sort` is ordered -- score
+    /// descending, document id breaking ties. An explicit sort inside
+    /// `top_hits` is refused rather than ignored, because a request that
+    /// asked for the newest and silently got the best-scoring is wrong in a
+    /// way the caller cannot see.
+    TopHits {
+        #[serde(default = "top_hits_size")]
+        size: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -177,6 +193,13 @@ pub struct FilterBucket {
 }
 fn agg_size() -> usize {
     10
+}
+
+/// Elasticsearch's default for `top_hits`, which is 3 rather than the 10 a
+/// `terms` aggregation defaults to. Documents inside a bucket are far more
+/// expensive than counts, and this multiplies by the bucket count.
+fn top_hits_size() -> usize {
+    3
 }
 
 /// Elasticsearch's defaults, so a request that names none gets the same set.

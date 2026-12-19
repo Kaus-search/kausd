@@ -42,11 +42,13 @@
 //! filter       {"doc_count": n, "<sub-agg name>": {...}, ...}
 //! ```
 
+use crate::candidate::{BoundedTop, Candidate};
 use crate::deadline::Deadline;
 use crate::drive::drive_segment;
 use crate::eval::{EvalEnv, SegmentEval};
 use crate::fields::{self, AggKey, FastColumn, SegKey, SegmentFastFields};
 use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
+use crate::sort::CompiledSort;
 use kaus_core::search::{Aggregation, RangeBucket};
 use kaus_core::{KausError, Result};
 use serde_json::json;
@@ -180,6 +182,16 @@ enum AggSpec {
         slot: usize,
         percents: Vec<f64>,
     },
+    /// The best `size` documents of the enclosing bucket.
+    ///
+    /// Holds a compiled sort rather than reading one from the request: the
+    /// order is the one a search with no `sort` uses, so a bucket's documents
+    /// come back in the same order the top-level hits would. An explicit sort
+    /// is refused at parse time rather than compiled here.
+    TopHits {
+        size: usize,
+        sort: Arc<CompiledSort>,
+    },
     DateHistogram {
         slot: usize,
         interval_ms: i64,
@@ -265,6 +277,15 @@ impl AggsPlan {
                 },
                 Aggregation::ValueCount { field } => AggSpec::ValueCount {
                     slot: env.fast_slot(field)?,
+                },
+                Aggregation::TopHits { size } => AggSpec::TopHits {
+                    size: *size,
+                    // The empty key list is what a search with no `sort`
+                    // compiles to: score descending, document id breaking
+                    // ties. Sharing the function rather than hand-rolling a
+                    // score comparator here means a bucket's documents and
+                    // the response's own hits can never drift apart.
+                    sort: Arc::new(CompiledSort::compile(&[], &env.schema)?),
                 },
                 Aggregation::DateHistogram {
                     field,
@@ -365,6 +386,9 @@ impl AggsPlan {
                         SegAgg::Percentiles(crate::sketch::Percentiles::default())
                     }
                     AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
+                    AggSpec::TopHits { size, sort } => {
+                        SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size))
+                    }
                     // Refused at compile time by `refuse_under_terms`.
                     AggSpec::Filter { .. } | AggSpec::Filters { .. } => SegAgg::ValueCount(0),
                 })
@@ -390,6 +414,9 @@ impl AggsPlan {
                     SegAgg::Percentiles(crate::sketch::Percentiles::default())
                 }
                 AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
+                AggSpec::TopHits { size, sort } => {
+                    SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size))
+                }
                 AggSpec::Filter { factory, children } => SegAgg::Filter {
                     pred: factory.for_segment(reader, ff)?,
                     doc_count: 0,
@@ -684,6 +711,21 @@ impl AggsPlan {
                         seen.insert(k);
                     });
                 }
+                (SegAgg::TopHits(top), AggSpec::TopHits { .. }) => {
+                    // The sort key is the same empty list the plan compiled,
+                    // so there is nothing to read off a column: the order is
+                    // score descending with the document id breaking ties,
+                    // and `BoundedTop` already does both. `doc_id_ord` is
+                    // deferred behind the closure because resolving an id is
+                    // an sstable lookup and only an admitted document needs
+                    // one.
+                    // One value, not none: `CompiledSort::compile(&[])`
+                    // returns a single score spec, so the key this is
+                    // compared against has length one. Offering an empty
+                    // slice would compare nothing and admit everything.
+                    let key = [crate::sort::SortValue::Num(eval.score() as f64)];
+                    top.offer_ref_with(&key, eval.score(), 0, doc, || eval.doc_id_ord(doc));
+                }
                 (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
                     *n += fields::count_values(ff, *slot, doc);
                 }
@@ -818,6 +860,31 @@ impl AggsPlan {
     }
 }
 
+/// Fill in each candidate's document id from its segment-local ordinal.
+///
+/// Mirrors what `top_hits::resolve_page` does for the response's own hits,
+/// and deliberately so: a bucket's documents and the top-level hits should
+/// not be able to disagree about what a document's id is.
+fn resolve_candidate_ids(hits: &mut [Candidate], eval: &SegmentEval) {
+    if hits.is_empty() {
+        return;
+    }
+    let mut batch: Vec<(u64, usize)> = hits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.id_ord.map(|ord| (ord, i)))
+        .collect();
+    let mut text: Vec<String> = vec![String::new(); hits.len()];
+    let batched = !batch.is_empty() && eval.resolve_doc_ids(&mut batch, &mut text);
+    for (i, c) in hits.iter_mut().enumerate() {
+        c.id = if batched {
+            std::mem::take(&mut text[i])
+        } else {
+            eval.doc_id(c.doc)
+        };
+    }
+}
+
 impl AggSpec {
     fn empty_fruit(&self) -> AggFruit {
         match self {
@@ -825,6 +892,10 @@ impl AggSpec {
             AggSpec::TermsNested { .. } => AggFruit::TermsNested {
                 buckets: HashMap::new(),
                 overflow: false,
+            },
+            AggSpec::TopHits { .. } => AggFruit::TopHits {
+                hits: Vec::new(),
+                total: 0,
             },
             AggSpec::DateHistogram { .. } => AggFruit::DateHistogram(HashMap::new()),
             AggSpec::Percentiles { .. } => {
@@ -868,6 +939,28 @@ impl AggSpec {
 
     fn render(&self, fruit: AggFruit) -> Result<serde_json::Value> {
         Ok(match (self, fruit) {
+            (AggSpec::TopHits { size, .. }, AggFruit::TopHits { mut hits, total }) => {
+                // Truncated here rather than in `merge`, which has no spec
+                // and so no `size`.
+                hits.truncate(*size);
+                let max_score = hits.first().map(|h| h.score);
+                // `_source` is deliberately absent. This renderer has no
+                // document store -- by design, it runs where only columns
+                // are in scope -- so the engine fills bodies afterwards by
+                // walking for `hits.hits` nodes. A reader seeing `_id` and
+                // `_score` and no `_source` is looking at a renderer that
+                // did its job and an engine that did not.
+                json!({
+                    "hits": {
+                        "total": {"value": total, "relation": "eq"},
+                        "max_score": max_score,
+                        "hits": hits.iter().map(|h| json!({
+                            "_id": h.id,
+                            "_score": h.score,
+                        })).collect::<Vec<_>>(),
+                    }
+                })
+            }
             (
                 AggSpec::TermsNested { size, children, .. },
                 AggFruit::TermsNested { buckets, overflow },
@@ -1068,6 +1161,18 @@ fn range_key(r: &RangeBucket) -> String {
 #[derive(Debug, Clone)]
 pub enum AggFruit {
     Terms(HashMap<AggKey, u64>),
+    /// Documents, with their ids already resolved.
+    ///
+    /// Resolution happens at harvest while the segment reader is still in
+    /// scope, because a `Candidate`'s `id_ord` is a segment-local ordinal and
+    /// means nothing once it leaves. By the time a fruit crosses a shard
+    /// boundary it carries real ids, so merging is just re-offering.
+    TopHits {
+        hits: Vec<Candidate>,
+        /// Matching documents in this bucket, which is not `hits.len()` once
+        /// `size` cuts it.
+        total: u64,
+    },
     DateHistogram(HashMap<i64, u64>),
     Percentiles(crate::sketch::Percentiles),
     Range(Vec<u64>),
@@ -1110,6 +1215,28 @@ impl AggFruit {
             }
             (AggFruit::Cardinality(a), AggFruit::Cardinality(b)) => a.extend(b),
             (AggFruit::ValueCount(a), AggFruit::ValueCount(b)) => *a += b,
+            (
+                AggFruit::TopHits { hits, total },
+                AggFruit::TopHits {
+                    hits: b_hits,
+                    total: b_total,
+                },
+            ) => {
+                // Ids are already resolved on both sides, so this is a
+                // straight merge rather than anything segment-aware. Not
+                // truncated here: `size` lives on the spec, and render has
+                // it. The quantity held meanwhile is segments (or shards)
+                // times `size`, which is what the cost limiter already
+                // counted.
+                *total += b_total;
+                hits.extend(b_hits);
+                hits.sort_by(|a, b| {
+                    b.score
+                        .total_cmp(&a.score)
+                        .then_with(|| a.id.cmp(&b.id))
+                        .then_with(|| a.doc.cmp(&b.doc))
+                });
+            }
             (AggFruit::Stats(a), AggFruit::Stats(b)) => a.merge(&b),
             (
                 AggFruit::Filter {
@@ -1174,6 +1301,7 @@ impl SegAgg {
             SegAgg::Cardinality(_) => "cardinality",
             SegAgg::ValueCount(_) => "value_count",
             SegAgg::Stats(_) => "stats",
+            SegAgg::TopHits(_) => "top_hits",
             SegAgg::Filter { .. } => "filter",
             SegAgg::Filters(_) => "filters",
             SegAgg::TermsNested { .. } => "terms",
@@ -1273,6 +1401,12 @@ fn terms_counter(ff: &SegmentFastFields, slot: usize) -> TermCounts {
 
 enum SegAgg {
     Terms(TermCounts),
+    /// Top-k for one bucket of one segment.
+    ///
+    /// `BoundedTop` is what the main hit path uses, so the admission rule,
+    /// the threshold check and the tie-break are the same code rather than a
+    /// second implementation that agrees until it does not.
+    TopHits(BoundedTop),
     DateHistogram(HashMap<i64, u64>),
     Percentiles(crate::sketch::Percentiles),
     Range(Vec<u64>),
@@ -1327,7 +1461,12 @@ impl AggsPlan {
     /// Two ordinals never name the same term, so resolution cannot merge buckets --
     /// but it is still summed rather than inserted, so that a term a dictionary cannot
     /// resolve loses its bucket instead of silently replacing another.
-    fn harvest_segment(&self, state: SegAggs, ff: &SegmentFastFields) -> AggFruits {
+    fn harvest_segment(
+        &self,
+        state: SegAggs,
+        ff: &SegmentFastFields,
+        eval: &SegmentEval,
+    ) -> AggFruits {
         AggFruits(
             state
                 .nodes
@@ -1342,6 +1481,18 @@ impl AggsPlan {
                         // thing in every segment, so unlike a term ordinal there
                         // is nothing to resolve.
                         AggFruit::DateHistogram(h)
+                    }
+                    (SegAgg::TopHits(top), AggSpec::TopHits { .. }) => {
+                        // Ids are resolved here and nowhere later: `id_ord`
+                        // is a term ordinal in *this* segment's dictionary
+                        // and is meaningless once the reader goes out of
+                        // scope. Batched through the same call the hit path
+                        // uses, with the per-document fallback for a segment
+                        // whose dictionary cannot answer in bulk.
+                        let total = top.len() as u64;
+                        let mut hits = top.finish();
+                        resolve_candidate_ids(&mut hits, eval);
+                        AggFruit::TopHits { hits, total }
                     }
                     (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
                         let mut out: HashMap<AggKey, u64> = HashMap::with_capacity(counts.len());
@@ -1371,14 +1522,14 @@ impl AggsPlan {
                         AggSpec::Filter { children: plan, .. },
                     ) => AggFruit::Filter {
                         doc_count,
-                        children: plan.harvest_segment(*children, ff),
+                        children: plan.harvest_segment(*children, ff, eval),
                     },
                     (SegAgg::Filters(nodes), AggSpec::Filters { children: plan, .. }) => {
                         AggFruit::Filters(
                             nodes
                                 .into_iter()
                                 .map(|(_, count, children)| {
-                                    (count, plan.harvest_segment(*children, ff))
+                                    (count, plan.harvest_segment(*children, ff, eval))
                                 })
                                 .collect(),
                         )
@@ -1398,7 +1549,7 @@ impl AggsPlan {
                             let Some(key) = key.resolve(ff, *slot) else {
                                 continue;
                             };
-                            let fruits = children.harvest_segment(state, ff);
+                            let fruits = children.harvest_segment(state, ff, eval);
                             match out.get_mut(&key) {
                                 Some((have, child)) => {
                                     *have += count;
@@ -1570,9 +1721,13 @@ impl SegmentCollector for AggsSegmentCollector {
 
     fn harvest(self) -> Self::Fruit {
         let AggsSegmentCollector {
-            plan, state, ff, ..
+            plan,
+            state,
+            ff,
+            eval,
+            ..
         } = self;
-        let fruits = plan.harvest_segment(state, &ff);
+        let fruits = plan.harvest_segment(state, &ff, &eval);
         (fruits, self.timed_out)
     }
 }

@@ -20,6 +20,7 @@
 //! Errors always come back as `{"error": {"type": "...", "message": "..."}}`
 //! with the status from `KausError::status_code()`.
 
+pub(crate) mod agg_source;
 pub mod dashboard;
 pub mod engine;
 pub mod error;

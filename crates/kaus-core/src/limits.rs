@@ -255,6 +255,14 @@ impl Limits {
                 // thousand histograms in one request from slipping under a
                 // limit meant to stop ten.
                 Aggregation::DateHistogram { .. } => 1,
+                // Not one bucket: `size` whole documents, kept per bucket of
+                // whatever encloses it. A `top_hits` of 100 under a `terms`
+                // of 1000 is 100,000 documents held during collection, which
+                // is the one aggregation here whose cost the request states
+                // outright. Counting it as 1, the way the other metrics are
+                // counted, would let exactly that through a limit meant to
+                // stop it.
+                Aggregation::TopHits { size } => *size,
                 Aggregation::Filter { query, aggs } => {
                     self.check_query(query)?;
                     1usize.saturating_add(self.count_buckets(aggs, depth + 1)?)

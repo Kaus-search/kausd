@@ -884,6 +884,77 @@ which is worse than one that is not there".
 
 ---
 
+## Object storage: what it can and cannot replace
+
+Three questions get asked as one, usually as "can't we just put it on S3?".
+They have different answers, and only the third is interesting.
+
+### Can S3 replication replace replication between nodes?
+
+**No, not for a replica you serve reads from.** A Tantivy index is many
+files plus a `meta.json` that names them. S3 replication is asynchronous and
+per-object with no ordering between objects, so a destination bucket can
+hold a manifest naming a segment that has not arrived, or segments from two
+different commits. That is not a lagging replica, it is a corrupt one, and
+nothing in the replication tells you which you have.
+
+Replication here is a shared log with monotonic offsets, so a follower's lag
+is a number you can read and alert on (see [Replication](#replication)).
+That property is the whole point, and object replication does not have it.
+
+**For disaster recovery it is fine**, and [Snapshots](#snapshots) already
+cover that case: a snapshot is internally consistent by construction.
+
+### Can the data directory live on S3 Files?
+
+`S3 Files` is NFSv4.1/4.2 on an EFS-backed layer in front of a bucket. In
+its favour: writes to the high-performance layer are durable immediately
+across three availability zones, file locking exists, and the file system
+view is read-after-write consistent.
+
+Against, and these are the ones that decide it:
+
+| | Why it matters here |
+|---|---|
+| **The bucket is the source of truth on conflict.** The losing local copy is moved to `.s3files-lost+found-{fsid}` and *not* copied to S3 | For a write-ahead log that is silent loss of acknowledged writes |
+| **Export to S3 is asynchronous**, batched after 60 seconds of write inactivity, with no documented maximum delay for a file being written continuously | Which a WAL always is |
+| **`fsync` semantics are not documented** — neither what a successful return guarantees nor whether ordering is preserved | The durability model is built on exactly that |
+| **`mmap` is not documented either way** | Tantivy memory-maps its index files |
+| **Atomic rename is not guaranteed.** On the bucket side the docs say the opposite: a rename is a copy plus a delete, and both names are visible until it completes | Publishing a segment relies on rename |
+| Advisory locks only; no hard links | |
+| `fsync` is metered as a metadata operation with a 4 KiB minimum | A node running `--wal-sync always` pays per write |
+
+Three of those are undocumented rather than known-bad, so this is not
+"impossible" — it is **unknown in exactly the places where being wrong is
+silent**. Anyone who wants it should prove `fsync`, `mmap` and `rename` on a
+real mount first; the crash tests in `crates/kaus-ingest/tests/` are the
+tool for it.
+
+### The idea actually worth taking
+
+Not a filesystem shim: **immutable segments on object storage, with
+stateless nodes that cache them.** Quickwit does this with Tantivy already —
+a split *is* a Tantivy index, shipped with a hotcache so a searcher can open
+it over high-latency storage, and nodes hold nothing, so adding one is
+subsecond.
+
+What it would buy is large and specific:
+
+- Shard relocation stops being a copy. Today it is a cold move with writes
+  refused; it would become a metadata change.
+- Any node could serve any shard, which is most of what a rebalancer is.
+- Storage cost falls by an order of magnitude for cold data.
+
+**What it collides with is the reason this engine exists.** A counter bump
+is 0.05 ms because the counter is a local mmap'd column, and a round trip to
+object storage is tens of milliseconds. So counters and the write-ahead log
+stay local and only the immutable index segments move. That is a real
+design rather than a compromise — but it is a different engine from the one
+in `main`, and should be understood as such before anyone starts.
+
+Nothing here is scheduled. It is written down so the next person asking gets
+the reasoning rather than an opinion.
+
 ## Password and key hashing
 
 **Chosen: argon2id for user passwords, SHA-256 for API keys.** Both comparisons

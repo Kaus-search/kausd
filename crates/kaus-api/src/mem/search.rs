@@ -833,6 +833,29 @@ pub fn aggregate(
             }
             serde_json::json!({ "value": seen.len() })
         }
+        Aggregation::TopHits { size } => {
+            // Rendered exactly as the Tantivy engine renders it: `_id` and
+            // `_score`, no `_source`. This engine has the bodies right here
+            // and could fill them, which is the reason not to -- the two
+            // engines exist to be compared, and one of them quietly
+            // returning a richer shape is the comparison failing silently.
+            // `_source` is filled above this, for both.
+            let mut ranked: Vec<(&Document, f32)> = docs.to_vec();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+            let total = ranked.len() as u64;
+            ranked.truncate(*size);
+            let max_score = ranked.first().map(|(_, s)| *s);
+            serde_json::json!({
+                "hits": {
+                    "total": {"value": total, "relation": "eq"},
+                    "max_score": max_score,
+                    "hits": ranked.iter().map(|(d, sc)| serde_json::json!({
+                        "_id": d.id.to_string(),
+                        "_score": sc,
+                    })).collect::<Vec<_>>(),
+                }
+            })
+        }
         Aggregation::ValueCount { field } => {
             let count: usize = docs
                 .iter()

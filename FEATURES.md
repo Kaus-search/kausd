@@ -416,9 +416,28 @@ Tantivy's own aggregation engine is deliberately not used.
 | `stats` | `{"count", "min", "max", "sum", "avg"}` |
 | `filter` | `{"doc_count": n, "<sub-agg>": {...}}` — nests |
 | `filters` | `{"buckets": {"<key>": {"doc_count": n, ...}}}`, or a list for the anonymous form — nests |
+| `top_hits` | `{"hits": {"total": {...}, "max_score": s, "hits": [{"_id", "_score", "_source"}]}}` |
 
 Caveats:
 
+- **`top_hits` orders by score and nothing else.** An explicit `sort` is
+  **refused with a 400**, not accepted and ignored. Everything else unread in
+  an aggregation body is reported through `kaus_notes` and dropped, because
+  refusing would break migrations over parameters that only affect
+  presentation; `sort` and `from` choose *which documents come back*, so
+  accepting them silently would answer a different question than the one
+  asked. The order is the one a search with no `sort` uses — score
+  descending, document id breaking ties — and it is the same compiled sort,
+  so a bucket's documents and the response's own hits cannot disagree.
+  `size` defaults to **3**, as in Elasticsearch, and the cost limiter counts
+  a `top_hits` as `size` rather than as one metric: `size: 100` under a
+  `terms` of 1000 is 100,000 documents held during collection.
+- **`top_hits` bodies are filled after the aggregation runs.** The collectors
+  see columns, not documents, so they render `_id` and `_score` and the
+  engine fills `_source` in one bulk read for the whole tree — not one per
+  bucket, which is the N+1 this aggregation exists to avoid. A document the
+  store cannot produce comes back without `_source` rather than with an empty
+  one.
 - **`filters` buckets are independent, not a partition.** Each is its own
   predicate run over every matching document, so a document answering two of
   them is counted in both and the counts need not sum to the number of

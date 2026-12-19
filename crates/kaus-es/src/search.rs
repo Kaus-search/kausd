@@ -472,6 +472,13 @@ pub const AGG_KEYS: &[(&str, &[&str])] = &[
     ("avg", &["field"]),
     ("sum", &["field"]),
     ("percentiles", &["field", "percents", "hdr", "tdigest"]),
+    // `sort`, `from`, `_source` and the rest of Elasticsearch's `top_hits`
+    // body are deliberately absent, so `unknown_agg_keys` notes them. They
+    // are not merely unread: `sort` in particular would change which
+    // documents come back, and a request that asked for the newest and
+    // silently got the best-scoring is wrong in a way the caller cannot see.
+    // The parser below refuses those two outright rather than noting them.
+    ("top_hits", &["size"]),
     (
         "date_histogram",
         &[
@@ -623,6 +630,37 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         "value_count" => Ok(Aggregation::ValueCount {
             field: field(body)?,
         }),
+        "top_hits" => {
+            // Refused, not noted. Everything else unknown in an aggregation
+            // body is reported through `kaus_notes` and ignored, because
+            // refusing would break migrations over parameters that only
+            // affect presentation. These two choose the documents, so
+            // accepting and ignoring them answers a different question than
+            // the one asked.
+            for (key, what) in [
+                ("sort", "orders the documents"),
+                ("from", "skips documents"),
+            ] {
+                if body.get(key).is_some() {
+                    return Err(KausError::BadRequest(format!(
+                        "`top_hits` does not support `{key}` yet, and it {what}, \
+                         so it is refused rather than ignored. Kaus orders a \
+                         bucket's documents by score, the same order a search \
+                         with no `sort` uses."
+                    )));
+                }
+            }
+            Ok(Aggregation::TopHits {
+                size: match body.get("size") {
+                    None => 3,
+                    Some(v) => v.as_u64().ok_or_else(|| {
+                        KausError::BadRequest(format!(
+                            "`top_hits` size must be a whole number, not {v}"
+                        ))
+                    })? as usize,
+                },
+            })
+        }
         "stats" => Ok(Aggregation::Stats {
             field: field(body)?,
         }),

@@ -2925,6 +2925,21 @@ impl TantivyEngine {
             &req.source,
             &req.source_exclude,
         )?;
+        // The same for documents a `top_hits` aggregation returned. It goes
+        // through `mget_with_fallback` rather than the plain store read, so a
+        // capped store rebuilds the body from the index exactly as the hit
+        // path does -- the bug this codebase keeps repeating is a second read
+        // path that forgot the fallback.
+        crate::agg_source::fill_top_hits_source(&mut outcome.response.aggs, &|ids| {
+            Ok(mget_with_fallback(ctx, ids)?
+                .into_iter()
+                .map(|r| {
+                    r.and_then(|(_, json)| {
+                        serde_json::to_value(project(json, &req.source, &req.source_exclude)).ok()
+                    })
+                })
+                .collect())
+        })?;
         if let Some(h) = &req.highlight {
             self.fill_highlight(ctx, &qctx, &req.query, h, &mut outcome.response.hits)?;
         }

@@ -681,6 +681,31 @@ impl Engine for MemEngine {
                 search::aggregate(name, agg, &matched, &matcher)?,
             );
         }
+        // `top_hits` is rendered as ids and scores by both engines, and the
+        // bodies are filled by the same walk, so the two cannot disagree
+        // about a document's `_source` -- which is the whole reason this
+        // engine exists.
+        {
+            let id_field = st.schema.read().unwrap().id_field.clone();
+            let by_id: std::collections::HashMap<String, &Document> =
+                docs.values().map(|d| (d.id.to_string(), d)).collect();
+            crate::agg_source::fill_top_hits_source(&mut aggs, &|ids| {
+                Ok(ids
+                    .iter()
+                    .map(|id| {
+                        by_id.get(&id.to_string()).and_then(|d| {
+                            serde_json::to_value(project(
+                                d,
+                                &req.source,
+                                &req.source_exclude,
+                                &id_field,
+                            ))
+                            .ok()
+                        })
+                    })
+                    .collect())
+            })?;
+        }
 
         Ok(SearchResponse {
             took_ms: started.elapsed().as_millis() as u64,
