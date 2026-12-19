@@ -43,8 +43,15 @@ git clone https://github.com/Kaus-search/kausd && cd kausd
 docker compose up          # kausd on :8080, demo corpus, dashboard
 ```
 
-The release also pushes `ghcr.io/kaus-search/kausd:1.0.0`, but that package
-is not public yet, so `docker run` against it will be refused until it is.
+Or straight from the published image, no clone:
+
+```bash
+docker run -p 8080:8080 ghcr.io/kaus-search/kausd:1.6.7
+```
+
+It is public and needs no login. Open <http://localhost:8080> in a browser
+for the dashboard; `curl` the same URL and you get the version banner
+instead, because the root answers to whoever asked.
 
 **Binary** — [the release page](https://github.com/Kaus-search/kausd/releases/latest)
 has builds for Linux and macOS, x86-64 and arm64:

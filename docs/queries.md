@@ -2813,6 +2813,47 @@ Both engines must return the same documents and the same total; order is not com
 }
 ```
 
+## Fast fields, and the error you will hit first
+
+A field is only readable *by value* if it was declared `"fast": true`. Text
+matching does not need this; **sorting, aggregating and expression ranking
+all do**, because each has to read the field's value for a candidate rather
+than ask whether a term matched.
+
+It defaults to `false`. The first time it bites looks like this:
+
+```console
+$ curl -XPUT localhost:8080/v1/indices/feed -d '{"fields":[
+    {"name":"id","type":"keyword"},
+    {"name":"title","type":"text"},
+    {"name":"likes","type":"i64"}]}'
+
+$ curl localhost:8080/feed/_search -d '{"sort":[{"likes":{"order":"desc"}}]}'
+{"error":{"reason":"schema error: field \"likes\" must be declared with
+  \"fast\": true to be used for sorting, aggregation or expression ranking",
+  ...},"status":400}
+```
+
+The fix is in the schema, and an index cannot be altered into it — the
+schema describes documents already written, so adding `fast` means creating
+the index again. Declare it up front on anything you will sort, bucket or
+score by:
+
+```json
+{"fields": [
+  {"name": "id",    "type": "keyword"},
+  {"name": "title", "type": "text"},
+  {"name": "topic", "type": "keyword", "fast": true},
+  {"name": "likes", "type": "i64",     "fast": true}
+]}
+```
+
+Why it is not the default: a fast field is a second, columnar copy of the
+value. Elasticsearch turns `doc_values` on for every numeric and keyword and
+most indices never read them, which is disk and merge time spent on nothing.
+Kaus makes you say so. The cost of that choice is this error, which is why
+it names the field, the flag and the three things it unlocks.
+
 ## sort
 
 Explicit ordering, including on a missing field.
