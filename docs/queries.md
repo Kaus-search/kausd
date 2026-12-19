@@ -2885,7 +2885,7 @@ to be rebuilt and is dropped: the update returns 200 and the field silently
 stops matching. In an index you update in place, store everything; use
 unstored fields where you replace whole documents with `index`.
 
-> Before 1.6.8 `stored: false` was accepted, recorded in the mapping, echoed
+> Before 1.7.0 `stored: false` was accepted, recorded in the mapping, echoed
 > back by `GET /v1/indices/{index}` — and ignored on every read path, so the
 > field came back anyway. If you set it on an older build and relied on it,
 > check what your responses actually contained.
@@ -2895,10 +2895,10 @@ unstored fields where you replace whole documents with `index`.
 Explicit ordering, including on a missing field.
 
 A sort key is `{"field": "...", "desc": true}`. **It is `desc`, not
-`order`.** Elasticsearch spells it `order`, and until 1.6.8 sending the
+`order`.** Elasticsearch spells it `order`, and until 1.7.0 sending the
 Elasticsearch spelling was accepted and ignored: the key was dropped, the
 sort fell back to ascending, and nothing in the response said so. From
-1.6.8 the server names the key it does not recognise and lists the ones
+1.7.0 the server names the key it does not recognise and lists the ones
 it does, here and everywhere else in a request body. The same went for
 `const_score`'s `score` (it reads `boost`) and for every other key the
 server does not read.

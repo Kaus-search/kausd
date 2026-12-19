@@ -5,7 +5,15 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
-## Unreleased
+## Unreleased — 1.7.0
+
+Minor rather than major, deliberately, though the next two entries change
+behaviour. **No correct request changes its answer.** Everything that
+starts failing was already failing: a body sending `order` was already
+sorted by the default and a field declared `stored: false` was already
+being returned against its own mapping. The change is that the failure is
+now visible. Raise it to 2.0.0 if you would rather be strict about the
+rule than about what it protects.
 
 ### Breaking: a key the server does not read is now an error
 
