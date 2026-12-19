@@ -96,6 +96,8 @@ impl IndexState {
         IndexStats {
             num_docs: self.committed.read().expect("committed lock").len() as u64,
             num_doc_store_records: self.docs.count() as u64,
+            doc_store_hits: self.docs.hit_miss().0,
+            doc_store_misses: self.docs.hit_miss().1,
             num_counter_records: self.counters.len() as u64,
             last_offset: self.applied.load(Ordering::SeqCst),
             committed_offset: self.visible.load(Ordering::SeqCst),

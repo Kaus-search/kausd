@@ -59,6 +59,18 @@ pub struct IndexStats {
     pub last_offset: LogOffset,
     /// Last offset visible to readers. Lags `last_offset` between commits.
     pub committed_offset: LogOffset,
+    /// Document-store reads answered from memory since the process started.
+    #[serde(default)]
+    pub doc_store_hits: u64,
+    /// Document-store reads that were not, and had to be rebuilt from the
+    /// index.
+    ///
+    /// With `--doc-cache-entries` or `--doc-cache-bytes` set this is the
+    /// cache miss count and the number to watch when sizing one. Without a
+    /// cap it counts reads for documents that do not exist. Monotonic:
+    /// take two readings and subtract.
+    #[serde(default)]
+    pub doc_store_misses: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

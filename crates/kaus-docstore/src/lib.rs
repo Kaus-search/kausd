@@ -292,6 +292,15 @@ pub struct MemDocStore {
     /// sizing the machine does not control and often does not know. This
     /// bounds the thing they actually have.
     capacity_bytes: Option<u64>,
+    /// Resident reads, and reads the caller had to go to the index for.
+    ///
+    /// Only meaningful with a cap set: an uncapped store holds every
+    /// document, so a `None` means the document does not exist rather than
+    /// that it was evicted. Counted anyway, unconditionally, because a
+    /// branch on `capacity` in the read path would cost more than the
+    /// increment and the figures are simply ignored when unbounded.
+    hits: AtomicU64,
+    misses: AtomicU64,
     /// Resident bytes per shard, maintained under that shard's write lock.
     ///
     /// Kept rather than summed on demand: the scan this would replace is
@@ -335,6 +344,8 @@ impl MemDocStore {
             compacting: AtomicBool::new(false),
             capacity: None,
             capacity_bytes: None,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
             shard_bytes: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
             committed_through: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -512,6 +523,21 @@ impl MemDocStore {
     /// being full means.
     pub fn set_capacity_bytes(&mut self, bytes: Option<u64>) {
         self.capacity_bytes = bytes;
+    }
+
+    /// Reads answered from memory, and reads that were not.
+    ///
+    /// With a cap set this is the cache hit rate, and the number to watch
+    /// when sizing one: a miss is a document the caller then has to rebuild
+    /// from the index, which is a search where a hit was a hash lookup.
+    /// Without a cap a miss means the document does not exist.
+    ///
+    /// Monotonic since the process started; take two readings and subtract.
+    pub fn hit_miss(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
     }
 
     /// Resident bytes across every shard: bodies on the heap plus an
@@ -963,8 +989,10 @@ impl DocStore for MemDocStore {
     fn get(&self, id: &DocId) -> Result<Option<(Version, serde_json::Value)>> {
         let guard = self.shards[self.shard_of(id)].read();
         let Some(rec) = guard.get(id.as_str()) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         };
+        self.hits.fetch_add(1, Ordering::Relaxed);
         let (version, body) = (rec.version, rec.body.clone());
         // Recording the read under the read lock, through a cell rather than
         // by upgrading: a `get` must not queue behind writers, and an
@@ -989,8 +1017,14 @@ impl DocStore for MemDocStore {
                 guard.get(id.as_str()).map(|r| (r.version, r.body.clone()))
             };
             out.push(match found {
-                Some((version, body)) => Some((version, parse(&self.decode(&body)?)?)),
-                None => None,
+                Some((version, body)) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    Some((version, parse(&self.decode(&body)?)?))
+                }
+                None => {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
             });
         }
         Ok(out)

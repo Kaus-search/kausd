@@ -460,6 +460,8 @@ impl IndexCtx {
         IndexStats {
             num_docs: self.index.reader().num_docs(),
             num_doc_store_records: self.docs.count() as u64,
+            doc_store_hits: self.docs.hit_miss().0,
+            doc_store_misses: self.docs.hit_miss().1,
             num_counter_records: self.counters.len() as u64,
             // Across every stream: one index, so one set of numbers. The
             // offsets are per stream, and a sum is the only honest summary
@@ -3565,6 +3567,8 @@ impl Engine for TantivyEngine {
         let mut stats = IndexStats {
             num_docs: 0,
             num_doc_store_records: 0,
+            doc_store_hits: 0,
+            doc_store_misses: 0,
             num_counter_records: 0,
             last_offset: 0,
             committed_offset: 0,
@@ -3573,6 +3577,8 @@ impl Engine for TantivyEngine {
             let s = ctx.stats();
             stats.num_docs += s.num_docs;
             stats.num_doc_store_records += s.num_doc_store_records;
+            stats.doc_store_hits += s.doc_store_hits;
+            stats.doc_store_misses += s.doc_store_misses;
             stats.num_counter_records += s.num_counter_records;
             stats.last_offset += s.last_offset;
             stats.committed_offset += s.committed_offset;

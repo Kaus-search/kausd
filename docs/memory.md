@@ -222,7 +222,7 @@ What it counts, precisely:
   the largest factor exactly where a record count is already worst, which is
   many small documents.
 - **Not spilled bodies.** A spilled body is on disk; that is the point of
-  spilling. `GET /_stats` reports those separately.
+  spilling.
 
 ## Both caps are per index shard, which multiplies
 
@@ -258,10 +258,60 @@ Three limits worth knowing before you plan around it:
   Nothing walks the store to bring it down to a newly-lowered cap.
 - **Nothing adapts.** The figure is the figure; the store does not grow into
   spare memory or back off under pressure. Sizing it is yours to do.
-- **A miss costs an index lookup.** `GET /_stats` reports the hit rate, which
-  is the number to watch: a cap low enough to miss often turns every `get`
-  into a search, and the cost of that under concurrent load has not been
-  measured here.
+- **A miss costs an index lookup**, and that cost is smaller than it
+  sounds. Measured below. `GET /v1/indices/{index}` reports
+  `doc_store_hits` and `doc_store_misses` in its stats; both are monotonic
+  since the process started, so take two readings and subtract.
+- **The cap does not bind while you are loading.** Eviction runs on a
+  write, and a record written since the last commit is pinned -- the index
+  cannot answer for it yet, so dropping it would lose an acknowledged
+  write. Bulk-load a corpus and commit once at the end, and *nothing is
+  ever evictable while the writes are happening*: the store finishes
+  holding every document, and the cap looks broken. It is not; it was never
+  allowed to run. Commit as you load -- `?refresh=true` every batch, or a
+  short `commit_interval_ms` -- and the store settles where you asked. This
+  caught out the benchmark below before it caught out anyone else.
+
+## What a miss actually costs
+
+`scripts/bench-doc-cache.py`. Two nodes, same corpus, same reads; one
+uncapped, one capped far below the corpus so that nearly every read misses.
+That measures the floor -- the cost when the cache never helps -- rather
+than a realistic hit rate.
+
+The run reads back `doc_store_misses` from the server either side of each
+measurement and prints the miss rate it actually achieved, because the
+first version of this benchmark measured a capped node that had quietly
+evicted nothing and reported a confident "a miss costs nothing".
+
+20,000 documents of 8 KiB, 99.4% of reads missing, one laptop, loopback:
+
+| concurrency | resident p50 | capped p50 | p99 ratio | throughput ratio |
+|---|---|---|---|---|
+| 1 | 0.173 ms | 0.174 ms | 1.01x | 1.01x |
+| 4 | 0.547 ms | 0.521 ms | 0.95x | 0.95x |
+| 8 | 1.104 ms | 1.113 ms | 1.02x | 1.02x |
+| 32 | 4.510 ms | 4.539 ms | 0.98x | 1.01x |
+
+**The difference is below the measurement floor**, and -- the part worth
+having -- it stays flat from 1 to 32 concurrent readers. The worry that
+justifies measuring this is that a miss turns every `get` into a search and
+that the extra work collapses under load, taking the tail with it. It does
+not: the ratio at 32 is the ratio at 1.
+
+Shorter runs showed 1.04x and a longer one showed 1.00x, so treat anything
+under about 5% here as noise rather than signal.
+
+Why so cheap: rebuilding a record is a term lookup on the id field and a
+stored-field fetch, not a query. Over HTTP that disappears into request
+handling, which is most of the 0.17 ms.
+
+What this does **not** establish: the corpus is small enough that the index
+stays in page cache, so this is the cost of a miss that hits warm pages. A
+corpus large enough to fault from disk on every rebuild is a different
+measurement, and nobody has run it. Treat the table as evidence that the
+cap is cheap at the scale where you would turn it on, not as a claim that a
+miss is free at every scale.
 
 ## So what should you set it to
 
@@ -271,4 +321,5 @@ about.
 
 Above that, prefer `--doc-cache-bytes`. Take the memory you are willing to
 spend, divide by the number of shards in the index, and give that. Then watch
-the hit rate and raise it if you are missing more than you like.
+`doc_store_misses` and raise it if you are missing more than the next section
+says you can afford.

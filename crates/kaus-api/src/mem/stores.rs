@@ -11,6 +11,7 @@ use kaus_core::{DocId, KausError, Result, Value, Version};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,11 +194,35 @@ type DocMap = BTreeMap<DocId, (Version, serde_json::Value)>;
 #[derive(Debug, Default)]
 pub struct MemDocs {
     inner: RwLock<DocMap>,
+    /// Counted for parity with the tantivy engine's store, so a stats
+    /// response has the same shape whichever engine answered it.
+    ///
+    /// This store is never a cache -- it has no cap and holds every
+    /// document -- so a miss here always means the document does not
+    /// exist, never that it was evicted.
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl MemDocs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reads answered from the map, and reads that found nothing.
+    pub fn hit_miss(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn record(&self, found: bool) {
+        if found {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn all(&self) -> DocMap {
@@ -211,12 +236,18 @@ impl MemDocs {
 
 impl DocStore for MemDocs {
     fn get(&self, id: &DocId) -> Result<Option<(Version, serde_json::Value)>> {
-        Ok(self.inner.read().expect("docs lock").get(id).cloned())
+        let out = self.inner.read().expect("docs lock").get(id).cloned();
+        self.record(out.is_some());
+        Ok(out)
     }
 
     fn mget(&self, ids: &[DocId]) -> Result<Vec<Option<(Version, serde_json::Value)>>> {
         let g = self.inner.read().expect("docs lock");
-        Ok(ids.iter().map(|id| g.get(id).cloned()).collect())
+        let out: Vec<_> = ids.iter().map(|id| g.get(id).cloned()).collect();
+        for item in &out {
+            self.record(item.is_some());
+        }
+        Ok(out)
     }
 
     fn put(
@@ -271,6 +302,7 @@ impl DocStore for MemDocs {
             serde_json::from_slice(&bytes).map_err(|e| KausError::Storage(e.to_string()))?;
         Ok(MemDocs {
             inner: RwLock::new(map),
+            ..Default::default()
         })
     }
 }

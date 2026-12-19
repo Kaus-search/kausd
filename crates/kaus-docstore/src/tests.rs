@@ -967,3 +967,56 @@ fn the_byte_total_follows_replacements_and_deletes() {
         "deleting the only document left bytes behind"
     );
 }
+
+/// The hit and miss counters are what someone sizing a cap watches, so they
+/// have to count the thing the name says (#45 item 5).
+#[test]
+fn reads_are_counted_as_hits_and_misses() {
+    let store = MemDocStore::new();
+    store.put(&id("a"), json!({"t": 1}), None).unwrap();
+
+    assert_eq!(store.hit_miss(), (0, 0), "a write is not a read");
+
+    store.get(&id("a")).unwrap();
+    assert_eq!(store.hit_miss(), (1, 0));
+
+    store.get(&id("absent")).unwrap();
+    assert_eq!(store.hit_miss(), (1, 1));
+
+    // mget counts per document, not per call: three ids, two of them
+    // absent, is one hit and two misses.
+    store.mget(&[id("a"), id("x"), id("y")]).unwrap();
+    assert_eq!(store.hit_miss(), (2, 3));
+}
+
+/// With a cap set, a miss means evicted rather than absent -- which is the
+/// reading that makes the counter worth having. This pins that an eviction
+/// actually produces one.
+#[test]
+fn an_evicted_record_reads_as_a_miss() {
+    let mut store = MemDocStore::new();
+    store.set_capacity(Some(64));
+    for i in 0..4000u64 {
+        store
+            .put(&id(&format!("d{i}")), json!({"t": i}), None)
+            .unwrap();
+        store.committed_through(store.generation.load(Ordering::Acquire));
+    }
+    assert!(
+        store.count() < 4000,
+        "nothing was evicted, so this proves nothing: {} records",
+        store.count()
+    );
+
+    let (h0, m0) = store.hit_miss();
+    let mut misses = 0;
+    for i in 0..4000u64 {
+        if store.get(&id(&format!("d{i}"))).unwrap().is_none() {
+            misses += 1;
+        }
+    }
+    let (h1, m1) = store.hit_miss();
+    assert_eq!(m1 - m0, misses, "misses counted do not match misses seen");
+    assert_eq!(h1 - h0, 4000 - misses);
+    assert!(misses > 0, "a capped store at 64 held all 4000 documents");
+}
