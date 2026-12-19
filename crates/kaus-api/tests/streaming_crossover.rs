@@ -127,6 +127,7 @@ fn query_one_slice(engine: &TantivyEngine, owner: &str, rounds: usize) -> f64 {
             filter: vec![Query::Term {
                 field: "owner".into(),
                 value: Value::Str(owner.into()),
+                case_insensitive: false,
             }],
             should: Vec::new(),
             must_not: Vec::new(),

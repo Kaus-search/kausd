@@ -173,6 +173,7 @@ fn adas_invoices() -> Query {
         filter: vec![Query::Term {
             field: "owner".into(),
             value: Value::Str("ada".into()),
+            case_insensitive: false,
         }],
         should: Vec::new(),
         must_not: Vec::new(),
@@ -204,6 +205,7 @@ fn sorting_and_aggregating_agree_too() {
         let mut req = f.request(Query::Term {
             field: "owner".into(),
             value: Value::Str("ada".into()),
+            case_insensitive: false,
         });
         req.sort = vec![SortKey {
             field: "size".into(),
@@ -244,6 +246,7 @@ fn one_slice_never_sees_another() {
     let got = f.ids(&f.request(Query::Term {
         field: "owner".into(),
         value: Value::Str("bob".into()),
+        case_insensitive: false,
     }));
     assert_eq!(got, vec!["5", "6"], "bob's mailbox, and only bob's");
 }
@@ -287,6 +290,7 @@ fn a_slice_under_should_does_not_count() {
                     Query::Term {
                         field: "owner".into(),
                         value: Value::Str("ada".into()),
+                        case_insensitive: false,
                     },
                     Query::Match {
                         field: "subject".into(),

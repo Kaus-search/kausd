@@ -121,6 +121,7 @@ fn term(field: &str, v: &str) -> Query {
     Query::Term {
         field: field.into(),
         value: Value::Str(v.into()),
+        case_insensitive: false,
     }
 }
 
@@ -215,6 +216,7 @@ fn several_fields_of_different_types_can_be_added_at_once() {
         f.ids(Query::Term {
             field: "n".into(),
             value: Value::I64(7),
+            case_insensitive: false,
         }),
         vec!["1"]
     );

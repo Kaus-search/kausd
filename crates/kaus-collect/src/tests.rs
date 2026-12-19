@@ -991,6 +991,7 @@ fn filter_aggregations_nest() {
                 query: Box::new(Query::Term {
                     field: "flag".into(),
                     value: Value::Bool(true),
+                    case_insensitive: false,
                 }),
                 aggs: inner,
             },
@@ -1069,13 +1070,15 @@ fn filter_aggregations_handle_ranges_and_boolean_shapes() {
         count(Query::Bool {
             must: vec![Query::Term {
                 field: "flag".into(),
-                value: Value::Bool(true)
+                value: Value::Bool(true),
+                case_insensitive: false,
             }],
             should: vec![],
             filter: vec![],
             must_not: vec![Query::Term {
                 field: "group".into(),
-                value: Value::Str("c".into())
+                value: Value::Str("c".into()),
+                case_insensitive: false,
             }],
             minimum_should_match: None,
         }),
@@ -1088,11 +1091,13 @@ fn filter_aggregations_handle_ranges_and_boolean_shapes() {
             should: vec![
                 Query::Term {
                     field: "group".into(),
-                    value: Value::Str("a".into())
+                    value: Value::Str("a".into()),
+                    case_insensitive: false,
                 },
                 Query::Term {
                     field: "group".into(),
-                    value: Value::Str("c".into())
+                    value: Value::Str("c".into()),
+                    case_insensitive: false,
                 },
             ],
             filter: vec![],
@@ -1888,6 +1893,7 @@ fn filters_buckets_are_independent_and_may_overlap() {
                         query: Query::Term {
                             field: "group".into(),
                             value: Value::Str("a".into()),
+                            case_insensitive: false,
                         },
                     },
                     kaus_core::search::FilterBucket {
@@ -1895,6 +1901,7 @@ fn filters_buckets_are_independent_and_may_overlap() {
                         query: Query::Term {
                             field: "flag".into(),
                             value: Value::Bool(true),
+                            case_insensitive: false,
                         },
                     },
                     kaus_core::search::FilterBucket {
@@ -1958,6 +1965,7 @@ fn filters_carries_its_sub_aggregations_into_every_bucket() {
                         query: Query::Term {
                             field: "group".into(),
                             value: Value::Str("a".into()),
+                            case_insensitive: false,
                         },
                     },
                     kaus_core::search::FilterBucket {
@@ -1965,6 +1973,7 @@ fn filters_carries_its_sub_aggregations_into_every_bucket() {
                         query: Query::Term {
                             field: "group".into(),
                             value: Value::Str("b".into()),
+                            case_insensitive: false,
                         },
                     },
                 ],

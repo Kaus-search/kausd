@@ -90,10 +90,26 @@ impl Builder<'_> {
         Ok(match q {
             KQuery::MatchAll => Node::All,
             KQuery::MatchNone => Node::None,
-            KQuery::Term { field, value } => Node::AnyOf {
-                slot: self.env.fast_slot(field)?,
-                keys: vec![Self::key(field, value)?],
-            },
+            // `case_insensitive` is refused rather than ignored: this
+            // compiles to a lookup in a fast column, which holds the value
+            // as written and has no folded twin to consult. Answering
+            // case-sensitively would be the silent wrong answer this flag
+            // was added to stop.
+            KQuery::Term {
+                field,
+                value,
+                case_insensitive,
+            } => {
+                if *case_insensitive {
+                    return Err(KausError::BadRequest(format!(
+                        "filter aggregation on `{field}`: term with case_insensitive                          reads the fast column, which holds the value as written                          and has no folded form"
+                    )));
+                }
+                Node::AnyOf {
+                    slot: self.env.fast_slot(field)?,
+                    keys: vec![Self::key(field, value)?],
+                }
+            }
             KQuery::Terms { field, values } => {
                 let slot = self.env.fast_slot(field)?;
                 let mut keys = Vec::with_capacity(values.len());

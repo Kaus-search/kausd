@@ -329,6 +329,7 @@ mod tests {
         Query::Term {
             field: "f".into(),
             value: Value::Str(format!("{i}")),
+            case_insensitive: false,
         }
     }
 

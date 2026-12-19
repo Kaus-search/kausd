@@ -35,8 +35,28 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
         Query::MatchAll => Ok(Box::new(AllQuery)),
         Query::MatchNone => Ok(Box::new(EmptyQuery)),
 
-        Query::Term { field, value } => {
+        Query::Term {
+            field,
+            value,
+            case_insensitive,
+        } => {
             let (handle, def) = ctx.resolve(field)?;
+            // Only a string has a case. Folding a number or a boolean is
+            // meaningless rather than contradictory, so the flag is ignored
+            // there rather than refused -- otherwise a caller that sets it
+            // once across a generated query would have to special-case
+            // every numeric clause.
+            if let (true, Some(s)) = (*case_insensitive, value.as_str()) {
+                // The same folded subfield `prefix`, `regexp` and `wildcard`
+                // use, found the same way, so the four agree about what
+                // case-insensitive means and about which mappings support
+                // it. `term` read this key and discarded it, which answered
+                // a lowercased needle with the case-sensitive match: no
+                // hits, no error, nothing to see.
+                let target = pattern_target(ctx, field, true)?;
+                let term = Term::from_field_text(target.field, &s.to_lowercase());
+                return Ok(Box::new(TermQuery::new(term, record_option(def))));
+            }
             let term = term_for(handle, def, value)?;
             Ok(Box::new(TermQuery::new(term, record_option(def))))
         }

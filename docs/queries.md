@@ -3023,6 +3023,23 @@ Both engines must return the same documents in the same order.
 
 Exact value on a keyword field. Filters, not questions: no analysis, no scoring to speak of.
 
+`"case_insensitive": true` matches the field's folded form, the same one
+`prefix`, `regexp` and `wildcard` use. It needs the keyword declared
+`"lowercase": true`, which is what writes that folded copy; without one the
+query is refused by name rather than answered case-sensitively. On a `text`
+field the analyzer has already folded the terms, so the main field is the
+case-insensitive view and nothing extra is needed. A non-string value has no
+case, so the flag is ignored there rather than refused.
+
+```json
+{"type": "term", "field": "tag", "value": "alpha", "case_insensitive": true}
+```
+
+One exception: inside a `filter` aggregation this is refused. That path
+compiles to a lookup in the fast column, which holds the value as written and
+has no folded twin, and answering case-sensitively there would be exactly the
+silent wrong answer the flag exists to avoid.
+
 ### `term_keyword`
 
 Both engines must return the same documents and the same total; order is not compared.

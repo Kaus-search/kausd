@@ -7,6 +7,31 @@ you.
 
 ## Unreleased
 
+**`term` takes `case_insensitive`.** `prefix`, `regexp` and `wildcard`
+have taken it since they were written; `term` declared no such field, so
+the key was read off the request and dropped. The request was accepted and
+answered with the case-sensitive match, which for the lowercased needle
+anyone would send is zero hits and nothing to say why:
+
+```console
+$ curl localhost:8080/v1/indices/t/_search -d '{"query":
+    {"type":"term","field":"tag","value":"alpha","case_insensitive":true}}'
+{"total":0,"hits":[]}
+```
+
+It now reads the same folded subfield the other three do, found the same
+way, so all four agree about what case-insensitive means and about which
+mappings support it. A keyword needs `"lowercase": true`, which is what
+writes the folded copy; without one the query is refused by name, as it
+already was for `prefix`. Folding is skipped for a non-string value, where
+it is meaningless rather than contradictory. The Elasticsearch-compatible
+`term` reads the key too, as that API's own `term` does.
+
+One place refuses it rather than implementing it: a `filter` aggregation
+compiles to a lookup in a fast column, which holds the value as written
+and has no folded twin. Refusing is the point -- answering
+case-sensitively there would be the same silent wrong answer.
+
 **`stored: false` now does what it says.** The flag has been in the mapping
 since the first release, its documentation has always read *returned in
 `_source`*, and it decided nothing at all on the read path. The server

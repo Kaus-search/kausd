@@ -217,6 +217,13 @@ fn term(body: &Value) -> Result<Query> {
     let q = Query::Term {
         field: field.to_string(),
         value: leaf(v, "value").clone().into(),
+        // Elasticsearch's `term` takes this, and so do `prefix`, `wildcard`
+        // and `regexp` here; `term` was the one that read it and threw it
+        // away.
+        case_insensitive: v
+            .get("case_insensitive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     Ok(boost_wrap(q, opt_f32(v, "boost")))
 }

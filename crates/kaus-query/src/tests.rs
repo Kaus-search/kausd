@@ -363,6 +363,7 @@ fn term(field: &str, value: Value) -> Query {
     Query::Term {
         field: field.into(),
         value,
+        case_insensitive: false,
     }
 }
 
@@ -901,6 +902,73 @@ fn phrase_prefix_routes_through_the_search_as_you_type_subfields() {
 }
 
 // ---------------------------------------------------------- pattern queries ----
+
+#[test]
+fn term_with_and_without_case_folding() {
+    // `prefix`, `regexp` and `wildcard` have taken `case_insensitive` since
+    // they were written. `term` declared no such field, so the key was read
+    // off the request and dropped -- the server answered the case-sensitive
+    // match and returned 200. For the lowercased needle anyone would send,
+    // that is zero hits and no indication why.
+    let f = fixture();
+
+    // The fixture holds both spellings: id 1 is "Alpha", id 4 is "alpha".
+    assert_eq!(
+        f.ids(&term("tag", Value::Str("Alpha".into()))),
+        ids(&["1"]),
+        "a case-sensitive term must still be case-sensitive"
+    );
+    assert_eq!(f.ids(&term("tag", Value::Str("alpha".into()))), ids(&["4"]));
+
+    let folded = |v: &str| Query::Term {
+        field: "tag".into(),
+        value: Value::Str(v.into()),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&folded("alpha")), ids(&["1", "4"]));
+    assert_eq!(f.ids(&folded("ALPHA")), ids(&["1", "4"]));
+    assert_eq!(f.ids(&folded("AlPhA")), ids(&["1", "4"]));
+
+    // Nothing is folded into existence.
+    assert!(f.ids(&folded("zeta")).is_empty());
+}
+
+#[test]
+fn term_case_folding_needs_the_folded_subfield() {
+    // The same refusal `prefix` gives, and for the same reason: `sku` is a
+    // keyword declared without `lowercase`, so there is no folded column to
+    // look in. Answering case-sensitively instead would be the silent wrong
+    // answer. The message names the flag that fixes it.
+    let f = fixture();
+    let q = Query::Term {
+        field: "sku".into(),
+        value: Value::Str("abc".into()),
+        case_insensitive: true,
+    };
+    let err = f
+        .compile(&q)
+        .expect_err("case_insensitive on an unfolded keyword");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("lowercase"),
+        "the error should name the flag that fixes it: {msg}"
+    );
+}
+
+#[test]
+fn term_case_folding_on_a_number_is_a_no_op() {
+    // Folding a number is meaningless rather than contradictory, so it is
+    // ignored rather than refused -- otherwise a caller setting the flag
+    // once for a whole generated query would have to special-case every
+    // numeric clause.
+    let f = fixture();
+    let q = Query::Term {
+        field: "num".into(),
+        value: Value::I64(10),
+        case_insensitive: true,
+    };
+    assert_eq!(f.ids(&q), f.ids(&term("num", Value::I64(10))));
+}
 
 #[test]
 fn prefix_with_and_without_case_folding() {
@@ -1976,6 +2044,7 @@ mod knn {
             filter: vec![Query::Term {
                 field: "tag".into(),
                 value: Value::Str("alpha".into()),
+                case_insensitive: false,
             }],
             minimum_should_match: None,
         };

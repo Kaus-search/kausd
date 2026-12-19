@@ -13,6 +13,21 @@ pub enum Query {
     Term {
         field: String,
         value: Value,
+        /// Match the field's folded form, so `"MixedCase"` and `"mixedcase"`
+        /// find the same documents.
+        ///
+        /// Needs a keyword field declared `"lowercase": true`, which is what
+        /// writes the folded subfield; on a `text` field the analyzer has
+        /// already folded the terms, so the main field is the folded view.
+        /// Asking for it on a keyword field without one is refused by name
+        /// rather than quietly answered case-sensitively.
+        ///
+        /// `prefix`, `regexp` and `wildcard` have taken this since they were
+        /// written, and `term` dropped it on the floor: an unread key, so the
+        /// request was accepted and answered with the case-sensitive match,
+        /// which for a lowercased needle is reliably zero hits.
+        #[serde(default)]
+        case_insensitive: bool,
     },
     /// Nearest neighbours of `vector` on a `dense_vector` field.
     ///
@@ -280,7 +295,7 @@ impl Query {
             | Query::Fuzzy {
                 field: f, value, ..
             } => push(f, value),
-            Query::Term { field: f, value } => {
+            Query::Term { field: f, value, .. } => {
                 if let Some(s) = value.as_str() {
                     push(f, s);
                 }

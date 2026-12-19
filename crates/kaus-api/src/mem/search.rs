@@ -190,11 +190,32 @@ impl Matcher<'_> {
                         .into(),
                 ))
             }
-            Query::Term { field, value } => {
+            Query::Term {
+                field,
+                value,
+                case_insensitive,
+            } => {
                 let v = doc.get(field);
-                v.iter_values()
-                    .any(|item| value_eq(item, value))
-                    .then_some(1.0)
+                // Folded on both sides when asked. The Tantivy engine does
+                // this by looking the term up in the field's folded
+                // subfield; here there is no index to consult, so the
+                // comparison folds instead. Same answer, which is the point
+                // of having two engines.
+                let hit = if *case_insensitive {
+                    let want = value.as_str().map(str::to_lowercase);
+                    match want {
+                        Some(want) => v
+                            .iter_values()
+                            .any(|item| item.as_str().is_some_and(|s| s.to_lowercase() == want)),
+                        // case_insensitive on a non-string is meaningless
+                        // rather than wrong, so it falls through to the
+                        // ordinary comparison.
+                        None => v.iter_values().any(|item| value_eq(item, value)),
+                    }
+                } else {
+                    v.iter_values().any(|item| value_eq(item, value))
+                };
+                hit.then_some(1.0)
             }
             Query::Terms { field, values } => {
                 let v = doc.get(field);

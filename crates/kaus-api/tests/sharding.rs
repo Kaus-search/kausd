@@ -132,6 +132,7 @@ fn a_sharded_index_returns_what_an_unsharded_one_returns() {
             Query::Term {
                 field: "tenant".into(),
                 value: Value::Str("t2".into()),
+                case_insensitive: false,
             },
             Query::Match {
                 field: "body".into(),
@@ -255,6 +256,7 @@ fn routing_on_a_field_keeps_a_tenant_together() {
     let q = Query::Term {
         field: "tenant".into(),
         value: Value::Str("t2".into()),
+        case_insensitive: false,
     };
     let routed = search(&engine, q.clone(), Some("t2"));
     let scattered = search(&engine, q, None);

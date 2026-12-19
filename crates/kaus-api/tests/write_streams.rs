@@ -133,6 +133,7 @@ fn one_documents_writes_stay_in_order() {
         Query::Term {
             field: "state".into(),
             value: Value::Str("first".into()),
+            case_insensitive: false,
         },
     );
     assert!(
@@ -147,6 +148,7 @@ fn one_documents_writes_stay_in_order() {
             Query::Term {
                 field: "state".into(),
                 value: Value::Str("second".into()),
+                case_insensitive: false,
             }
         ),
         names(300)
@@ -222,6 +224,7 @@ fn an_operation_that_spans_streams_still_works() {
                 query: Query::Term {
                     field: "state".into(),
                     value: Value::Str("drop".into()),
+                    case_insensitive: false,
                 },
             },
         )
@@ -361,6 +364,7 @@ fn documents_deleted_by_query_do_not_come_back_after_a_restart() {
                     query: Query::Term {
                         field: "state".into(),
                         value: Value::Str("drop".into()),
+                        case_insensitive: false,
                     },
                 },
             )
@@ -424,6 +428,7 @@ fn an_update_sees_the_write_it_follows_even_before_a_commit() {
             Query::Term {
                 field: "state".into(),
                 value: Value::Str("updated".into()),
+                case_insensitive: false,
             }
         ),
         names(300),
@@ -435,6 +440,7 @@ fn an_update_sees_the_write_it_follows_even_before_a_commit() {
             Query::Term {
                 field: "grp".into(),
                 value: Value::Str("all".into()),
+                case_insensitive: false,
             }
         ),
         names(300),
