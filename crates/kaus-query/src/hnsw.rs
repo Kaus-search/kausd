@@ -61,6 +61,34 @@ pub struct Hnsw {
     layers: Vec<Vec<Vec<u32>>>,
     entry: Option<u32>,
     similarity: Similarity,
+    /// `norms[i]` is the Euclidean length of node `i`'s vector.
+    ///
+    /// Derived, not stored: it is a pure function of `data`, so writing it
+    /// would grow every graph file by 4 bytes a node to hold something the
+    /// reader can recompute in one pass. `#[serde(skip)]` keeps the on-disk
+    /// format exactly as it was, and `load` fills this in.
+    ///
+    /// It exists because cosine needs both operands' lengths, and computing
+    /// them inside the distance function means recomputing the same two
+    /// square roots millions of times during a build. See `distance`.
+    #[serde(skip)]
+    norms: Vec<f32>,
+}
+
+/// Euclidean length, summed in index order.
+///
+/// The order matters and is not pedantry: float addition is not
+/// associative, and `Similarity::Cosine` accumulates `na` in exactly this
+/// order while walking the vector. Summing differently here would shift
+/// the last bits of some distances, which would change which of two nearly
+/// tied neighbours wins, which would change the graph -- and reproducibility
+/// is the property this index is built around.
+fn norm_of(v: &[f32]) -> f32 {
+    let mut n = 0.0f32;
+    for x in v {
+        n += x * x;
+    }
+    n.sqrt()
 }
 
 /// How many nodes a segment needs before a graph is worth building.
@@ -90,6 +118,9 @@ impl Hnsw {
         let levels: Vec<usize> = docs.iter().map(|d| level_of(*d)).collect();
         let top = levels.iter().copied().max().unwrap_or(0);
 
+        let norms: Vec<f32> = (0..n)
+            .map(|i| norm_of(&data[i * dims..(i + 1) * dims]))
+            .collect();
         let mut g = Hnsw {
             data,
             dims,
@@ -97,6 +128,7 @@ impl Hnsw {
             layers: vec![vec![Vec::new(); n]; top + 1],
             entry: None,
             similarity,
+            norms,
         };
         if n == 0 {
             return g;
@@ -179,12 +211,14 @@ impl Hnsw {
             return Vec::new();
         };
         let ef = ef.max(k);
+        // Once per search, not once per node visited.
+        let qnorm = norm_of(query);
 
         let mut current = entry as usize;
         for l in (1..self.layers.len()).rev() {
-            current = self.greedy_to(l, current, query);
+            current = self.greedy_to(l, current, query, qnorm);
         }
-        let found = self.search_layer_to(0, &[current], query, ef);
+        let found = self.search_layer_to(0, &[current], query, qnorm, ef);
 
         let mut out: Vec<(u32, f32)> = found
             .into_iter()
@@ -217,12 +251,60 @@ impl Hnsw {
 
     /// Distance, so lower is nearer. The schema speaks in similarity, where
     /// higher is nearer, and every one of its measures is already in 0..1.
+    /// Distance between two nodes.
+    ///
+    /// The cosine path is written out rather than deferred to
+    /// `Similarity::score` because that function recomputes both operands'
+    /// lengths on every call -- three passes over the vectors where one
+    /// will do. During a build each node is compared against hundreds of
+    /// others, so those square roots are most of the arithmetic.
+    ///
+    /// The result is bit-identical, not merely close: `norms[i]` is
+    /// `na.sqrt()` from the same sum in the same order, so this computes
+    /// the same expression on the same values. A test asserts that against
+    /// `Similarity::score` directly, because "it should be the same" is how
+    /// a graph quietly stops being reproducible.
     fn distance(&self, a: usize, b: usize) -> f32 {
-        1.0 - self.similarity.score(self.vector(a), self.vector(b))
+        match self.similarity {
+            Similarity::Cosine => {
+                let denom = self.norms[a] * self.norms[b];
+                if denom == 0.0 {
+                    // A zero vector has no direction; score 0.0, distance 1.0.
+                    return 1.0;
+                }
+                let (va, vb) = (self.vector(a), self.vector(b));
+                let mut dot = 0.0f32;
+                for (x, y) in va.iter().zip(vb) {
+                    dot += x * y;
+                }
+                1.0 - (1.0 + dot / denom) / 2.0
+            }
+            _ => 1.0 - self.similarity.score(self.vector(a), self.vector(b)),
+        }
     }
 
-    fn distance_to(&self, i: usize, query: &[f32]) -> f32 {
-        1.0 - self.similarity.score(self.vector(i), query)
+    /// Distance from a node to the query, given the query's precomputed
+    /// length.
+    ///
+    /// The query's norm is the same for every node visited in a search, so
+    /// it is computed once in `search` and passed down rather than
+    /// recomputed at each of the hundreds of nodes a walk touches.
+    fn distance_to(&self, i: usize, query: &[f32], qnorm: f32) -> f32 {
+        match self.similarity {
+            Similarity::Cosine if query.len() == self.dims => {
+                let denom = self.norms[i] * qnorm;
+                if denom == 0.0 {
+                    return 1.0;
+                }
+                let v = self.vector(i);
+                let mut dot = 0.0f32;
+                for (x, y) in v.iter().zip(query) {
+                    dot += x * y;
+                }
+                1.0 - (1.0 + dot / denom) / 2.0
+            }
+            _ => 1.0 - self.similarity.score(self.vector(i), query),
+        }
     }
 
     fn greedy(&self, layer: usize, from: usize, target: usize) -> usize {
@@ -244,13 +326,13 @@ impl Hnsw {
         }
     }
 
-    fn greedy_to(&self, layer: usize, from: usize, query: &[f32]) -> usize {
+    fn greedy_to(&self, layer: usize, from: usize, query: &[f32], qnorm: f32) -> usize {
         let mut current = from;
-        let mut best = self.distance_to(current, query);
+        let mut best = self.distance_to(current, query, qnorm);
         loop {
             let mut moved = false;
             for &nb in &self.layers[layer][current] {
-                let d = self.distance_to(nb as usize, query);
+                let d = self.distance_to(nb as usize, query, qnorm);
                 if d < best {
                     best = d;
                     current = nb as usize;
@@ -278,9 +360,10 @@ impl Hnsw {
         layer: usize,
         entries: &[usize],
         query: &[f32],
+        qnorm: f32,
         ef: usize,
     ) -> Vec<(u32, f32)> {
-        self.best_first(layer, entries, ef, |i| self.distance_to(i, query))
+        self.best_first(layer, entries, ef, |i| self.distance_to(i, query, qnorm))
     }
 
     /// The shared engine: expand the nearest unvisited candidate until none
@@ -494,7 +577,21 @@ impl Hnsw {
                 supported: HNSW_FORMAT_VERSION,
             });
         }
-        Ok(bincode::deserialize_from(r)?)
+        let mut g: Hnsw = bincode::deserialize_from(r)?;
+        // `norms` is `#[serde(skip)]`, so it comes back empty and every
+        // distance would index out of bounds. Recompute it here, which is
+        // one pass over the vectors and the reason the field is not written
+        // to disk in the first place.
+        g.rebuild_norms();
+        Ok(g)
+    }
+
+    /// Recompute the derived norms. Called after deserialising.
+    fn rebuild_norms(&mut self) {
+        let n = self.docs.len();
+        self.norms = (0..n)
+            .map(|i| norm_of(&self.data[i * self.dims..(i + 1) * self.dims]))
+            .collect();
     }
 
     /// Write the graph to a path, creating or truncating it.
@@ -519,6 +616,105 @@ impl Hnsw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The precomputed-norm cosine path must equal `Similarity::score` to
+    /// the last bit, not merely to within an epsilon.
+    ///
+    /// Approximately-equal would be a reasonable bar for a distance and the
+    /// wrong one here. Two candidates at nearly the same distance are
+    /// resolved by comparing those distances, so a one-bit difference can
+    /// pick a different neighbour, which changes an edge, which changes the
+    /// graph -- and a graph that differs between builds is the thing this
+    /// index was written from scratch to avoid.
+    #[test]
+    fn the_fast_cosine_path_is_bit_identical_to_the_slow_one() {
+        let dims = 48;
+        let vectors = corpus(200, dims);
+        let points: Vec<Point<'_>> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Point {
+                doc: i as u32,
+                vector: v,
+            })
+            .collect();
+        let g = Hnsw::build(points, dims, Similarity::Cosine);
+
+        for a in 0..g.len() {
+            for b in 0..g.len() {
+                let fast = g.distance(a, b);
+                let slow = 1.0 - Similarity::Cosine.score(g.vector(a), g.vector(b));
+                assert_eq!(
+                    fast.to_bits(),
+                    slow.to_bits(),
+                    "node {a} to {b}: fast {fast} != slow {slow}"
+                );
+            }
+        }
+
+        // And the query path, including a query that is not in the graph.
+        let queries = corpus(20, dims);
+        for q in &queries {
+            let qnorm = norm_of(q);
+            for i in 0..g.len() {
+                let fast = g.distance_to(i, q, qnorm);
+                let slow = 1.0 - Similarity::Cosine.score(g.vector(i), q);
+                assert_eq!(fast.to_bits(), slow.to_bits(), "query path differs at {i}");
+            }
+        }
+    }
+
+    /// A zero vector has no direction. Both paths must agree that it is
+    /// maximally far rather than one of them producing a NaN.
+    #[test]
+    fn a_zero_vector_is_handled_the_same_on_both_paths() {
+        let dims = 8;
+        let vectors = [vec![0.0f32; dims], vec![1.0f32; dims]];
+        let points: Vec<Point<'_>> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Point {
+                doc: i as u32,
+                vector: v,
+            })
+            .collect();
+        let g = Hnsw::build(points, dims, Similarity::Cosine);
+        for a in 0..2 {
+            for b in 0..2 {
+                let fast = g.distance(a, b);
+                let slow = 1.0 - Similarity::Cosine.score(g.vector(a), g.vector(b));
+                assert_eq!(fast.to_bits(), slow.to_bits());
+                assert!(!fast.is_nan());
+            }
+        }
+    }
+
+    /// A graph read back from disk must answer identically. `norms` is not
+    /// written, so this is what catches a `load` that forgets to rebuild it
+    /// -- without this the field is empty and the first query panics.
+    #[test]
+    fn a_loaded_graph_has_its_derived_norms() {
+        let dims = 32;
+        let vectors = corpus(300, dims);
+        let points: Vec<Point<'_>> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Point {
+                doc: i as u32,
+                vector: v,
+            })
+            .collect();
+        let g = Hnsw::build(points, dims, Similarity::Cosine);
+
+        let mut buf = Vec::new();
+        g.write_to(&mut buf).unwrap();
+        let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
+
+        assert_eq!(back.norms.len(), g.norms.len(), "norms were not rebuilt");
+        assert_eq!(back.norms, g.norms);
+        let q = &corpus(1, dims)[0];
+        assert_eq!(g.search(q, 10, 64), back.search(q, 10, 64));
+    }
 
     /// A deterministic pseudo-random corpus, so a recall figure is a fact
     /// about the graph and not about today's dice.

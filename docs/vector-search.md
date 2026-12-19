@@ -86,8 +86,29 @@ and its quality has room to improve.
 
 ### Why it is not switched on
 
-It builds at about **1,500 vectors per second** (5,000 vectors in 2.5 s;
-50,000 in 34 s). hnswlib builds at 20,000–50,000 per second.
+It builds at about **2,100 vectors per second** (5,000 vectors in 2.0 s;
+50,000 in 26 s). hnswlib builds at 20,000–50,000 per second.
+
+That is 1.6x faster than it was, from precomputing vector norms instead of
+recomputing them inside the distance function. Cosine needs the length of
+both operands, and `Similarity::score` recomputed both on every call --
+three passes over the vectors where one will do, repeated for every
+comparison in a build that makes hundreds per node. The lengths are now
+computed once per vector, and the query's once per search rather than once
+per node visited.
+
+Every recall figure in the tables above is unchanged, which is the point:
+the arithmetic is bit-identical, not approximately equal. A test asserts
+that against `Similarity::score` for every pair in a graph, comparing
+`to_bits()` rather than a tolerance -- a one-bit difference can reorder two
+nearly tied candidates, which changes an edge, which changes the graph, and
+reproducibility is what this index was written from scratch to get. The
+norms are derived rather than stored, so the on-disk format did not change;
+`load` recomputes them in one pass.
+
+It does not close the gap. hnswlib is still an order of magnitude faster,
+and the remaining difference is not a constant factor to shave: it builds
+on many threads, and this builds on one.
 
 A graph built lazily on the first query that needs it would mean a first query
 that takes eleven minutes on a million vectors. So turning this on needs the
