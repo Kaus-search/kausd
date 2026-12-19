@@ -221,6 +221,19 @@ pub struct Config {
     #[arg(long, env = "KAUS_DOC_CACHE_ENTRIES", default_value_t = 0)]
     pub doc_cache_entries: usize,
 
+    /// Resident document-store memory per shard, in bytes. `0` is no budget.
+    ///
+    /// The byte-denominated form of `--doc-cache-entries`, and usually the
+    /// one you want: a record count bounds how many documents are resident,
+    /// so the memory it implies depends on how large they are -- which is a
+    /// property of the data rather than of the machine being sized.
+    ///
+    /// Counts bodies on the heap plus an estimate of per-record overhead. A
+    /// spilled body is on disk and is not counted. Set both and whichever
+    /// binds first wins.
+    #[arg(long, env = "KAUS_DOC_CACHE_BYTES", default_value_t = 0)]
+    pub doc_cache_bytes: u64,
+
     /// Write streams per index.
     ///
     /// A stream is one write-ahead log, one writer and one apply gate. A write
@@ -696,6 +709,7 @@ impl Config {
             writer_heap_mb: 0,
             // Unbounded: hold every record, as before.
             doc_cache_entries: 0,
+            doc_cache_bytes: 0,
             write_streams: 1,
             cursor_secret: Some("kaus-test-cursor-secret".to_string()),
             kafka_brokers: None,

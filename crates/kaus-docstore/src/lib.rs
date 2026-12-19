@@ -189,6 +189,32 @@ struct Record {
     touched: Arc<AtomicU64>,
 }
 
+impl Body {
+    /// Bytes this body occupies **in memory**.
+    ///
+    /// A spilled body is on disk and counts as nothing here, which is the
+    /// honest answer for a memory budget and the reason the figure is not
+    /// simply the document's size: spilling is how a large body stops
+    /// costing resident memory in the first place.
+    fn heap_bytes(&self) -> u64 {
+        match self {
+            Body::Plain(b) | Body::Packed(b) => b.len() as u64,
+            Body::Spilled { .. } => 0,
+        }
+    }
+}
+
+/// What one record costs beyond its body: the `Record` itself, the `Arc<str>`
+/// id with its header, the `AtomicU64` behind another `Arc`, and the
+/// `HashMap` bucket holding them.
+///
+/// An estimate, deliberately. The alternative is measuring the allocator,
+/// which a store cannot do portably, and a budget that ignored per-record
+/// overhead would be wrong by the largest factor exactly where it matters
+/// most -- many small documents, which is the case that makes a record count
+/// a bad proxy for memory in the first place.
+const RECORD_OVERHEAD_BYTES: u64 = 96;
+
 /// Parse a stored body back into a `Value`.
 ///
 /// Only bytes that `serde_json` itself produced, or that were validated on the
@@ -259,6 +285,20 @@ pub struct MemDocStore {
     /// [`MemDocStore::set_capacity`] for what setting it changes and what
     /// the caller then owes.
     capacity: Option<usize>,
+    /// A memory budget, in bytes, as an alternative to a record count.
+    ///
+    /// `--doc-cache-entries` bounds how many records are resident, so the
+    /// memory it implies depends on how big they are -- which the person
+    /// sizing the machine does not control and often does not know. This
+    /// bounds the thing they actually have.
+    capacity_bytes: Option<u64>,
+    /// Resident bytes per shard, maintained under that shard's write lock.
+    ///
+    /// Kept rather than summed on demand: the scan this would replace is
+    /// linear in the shard, and doing it per write is the cliff the batched
+    /// eviction below exists to avoid (38,686 documents a second before the
+    /// cap, 4,222 after, measured).
+    shard_bytes: Box<[AtomicU64]>,
     /// Commit generations the index has completed. A record written in this
     /// generation or later is pinned, because the index cannot answer for it
     /// yet and dropping it would lose an acknowledged write.
@@ -294,6 +334,8 @@ impl MemDocStore {
             spill: None,
             compacting: AtomicBool::new(false),
             capacity: None,
+            capacity_bytes: None,
+            shard_bytes: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
             committed_through: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             clock: AtomicU64::new(0),
@@ -461,6 +503,49 @@ impl MemDocStore {
         self.capacity = entries;
     }
 
+    /// Bound the store by resident bytes instead of, or as well as, records.
+    ///
+    /// Whichever bound binds first wins: a store given both evicts when
+    /// either is passed. Everything [`MemDocStore::set_capacity`] says about
+    /// the caller owing a fallback, the commit interlock, and snapshots
+    /// applies here unchanged -- this changes what counts as full, not what
+    /// being full means.
+    pub fn set_capacity_bytes(&mut self, bytes: Option<u64>) {
+        self.capacity_bytes = bytes;
+    }
+
+    /// Resident bytes across every shard: bodies on the heap plus an
+    /// estimate of per-record overhead. Spilled bodies are on disk and are
+    /// not counted; [`MemDocStore::spill_bytes`] reports those.
+    pub fn resident_bytes(&self) -> u64 {
+        self.shard_bytes
+            .iter()
+            .map(|b| b.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Both maintained under the shard's write lock, so `Relaxed` is enough:
+    /// the lock is the ordering.
+    fn add_bytes(&self, shard: usize, n: u64) {
+        self.shard_bytes[shard].fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn sub_bytes(&self, shard: usize, n: u64) {
+        // Saturating rather than wrapping. A mismatched add and subtract is a
+        // bug, and an underflow here would turn it into a store that believes
+        // it holds sixteen exabytes and evicts everything on the next write.
+        let slot = &self.shard_bytes[shard];
+        let mut cur = slot.load(Ordering::Relaxed);
+        while let Err(actual) = slot.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(n),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            cur = actual;
+        }
+    }
+
     /// The index has committed every write up to and including `generation`,
     /// so records written in or before it may now be evicted.
     ///
@@ -486,11 +571,13 @@ impl MemDocStore {
     ///
     /// Returns whether it inserted.
     pub fn hydrate(&self, id: &DocId, version: Version, value: serde_json::Value) -> Result<bool> {
-        let mut guard = self.shards[self.shard_of(id)].write();
+        let idx = self.shard_of(id);
+        let mut guard = self.shards[idx].write();
         if guard.contains_key(id.as_str()) {
             return Ok(false);
         }
         let (body, _) = self.encode(serde_json::to_vec(&value)?)?;
+        self.add_bytes(idx, body.heap_bytes() + RECORD_OVERHEAD_BYTES);
         guard.insert(
             Arc::from(id.as_str()),
             Record {
@@ -508,7 +595,7 @@ impl MemDocStore {
     /// Whether this store has a cap, and is therefore a cache whose misses
     /// a caller must answer from the index rather than treat as absence.
     pub fn is_bounded(&self) -> bool {
-        self.capacity.is_some()
+        self.capacity.is_some() || self.capacity_bytes.is_some()
     }
 
     /// Records resident now.
@@ -525,11 +612,23 @@ impl MemDocStore {
     /// per shard, so a pathological id distribution evicts sooner than it
     /// strictly must. Ids are hashed, so that distribution does not arise by
     /// accident.
-    fn evict_shard(&self, shard: &mut Shard) {
-        let Some(capacity) = self.capacity else {
+    fn evict_shard(&self, idx: usize, shard: &mut Shard) {
+        if self.capacity.is_none() && self.capacity_bytes.is_none() {
             return;
+        }
+        // Whichever bound binds first. A store given both is full when
+        // either says so, which is what someone who set both meant: a record
+        // count to bound the table and a byte budget to bound the bodies.
+        let per_shard = match self.capacity {
+            Some(c) => (c / self.shards.len()).max(1),
+            None => usize::MAX,
         };
-        let per_shard = (capacity / self.shards.len()).max(1);
+        let bytes_per_shard = match self.capacity_bytes {
+            Some(b) => (b / self.shards.len() as u64).max(1),
+            None => u64::MAX,
+        };
+        let resident = self.shard_bytes[idx].load(Ordering::Relaxed);
+        let over_bytes = resident > bytes_per_shard;
         // Evict in batches, down to the cap but only once the shard has drifted
         // a slice above it.
         //
@@ -544,8 +643,11 @@ impl MemDocStore {
         // A batch amortises that scan over the whole slice. The store may sit
         // this fraction above its cap between batches, which is the price:
         // --doc-cache-entries buys a bound, not an exact size.
-        let slack = (per_shard / EVICTION_SLACK_DIVISOR).max(1);
-        if shard.len() <= per_shard + slack {
+        let slack = per_shard
+            .checked_div(EVICTION_SLACK_DIVISOR)
+            .unwrap_or(0)
+            .max(1);
+        if shard.len() <= per_shard.saturating_add(slack) && !over_bytes {
             return;
         }
         let floor = self.committed_through.load(Ordering::Acquire);
@@ -560,7 +662,21 @@ impl MemDocStore {
             // cap is the right answer: the alternative is losing a write.
             return;
         }
-        let want = (shard.len() - per_shard).min(candidates.len());
+        // How many to drop: enough to get under the record cap, and enough
+        // to get under the byte budget. The byte figure is derived from the
+        // shard's mean record size rather than by summing the victims --
+        // choosing exactly the right set by size would mean sorting by size
+        // and by coldness at once, and evicting a slightly wrong number of
+        // the coldest records is a better trade than evicting the wrong
+        // records.
+        let by_count = shard.len().saturating_sub(per_shard);
+        let by_bytes = if over_bytes {
+            let mean = (resident / shard.len().max(1) as u64).max(1);
+            ((resident - bytes_per_shard).div_ceil(mean)) as usize
+        } else {
+            0
+        };
+        let want = by_count.max(by_bytes).min(candidates.len());
         // The `want` coldest, not a total order: we never look at the rest, and
         // selection is linear where a sort is linearithmic.
         if want < candidates.len() {
@@ -572,6 +688,7 @@ impl MemDocStore {
                 // The body's bytes in the spill file are reachable only
                 // through this record, so they become garbage with it.
                 self.release(&rec.body);
+                self.sub_bytes(idx, rec.body.heap_bytes() + RECORD_OVERHEAD_BYTES);
             }
         }
         // Removing entries does not shrink the table: a `HashMap` keeps the
@@ -885,7 +1002,8 @@ impl DocStore for MemDocStore {
         value: serde_json::Value,
         if_version: Option<Version>,
     ) -> Result<Version> {
-        let mut guard = self.shards[self.shard_of(id)].write();
+        let idx = self.shard_of(id);
+        let mut guard = self.shards[idx].write();
         let current = guard.get(id.as_str()).map(|r| r.version).unwrap_or(0);
 
         match if_version {
@@ -913,10 +1031,13 @@ impl DocStore for MemDocStore {
                 // The body being replaced is now unreachable; if it was in the
                 // file, its bytes are garbage from here on.
                 self.release(&rec.body);
+                self.sub_bytes(idx, rec.body.heap_bytes());
+                self.add_bytes(idx, body.heap_bytes());
                 rec.version = version;
                 rec.body = body;
             }
             None => {
+                self.add_bytes(idx, body.heap_bytes() + RECORD_OVERHEAD_BYTES);
                 guard.insert(
                     Arc::from(id.as_str()),
                     Record {
@@ -932,7 +1053,7 @@ impl DocStore for MemDocStore {
         }
         // While the write lock is still held: the shard was just grown, and
         // this is the one place that knows it.
-        self.evict_shard(&mut guard);
+        self.evict_shard(idx, &mut guard);
         // The shard lock is released before training, which takes every shard's
         // write lock in turn and would otherwise deadlock against this one.
         drop(guard);
@@ -946,10 +1067,12 @@ impl DocStore for MemDocStore {
     }
 
     fn delete(&self, id: &DocId) -> Result<bool> {
-        let mut guard = self.shards[self.shard_of(id)].write();
+        let idx = self.shard_of(id);
+        let mut guard = self.shards[idx].write();
         let existed = match guard.remove(id.as_str()) {
             Some(rec) => {
                 self.release(&rec.body);
+                self.sub_bytes(idx, rec.body.heap_bytes() + RECORD_OVERHEAD_BYTES);
                 true
             }
             None => false,
@@ -976,7 +1099,10 @@ impl DocStore for MemDocStore {
         // happened to be resident -- a file that looks complete and is not,
         // which is worse than no file. The index holds body and version
         // both, so it is the thing to snapshot instead.
-        if self.capacity.is_some() {
+        // Either cap. A byte budget makes this a cache for exactly the same
+        // reason a record count does, and checking only one of them would
+        // write the short snapshot this refusal exists to prevent.
+        if self.is_bounded() {
             return Err(KausError::Storage(
                 "this document store has a resident cap, so it is a cache and \
                  not the record of what exists: snapshot the index instead, \

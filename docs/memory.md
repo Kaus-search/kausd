@@ -193,9 +193,82 @@ term on the id field, which is an index read rather than a hash lookup.
 **It is off by default.** Every existing deployment keeps today's behaviour
 exactly: everything resident, nothing evicted, snapshots as before.
 
+## A budget in bytes, which is what you actually have
+
+`--doc-cache-entries` bounds *records*. The memory that implies depends on how
+large they are, which is a property of the data rather than of the machine
+being sized -- and the gap is not small. A million 130-byte records is 130 MB;
+a million 8 KB records is 8 GB. Someone setting the flag to fit a 16 GB box has
+to know their mean document size, and has to re-derive it whenever the data
+changes shape.
+
+`--doc-cache-bytes` bounds the thing the box actually has:
+
+```
+kausd --data-dir ./data --doc-cache-bytes 2147483648   # 2 GiB per shard
+```
+
+Set both and whichever binds first wins, which is what setting both means: a
+record count to bound the table, a byte budget to bound the bodies.
+
+What it counts, precisely:
+
+- **Bodies on the heap**, after compression. A body that compressed to 400
+  bytes counts 400, not its original size.
+- **Plus an estimate of per-record overhead**, currently 96 bytes: the record
+  struct, the id and its `Arc` header, the touch counter, and the hash
+  bucket. An estimate rather than a measurement, because a store cannot
+  portably ask the allocator -- but a budget that ignored it would be wrong by
+  the largest factor exactly where a record count is already worst, which is
+  many small documents.
+- **Not spilled bodies.** A spilled body is on disk; that is the point of
+  spilling. `GET /_stats` reports those separately.
+
+## Both caps are per index shard, which multiplies
+
+This is the part that surprises people, and it is worth stating plainly
+because the flag names do not say it.
+
+The figure you give is **each shard's store**, not the index's total. A
+sixteen-shard index with `--doc-cache-entries 1000000` will hold up to
+**sixteen million** records, not one million. The same goes for
+`--doc-cache-bytes`.
+
+Within one shard's store the figure is then divided again across the 64 lock
+shards, each getting its share. That division is internal and does not change
+the total -- a store given a million holds about a million. It is only the
+per-index-shard multiplication that changes what you get, and only that one
+you need to do arithmetic for:
+
+```
+memory you are budgeting = --doc-cache-bytes x number of index shards
+```
+
+It works this way because each shard's store is independent, with its own
+locks and its own eviction. A cap shared across shards would need coordination
+on every write, which is the contention the sharding exists to avoid. The
+honest trade is that the flag is per shard and you multiply.
+
+## What it will not do
+
+Three limits worth knowing before you plan around it:
+
+- **Turning a cap on does not shrink an index that is already resident.** The
+  store evicts on write, so a shard taking no writes stays as large as it was.
+  Nothing walks the store to bring it down to a newly-lowered cap.
+- **Nothing adapts.** The figure is the figure; the store does not grow into
+  spare memory or back off under pressure. Sizing it is yours to do.
+- **A miss costs an index lookup.** `GET /_stats` reports the hit rate, which
+  is the number to watch: a cap low enough to miss often turns every `get`
+  into a search, and the cost of that under concurrent load has not been
+  measured here.
+
 ## So what should you set it to
 
 Leave it unset below a few tens of millions of documents: 130 bytes each is
 not worth managing, and the engine is simpler with one less thing to be wrong
-about. Above that, set it to whatever number of records you are willing to
-spend memory on and let the index carry the rest.
+about.
+
+Above that, prefer `--doc-cache-bytes`. Take the memory you are willing to
+spend, divide by the number of shards in the index, and give that. Then watch
+the hit rate and raise it if you are missing more than you like.

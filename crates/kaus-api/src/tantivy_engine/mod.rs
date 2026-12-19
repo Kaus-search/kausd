@@ -124,6 +124,7 @@ pub struct EngineOptions {
     ///
     /// Not worth setting below a few tens of millions of documents.
     pub doc_cache_entries: Option<usize>,
+    pub doc_cache_bytes: Option<u64>,
     /// Tantivy writer heap, per index.
     pub writer_heap_bytes: usize,
     /// Tantivy indexing threads per index. See `kaus_index::DEFAULT_WRITER_THREADS`.
@@ -209,6 +210,7 @@ impl Default for EngineOptions {
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             // Unbounded: today's behaviour, unchanged.
             doc_cache_entries: None,
+            doc_cache_bytes: None,
             writer_heap_bytes: kaus_index::DEFAULT_WRITER_HEAP_BYTES,
             peers: BTreeMap::new(),
             writer_threads: kaus_index::DEFAULT_WRITER_THREADS,
@@ -2396,6 +2398,7 @@ impl TantivyEngine {
             };
             // The cap is per shard, because each shard has its own store.
             docs.set_capacity(self.opts.doc_cache_entries);
+            docs.set_capacity_bytes(self.opts.doc_cache_bytes);
             docs
         });
         let index = Arc::new(KausIndex::open_with(

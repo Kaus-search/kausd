@@ -492,6 +492,10 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
                     0 => None,
                     n => Some(n),
                 },
+                doc_cache_bytes: match cfg.doc_cache_bytes {
+                    0 => None,
+                    n => Some(n),
+                },
                 writer_heap_bytes: match cfg.writer_heap_mb {
                     // Leave the engine's own default in place.
                     0 => kaus_api::EngineOptions::default().writer_heap_bytes,

@@ -872,3 +872,98 @@ fn a_compacted_store_still_persists_and_restores() {
         assert_eq!(back.get(&id(&format!("d{i}"))).unwrap(), Some((2, doc(i))));
     }
 }
+
+// --------------------------------------------------------------------------
+// a byte budget, not a record count (#45)
+// --------------------------------------------------------------------------
+
+/// The same number of writes, with bodies two orders of magnitude apart,
+/// must settle at roughly the same *bytes* and very different counts.
+///
+/// That is the whole of #45 item 1: `--doc-cache-entries` bounds records, so
+/// the memory it implies depends on how big they are, which is a property of
+/// the data rather than of the machine being sized.
+#[test]
+fn a_byte_budget_bounds_memory_whatever_the_records_weigh() {
+    fn settle(body_len: usize, budget: u64) -> (usize, u64) {
+        let mut store = MemDocStore::new();
+        store.set_capacity_bytes(Some(budget));
+        let filler = "x".repeat(body_len);
+        for i in 0..3000u64 {
+            store
+                .put(&id(&format!("d{i}")), json!({"t": filler}), None)
+                .unwrap();
+            // Records newer than the last commit are pinned, so without a
+            // commit nothing is evictable and the budget cannot bind.
+            // `committed_through` also advances the store's own generation,
+            // so this must be the generation the store is actually at: a
+            // large constant would pin every record written afterwards.
+            store.committed_through(store.generation.load(Ordering::Acquire));
+        }
+        (store.count(), store.resident_bytes())
+    }
+
+    const BUDGET: u64 = 1024 * 1024;
+    let (small_n, small_b) = settle(16, BUDGET);
+    let (large_n, large_b) = settle(4096, BUDGET);
+
+    // Eviction is batched and the per-record overhead is an estimate, so
+    // this is an order-of-magnitude check rather than an exact one.
+    for (what, bytes) in [("16-byte", small_b), ("4096-byte", large_b)] {
+        assert!(
+            bytes <= BUDGET * 3,
+            "{what} bodies settled at {bytes} against a {BUDGET} budget"
+        );
+    }
+    // And the count is what moves. Were this a record cap in disguise, the
+    // two would settle at the same number of documents.
+    assert!(
+        small_n > large_n * 2,
+        "16-byte and 4096-byte bodies settled at {small_n} and {large_n} \
+         records, which is a record count rather than a byte budget"
+    );
+}
+
+/// A byte-capped store is a cache for the same reason a record-capped one
+/// is, so it must refuse to snapshot. The refusal checked only `capacity`
+/// until the byte budget was added, which would have written a file that
+/// looks complete and is not.
+#[test]
+fn a_byte_capped_store_refuses_to_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemDocStore::new();
+    store.set_capacity_bytes(Some(4096));
+    store.put(&id("a"), json!({"t": "x"}), None).unwrap();
+    let err = store
+        .persist(&dir.path().join("snap"))
+        .expect_err("a byte-capped store wrote a snapshot");
+    assert!(format!("{err}").contains("cache"), "{err}");
+}
+
+/// Replacing a document must not leak its old body's bytes into the total,
+/// and deleting must give them back. A mismatched add and subtract here is
+/// a store that slowly believes it is full and evicts everything.
+#[test]
+fn the_byte_total_follows_replacements_and_deletes() {
+    let mut store = MemDocStore::new();
+    store.set_capacity_bytes(Some(u64::MAX));
+    let big = json!({"t": "x".repeat(4096)});
+    let small = json!({"t": "y"});
+
+    store.put(&id("a"), big, None).unwrap();
+    let after_big = store.resident_bytes();
+    store.put(&id("a"), small, None).unwrap();
+    let after_small = store.resident_bytes();
+    assert!(
+        after_small < after_big,
+        "replacing a 4 KiB body with a 1-byte one did not shrink the total: \
+         {after_big} then {after_small}"
+    );
+
+    store.delete(&id("a")).unwrap();
+    assert_eq!(
+        store.resident_bytes(),
+        0,
+        "deleting the only document left bytes behind"
+    );
+}
