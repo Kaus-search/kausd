@@ -7,6 +7,55 @@ you.
 
 ## Unreleased
 
+### Breaking: a key the server does not read is now an error
+
+Until now it was dropped in silence. The request was accepted, the
+response looked right, and the option you asked for simply did not
+happen. Every wire-format bug found in this project has been that shape:
+
+- `sort` reads `desc`. Elasticsearch spells it `order`. Sending `order`
+  sorted by the default and said nothing. The docs call this the most
+  dangerous trap in the API, which it was, because the only way to find
+  it was to notice the results were wrong.
+- `const_score` reads `boost`. Sending `score` returned 200 with every
+  hit scored 1.0 -- in the one query whose entire purpose is to set the
+  score.
+- `term` ignored `case_insensitive` until this release, answering
+  case-sensitively with no indication it had not done what was asked.
+
+A request body now names the key it does not recognise and lists the ones
+it does. This also brings Kaus closer to Elasticsearch, which refuses an
+unknown key in a search body rather than ignoring it.
+
+**The persisted formats stay lenient, deliberately.** The write log
+(`WriteOp`, `UpdateOp`, `CounterOp`) and the stored mapping
+(`IndexSchema` and everything inside it) are read back from disk, and a
+key written by a newer version must leave an existing index openable and
+an existing log replayable. Refusing there would turn a typo-catcher into
+a way to lose data on a downgrade. So the mapping is checked at the HTTP
+boundary instead, where the JSON is still a request and nothing has been
+written: `PUT /v1/indices/{name}` now refuses an unknown key at the
+schema level, on a field, on a counter and on an analyzer, and checks
+field options against the field's own type, so `"analyser"` for
+`"analyzer"` and `dims` on a keyword are both named rather than dropped.
+
+The first thing the check caught was this repository's own test suite:
+`crates/kaus-api/tests/scroll.rs` had been sending `{"field": "id",
+"order": "asc"}` for as long as it existed. The key was dropped, the sort
+fell back to its default, the default happened to be the same ascending
+order, and seven tests passed for the wrong reason.
+
+Two notes on scope. `FieldDef` itself cannot carry the check -- its type
+is `#[serde(flatten)]`, which serde cannot combine with
+`deny_unknown_fields` -- so its type-specific options are covered by the
+boundary check instead. And the Elasticsearch-compatible API is
+unaffected: it builds a `SearchRequest` in Rust rather than deserializing
+one, and goes on reporting unknown keys through `kaus_notes` the way an
+ES client expects.
+
+If you were relying on the old behaviour to pass extra keys through, the
+error names each one.
+
 **`term` takes `case_insensitive`.** `prefix`, `regexp` and `wildcard`
 have taken it since they were written; `term` declared no such field, so
 the key was read off the request and dropped. The request was accepted and

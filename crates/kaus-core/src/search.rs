@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     pub index: String,
     #[serde(default = "match_all")]
@@ -67,6 +68,7 @@ fn default_size() -> usize {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SortKey {
     /// Field name, `_score`, or `_expr` with `expr` set.
     pub field: String,
@@ -83,6 +85,7 @@ pub struct SortKey {
 /// Keep only the best documents per group. `inner_hits` additionally returns the
 /// next best few within each group.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Collapse {
     pub field: String,
     #[serde(default)]
@@ -90,7 +93,7 @@ pub struct Collapse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Aggregation {
     Terms {
         field: String,
@@ -187,6 +190,7 @@ pub enum Aggregation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilterBucket {
     pub key: String,
     pub query: crate::query::Query,
@@ -208,6 +212,7 @@ fn default_percents() -> Vec<f64> {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RangeBucket {
     #[serde(default)]
     pub key: Option<String>,
@@ -241,6 +246,7 @@ pub struct RangeBucket {
 /// over the merged set, so an expression whose value depends on documents
 /// from other shards is not supported.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rerank {
     /// The expression that re-scores a survivor. `score()` is the first
     /// phase's score, so `score() * saturation(counter("likes"), 50.0)`
@@ -278,6 +284,7 @@ pub struct Hit {
 /// highlight that silently dropped `number_of_fragments` would return one
 /// fragment where the caller asked for five and look like a bug in their code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Highlight {
     /// Field name to its settings, in request order.
     pub fields: BTreeMap<String, HighlightField>,
@@ -289,6 +296,7 @@ pub struct Highlight {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HighlightField {
     /// Longest fragment to return, in characters. Elasticsearch counts this in
     /// characters too, though it calls it `fragment_size`.

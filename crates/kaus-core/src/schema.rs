@@ -108,6 +108,9 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+// No `deny_unknown_fields` here, unlike its neighbours: the field type is
+// `#[serde(flatten)]`, and serde cannot combine the two. The flattened
+// keys arrive as unknown ones and `{"type": "text"}` stops parsing.
 pub struct FieldDef {
     pub name: String,
     #[serde(flatten)]

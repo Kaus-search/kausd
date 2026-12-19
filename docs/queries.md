@@ -2894,6 +2894,21 @@ unstored fields where you replace whole documents with `index`.
 
 Explicit ordering, including on a missing field.
 
+A sort key is `{"field": "...", "desc": true}`. **It is `desc`, not
+`order`.** Elasticsearch spells it `order`, and until 1.6.8 sending the
+Elasticsearch spelling was accepted and ignored: the key was dropped, the
+sort fell back to ascending, and nothing in the response said so. From
+1.6.8 the server names the key it does not recognise and lists the ones
+it does, here and everywhere else in a request body. The same went for
+`const_score`'s `score` (it reads `boost`) and for every other key the
+server does not read.
+
+The checking stops at the door. The stored mapping and the write log are
+read back from disk, so they still accept a key they do not know: an
+index written by a newer version has to stay openable. The create-index
+body is checked at the HTTP boundary instead, which catches `"analyser"`
+for `"analyzer"` without making an old index unreadable.
+
 ### `sort_date_desc`
 
 Both engines must return the same documents in the same order.

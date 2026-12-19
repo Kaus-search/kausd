@@ -77,7 +77,11 @@ impl Fixture {
         serde_json::from_value(serde_json::json!({
             "index": "t",
             "size": size,
-            "sort": [{"field": "id", "order": "asc"}],
+            // `desc`, not `order`. This test sent the Elasticsearch
+            // spelling for as long as it existed; the key was dropped and
+            // the sort fell back to its default, which happened to be the
+            // same ascending order, so nothing ever failed.
+            "sort": [{"field": "id", "desc": false}],
         }))
         .expect("request")
     }
