@@ -23,6 +23,20 @@ note() {
   fail=1
 }
 
+# kausd's own image, in the README's "no clone" one-liner. The most
+# copied command in the project and the one nothing was checking: it is
+# not under operator/, so the loops below never looked at it, and a
+# release that bumped the workspace version left it pointing at the
+# previous one.
+while IFS= read -r line; do
+  file=${line%%:*}; rest=${line#*:}; ln=${rest%%:*}
+  got=$(printf '%s' "$line" | grep -oE 'kausd:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
+  [ -n "$got" ] || continue
+  [ "$want" = "$got" ] || note "$file:$ln pulls kausd:$got" "$got"
+done < <(grep -rnE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' \
+           --include='*.md' --include='*.yml' --include='*.yaml' . \
+           2>/dev/null | grep -v '^\./target/')
+
 # The operator's own image, in the Deployment that installs it.
 got=$(grep -oE 'ghcr\.io/kaus-search/kaus-operator:[^ ]+' operator/deploy/deployment.yaml \
       | head -1 | cut -d: -f2)
@@ -43,4 +57,4 @@ done < <(grep -rnE '^\s*version: "[0-9]+\.[0-9]+\.[0-9]+"' \
            operator/examples/*.yaml operator/README.md)
 
 [ "$fail" -eq 0 ] || exit 1
-echo "operator version pins: every one matches the workspace version, $want"
+echo "version pins (kausd and operator): every one matches the workspace version, $want"
