@@ -13,6 +13,7 @@ wrong, and every one that came from an instrument was right.
 - [What it was](#what-it-was)
 - [Write streams](#write-streams)
 - [The commit that multiplied](#the-commit-that-multiplied)
+- [The commit that was also an fsync](#the-commit-that-was-also-an-fsync)
 - [The delete that came back](#the-delete-that-came-back)
 - [The tombstone nobody needed](#the-tombstone-nobody-needed)
 - [Where the ceiling actually is](#where-the-ceiling-actually-is)
@@ -69,9 +70,13 @@ threads, so raising the count quietly shrank each thread's share to the
 15 MB minimum and made it worse. Held at 128 MB a thread: two threads gave
 67,566 docs/s, four gave 67,988.
 
-**Not the fsync.** Three durability settings at sixteen streams: `always`
-67,646, `interval` 59,580, `never` 59,016. The strictest was the fastest,
-which is another way of saying the difference is noise.
+**Not the fsync** — *the write-ahead log's*. Three durability settings at
+sixteen streams: `always` 67,646, `interval` 59,580, `never` 59,016. The
+strictest was the fastest, which is another way of saying the difference is
+noise. Say which fsync, because there is a second one and it was not
+measured here: the one inside a Tantivy commit, which scales with the shard
+count rather than the write rate. See
+[the commit that was also an fsync](#the-commit-that-was-also-an-fsync).
 
 **Not the uncommitted-writes map** -- the one real find that changed nothing.
 `pending_docs` was a single mutex taken for every indexed document, holding a
@@ -199,6 +204,86 @@ This is the part worth taking away. The lock fix was found by profiling, but the
 commit storm was invisible to the profiler -- the process was idle, waiting on a
 disk that was busy doing work nobody asked for. Different instrument, different
 bug.
+
+## The commit that was also an fsync
+
+The section above made sixteen writers commit once instead of sixteen times.
+This one is about what that one commit costs, and it is the first thing on
+this page whose answer **depends on the operating system**. Read the second
+half before you believe the first.
+
+A Tantivy commit does two jobs. It seals the in-memory segments and
+republishes `meta.json`, which is what makes documents findable, and it
+`fdatasync`s every file it wrote and then the directory, which is what makes
+them survive a power cut. Kaus needs the first once a second, per shard.
+Lucene splits them -- `refresh` is visibility, `flush` is durability and is
+rare -- which is why OpenSearch's indexing rate is flat across shard counts
+(49,219 at 4, 51,172 at 8, 48,114 at 16) and Kaus's was not.
+
+`kaus_index::Durability::OnDemand` takes the fsyncs out of the commit.
+Measured as an A/B of one binary against itself, one flag apart, 600,000
+documents in bulk requests of 2,000, seven interleaved repetitions, median:
+
+| shards | `--index-sync every-commit` | `--index-sync on-demand` | |
+|---:|---:|---:|---:|
+| 4 | 105,069 | 112,950 | +7.5% |
+| 8 | 88,306 | 105,349 | +19.3% |
+| 16 | 83,148 | 104,712 | +25.9% |
+
+The second column is the point, more than the third: it does not move with
+the shard count. Taking the fsync out is what makes Kaus's indexing flat the
+way OpenSearch's is, and the gap at sixteen shards was the fsync and not the
+sealing.
+
+**On a laptop.** Those figures are macOS on Apple silicon, where an fsync is
+`F_FULLFSYNC` -- a full device cache flush, which is an honest durability
+barrier and far more expensive than Linux's `fdatasync`, which returns once
+the data is handed to a drive that may still be holding it in a volatile
+cache. The same A/B on a Linux Xeon (Standard_D16s_v5, 16 vCPU, 62 GB,
+kernel 6.8), same binary, same harness, same seven repetitions:
+
+| shards | `every-commit` | `on-demand` | |
+|---:|---:|---:|---:|
+| 1 | 44,423 | 46,030 | +3.6% |
+| 4 | 42,455 | 44,463 | +4.7% |
+| 8 | 41,304 | 42,925 | +3.9% |
+| 16 | 40,912 | 42,615 | +4.2% |
+
+Four percent, and **flat** -- it does not grow with the shard count, which
+is the whole claim. Put the two machines side by side and the fall from 4
+shards to 16 decomposes cleanly:
+
+| | macOS | Linux |
+|---|---:|---:|
+| fall, 4 -> 16, committing durably | -20.9% | -3.6% |
+| fall, 4 -> 16, commit on demand | -7.3% | -4.2% |
+
+The part the fsync accounts for is almost all of the macOS penalty and none
+of the Linux one. What is left over is the same on both -- around seven
+percent and four percent, within the noise of each other -- so there is a
+second, smaller, platform-independent shard cost that this change does not
+touch and that nothing on this page has yet explained.
+
+Worth recording while looking: during a bulk load on that VM `kausd` used
+**1.3 of 16 cores** and the client used 5%. Neither the disk nor the client
+is the limit there; something serial is, and that is a larger number than
+anything in this section.
+
+Two things follow for anyone reading this to decide something.
+
+The optimisation is **not** a durability trade, whatever its size. The fsync
+inside a commit buys nothing Kaus relies on: a boot replaces the live index
+directory from the newest snapshot, and with no snapshot the writer replays
+the log from offset zero, so the directory is never the record of anything.
+What the fsync did buy, accidentally, was that the directory was always
+*openable*; `kaus_index::durability` is the interlock that replaces it, and
+an index directory left unsynced is discarded at boot rather than handed to
+a Tantivy that cannot read it.
+
+And the default is `every-commit`, on four percent. Changing how a server
+reaches the disk is not something to do for four percent, and the tables
+above are the argument for turning it on deliberately on a machine where you
+have measured it -- which, if you develop on a Mac, you probably should.
 
 ## The delete that came back
 

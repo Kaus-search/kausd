@@ -20,9 +20,9 @@ pub enum WalSync {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub enum IndexSync {
-    /// Every commit fsyncs, which is Tantivy's own behaviour and the
-    /// default. Buys nothing the write-ahead log has not already bought,
-    /// and is the default anyway: see `on-demand`.
+    /// Every commit fsyncs. Tantivy's own behaviour, and the default. It
+    /// buys nothing the write-ahead log has not already bought; the reason
+    /// it is still the default is under `on-demand`.
     EveryCommit,
     /// A commit is visible only; the device flush is skipped, which makes
     /// indexing throughput independent of the shard count.
