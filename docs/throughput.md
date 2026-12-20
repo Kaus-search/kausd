@@ -266,8 +266,12 @@ touch and that nothing on this page has yet explained.
 
 Worth recording while looking: during a bulk load on that VM `kausd` used
 **1.3 of 16 cores** and the client used 5%. Neither the disk nor the client
-is the limit there; something serial is, and that is a larger number than
-anything in this section.
+is the limit there, and the number is larger than anything in this section.
+It is not a new mystery -- [Where the ceiling actually is](#where-the-ceiling-actually-is)
+is the answer, and that harness loads one index. It is not fully accounted
+for either: one index with sixteen write streams reached 3.9 cores on the
+64-core machine and 1.3 on this one, and nobody has measured why those
+differ.
 
 Two things follow for anyone reading this to decide something.
 
@@ -284,6 +288,55 @@ And the default is `every-commit`, on four percent. Changing how a server
 reaches the disk is not something to do for four percent, and the tables
 above are the argument for turning it on deliberately on a machine where you
 have measured it -- which, if you develop on a Mac, you probably should.
+
+### The interlock, tested against a real power cut
+
+The paragraph above claims the fsync buys nothing Kaus relies on. That is a
+claim about recovery, and until now nothing had tested it against the thing
+it is a claim about: every crash test in this repository kills the process
+with `SIGKILL`, which leaves the page cache intact and so proves survival of
+process death and nothing about power loss.
+
+`scripts/power-loss-test.py` cuts the virtual power of a VM with
+`az vm stop --skip-shutdown` -- no ACPI, no chance to flush. Run against a
+node started with `--index-sync on-demand --wal-sync always` on the Linux
+Xeon above:
+
+| run | acknowledged | present afterwards |
+|---|---:|---:|
+| one cut | 1,500 | **1,500** |
+| five consecutive cuts, every generation re-checked after each | 1,500 | **1,500** |
+
+The interlock is visibly what did it, rather than the directory happening to
+survive. Every boot after a cut logged the discard and rebuilt:
+
+```
+WARN  the index directory was left unsynced by a previous run;
+      discarding it and rebuilding from the snapshot and the log
+INFO  snapshot restored  offsets={"wal": 1408}
+INFO  replayed log tails  replayed=92
+INFO  recovery complete   snapshots_restored=1 discarded_unsynced=1 replayed=92
+```
+
+Those 92 documents existed nowhere but the write-ahead log at the moment the
+power went. The index directory was deleted whole and they came back anyway,
+which is the invariant the whole mechanism rests on.
+
+**And the test can fail**, which is the part worth more than the two passes.
+The same harness, same VM, same cut, against a node deliberately started
+with `--wal-sync never`:
+
+```
+acknowledged: 1200    present after the power cut: 1116
+84 acknowledged documents did not survive: d1116, d1117, d1118 ...
+DURABILITY CLAIM IS FALSE
+```
+
+Eighty-four lost, and they are a contiguous tail -- precisely the end of the
+log that had not been forced to the device when the power went. So the cut
+really does destroy unsynced writes on this platform, the harness really
+does notice, and the two clean runs above are evidence rather than a test
+that cannot go red.
 
 ## The delete that came back
 
