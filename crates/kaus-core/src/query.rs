@@ -211,7 +211,34 @@ pub enum ScoreMode {
     Max,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One field of a `multi_match`, and its weight.
+///
+/// Two spellings, because Elasticsearch has one and Kaus had the other:
+///
+/// ```json
+/// {"fields": ["title", "body^2", {"field": "tags", "boost": 0.5}]}
+/// ```
+///
+/// A bare string is the field at boost 1.0, `name^n` is the field at boost
+/// `n`, and the object form is what Kaus accepted before. They mix freely in
+/// one array. The string forms exist because every request migrated from
+/// Elasticsearch is written that way, and refusing them -- which is what
+/// `invalid type: string "title", expected struct FieldBoost` did -- made the
+/// first thing anyone pasted fail for a reason that reads like a bug in the
+/// server rather than a difference in spelling.
+///
+/// **A field name containing a caret is unreachable through the string form.**
+/// The split is at the *last* caret and the suffix must parse as a finite
+/// `f32`, so `"a^b"` is an error naming the field rather than a silent boost
+/// of 1.0 -- `"title^tow"` for `"title^two"` would otherwise score nothing
+/// like what was asked for and say nothing. The object form imposes no such
+/// rule and reaches every possible name, which is what the error points at.
+///
+/// Serialising always produces the object form, for the same reason: it is
+/// the only one of the three that can round-trip every field name. A field
+/// genuinely named `a^2` written back out as the string `"a^2"` would read
+/// back as field `a` boosted by 2.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FieldBoost {
     pub field: String,
     #[serde(default = "one")]
@@ -219,6 +246,100 @@ pub struct FieldBoost {
 }
 fn one() -> f32 {
     1.0
+}
+
+/// `name`, or `name^boost`. The error is the message a caller sees.
+///
+/// Public because `kaus-es` parses the same syntax out of an Elasticsearch
+/// body and used to do it with its own `parse().unwrap_or(1.0)`, so the two
+/// layers disagreed about `"title^tow"`: a 400 here and a silent boost of
+/// one there, for the same five characters.
+impl std::str::FromStr for FieldBoost {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<FieldBoost, String> {
+        let Some((name, boost)) = s.rsplit_once('^') else {
+            return Ok(FieldBoost {
+                field: s.to_string(),
+                boost: 1.0,
+            });
+        };
+        if name.is_empty() {
+            return Err(format!(
+                "`{s}`: a multi_match field needs a name before the `^`"
+            ));
+        }
+        // `inf` and `NaN` parse as f32 and cannot be written in the object
+        // form, because JSON has no literal for either. Rejecting them here
+        // keeps the two spellings able to express exactly the same set of
+        // boosts; a NaN boost would otherwise poison every score it touched.
+        match boost.parse::<f32>() {
+            Ok(b) if b.is_finite() => Ok(FieldBoost {
+                field: name.to_string(),
+                boost: b,
+            }),
+            _ => Err(format!(
+                "`{s}`: `{boost}` is not a boost. A multi_match field is \
+                 `name`, or `name^2.5` for a weight; a field whose name \
+                 contains a `^` has to be written as \
+                 {{\"field\": \"{s}\", \"boost\": 1.0}}"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldBoost {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        d.deserialize_any(FieldBoostVisitor)
+    }
+}
+
+struct FieldBoostVisitor;
+
+impl<'de> serde::de::Visitor<'de> for FieldBoostVisitor {
+    type Value = FieldBoost;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(r#"a field name, "name^boost", or {"field": ..., "boost": ...}"#)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<FieldBoost, E> {
+        s.parse::<FieldBoost>().map_err(E::custom)
+    }
+
+    /// Written out rather than derived, because the derived one cannot be
+    /// reached from a visitor -- and because it accepted any key it did not
+    /// know, which is the hole `deny_unknown_fields` on `Query` closed one
+    /// level up. `{"field": "t", "boostt": 3}` used to be a silent boost of 1.
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> std::result::Result<FieldBoost, A::Error> {
+        use serde::de::Error;
+        let mut field: Option<String> = None;
+        let mut boost: Option<f32> = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "field" => {
+                    if field.is_some() {
+                        return Err(A::Error::duplicate_field("field"));
+                    }
+                    field = Some(map.next_value()?);
+                }
+                "boost" => {
+                    if boost.is_some() {
+                        return Err(A::Error::duplicate_field("boost"));
+                    }
+                    boost = Some(map.next_value()?);
+                }
+                other => return Err(A::Error::unknown_field(other, &["field", "boost"])),
+            }
+        }
+        Ok(FieldBoost {
+            field: field.ok_or_else(|| A::Error::missing_field("field"))?,
+            boost: boost.unwrap_or_else(one),
+        })
+    }
 }
 
 /// Edit distance. `Auto` tiers by term length, which is what users of other
@@ -425,5 +546,119 @@ mod highlight_text_tests {
         };
         assert_eq!(q.highlight_text("body"), ["red shoes"]);
         assert!(q.highlight_text("other").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod field_boost_tests {
+    //! `multi_match.fields` in all three spellings.
+    //!
+    //! Only the object form existed, and the string forms are what every
+    //! request migrated from Elasticsearch is written in, so the first body
+    //! anyone pasted came back `invalid type: string "title", expected
+    //! struct FieldBoost` -- which reads like the server is broken rather
+    //! than like two engines spelling one thing differently.
+
+    use super::*;
+
+    fn fields(json: &str) -> Vec<FieldBoost> {
+        let q: Query = serde_json::from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        match q {
+            Query::MultiMatch { fields, .. } => fields,
+            other => panic!("not a multi_match: {other:?}"),
+        }
+    }
+
+    fn err(json: &str) -> String {
+        serde_json::from_str::<Query>(json)
+            .map(|q| panic!("accepted: {q:?}"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn all_three_spellings_mix_in_one_array() {
+        let got = fields(
+            r#"{"type":"multi_match","text":"x",
+                "fields":["title","body^2",{"field":"tags","boost":0.5},
+                          {"field":"notes"}]}"#,
+        );
+        assert_eq!(
+            got,
+            vec![
+                FieldBoost {
+                    field: "title".into(),
+                    boost: 1.0
+                },
+                FieldBoost {
+                    field: "body".into(),
+                    boost: 2.0
+                },
+                FieldBoost {
+                    field: "tags".into(),
+                    boost: 0.5
+                },
+                FieldBoost {
+                    field: "notes".into(),
+                    boost: 1.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_caret_suffix_that_is_not_a_number_is_refused_by_name() {
+        // The reason the split is strict. `"title^tow"` is a typo for
+        // `"title^two"`, and the alternative -- Elasticsearch's own, and the
+        // one `kaus-es` used to use -- is to score it at boost 1.0 and say
+        // nothing, which is this repository's most-repeated bug.
+        let e = err(r#"{"type":"multi_match","text":"x","fields":["title^tow"]}"#);
+        assert!(e.contains("title^tow"), "{e}");
+        assert!(
+            e.contains("field"),
+            "the error must point at the object form: {e}"
+        );
+
+        // Not a number either: JSON cannot write these in the object form,
+        // so accepting them from a string would make the two spellings
+        // disagree about what a boost is.
+        for bad in ["title^inf", "title^NaN", "title^", "^2"] {
+            let json = format!(r#"{{"type":"multi_match","text":"x","fields":["{bad}"]}}"#);
+            err(&json);
+        }
+    }
+
+    #[test]
+    fn a_field_name_with_a_caret_is_reachable_through_the_object_form() {
+        // The documented escape hatch, and the reason serialising never
+        // produces a string: `"a^2"` written out and read back would become
+        // field `a` boosted by two.
+        let got = fields(r#"{"type":"multi_match","text":"x","fields":[{"field":"a^2"}]}"#);
+        assert_eq!(got[0].field, "a^2");
+        assert_eq!(got[0].boost, 1.0);
+
+        let round_tripped: FieldBoost =
+            serde_json::from_str(&serde_json::to_string(&got[0]).expect("serialise"))
+                .expect("deserialise");
+        assert_eq!(round_tripped, got[0]);
+    }
+
+    #[test]
+    fn the_string_form_round_trips_through_the_object_form() {
+        let got = fields(r#"{"type":"multi_match","text":"x","fields":["body^2"]}"#);
+        let text = serde_json::to_string(&got[0]).expect("serialise");
+        assert_eq!(text, r#"{"field":"body","boost":2.0}"#);
+        assert_eq!(
+            serde_json::from_str::<FieldBoost>(&text).expect("deserialise"),
+            got[0]
+        );
+    }
+
+    #[test]
+    fn a_key_the_object_form_does_not_read_is_an_error() {
+        // `Query` carries `deny_unknown_fields`; the derived `FieldBoost`
+        // did not, so a misspelt `boost` inside it was a silent boost of 1.
+        let e = err(r#"{"type":"multi_match","text":"x","fields":[{"field":"t","boostt":3}]}"#);
+        assert!(e.contains("boostt"), "{e}");
     }
 }

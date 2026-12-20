@@ -125,6 +125,39 @@ and silently stops matching. That is unchanged, now documented in
 [docs/queries.md](docs/queries.md), and the reason to store everything in an
 index you update in place.
 
+**`multi_match.fields` takes `["title", "body^2"]`.** It took a list of
+objects and nothing else, so the first multi-field search anyone migrated
+from Elasticsearch — which is where the caret spelling comes from — was
+refused at the parser:
+
+```console
+$ curl localhost:8080/v1/indices/t/_search -d '{"query":
+    {"type":"multi_match","fields":["title","body^2"],"text":"x"}}'
+{"error":{"type":"bad_request","message":"bad request: search request:
+  invalid type: string \"title\", expected struct FieldBoost"}}
+```
+
+That error describes an internal type, not the mistake, and the mistake is
+only a difference in spelling. All three forms now parse and mix freely in
+one array: `"title"` is the field at boost 1.0, `"title^2"` is the field at
+boost 2.0, and `{"field": "title", "boost": 2.0}` is what Kaus already took.
+
+Two deliberate edges. The split is at the **last** caret and what follows
+must be a finite number, so `"title^tow"` is refused by name rather than
+taken as the unboosted field — the compatibility routes used to do exactly
+that, accepting the typo and dropping the weight, which is invisible in the
+response. And a field name that genuinely contains a caret can only be
+written as an object: `{"field": "a^2"}` is that field, the string `"a^2"`
+is field `a` at boost 2. For the same reason every serialised form is the
+object form, which is the only one of the three that round-trips every
+field name — so a response or a stored named query reads back as what went
+in.
+
+The object form also stopped shrugging at a key it does not read:
+`{"field": "t", "boostt": 3}` was a silent boost of 1 and is now an error,
+as `deny_unknown_fields` on the query itself already made every other
+spelling mistake.
+
 ## 1.6.7 — 2026-12-18
 
 Two bugs in the operator install, both reported from a clean kind cluster.

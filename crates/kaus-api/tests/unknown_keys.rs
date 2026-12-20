@@ -55,6 +55,13 @@ fn a_query_variant_keeps_its_own_options() {
         r#"{"type":"term","field":"a","value":"b","case_insensitive":true}"#,
         r#"{"type":"match","field":"a","text":"b","operator":"and","fuzziness":2,"boost":2.0}"#,
         r#"{"type":"script_score","query":{"type":"match_all"},"expr":"1","mode":"sum","min_score":0.1}"#,
+        // `multi_match.fields` takes three spellings and reads them through
+        // a hand-written `Deserialize`. An internally tagged enum buffers
+        // its content before handing it over, so a hand-written impl that
+        // asked for a struct rather than for anything at all would refuse
+        // the string forms only from inside a `Query` -- passing every test
+        // that parsed a bare `FieldBoost`.
+        r#"{"type":"multi_match","text":"x","fields":["title","body^2",{"field":"tags","boost":0.5}]}"#,
     ] {
         serde_json::from_str::<Query>(body).unwrap_or_else(|e| panic!("{body}: {e}"));
     }

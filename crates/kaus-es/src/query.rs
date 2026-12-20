@@ -371,17 +371,11 @@ fn multi_match(body: &Value) -> Result<Query> {
             let s = f
                 .as_str()
                 .ok_or_else(|| bad("`multi_match` fields must be strings"))?;
-            // "title^3" is Elasticsearch's per-field boost.
-            Ok(match s.split_once('^') {
-                Some((name, b)) => FieldBoost {
-                    field: name.to_string(),
-                    boost: b.parse().unwrap_or(1.0),
-                },
-                None => FieldBoost {
-                    field: s.to_string(),
-                    boost: 1.0,
-                },
-            })
+            // "title^3" is Elasticsearch's per-field boost, and `FieldBoost`
+            // reads the same syntax natively. One parser, because this one
+            // used to be `parse().unwrap_or(1.0)`: "title^tow" came through
+            // as the unboosted field and the request looked accepted.
+            s.parse::<FieldBoost>().map_err(bad)
         })
         .collect();
 

@@ -2813,6 +2813,38 @@ Both engines must return the same documents and the same total; order is not com
 }
 ```
 
+## `multi_match.fields`: three spellings, one meaning
+
+The cookbook above writes every field as an object, because that is what the
+suite generates. Two shorter spellings parse to exactly the same thing, and
+they mix freely in one array:
+
+```json
+{"type": "multi_match", "text": "search order",
+ "fields": ["title^2", "body", {"field": "tags", "boost": 0.5}]}
+```
+
+A bare string is the field at boost 1.0, and `name^n` is the field at boost
+`n` — Elasticsearch's spelling, which is what a migrated request is already
+written in. Until 1.7.0 only the object form parsed, so the first body anyone
+pasted came back `invalid type: string "title", expected struct FieldBoost`,
+which reads like a broken server rather than like two engines spelling one
+thing differently.
+
+Two edges, both deliberate:
+
+- **The split is at the last `^`, and what follows it must be a number.**
+  `"title^tow"` is an error naming the field, not a silent boost of 1.0. The
+  typo is invisible in the response — the search works, the weight is gone —
+  and that is the bug shape this project refuses everywhere else. The
+  compatibility routes refuse it too, where until 1.7.0 they took boost 1.0
+  and said nothing.
+- **A field name containing a `^` can only be written as an object.**
+  `{"field": "a^2"}` is that field; the string `"a^2"` is field `a` at boost
+  2. For the same reason a response, a persisted named query or any other
+  serialised form always writes the object form: it is the only one of the
+  three that round-trips every possible field name.
+
 ## Fast fields, and the error you will hit first
 
 A field is only readable *by value* if it was declared `"fast": true`. Text

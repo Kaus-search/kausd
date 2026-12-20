@@ -177,6 +177,12 @@ fn multi_match_reads_per_field_boosts() {
         }
         other => panic!("{other:?}"),
     }
+
+    // A caret suffix that is not a number was taken as boost 1.0 and the
+    // request looked accepted: the one shape of this bug that cannot be
+    // seen in the response. Elasticsearch refuses it too.
+    let msg = refused(json!({"multi_match": {"query": "x", "fields": ["title^tow"]}}));
+    assert!(msg.contains("title^tow"), "{msg}");
 }
 
 /// `best_fields` is dis-max; `most_fields` adds. Getting this backwards changes
