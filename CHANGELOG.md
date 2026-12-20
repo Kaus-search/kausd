@@ -235,20 +235,69 @@ recall against the exhaustive path on the same index:
 
 | ef | recall@10 | graph | scan | |
 |---:|---:|---:|---:|---:|
-| 32 | 0.763 | 91 µs | 5,930 µs | 65x |
-| 128 | 0.969 | 252 µs | 5,930 µs | 24x |
-| 256 | 0.996 | 423 µs | 5,930 µs | 14x |
-| 1024 | 1.000 | 1,513 µs | 5,930 µs | 4x |
+| 32 | 0.767 | 96 µs | 5,912 µs | 62x |
+| 128 | 0.967 | 232 µs | 5,912 µs | 26x |
+| 256 | 0.995 | 425 µs | 5,912 µs | 14x |
+| 1024 | 1.000 | 1,471 µs | 5,912 µs | 4x |
 
-[docs/vector-search.md](docs/vector-search.md) has the rest: 256
+(Re-measured after the quantisation entry below, which is why these differ
+slightly from the figures this release first carried.)
+[docs/vector-search.md](docs/vector-search.md) has the rest: 256 and 768
 dimensions, uniform vectors as well as clustered, where the graph starts
 beating the scan, and what deletes cost it.
 
-**Still not there:** quantisation. A `dense_vector` is `f32`, the graph
-holds its own copy of the vectors, and at 768 dimensions that is the whole
-file. The graph also builds on one thread -- 2,300 to 3,900 vectors a second
-at 64 dimensions and about 600 at 256 -- which is an order of magnitude
-behind hnswlib.
+### The graph holds `i8`
+
+[Issue #43](https://github.com/Kaus-search/kausd/issues/43) asked for this
+to be designed in rather than retrofitted, from a memory argument: a
+768-dimension `f32` vector is 3 KB a document and the graph holds its own
+copy on top.
+
+Each vector in a graph is now one `i8` a dimension and one `f32` scale —
+**per-vector, symmetric, max-absolute**, which is the scheme chosen because
+cosine is scale-invariant and so is it: the scales cancel out of a cosine
+entirely, so for the default measure the stored scale cannot bias a
+similarity at all and the whole error is rounding. Per-dimension min/max,
+a global scale and a zero-point were all rejected, with the reasons written
+down beside the code.
+
+The graph's candidates are **rescored against the full-precision fast
+field** before they are returned, so a score a caller reads — and a score a
+`script_score` multiplies a live counter by — is the exact similarity on
+every path. `explain` says so.
+
+**What it cost, measured against the exhaustive scan on the same index**
+(ef=128, k=10, 200 queries, 50,000 vectors), not against the old graph,
+because a loss the two of them shared would be invisible that way:
+
+| corpus | dims | recall@10 before | after | graph file before | after |
+|---|---:|---:|---:|---:|---:|
+| clustered | 64 | 0.969 | 0.967 | 424 B/vec | 236 B/vec |
+| clustered | 256 | 0.935 | 0.934 | 1,191 B/vec | 427 B/vec |
+| clustered | 768 | 0.747 | 0.737 | 3,190 B/vec | 923 B/vec |
+| tight clusters | 768 | 0.958 | 0.945 | 3,188 B/vec | 922 B/vec |
+
+**And the effect nobody was looking for: the build is up to 18x faster.**
+Most of a build is distances between nodes, each is now an exact `i32` dot
+product over a quarter as many bytes, and a 50,000-vector segment of 768
+dimensions went from 325 seconds to 17.5. A freshly sealed segment scans
+for a much shorter time before its graph lands.
+
+The on-disk format version is 2. A version-1 graph — any graph written by
+1.6.x — is refused at the header and the segment scans until a merge
+rebuilds it, rather than being decoded as though `Vec<f32>` were `Vec<i8>`.
+
+[docs/vector-search.md](docs/vector-search.md) has the full tables, the
+rescoring measurement with and without, and why it is on by default with no
+knob. [docs/sizing.md](docs/sizing.md) is re-measured rather than
+extrapolated, including 768 dimensions, which it previously guessed at.
+
+**Still not there:** quantisation of the stored column. A `dense_vector`
+fast field is still `f32`, and deliberately: it is the brute-force oracle
+every recall figure above is measured against and the exact answer the
+rescoring pass uses. Quantising it is a separate decision with a real cost
+on the other side of it. The graph also still builds on one thread, where
+hnswlib builds on many.
 
 ## 1.6.7 — 2026-12-18
 
