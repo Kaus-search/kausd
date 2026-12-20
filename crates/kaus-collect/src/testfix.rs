@@ -76,6 +76,7 @@ impl Fixture {
                 // Tests drive commits by hand: a background committer would make
                 // the segment layout, and so the collapse merge, non-deterministic.
                 background_commit: false,
+                ..IndexOptions::default()
             },
         )
         .expect("open index");
