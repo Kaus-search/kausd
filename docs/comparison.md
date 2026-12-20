@@ -23,6 +23,13 @@ memory, and pays almost nothing for authentication. It indexes about 12%
 slower at this shard count, for a reason described below that you can
 configure away if indexing is what you care about.
 
+**A second machine now disagrees with two of those five rows.** On an Azure
+D16s_v5 (Intel Xeon 8573C, Linux) the query lead at 16 shards is 32% rather
+than 1.7x, the memory lead is 13.6x rather than 5.7x, and indexing barely
+falls with shard count at all. The numbers above are still what this
+hardware produced; they are not what every machine produces. See
+[comparison-results.md](comparison-results.md).
+
 **Change the shard count and the result changes sides**, and no setting of
 it wins everything:
 
