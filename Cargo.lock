@@ -1626,6 +1626,7 @@ name = "kaus-index"
 version = "1.6.7"
 dependencies = [
  "arc-swap",
+ "bincode",
  "kaus-analysis",
  "kaus-core",
  "kaus-schema",
@@ -1680,7 +1681,6 @@ dependencies = [
 name = "kaus-query"
 version = "1.6.7"
 dependencies = [
- "bincode",
  "kaus-analysis",
  "kaus-core",
  "kaus-counters",

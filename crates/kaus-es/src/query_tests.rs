@@ -751,3 +751,52 @@ fn the_same_param_value_twice_is_fine() {
     let req = crate::search::translate_search("i", &body).expect("translates");
     assert_eq!(req.params.get("w"), Some(&kaus_core::Value::I64(3)));
 }
+
+/// `num_candidates` used to be refused by name, because an exhaustive search
+/// has nothing to tune. It is now the graph's `ef`, and a knob the server
+/// reads off the request and drops is the bug this project has found most
+/// often -- so it is asserted to arrive, not merely to be accepted.
+#[test]
+fn knn_carries_num_candidates_through() {
+    let plain = t(json!({"knn": {"field": "emb", "query_vector": [1.0, 0.0], "k": 5}}));
+    assert_eq!(
+        plain,
+        Query::Knn {
+            field: "emb".into(),
+            vector: vec![1.0, 0.0],
+            k: 5,
+            num_candidates: None,
+        }
+    );
+
+    let tuned = t(json!({
+        "knn": {"field": "emb", "query_vector": [1.0, 0.0], "k": 5, "num_candidates": 400}
+    }));
+    assert_eq!(
+        tuned,
+        Query::Knn {
+            field: "emb".into(),
+            vector: vec![1.0, 0.0],
+            k: 5,
+            num_candidates: Some(400),
+        }
+    );
+
+    // Capped like `k` is: a candidate list is memory and work per query, and
+    // a client that sends a million is describing a mistake.
+    let huge = t(json!({
+        "knn": {"field": "emb", "query_vector": [1.0, 0.0], "k": 5, "num_candidates": 10_000_000}
+    }));
+    assert!(matches!(
+        huge,
+        Query::Knn {
+            num_candidates: Some(10_000),
+            ..
+        }
+    ));
+
+    assert!(refused(json!({
+        "knn": {"field": "emb", "query_vector": [1.0, 0.0], "num_candidates": "wide"}
+    }))
+    .contains("num_candidates"));
+}

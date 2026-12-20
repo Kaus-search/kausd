@@ -42,6 +42,16 @@ pub enum Query {
         /// How many neighbours to keep. The clause matches at most this many
         /// documents, so a `bool` that filters *after* it can return fewer.
         k: usize,
+        /// How hard to look, when the segment has a graph: the width of the
+        /// candidate list an HNSW search carries. Higher is better recall and
+        /// more work, and it is the only knob the graph has.
+        ///
+        /// `None` takes the default. It has no effect on a segment answered
+        /// by the exhaustive scan, because an exact answer has nothing to
+        /// trade -- which is also why this is an `Option` and not a number
+        /// with a meaning on both paths.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        num_candidates: Option<usize>,
     },
     /// Any of the values. An empty list matches nothing.
     Terms {

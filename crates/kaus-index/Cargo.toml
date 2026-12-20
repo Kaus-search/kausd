@@ -17,6 +17,7 @@ arc-swap.workspace = true
 parking_lot.workspace = true
 kaus-schema.workspace = true
 kaus-analysis.workspace = true
+bincode.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

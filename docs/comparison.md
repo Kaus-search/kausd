@@ -225,6 +225,13 @@ configuration you benchmark is not the configuration you run.
   OpenSearch's many years of work on exactly that problem would likely tell.
 - **Query breadth.** The mix is seven query shapes. OpenSearch answers a great
   many more; see [docs/opensearch.md](opensearch.md) for what Kaus does not.
+- **Vector search.** The corpus here has no `dense_vector` field, so no row in
+  the table involves one, and nothing here was run against OpenSearch's k-NN
+  plugin. Kaus's own vector numbers — recall of the approximate path against
+  the exhaustive one, beside the latency, which is the comparison that
+  matters for an ANN index — are in
+  [docs/vector-search.md](vector-search.md). They are measured against Kaus's
+  exhaustive search, not against another engine.
 - **A cluster under failure.** One node, both engines.
 
 Every one of these is a place where OpenSearch may well be ahead. The

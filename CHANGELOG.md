@@ -203,6 +203,53 @@ on a later, unrelated read. `KausIndex::update_doc`, the entry point an
 embedder gets with no document store beside it, is unchanged and still
 reads the index: there is nothing else for it to read, and it says so.
 
+### The HNSW graph is switched on
+
+It has existed since 1.4.0, been measured since then, and could be saved
+and loaded since 1.6.0. What was missing was the two halves that make it a
+feature rather than a data structure: building it when a segment is sealed,
+and routing `knn` through it.
+
+Both are here. A commit that produces a segment of at least 1,000 vectors
+hands it to a thread of its own, which builds a graph and writes it to
+`<index>/hnsw/<segment>.<field>.hnsw`. A `knn` clause then walks the graph
+of any segment that has one and scans the rest.
+
+**The commit does not wait for it.** A graph takes seconds to minutes, and
+`wait_for_commit` is on the request path. Until the build lands, `knn` on
+that segment scans, which is exact — so the only thing a slow build costs
+is latency, never an answer. That is the rule the whole feature is built
+around, and it holds for a graph that is missing, truncated, from a format
+this build does not read, or left over from a mapping that has since
+changed: every one of them falls through to the exhaustive scan.
+
+**`num_candidates` now does something.** It was refused by name, on the
+grounds that an exhaustive search has nothing to tune. It is the graph's
+`ef`: how wide a candidate list the search carries, which is the only knob
+it has. It defaults to 128 and is ignored by a segment that is scanned,
+because an exact answer has no recall to trade.
+
+**The numbers, measured through the compiled clause rather than over the
+graph on its own** — 50,000 clustered vectors of 64 dimensions, k=10,
+recall against the exhaustive path on the same index:
+
+| ef | recall@10 | graph | scan | |
+|---:|---:|---:|---:|---:|
+| 32 | 0.763 | 91 µs | 5,930 µs | 65x |
+| 128 | 0.969 | 252 µs | 5,930 µs | 24x |
+| 256 | 0.996 | 423 µs | 5,930 µs | 14x |
+| 1024 | 1.000 | 1,513 µs | 5,930 µs | 4x |
+
+[docs/vector-search.md](docs/vector-search.md) has the rest: 256
+dimensions, uniform vectors as well as clustered, where the graph starts
+beating the scan, and what deletes cost it.
+
+**Still not there:** quantisation. A `dense_vector` is `f32`, the graph
+holds its own copy of the vectors, and at 768 dimensions that is the whole
+file. The graph also builds on one thread -- 2,300 to 3,900 vectors a second
+at 64 dimensions and about 600 at 256 -- which is an order of magnitude
+behind hnswlib.
+
 ## 1.6.7 — 2026-12-18
 
 Two bugs in the operator install, both reported from a clean kind cluster.

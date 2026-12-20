@@ -139,6 +139,20 @@ pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
 /// commit, so a snapshot must own a separate copy of them. Anything this function is
 /// not sure about is copied, which is always correct and merely slower.
 fn is_write_once(name: &str) -> bool {
+    // An HNSW graph is `<32 hex>.<field name>.hnsw`, beside the segment it was
+    // built over. It is write-once for the same reason the segment is: the
+    // segment's documents and their ids never change, so neither does a graph
+    // over them, and the builder renames a finished file into place rather
+    // than rewriting one. Without this case a snapshot copies every graph in
+    // full, which at 768 dimensions is the largest thing in the directory.
+    if let Some(rest) = name.strip_suffix(".hnsw") {
+        return match rest.split_once('.') {
+            Some((stem, field)) => {
+                !field.is_empty() && stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+            }
+            None => false,
+        };
+    }
     match name.rsplit_once('.') {
         Some((stem, ext)) => {
             ext != "json" && stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
@@ -274,6 +288,14 @@ mod link_tests {
         assert!(!is_write_once("README"));
         assert!(!is_write_once("short.idx"));
         assert!(!is_write_once(&format!("{}.idx", "z".repeat(32))));
+        // A graph beside its segment: immutable for exactly as long as the
+        // segment is, so linkable.
+        assert!(is_write_once(&format!("{uuid}.embedding.hnsw")));
+        // A build that was interrupted. Not linkable, and the sweep deletes
+        // it anyway.
+        assert!(!is_write_once(&format!("{uuid}.embedding.hnsw.building")));
+        assert!(!is_write_once("whatever.embedding.hnsw"));
+        assert!(!is_write_once(&format!("{uuid}.hnsw")));
     }
 
     #[test]

@@ -90,7 +90,7 @@ difference:
 | Refused | Why, and what to do |
 |---|---|
 | `nested` | Nested documents match independently of their parent. Index them as their own index and join in the caller. |
-| `knn` | Supported as a query clause, exhaustively: every neighbour returned is the true nearest, and the cost is linear in the index. `num_candidates` is refused, because there is no approximate search to tune. |
+| `knn` | Supported as a query clause. A segment with an HNSW graph is searched approximately and `num_candidates` is its `ef`; a segment without one is scanned exhaustively and returns the true nearest. `query_vector_builder` is still refused: Kaus does not run models, so send the vector. See [vector-search.md](vector-search.md) for the recall this costs. |
 | `more_like_this` | Not implemented. |
 | `span_near`, `span_term`, `span_or`, `span_not`, `span_first` | Not implemented. |
 | `geo_distance`, `geo_bounding_box`, `geo_shape`, `geo_polygon` | No geo types. |

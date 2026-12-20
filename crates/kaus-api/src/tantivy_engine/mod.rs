@@ -2425,6 +2425,12 @@ impl TantivyEngine {
                 // set of events the commit included.
                 background_commit: false,
                 search_threads: self.opts.search_threads,
+                // Not the commit's job. A `dense_vector` segment's graph takes
+                // seconds to minutes to build, and the writer holds the apply
+                // gate across a commit -- building there would stall ingestion
+                // for the length of a graph. Its own thread, and `knn` scans
+                // the new segment until it lands.
+                background_vector_graphs: true,
             },
         )?);
 

@@ -19,7 +19,14 @@
 //! best-first search with a candidate list of `ef` at the bottom. What is
 //! deliberately *not* here is deletion and incremental update -- a Tantivy
 //! segment is immutable, so a graph is built once for a segment and thrown
-//! away with it.
+//! away with it. [`crate::vectors`] is where that lifecycle lives.
+//!
+//! **Why this is in `kaus-index` and not `kaus-query`.** It started in the
+//! query crate, which is where it is used; it has to be here because it is
+//! also *built* here, when a commit seals a segment, and `kaus-query`
+//! depends on `kaus-index` rather than the other way round. `kaus-query`
+//! re-exports it, so `kaus_query::hnsw` -- the path the recall suite and the
+//! documentation both name -- still resolves.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
@@ -231,6 +238,23 @@ impl Hnsw {
 
     pub fn len(&self) -> usize {
         self.docs.len()
+    }
+
+    /// The length of the vectors this graph was built over.
+    ///
+    /// The query path checks it. A graph on disk outlives the mapping that
+    /// produced it, and a mapping edited from 64 dimensions to 128 would
+    /// otherwise be answered by a graph that measures a different distance --
+    /// quietly, and with every neighbour wrong.
+    pub fn dims(&self) -> usize {
+        self.dims
+    }
+
+    /// The measure this graph's edges were chosen under. Checked for the same
+    /// reason as [`Hnsw::dims`]: a graph navigable under cosine is not
+    /// navigable under L2.
+    pub fn similarity(&self) -> Similarity {
+        self.similarity
     }
 
     pub fn is_empty(&self) -> bool {
