@@ -11,6 +11,15 @@
 //! ```text
 //! cargo run -p kaus-parity --bin kaus-queries -- --out docs/queries.md
 //! ```
+//!
+//! **Not everything on the page is generated.** Prose that explains a trap
+//! rather than a query pair is written by hand and lives between
+//! `<!-- handwritten -->` and `<!-- /handwritten -->` markers. This program
+//! reads those blocks out of the file it is about to overwrite and puts them
+//! back, under the same generated heading they were filed under before.
+//! Without that they were deleted in silence by anyone who ran the command in
+//! the line above, which had already been true for three sections and two
+//! releases.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -41,10 +50,37 @@ struct Cli {
 
 /// What each shape is for, in the words of someone deciding whether they need
 /// it. The suite groups by shape; this gives the group a reason to exist.
+/// Prose that belongs to a whole shape, emitted under its heading.
+///
+/// Most are one line. Two are not: `sort` and `term` each document a trap
+/// that costs a reader real time, and both lived in `docs/queries.md`
+/// itself until regenerating the page deleted them -- which is the same
+/// failure the `<!-- handwritten -->` markers exist to stop, met from the
+/// other side. Prose about one shape belongs here; prose about no
+/// particular shape belongs in a marked block on the page.
 fn shape_blurb(shape: &str) -> &'static str {
     match shape {
         "match_all" => "Everything, newest first. The shape behind a default listing page.",
-        "term" => "Exact value on a keyword field. Filters, not questions: no analysis, no scoring to speak of.",
+        "term" => {
+            r#"Exact value on a keyword field. Filters, not questions: no analysis, no scoring to speak of.
+
+`"case_insensitive": true` matches the field's folded form, the same one
+`prefix`, `regexp` and `wildcard` use. It needs the keyword declared
+`"lowercase": true`, which is what writes that folded copy; without one the
+query is refused by name rather than answered case-sensitively. On a `text`
+field the analyzer has already folded the terms, so the main field is the
+case-insensitive view and nothing extra is needed. A non-string value has no
+case, so the flag is ignored there rather than refused.
+
+```json
+{"type": "term", "field": "tag", "value": "alpha", "case_insensitive": true}
+```
+
+One exception: inside a `filter` aggregation this is refused. That path
+compiles to a lookup in the fast column, which holds the value as written and
+has no folded twin, and answering case-sensitively there would be exactly the
+silent wrong answer the flag exists to avoid."#
+        }
         "terms" => "Any of several exact values. One request instead of a loop.",
         "match" => "Analysed text search over one field.",
         "multi_match" => "The same text across several fields, with per-field weights.",
@@ -54,7 +90,24 @@ fn shape_blurb(shape: &str) -> &'static str {
         "range" => "Numeric or date windows.",
         "bool" => "Several conditions combined. The workhorse.",
         "exists" => "The field has a value at all.",
-        "sort" => "Explicit ordering, including on a missing field.",
+        "sort" => {
+            r#"Explicit ordering, including on a missing field.
+
+A sort key is `{"field": "...", "desc": true}`. **It is `desc`, not
+`order`.** Elasticsearch spells it `order`, and until 1.7.0 sending the
+Elasticsearch spelling was accepted and ignored: the key was dropped, the
+sort fell back to ascending, and nothing in the response said so. From
+1.7.0 the server names the key it does not recognise and lists the ones
+it does, here and everywhere else in a request body. The same went for
+`const_score`'s `score` (it reads `boost`) and for every other key the
+server does not read.
+
+The checking stops at the door. The stored mapping and the write log are
+read back from disk, so they still accept a key they do not know: an
+index written by a newer version has to stay openable. The create-index
+body is checked at the HTTP boundary instead, which catches `"analyser"`
+for `"analyzer"` without making an old index unreadable."#
+        }
         "pagination" => "Pages. Deep pages cost more on both engines; a cursor does not.",
         "collapse" => "One row per group, with the best of each.",
         "agg_terms" => "Counts per distinct value. The faceting shape.",
@@ -63,9 +116,80 @@ fn shape_blurb(shape: &str) -> &'static str {
         "agg_value_count" => "How many values, exactly.",
         "agg_stats" => "min, max, sum, count, average over a numeric field.",
         "agg_filter" => "Aggregations restricted to a subset, in one pass.",
-        "script_score" => "Ranking as an expression over fields and counters, evaluated per document.",
+        "script_score" => {
+            "Ranking as an expression over fields and counters, evaluated per document."
+        }
         _ => "",
     }
+}
+
+/// A block of hand-written prose lifted out of the previous version of the
+/// page, with the generated heading it was filed under.
+///
+/// The anchor is how a block survives regeneration without being pinned to a
+/// line number: shapes are emitted in alphabetical order, so "after `regexp`"
+/// stays meaningful when a new shape appears and every line below it moves.
+/// GitHub's heading-to-anchor rule, which the contents list has to match or
+/// its links go nowhere: lowercase, drop everything that is not a letter,
+/// digit, hyphen, underscore or space, then spaces become hyphens. Backticks
+/// and colons in a hand-written heading are the cases that matter here.
+fn github_anchor(heading: &str) -> String {
+    heading
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == ' ')
+        .collect::<String>()
+        .to_lowercase()
+        .replace(' ', "-")
+}
+
+#[derive(Debug)]
+struct Preserved {
+    anchor: String,
+    text: String,
+}
+
+const BEGIN: &str = "<!-- handwritten -->";
+const END: &str = "<!-- /handwritten -->";
+
+/// Pull the hand-written blocks out of an existing page.
+///
+/// An unterminated block is an error rather than a block running to the end of
+/// the file: the failure it would otherwise cause is the deletion of everything
+/// after a typo'd marker, discovered a release later.
+fn extract_preserved(existing: &str) -> Result<Vec<Preserved>> {
+    let mut out = Vec::new();
+    let mut anchor = String::new();
+    let mut open: Option<(String, Vec<&str>)> = None;
+
+    for line in existing.lines() {
+        match (&mut open, line.trim()) {
+            (None, BEGIN) => open = Some((anchor.clone(), Vec::new())),
+            (None, _) => {
+                // Only a generated heading can anchor a block, and a generated
+                // heading is one outside every block -- a hand-written section
+                // heading must not become the anchor for the block it is in.
+                if let Some(h) = line.strip_prefix("## ") {
+                    anchor = h.trim().to_string();
+                }
+            }
+            (Some(_), END) => {
+                let (a, body) = open.take().expect("just matched Some");
+                out.push(Preserved {
+                    anchor: a,
+                    text: body.join("\n").trim_matches('\n').to_string(),
+                });
+            }
+            (Some((_, body)), _) => body.push(line),
+        }
+    }
+
+    if let Some((a, _)) = open {
+        anyhow::bail!(
+            "`{BEGIN}` under `## {a}` is never closed with `{END}`. \
+             Refusing to write, because finishing would delete every line after it."
+        );
+    }
+    Ok(out)
 }
 
 fn main() -> Result<()> {
@@ -82,6 +206,22 @@ fn main() -> Result<()> {
     let mut by_shape: BTreeMap<&str, Vec<&suite::Case>> = BTreeMap::new();
     for case in &cases {
         by_shape.entry(case.shape).or_default().push(case);
+    }
+
+    // Read what is there now before overwriting it, so the hand-written
+    // blocks can go back in. Missing file on a first run is not an error.
+    let existing = if cli.out == "-" {
+        String::new()
+    } else {
+        std::fs::read_to_string(&cli.out).unwrap_or_default()
+    };
+    let preserved = extract_preserved(&existing)?;
+    let mut by_anchor: BTreeMap<&str, Vec<&Preserved>> = BTreeMap::new();
+    for block in &preserved {
+        by_anchor
+            .entry(block.anchor.as_str())
+            .or_default()
+            .push(block);
     }
 
     let mut out = String::new();
@@ -102,6 +242,17 @@ fn main() -> Result<()> {
     ));
     for shape in by_shape.keys() {
         out.push_str(&format!("- [{shape}](#{shape})\n"));
+        // A hand-written section is navigable or it may as well not be on the
+        // page; the three that existed before this were in neither the
+        // contents nor the generator's idea of the file.
+        for block in by_anchor.get(shape).into_iter().flatten() {
+            for line in block.text.lines() {
+                if let Some(h) = line.strip_prefix("## ") {
+                    let anchor = github_anchor(h.trim());
+                    out.push_str(&format!("- [{}](#{anchor})\n", h.trim()));
+                }
+            }
+        }
     }
     out.push('\n');
 
@@ -141,6 +292,32 @@ fn main() -> Result<()> {
             out.push_str(&serde_json::to_string_pretty(&case.os)?);
             out.push_str("\n```\n\n");
         }
+        for block in by_anchor.get(*shape).into_iter().flatten() {
+            out.push_str(BEGIN);
+            out.push('\n');
+            out.push_str(&block.text);
+            out.push('\n');
+            out.push_str(END);
+            out.push_str("\n\n");
+        }
+    }
+
+    // A block whose anchor is gone is not silently moved to the end: the
+    // heading it explained has been renamed or deleted, and a human has to
+    // say where the prose belongs now. Dropping it is what this whole
+    // mechanism exists to stop.
+    let orphans: Vec<&str> = by_anchor
+        .keys()
+        .filter(|a| !by_shape.contains_key(*a))
+        .copied()
+        .collect();
+    if !orphans.is_empty() {
+        anyhow::bail!(
+            "hand-written blocks are filed under headings this page no longer generates: {}. \
+             Refusing to write, because writing would delete them. Move each block under a \
+             heading that still exists, or take it off the page deliberately.",
+            orphans.join(", ")
+        );
     }
 
     if !skipped.is_empty() {
@@ -168,4 +345,65 @@ fn main() -> Result<()> {
         eprintln!("wrote {} ({} cases)", path.display(), cases.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod preserve_tests {
+    //! The page is generated, and three hand-written sections lived on it for
+    //! two releases while the documented regeneration command would have
+    //! deleted all three without saying so. These pin the mechanism that
+    //! stops that.
+
+    use super::*;
+
+    #[test]
+    fn a_block_is_filed_under_the_generated_heading_above_it() {
+        let page = "## regexp\n\ncases\n\n<!-- handwritten -->\n## A trap\n\nprose\n<!-- /handwritten -->\n\n## sort\n";
+        let got = extract_preserved(page).expect("extracts");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].anchor, "regexp", "filed under the heading above it");
+        assert_eq!(got[0].text, "## A trap\n\nprose");
+    }
+
+    #[test]
+    fn a_heading_inside_a_block_does_not_become_the_anchor() {
+        // The failure this prevents: the block anchors to its own heading,
+        // which the generator never emits, so every regeneration orphans it.
+        let page = "## regexp\n\n<!-- handwritten -->\n## A trap\n<!-- /handwritten -->\n\n<!-- handwritten -->\n## Another\n<!-- /handwritten -->\n";
+        let got = extract_preserved(page).expect("extracts");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].anchor, "regexp");
+        assert_eq!(got[1].anchor, "regexp", "not `A trap`");
+    }
+
+    #[test]
+    fn an_unclosed_marker_is_refused_rather_than_swallowing_the_file() {
+        let page =
+            "## regexp\n\n<!-- handwritten -->\n## Never closed\n\nand everything after it\n";
+        let err = extract_preserved(page).expect_err("must refuse");
+        assert!(
+            err.to_string().contains("never closed"),
+            "names the problem: {err}"
+        );
+    }
+
+    #[test]
+    fn a_page_with_no_blocks_yields_none() {
+        assert!(extract_preserved("## regexp\n\ncases\n")
+            .expect("ok")
+            .is_empty());
+    }
+
+    #[test]
+    fn the_anchor_matches_what_github_would_generate() {
+        // Backticks, a colon and a comma all vanish; the underscore stays.
+        assert_eq!(
+            github_anchor("`multi_match.fields`: three spellings, one meaning"),
+            "multi_matchfields-three-spellings-one-meaning"
+        );
+        assert_eq!(
+            github_anchor("Fast fields, and the error you will hit first"),
+            "fast-fields-and-the-error-you-will-hit-first"
+        );
+    }
 }

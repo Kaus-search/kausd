@@ -27,6 +27,9 @@ The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body go
 - [prefix](#prefix)
 - [range](#range)
 - [regexp](#regexp)
+- [`multi_match.fields`: three spellings, one meaning](#multi_matchfields-three-spellings-one-meaning)
+- [Fast fields, and the error you will hit first](#fast-fields-and-the-error-you-will-hit-first)
+- [`stored` and `indexed`, and what each one costs you](#stored-and-indexed-and-what-each-one-costs-you)
 - [sort](#sort)
 - [term](#term)
 - [terms](#terms)
@@ -527,7 +530,7 @@ Both engines must return the same documents and the same total; order is not com
         "filter": [
           {
             "field": "created_at",
-            "gte": 1719546688712,
+            "gte": 1719690483810,
             "type": "range"
           }
         ],
@@ -587,7 +590,7 @@ Both engines must return the same documents and the same total; order is not com
               {
                 "range": {
                   "created_at": {
-                    "gte": 1719546688712
+                    "gte": 1719690483810
                   }
                 }
               }
@@ -644,7 +647,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
       },
       {
         "field": "body",
-        "text": "ప్రశ్న",
+        "text": "ఫలితం",
         "type": "match"
       }
     ],
@@ -681,7 +684,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
         },
         {
           "match": {
-            "body": "ప్రశ్న"
+            "body": "ఫలితం"
           }
         }
       ]
@@ -715,7 +718,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
       },
       {
         "field": "body",
-        "text": "ప్రశ్న",
+        "text": "ఫలితం",
         "type": "match"
       }
     ],
@@ -752,7 +755,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
         },
         {
           "match": {
-            "body": "ప్రశ్న"
+            "body": "ఫలితం"
           }
         }
       ]
@@ -775,7 +778,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
     "filter": [
       {
         "field": "created_at",
-        "gte": 1719546688712,
+        "gte": 1719690483810,
         "type": "range"
       }
     ],
@@ -816,7 +819,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
         {
           "range": {
             "created_at": {
-              "gte": 1719546688712
+              "gte": 1719690483810
             }
           }
         }
@@ -2525,8 +2528,8 @@ Both engines must return the same documents and the same total; order is not com
     "filter": [
       {
         "field": "created_at",
-        "gte": 1719546688712,
-        "lt": 1750913150485,
+        "gte": 1719690483810,
+        "lt": 1750672502641,
         "type": "range"
       }
     ],
@@ -2566,8 +2569,8 @@ Both engines must return the same documents and the same total; order is not com
         {
           "range": {
             "created_at": {
-              "gte": 1719546688712,
-              "lt": 1750913150485
+              "gte": 1719690483810,
+              "lt": 1750672502641
             }
           }
         }
@@ -2813,6 +2816,7 @@ Both engines must return the same documents and the same total; order is not com
 }
 ```
 
+<!-- handwritten -->
 ## `multi_match.fields`: three spellings, one meaning
 
 The cookbook above writes every field as an object, because that is what the
@@ -2929,6 +2933,7 @@ one you rewrite.
 > back by `GET /v1/indices/{index}` — and ignored on every read path, so the
 > field came back anyway. If you set it on an older build and relied on it,
 > check what your responses actually contained.
+<!-- /handwritten -->
 
 ## sort
 
