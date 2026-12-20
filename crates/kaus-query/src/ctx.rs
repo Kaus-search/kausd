@@ -103,6 +103,15 @@ pub struct QueryCtx {
     /// field map does not have one. [`QueryCtx::from_reader`] picks them up,
     /// which is how every real request gets them without changing a line.
     pub graphs: Option<Arc<VectorGraphs>>,
+    /// How many candidates `knn` over-fetches from a graph per neighbour
+    /// wanted, before rescoring them against the full-precision vectors.
+    ///
+    /// `None` switches the rescoring off entirely, which leaves `knn`
+    /// ranking by the graph's quantised distances. Nothing in production
+    /// wants that: it is here because `docs/vector-search.md` publishes
+    /// recall with and without, and a knob that cannot be turned off cannot
+    /// be shown to be worth having.
+    pub rescore: Option<usize>,
 }
 
 impl std::fmt::Debug for QueryCtx {
@@ -132,6 +141,7 @@ impl QueryCtx {
             counters: Counters::None,
             now_ms: 0,
             graphs: None,
+            rescore: Some(crate::knn::DEFAULT_RESCORE),
         }
     }
 
@@ -160,6 +170,15 @@ impl QueryCtx {
     /// answer.
     pub fn with_graphs(mut self, graphs: Option<Arc<VectorGraphs>>) -> Self {
         self.graphs = graphs;
+        self
+    }
+
+    /// Set, or switch off, `knn`'s full-precision rescoring pass.
+    ///
+    /// `None` is the quantised graph on its own, which is the other half of
+    /// the measurement the ADR asks for and is not a setting to run.
+    pub fn with_rescore(mut self, rescore: Option<usize>) -> Self {
+        self.rescore = rescore;
         self
     }
 

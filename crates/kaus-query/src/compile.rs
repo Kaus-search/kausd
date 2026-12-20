@@ -91,7 +91,8 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
             })?;
             Ok(Box::new(
                 crate::knn::KnnQuery::new(ctx.fields.clone(), slot, v, *similarity, *k)
-                    .with_graphs(field, ctx.graphs.clone(), *num_candidates),
+                    .with_graphs(field, ctx.graphs.clone(), *num_candidates)
+                    .with_rescore(ctx.rescore),
             ))
         }
 
