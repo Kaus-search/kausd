@@ -275,7 +275,7 @@ for exactly what it takes and what it refuses.
 | Asked for | Why not |
 |---|---|
 | `nested` | Nested documents match independently of their parent. Flattening would change which documents match, not just how they score. |
-| `geo_*`, `knn` | Kaus has no geospatial or vector support. |
+| `geo_*` | Kaus has no geospatial support. |
 | `span_*` | Not implemented. `match_phrase` with `slop` covers terms near each other. |
 | `more_like_this` | Not implemented. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
@@ -505,7 +505,7 @@ kausctl index create my-index schema.json
 | `nested` | Nested documents match independently of their parent. Flattening would change which documents match, silently. |
 | `geo_point`, `geo_shape` | No geospatial support. |
 | `ip` | No IP type; a `keyword` would not give you range or CIDR matching. |
-| `dense_vector`, `knn_vector` | Supported. `dims` or `dimension` carries over, as does `similarity` (cosine, dot_product, l2_norm). `index_options` is reported as an approximation: search here is exhaustive and has nothing to tune. |
+| `dense_vector`, `knn_vector` | Supported. `dims` or `dimension` carries over, as does `similarity` (cosine, dot_product, l2_norm). `index_options` is reported as an approximation: Kaus builds one HNSW graph per sealed segment with fixed parameters, and the only knob is `num_candidates` on the query. |
 | `*_range` | Range fields hold an interval per document; Kaus holds a value. |
 | `completion` | Kaus does search-as-you-type with `search_as_you_type` on a text field instead, which you declare yourself. |
 

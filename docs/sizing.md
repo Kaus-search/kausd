@@ -96,6 +96,42 @@ not appreciably more. Memory was bought with disk, deliberately.
 What is fair to say: **budget three to four times the index size for a Kaus
 data directory.**
 
+### Vectors, which do not obey that rule
+
+Every figure above is from a corpus with no `dense_vector` field, and a
+vector corpus is a different shape: the document bodies stop being the
+largest thing and the vectors become it. The numbers here are measured, from
+`cargo test -p kaus-query --release --test knn_measure -- --ignored
+--nocapture --test-threads=1`, and they are measured on synthetic vectors --
+the bytes do not care what the numbers mean, but the build *time* does, so
+read that column as indicative.
+
+Per vector, at 50,000 vectors in one segment:
+
+| dimensions | the vectors themselves | the graph file | graph overhead |
+|---:|---:|---:|---:|
+| 64 | 256 B | 424 B | 168 B |
+| 256 | 1,024 B | 1,191 B | 167 B |
+| 768 (extrapolated) | 3,072 B | ~3,240 B | ~167 B |
+
+**The edges cost about 167 bytes a node whatever the dimension**, which is
+63% on top of a 64-dimension vector and 5.4% on top of a 768-dimension one.
+At the sizes real embeddings use, the graph's own structure is noise.
+
+What is not noise is the row the table does not have: **the graph holds its
+own copy of the vectors**, so a vector field that has a graph costs its fast
+field *plus* a graph file of the same vectors again. Budget **a little over
+twice the vector data on disk**, and the graph's share of that again in
+resident memory, because a loaded graph is on the heap rather than mapped.
+At a million 768-dimension vectors that is 3 GB of fast field, 3.2 GB of
+graph on disk, and 3.2 GB resident once it is loaded.
+
+That is the number [issue #43](https://github.com/Kaus-search/kausd/issues/43)
+leaves open: `i8` quantisation is four times smaller and is what makes those
+figures affordable. Nothing here is extrapolated from a non-vector corpus,
+and nothing here has been measured at a million vectors either -- the
+largest run behind this table is 50,000.
+
 ## CPU
 
 Indexing, from [throughput.md](throughput.md), on a 64-core machine:

@@ -73,8 +73,9 @@ cost of using it is wiring rather than invention: highlighting is Tantivy's
 offsets, and the eighteen language analyzers are its Snowball binding. What it
 does not provide, Kaus does not have in the index: there are no stop words or
 synonyms in the shipped analysers. Vector search is the one place Kaus went
-past it -- Tantivy has no kNN, so `knn` scores every candidate itself over a
-fast-field column, which is exact and linear. Where Kaus goes beyond
+past it -- Tantivy has no kNN, so `knn` reads a fast-field column itself,
+either scanning it exactly or walking an HNSW graph written here and kept
+beside the segment. Where Kaus goes beyond
 Tantivy it does so by putting another store next to the index, which is
 exactly what the counter store is, and why a like does not reindex a
 document.

@@ -1582,7 +1582,7 @@ What is not there:
 
 ### Other absences, for the avoidance of doubt
 
-No approximate vector index *in the query path*: `knn` is exhaustive, so it is exact and linear. An HNSW graph is built, tested and measured in `crates/kaus-query/src/hnsw.rs`, and since 1.6.0 it can be saved and loaded; it is not switched on because it builds at 1,500 vectors a second, so it still has to be built when a segment is sealed rather than on the first query. See [docs/vector-search.md](docs/vector-search.md).
+No quantisation for vectors: a `dense_vector` is `f32`, so a 768-dimension embedding costs 3 KB a document and the HNSW graph over it holds its own copy. `i8` is four times smaller and is what makes a million-vector corpus affordable; [issue #43](https://github.com/Kaus-search/kausd/issues/43) tracks it, and [docs/vector-search.md](docs/vector-search.md) has what the graph itself costs. The graph is also built on one thread -- 2,300 to 3,900 vectors a second at 64 dimensions, about 600 at 256 -- so a freshly sealed segment answers `knn` by scanning until it lands.
 No suggesters or "did you mean". No stop words. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
