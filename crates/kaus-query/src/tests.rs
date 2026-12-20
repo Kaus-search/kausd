@@ -1969,6 +1969,7 @@ mod knn {
             field: "vec".into(),
             vector: AT_ZERO.to_vec(),
             k,
+            num_candidates: None,
         }
     }
 
@@ -2093,6 +2094,7 @@ mod knn {
                 field: "vec".into(),
                 vector: vec![1.0, 0.0, 0.0],
                 k: 3,
+                num_candidates: None,
             })
             .expect_err("three dimensions against a two-dimension field");
         let msg = err.to_string();
@@ -2107,6 +2109,7 @@ mod knn {
                 field: "num".into(),
                 vector: vec![1.0, 0.0],
                 k: 3,
+                num_candidates: None,
             })
             .expect_err("num is an integer");
         assert!(err.to_string().contains("dense_vector"), "{err}");

@@ -36,11 +36,14 @@ use tantivy::{DocAddress, Index, IndexWriter, Searcher, SegmentReader};
 mod convert;
 pub mod fastfields;
 pub mod fields;
+pub mod hnsw;
 mod update;
+pub mod vectors;
 
 pub use convert::owned_to_value;
 pub use fastfields::{FastColumn, SegmentFastFields};
 pub use fields::{FieldMap, MappedField, SubField, ValueKind};
+pub use vectors::VectorGraphs;
 
 /// Writer heap. Tantivy splits this across its indexing threads, and needs at
 /// least 15MB per thread, so this is sized for a machine-sized box rather than
@@ -105,6 +108,16 @@ pub struct IndexOptions {
     /// spend, and the engines Kaus is compared against answer one shard on one
     /// thread; turning this on quietly would make that comparison dishonest.
     pub search_threads: usize,
+    /// Build HNSW graphs for `dense_vector` fields after each commit, on a
+    /// thread of their own.
+    ///
+    /// On by default, and the thread is only spawned for an index that
+    /// actually declares a vector field, so an index without one pays nothing.
+    /// Turn it off to drive the builds by hand with
+    /// [`KausIndex::build_vector_graphs`], which is what a test that wants a
+    /// graph to exist at a known moment needs -- a background build is by
+    /// definition not finished when the commit returns.
+    pub background_vector_graphs: bool,
 }
 
 impl Default for IndexOptions {
@@ -115,6 +128,7 @@ impl Default for IndexOptions {
             tokenizers: None,
             background_commit: true,
             search_threads: 1,
+            background_vector_graphs: true,
         }
     }
 }
@@ -133,6 +147,7 @@ pub fn default_tokenizers() -> TokenizerManager {
 pub struct KausIndex {
     inner: Arc<Inner>,
     committer: Option<Committer>,
+    graph_builder: Option<GraphBuilder>,
 }
 
 struct Inner {
@@ -164,10 +179,33 @@ struct Inner {
     /// It was the last thing holding one index below what sixteen separate
     /// indices could do, since each of those had a map of its own.
     pending_docs: Box<[PendingShard]>,
+    /// The HNSW graphs beside this index, or `None` when the schema declares
+    /// no `dense_vector` field. `None` is not "graphs are off": it is "there
+    /// is nothing a graph could be built over", and the query path reads it
+    /// as "scan", which is the same answer either way.
+    graphs: Option<Arc<VectorGraphs>>,
+    /// Set by a commit that produced new segments, cleared by the builder
+    /// thread when it has caught up. A flag rather than a queue because the
+    /// work is always "build whatever is missing": two commits' worth of it
+    /// is one pass, not two.
+    graph_work: Mutex<bool>,
+    graph_wake: Condvar,
+    /// Set by `Drop`. Lives here rather than on the `GraphBuilder` because
+    /// the build loop has to see it: a graph over a large segment takes
+    /// minutes, and a shutdown that waited for the whole backlog would be a
+    /// process that looks hung. Checked between one (segment, field) and the
+    /// next, so a shutdown waits for at most one graph, not all of them.
+    graph_stop: std::sync::atomic::AtomicBool,
 }
 
 struct Committer {
     stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The thread that turns sealed segments into HNSW graphs. Its stop flag is
+/// `Inner::graph_stop`, which the build loop reads as it goes.
+struct GraphBuilder {
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -185,6 +223,7 @@ pub struct ReaderInner {
     schema: Arc<IndexSchema>,
     tokenizers: TokenizerManager,
     generation: u64,
+    graphs: Option<Arc<VectorGraphs>>,
 }
 
 impl KausIndex {
@@ -267,12 +306,17 @@ impl KausIndex {
             .map_err(tv)?;
 
         let schema = Arc::new(schema);
+        // Only an index that declares a vector field gets a graph store, and
+        // only one with a graph store gets a builder thread.
+        let graphs = vectors::has_vector_fields(&fields).then(|| Arc::new(VectorGraphs::open(dir)));
+
         let current = ArcSwap::from_pointee(ReaderInner {
             searcher: tantivy_reader.searcher(),
             fields: fields.clone(),
             schema: schema.clone(),
             tokenizers: tokenizers.clone(),
             generation: 0,
+            graphs: graphs.clone(),
         });
 
         let inner = Arc::new(Inner {
@@ -288,6 +332,10 @@ impl KausIndex {
             pending_docs: (0..PENDING_SHARDS)
                 .map(|_| Mutex::new(HashMap::new()))
                 .collect(),
+            graphs,
+            graph_work: Mutex::new(false),
+            graph_wake: Condvar::new(),
+            graph_stop: std::sync::atomic::AtomicBool::new(false),
         });
 
         let committer = if options.background_commit && inner.schema.commit_interval_ms > 0 {
@@ -295,8 +343,36 @@ impl KausIndex {
         } else {
             None
         };
+        // Before the builder exists, not after: both sweep, and two sweeps at
+        // once would have one of them deleting the half-written file the
+        // other had just renamed away from.
+        //
+        // What it is for: a graph file whose segment the last run merged away,
+        // and a `.building` file a crash left behind. Neither is ever read --
+        // graphs are keyed by segment id, so a stale one is inert rather than
+        // wrong -- but left alone they accumulate one file per segment the
+        // index has ever had.
+        if let Some(graphs) = &inner.graphs {
+            graphs.sweep(inner.current.load().searcher.segment_readers());
+        }
 
-        Ok(KausIndex { inner, committer })
+        // Kicked off at open, not only at commit: a process that restarts and
+        // then serves reads would otherwise load each graph from disk inside
+        // the first query that touched its segment -- several hundred
+        // megabytes, on the request path, once per segment. The builder warms
+        // them instead, and anything missing is built while it is there.
+        *inner.graph_work.lock() = inner.graphs.is_some();
+        let graph_builder = if options.background_vector_graphs && inner.graphs.is_some() {
+            Some(spawn_graph_builder(&inner))
+        } else {
+            None
+        };
+
+        Ok(KausIndex {
+            inner,
+            committer,
+            graph_builder,
+        })
     }
 
     /// The analyzers this index was opened with.
@@ -499,6 +575,24 @@ impl KausIndex {
     pub fn num_docs(&self) -> u64 {
         self.inner.current.load().searcher.num_docs()
     }
+
+    /// The HNSW graphs beside this index, or `None` when the schema declares
+    /// no `dense_vector` field.
+    pub fn vector_graphs(&self) -> Option<&Arc<VectorGraphs>> {
+        self.inner.graphs.as_ref()
+    }
+
+    /// Build every graph the current segments are missing, here and now, and
+    /// return how many were written.
+    ///
+    /// The background builder does this on its own, but "on its own" has no
+    /// moment a caller can wait for. A test that wants to compare the graph
+    /// against the scan has to know the graph exists; so does a tool that
+    /// wants an index warm before it serves. Idempotent, so calling it when
+    /// the builder has already been round costs a `stat` per segment.
+    pub fn build_vector_graphs(&self) -> usize {
+        self.inner.build_graphs()
+    }
 }
 
 impl std::fmt::Debug for KausIndex {
@@ -531,6 +625,20 @@ impl Drop for KausIndex {
                 cv.notify_all();
             }
             if let Some(handle) = committer.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Some(mut builder) = self.graph_builder.take() {
+            self.inner
+                .graph_stop
+                .store(true, std::sync::atomic::Ordering::Release);
+            // The flag alone is not enough: the thread may be parked on the
+            // condvar, where it will not read anything until it is woken.
+            // Both the lock and the notify, so a parked thread and a building
+            // one each notice.
+            drop(self.inner.graph_work.lock());
+            self.inner.graph_wake.notify_all();
+            if let Some(handle) = builder.handle.take() {
                 let _ = handle.join();
             }
         }
@@ -569,8 +677,35 @@ impl Inner {
             schema: self.schema.clone(),
             tokenizers: self.tokenizers.clone(),
             generation,
+            graphs: self.graphs.clone(),
         }));
+        // The commit itself does not build anything. A graph over a segment
+        // of any size takes seconds to minutes, and `wait_for_commit` is on
+        // the request path -- read-your-writes must not wait for an index
+        // structure that only makes later queries faster. Until the builder
+        // catches up, `knn` on the new segment scans, which is exact.
+        if self.graphs.is_some() {
+            *self.graph_work.lock() = true;
+            self.graph_wake.notify_all();
+        }
         Ok(())
+    }
+
+    /// Build every missing graph for the current reader, and delete the files
+    /// of segments that have gone. Runs on whichever thread calls it.
+    fn build_graphs(&self) -> usize {
+        let Some(graphs) = &self.graphs else {
+            return 0;
+        };
+        let searcher = self.current.load().searcher.clone();
+        let segments = searcher.segment_readers();
+        // Sweep first: a merge replaces segments, and building graphs for the
+        // new ones before dropping the old ones' would hold both in memory at
+        // the peak, which is when there is least of it.
+        graphs.sweep(segments);
+        graphs.build_missing(segments, &self.fields, &|| {
+            self.graph_stop.load(Ordering::Acquire)
+        })
     }
 }
 
@@ -611,6 +746,49 @@ fn spawn_committer(inner: &Arc<Inner>) -> Committer {
     }
 }
 
+/// Start the thread that builds graphs for sealed segments.
+///
+/// One thread, not a pool: a build is CPU-bound and single-threaded, and this
+/// runs beside a server that wants its cores for requests. An index that is
+/// behind on graphs answers `knn` by scanning, which is exact, so falling
+/// behind costs latency and never correctness -- which is the whole reason
+/// this is allowed to be slow and off to one side.
+fn spawn_graph_builder(inner: &Arc<Inner>) -> GraphBuilder {
+    let name = inner.schema.name.clone();
+    let weak: Weak<Inner> = Arc::downgrade(inner);
+
+    let handle = std::thread::Builder::new()
+        .name(format!("kaus-hnsw-{name}"))
+        .spawn(move || loop {
+            // Weak, so the builder never keeps the index alive.
+            let Some(inner) = weak.upgrade() else { break };
+            if inner.graph_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let woken = {
+                let mut work = inner.graph_work.lock();
+                if !*work {
+                    // A timeout as well as the notify: `Drop` sets the stop
+                    // flag and then notifies, and the notify races with the
+                    // park. The wait is long because a missed wake-up costs a
+                    // graph that lands half a second late and nothing else.
+                    inner
+                        .graph_wake
+                        .wait_for(&mut work, Duration::from_millis(500));
+                }
+                std::mem::replace(&mut *work, false)
+            };
+            if woken && !inner.graph_stop.load(Ordering::Acquire) {
+                inner.build_graphs();
+            }
+        })
+        .expect("spawning the HNSW graph thread");
+
+    GraphBuilder {
+        handle: Some(handle),
+    }
+}
+
 impl IndexReader {
     /// The searcher this reader was taken with. Everything in a request reads
     /// through this one searcher.
@@ -638,6 +816,13 @@ impl IndexReader {
     /// The commit this view was taken at.
     pub fn generation(&self) -> u64 {
         self.inner.generation
+    }
+
+    /// The HNSW graphs this view may read, or `None` when the index has no
+    /// `dense_vector` field. Query compilation picks this up through
+    /// `QueryCtx::from_reader`, which is why no caller has to pass it.
+    pub fn vector_graphs(&self) -> Option<&Arc<VectorGraphs>> {
+        self.inner.graphs.as_ref()
     }
 
     pub fn num_docs(&self) -> u64 {

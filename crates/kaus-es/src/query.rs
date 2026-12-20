@@ -707,17 +707,20 @@ fn knn(body: &Value, ctx: &Ctx) -> Result<Query> {
         vector.push(n as f32);
     }
     // `k` and `num_candidates` are two knobs on an approximate search: how
-    // many to return, and how hard to look. This search is exhaustive, so
-    // there is nothing for the second to tune and accepting it would imply a
-    // control that does nothing.
-    if obj.contains_key("num_candidates") {
-        return Err(bad(
-            "`num_candidates` tunes how hard an approximate search looks. Kaus \
-             searches exhaustively, so every neighbour it returns is the true \
-             nearest and there is nothing to tune"
-                .to_string(),
-        ));
-    }
+    // many to return, and how hard to look. This used to be refused, on the
+    // grounds that an exhaustive search has nothing for the second to tune.
+    // A segment with an HNSW graph now does: it is that search's `ef`. A
+    // segment without one is still exhaustive and still ignores it, which is
+    // the honest behaviour -- the knob trades recall for speed, and there is
+    // no recall to trade when the answer is already exact.
+    let num_candidates = match obj.get("num_candidates") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| bad("`num_candidates` must be a number"))?
+                .min(10_000) as usize,
+        ),
+    };
     if obj.contains_key("query_vector_builder") {
         return Err(bad(
             "`query_vector_builder` asks the server to call a model to make the \
@@ -730,7 +733,12 @@ fn knn(body: &Value, ctx: &Ctx) -> Result<Query> {
         .and_then(|v| v.as_u64())
         .unwrap_or(10)
         .min(10_000) as usize;
-    let knn = Query::Knn { field, vector, k };
+    let knn = Query::Knn {
+        field,
+        vector,
+        k,
+        num_candidates,
+    };
     // `filter` inside the ES clause means "rank only these", which is a
     // `bool` with the filter beside the knn.
     match obj.get("filter") {

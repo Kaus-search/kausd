@@ -7,7 +7,7 @@ use kaus_core::schema::{FieldDef, FieldType, IndexSchema};
 use kaus_core::store::CounterView;
 use kaus_core::{DocId, KausError, Result, Value};
 use kaus_counters::CounterSnapshot;
-use kaus_index::{FieldMap, MappedField};
+use kaus_index::{FieldMap, MappedField, VectorGraphs};
 use tantivy::schema::Field;
 use tantivy::tokenizer::TokenizerManager;
 
@@ -95,6 +95,14 @@ pub struct QueryCtx {
     pub counters: Counters,
     /// Wall clock in epoch milliseconds, fixed for the whole request.
     pub now_ms: i64,
+    /// The HNSW graphs beside this index, when there are any.
+    ///
+    /// `None` means `knn` scans every segment, which is exact. It is `None`
+    /// for a context built by hand with [`QueryCtx::new`] -- the graphs
+    /// belong to an open index, and a caller holding only a schema and a
+    /// field map does not have one. [`QueryCtx::from_reader`] picks them up,
+    /// which is how every real request gets them without changing a line.
+    pub graphs: Option<Arc<VectorGraphs>>,
 }
 
 impl std::fmt::Debug for QueryCtx {
@@ -123,6 +131,7 @@ impl QueryCtx {
             params: Arc::new(BTreeMap::new()),
             counters: Counters::None,
             now_ms: 0,
+            graphs: None,
         }
     }
 
@@ -134,11 +143,24 @@ impl QueryCtx {
     /// query compiled against a chain that does not contain it. There is
     /// one correct answer here and the reader knows it.
     pub fn from_reader(reader: &kaus_index::IndexReader) -> Self {
-        QueryCtx::new(
-            Arc::new(reader.schema().clone()),
-            reader.fields().clone(),
-            reader.tokenizers().clone(),
-        )
+        QueryCtx {
+            graphs: reader.vector_graphs().cloned(),
+            ..QueryCtx::new(
+                Arc::new(reader.schema().clone()),
+                reader.fields().clone(),
+                reader.tokenizers().clone(),
+            )
+        }
+    }
+
+    /// Point `knn` at a set of graphs, or away from them.
+    ///
+    /// `None` is the exhaustive path on every segment, which is what the
+    /// recall measurement needs: the same query, the same reader, the exact
+    /// answer.
+    pub fn with_graphs(mut self, graphs: Option<Arc<VectorGraphs>>) -> Self {
+        self.graphs = graphs;
+        self
     }
 
     pub fn with_params(mut self, params: Arc<BTreeMap<String, Value>>) -> Self {

@@ -63,7 +63,12 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
 
         Query::Terms { field, values } => compile_terms(ctx, field, values),
 
-        Query::Knn { field, vector, k } => {
+        Query::Knn {
+            field,
+            vector,
+            k,
+            num_candidates,
+        } => {
             let (_, def) = ctx.resolve(field)?;
             let kaus_core::FieldType::DenseVector { dims, similarity } = &def.ftype else {
                 return Err(kaus_core::KausError::Query(format!(
@@ -84,13 +89,10 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
                      so its values cannot be read while scoring"
                 ))
             })?;
-            Ok(Box::new(crate::knn::KnnQuery::new(
-                ctx.fields.clone(),
-                slot,
-                v,
-                *similarity,
-                *k,
-            )))
+            Ok(Box::new(
+                crate::knn::KnnQuery::new(ctx.fields.clone(), slot, v, *similarity, *k)
+                    .with_graphs(field, ctx.graphs.clone(), *num_candidates),
+            ))
         }
 
         Query::Range {

@@ -35,7 +35,6 @@ mod coerce;
 mod compile;
 mod ctx;
 pub mod highlight;
-pub mod hnsw;
 pub mod knn;
 mod patterns;
 mod script;
@@ -52,6 +51,11 @@ pub use highlight::DEFAULT_FRAGMENT_SIZE;
 // Field resolution is owned by kaus-index; re-exported so callers of `compile`
 // need only one import.
 pub use kaus_index::{FieldMap, MappedField, SubField};
+// The graph moved to kaus-index, because the segment that owns it is written
+// there and a crate cannot build something that lives downstream of it. The
+// re-export keeps `kaus_query::hnsw::..` -- the path the recall suite and the
+// docs both name -- pointing at it.
+pub use kaus_index::hnsw;
 pub use patterns::{escape_regex, prefix_to_regex, wildcard_to_regex, MAX_PATTERN_LEN};
 pub use script::{ScriptQuery, ScriptRole, ScriptRuntime};
 pub use terms_bitmap::{TermsBitmapQuery, TERMS_BITMAP_THRESHOLD};
