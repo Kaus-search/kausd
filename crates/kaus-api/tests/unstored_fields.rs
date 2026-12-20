@@ -50,9 +50,15 @@ struct Fixture {
 
 /// `shown` comes back, `hidden` does not, and both are searchable.
 fn open() -> Fixture {
+    open_capped(None)
+}
+
+/// The same, with the document store bounded so records are evicted.
+fn open_capped(cap: Option<usize>) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = TantivyEngine::open(EngineOptions {
         data_dir: dir.path().to_path_buf(),
+        doc_cache_entries: cap,
         snapshot_interval: None,
         ..Default::default()
     })
@@ -80,10 +86,23 @@ fn open() -> Fixture {
 
 impl Fixture {
     fn write(&self, id: &str) {
+        self.write_unrefreshed(id);
+        self.engine.refresh("t").expect("refresh");
+    }
+
+    /// A write without the commit. Only the filler loop wants this: a
+    /// commit per document turns a thousand of them into a minute.
+    fn write_unrefreshed(&self, id: &str) {
         let mut fields = BTreeMap::new();
         fields.insert("id".into(), Value::Str(id.into()));
         fields.insert("shown".into(), Value::Str("public words".into()));
-        fields.insert("hidden".into(), Value::Str("confidential words".into()));
+        // The id is in the unstored text so one document can be picked out
+        // of a corpus by searching the field that is not supposed to come
+        // back -- which is the only way to ask whether it is still there.
+        fields.insert(
+            "hidden".into(),
+            Value::Str(format!("confidential words {id}")),
+        );
         self.engine
             .apply(
                 "t",
@@ -96,6 +115,23 @@ impl Fixture {
                 },
             )
             .unwrap_or_else(|e| panic!("write {id}: {e}"));
+    }
+
+    /// `Set` on a stored field: the unstored one is not mentioned at all.
+    fn update_shown(&self, id: &str, to: &str) {
+        self.engine
+            .apply(
+                "t",
+                WriteOp::Update {
+                    id: DocId::from(id.to_string()),
+                    ops: vec![kaus_core::event::UpdateOp::Set {
+                        field: "shown".into(),
+                        value: Value::Str(to.into()),
+                    }],
+                    upsert: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("update {id}: {e}"));
         self.engine.refresh("t").expect("refresh");
     }
 
@@ -273,6 +309,137 @@ fn the_id_field_is_never_hidden() {
         got.source["id"],
         serde_json::json!("d1"),
         "the id field was hidden: {}",
+        got.source
+    );
+}
+
+/// An update must not drop what it was never told about.
+///
+/// The read path hides an unstored field; the write path used to lose it.
+/// `update_doc` read the document back from the index's *stored* fields, so
+/// anything unstored was simply not in the document it reindexed -- the
+/// update returned 200, the field stopped matching, and nothing said so. The
+/// document store has held the whole body all along for exactly this reason;
+/// the update just never read it.
+#[test]
+fn an_unstored_field_survives_an_update_of_another_field() {
+    let f = open();
+    f.write("d1");
+    // The commit matters. Inside one commit window the writer answers from
+    // its own uncommitted-write cache, which holds the whole document, so an
+    // update that follows a write closely enough keeps the field by accident
+    // -- which is how data loss that depends on commit timing gets missed.
+    f.engine.refresh("t").expect("refresh");
+
+    f.update_shown("d1", "other public words");
+
+    let hits = f.search("hidden", "confidential");
+    assert_eq!(
+        hits.len(),
+        1,
+        "the unstored field stopped matching after an update of another field"
+    );
+    assert_eq!(
+        keys(&hits[0]),
+        vec!["id".to_string(), "shown".to_string()],
+        "the update made the unstored field visible: {}",
+        hits[0]
+    );
+    assert_eq!(
+        hits[0]["shown"],
+        serde_json::json!("other public words"),
+        "the update did not take: {}",
+        hits[0]
+    );
+}
+
+/// The control: the update itself works, and on a stored field nothing here
+/// is interesting. Without it, a fix that refused every update would pass the
+/// test above by never changing anything.
+#[test]
+fn an_update_still_changes_what_it_was_asked_to_change() {
+    let f = open();
+    f.write("d1");
+    f.engine.refresh("t").expect("refresh");
+    f.update_shown("d1", "other public words");
+
+    assert_eq!(
+        f.search("shown", "public").len(),
+        1,
+        "the updated field is not searchable"
+    );
+    assert!(
+        f.search("shown", "other").len() == 1,
+        "the new value is not searchable, so the update did not reach the index"
+    );
+    let got = f
+        .engine
+        .doc_get("t", &DocId::from("d1".to_string()))
+        .expect("doc_get")
+        .expect("found");
+    assert_eq!(
+        got.source["shown"],
+        serde_json::json!("other public words"),
+        "the store did not see the update: {}",
+        got.source
+    );
+    assert_eq!(
+        keys(&got.source),
+        vec!["id".to_string(), "shown".to_string()],
+        "GET _doc returned the unstored field after an update: {}",
+        got.source
+    );
+}
+
+/// The same, with the store bounded and the record long since evicted.
+///
+/// A capped store is a cache over the index, and what it gives back on a
+/// miss is what the update then modifies. Rebuilding it from typed stored
+/// fields -- which is what hydration did -- hands the update exactly the
+/// lossy copy that reading the store was meant to avoid, so this fix is two
+/// halves and either one alone leaves a deployment losing the field.
+#[test]
+fn an_unstored_field_survives_an_update_after_eviction() {
+    let f = open_capped(Some(64));
+    f.write("d1");
+    f.engine.refresh("t").expect("refresh");
+
+    // Push the record out. The store is sharded sixty-four ways and evicts
+    // a shard only when that shard is written to, so this takes a corpus
+    // rather than a handful: a thousand writes miss `d1`'s shard with
+    // probability (63/64)^1000, which is one in seven million. Each batch
+    // is committed because eviction only releases what the index can
+    // already answer for.
+    for i in 0..1_000 {
+        f.write_unrefreshed(&format!("filler-{i}"));
+        if i % 250 == 0 {
+            f.engine.refresh("t").expect("refresh");
+        }
+    }
+    f.engine.refresh("t").expect("refresh");
+
+    f.update_shown("d1", "other public words");
+
+    assert_eq!(
+        f.search("hidden", "d1").len(),
+        1,
+        "the unstored field was lost updating a document the store had evicted"
+    );
+    let got = f
+        .engine
+        .doc_get("t", &DocId::from("d1".to_string()))
+        .expect("doc_get")
+        .expect("found");
+    assert_eq!(
+        got.source["shown"],
+        serde_json::json!("other public words"),
+        "the update did not take: {}",
+        got.source
+    );
+    assert_eq!(
+        keys(&got.source),
+        vec!["id".to_string(), "shown".to_string()],
+        "the rebuilt body leaked the unstored field into a response: {}",
         got.source
     );
 }

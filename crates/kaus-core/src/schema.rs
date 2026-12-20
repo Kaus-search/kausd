@@ -121,11 +121,12 @@ pub struct FieldDef {
     /// response: the shape for a column that exists to be matched on and
     /// never to be shown.
     ///
-    /// **It does not survive `_update`.** A partial update rebuilds the
-    /// document from the fields the index stores, so an unstored field is
-    /// not there to be rebuilt and is dropped -- the update returns 200 and
-    /// the field stops matching. Either store everything in an index you
-    /// update in place, or replace whole documents with `index`.
+    /// It survives `_update`, as of 1.7.0. Until then a partial update
+    /// rebuilt the document from the fields the *index* stores, so an
+    /// unstored field was not there to be rebuilt and was dropped: the
+    /// update returned 200 and the field stopped matching. The update reads
+    /// the document store's whole body now, which is why the store keeps
+    /// one.
     #[serde(default = "default_true")]
     pub stored: bool,
     /// Searchable.

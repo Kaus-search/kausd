@@ -187,8 +187,11 @@ fn as_i64(mapped: &MappedField, value: &Value) -> Result<i64> {
 
 /// Rebuild a Kaus document from the stored fields of a Tantivy document.
 ///
-/// Only `stored` fields come back: an update to a document whose fields are not
-/// stored cannot preserve them, so a schema used with `_update` should store
+/// Only `stored` fields come back, which is why this is not what the server's
+/// `_update` reads: a document rebuilt here has lost every unstored field, and
+/// reindexing it would drop them. `EngineSink::update_doc` reads the document
+/// store's whole body instead. An embedder calling `KausIndex::update_doc`
+/// directly has only this, so a schema it updates in place should store
 /// everything it wants to keep.
 pub(crate) fn tantivy_to_doc(fm: &FieldMap, td: &TantivyDocument) -> Result<Document> {
     let id = td

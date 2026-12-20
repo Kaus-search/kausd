@@ -105,8 +105,10 @@ impl EngineSink {
         if !self.docs.is_bounded() || self.docs.get(id)?.is_some() {
             return Ok(());
         }
-        let Some((doc, Some(version))) =
-            self.index().reader().get_document_versioned(id.as_str())?
+        let Some((doc, Some(version), source)) = self
+            .index()
+            .reader()
+            .get_document_rebuildable(id.as_str())?
         else {
             // Either the document genuinely does not exist, or it predates
             // the version column. In the first case there is nothing to
@@ -116,7 +118,20 @@ impl EngineSink {
             // nothing faithful to restore.
             return Ok(());
         };
-        self.docs.hydrate(id, version, source_json(&doc))?;
+        // The verbatim body when the index has one, which it does whenever
+        // this store may evict, for the two reasons `rebuild_from_index`
+        // gives on the read path: a document rebuilt from typed fields comes
+        // back with a one-element array where a scalar went in, and without
+        // every field the mapping declares `stored: false`. Hydrating from
+        // the reconstruction would hand `update_doc` below exactly the lossy
+        // copy it reads the store to avoid.
+        let body = match source {
+            Some(text) => serde_json::from_str(&text).map_err(|e| {
+                KausError::Storage(format!("stored body for `{id}` is not valid JSON: {e}"))
+            })?,
+            None => source_json(&doc),
+        };
+        self.docs.hydrate(id, version, body)?;
         Ok(())
     }
 }
@@ -171,13 +186,85 @@ impl IndexSink for EngineSink {
         Ok(())
     }
 
+    /// Read-modify-write, with the read from the **document store** rather
+    /// than from the index.
+    ///
+    /// `KausIndex::update_doc` reads the index, which can only give back
+    /// what it stores, so a field declared `stored: false` was missing from
+    /// the document the update reindexed and was dropped: the update
+    /// returned 200, the field stopped matching, and nothing in the response
+    /// said a field had gone. The store has kept the whole body all along
+    /// for exactly this reason -- `hide_unstored` on the read path is what
+    /// keeps the flag's promise, not a partial body -- and the update simply
+    /// never read it.
+    ///
+    /// The loss was also intermittent, which is the worst way to meet it:
+    /// `get_document` answers from the writer's uncommitted-write cache
+    /// first, and that cache holds whole documents, so an update that
+    /// followed its write inside one commit window kept the field and the
+    /// same pair of requests a commit later did not.
+    ///
+    /// Refusing the update instead was the alternative -- an unstored field
+    /// cannot survive a read-modify-write *of the index* -- but it would
+    /// refuse a whole class of correct requests to protect a copy of the
+    /// document that exists and is complete three lines away.
     fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()> {
-        self.inner.update_doc(id, ops, upsert)?;
-        // `get_document` reads the writer's uncommitted cache first, so this is
-        // the merged document the update just produced.
-        if let Some(merged) = self.index().get_document(id)? {
-            self.docs.put(id, source_json(&merged), None)?;
-        }
+        // Against a bounded store the record may merely have been evicted;
+        // this puts it back, from the verbatim body the index keeps whenever
+        // eviction is possible.
+        self.hydrate_for_write(id)?;
+        let mut doc = match self.docs.get(id)? {
+            Some((_, source)) => serde_json::from_value::<Document>(source).map_err(|e| {
+                KausError::Internal(format!("stored body for `{id}` is not a document: {e}"))
+            })?,
+            // No record. Until `done_replaying` the index can be ahead of
+            // the store -- segments are on disk, records are only in the
+            // snapshot -- so fall back to what the index can rebuild rather
+            // than calling a document missing that is plainly there. That
+            // rebuild is the lossy one, and it is still better than a replay
+            // that fails; after replay this arm is unreachable, because
+            // every write that reaches the index goes through the store.
+            None => match self.index().get_document(id)? {
+                Some(doc) => doc,
+                None => match upsert {
+                    Some(seed) => {
+                        let mut seed = seed.clone();
+                        seed.id.clone_from(id);
+                        seed
+                    }
+                    None => return Err(KausError::DocNotFound(id.clone())),
+                },
+            },
+        };
+        doc.id.clone_from(id);
+        self.index().apply_update_ops(&mut doc, ops)?;
+        // From here this is an ordinary whole-document write and takes the
+        // same steps as one, in the same order: validate before the store is
+        // touched, then the store, then the index carrying the version and
+        // the body. The old path wrote neither of those two into the index,
+        // so a bounded store could not rebuild a document it had ever
+        // updated -- `_doc/{id}` on an evicted one answered with the error
+        // about predating the version column.
+        //
+        // Always the replacing variant, including on an upsert that creates
+        // the document and so writes version 1. `index_doc` skips the
+        // tombstone in that case for indexing throughput; here it would save
+        // one delete on a path that has already done a store read and an op
+        // apply, and it would buy that with a duplicate document any time
+        // the store and the index disagreed about whether the id is new.
+        self.index().validate_doc(&doc)?;
+        let source = source_json(&doc);
+        let stored_source = if self.docs.is_bounded() {
+            Some(
+                serde_json::to_string(&source)
+                    .map_err(|e| KausError::Internal(format!("serialising document body: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let version = self.docs.put(id, source, None)?;
+        self.index()
+            .index_doc_versioned(&doc, version, stored_source.as_deref())?;
         Ok(())
     }
 

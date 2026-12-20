@@ -406,10 +406,32 @@ impl KausIndex {
         Ok(())
     }
 
+    /// Apply update ops to a document the caller already has, touching
+    /// nothing. The op semantics, without the read or the write.
+    ///
+    /// For a caller holding a better copy of the document than this index can
+    /// rebuild: `kaus-api`'s `EngineSink` has the whole body in the document
+    /// store, fields declared `stored: false` included, so it does the read
+    /// and the write itself and takes only the semantics from here. Without
+    /// this, that caller would have to reimplement seven operators that have
+    /// one definition on purpose.
+    pub fn apply_update_ops(&self, doc: &mut Document, ops: &[UpdateOp]) -> Result<()> {
+        update::apply_ops(&self.inner.fields, doc, ops)
+    }
+
     /// Read-modify-write a document. `upsert` supplies the document when absent.
     ///
-    /// The whole document is reindexed: only its `stored` fields survive, so a
-    /// schema used with updates should store what it wants to keep.
+    /// **Only `stored` fields survive**, because the read is of the index and
+    /// the index keeps nothing else: a field declared `stored: false` is not
+    /// in the document that comes back and is therefore not in the document
+    /// that goes in. The whole document is reindexed either way; Kaus has no
+    /// partial write into the inverted index.
+    ///
+    /// A caller that cannot accept that -- the server, which promises not to
+    /// lose a field it was never told about -- holds the body elsewhere and
+    /// uses [`apply_update_ops`](Self::apply_update_ops) instead. This entry
+    /// point stays for an embedder with nothing but the index, where the
+    /// lossy read is the only read there is.
     pub fn update_doc(
         &self,
         id: &DocId,

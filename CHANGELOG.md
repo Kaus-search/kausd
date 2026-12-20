@@ -117,13 +117,10 @@ responses: search hits, `top_hits`, `GET /_doc` and `_mget`, in both the
 Tantivy and in-memory engines. The field stays searchable, which is the
 whole point of indexing something you do not store.
 
-Two things to know. If you set `stored: false` on an earlier build and
+One thing to know: if you set `stored: false` on an earlier build and
 counted on it, your responses contained the field; check what you were
-serving. And `stored: false` still does not survive `_update` — a partial
-update rebuilds from what the index stores, so an unstored field is dropped
-and silently stops matching. That is unchanged, now documented in
-[docs/queries.md](docs/queries.md), and the reason to store everything in an
-index you update in place.
+serving. (`stored: false` not surviving `_update` was the other half of this
+and is fixed in this release too — see below.)
 
 **`multi_match.fields` takes `["title", "body^2"]`.** It took a list of
 objects and nothing else, so the first multi-field search anyone migrated
@@ -157,6 +154,54 @@ The object form also stopped shrugging at a key it does not read:
 `{"field": "t", "boostt": 3}` was a silent boost of 1 and is now an error,
 as `deny_unknown_fields` on the query itself already made every other
 spelling mistake.
+
+**`_update` no longer drops a field declared `stored: false`.** The other
+half of the flag, and the half that lost data rather than leaking it. A
+partial update read the document back from the *index*, which keeps only
+what it stores, so an unstored field was missing from the document the
+update reindexed:
+
+```console
+$ curl -XPOST localhost:8080/v1/indices/probe/_update \
+    -d '{"id":"d1","ops":[{"kind":"set","field":"title","value":"new"}]}'
+{"index":"probe","id":"d1","result":"updated","offset":1,"version":2}
+
+$ # `body` was `stored: false`, and was matching before the update.
+$ curl localhost:8080/v1/indices/probe/_search \
+    -d '{"query":{"type":"match","field":"body","text":"secret"}}'
+{"total":0,"hits":[]}
+```
+
+200, the document still there, the field gone, and nothing in either
+response to say so. It was intermittent as well: `get_document` answers
+from the writer's uncommitted-write cache first and that cache holds whole
+documents, so an update that followed its write inside one commit window
+kept the field and the same two requests a commit later did not.
+
+The update now reads the document store's body — the whole document,
+unstored fields included, which is what the store keeps one for — applies
+the ops to that and reindexes it. Refusing the update instead was the
+alternative, and it would have been honest, but it would refuse a large
+class of correct requests to protect a complete copy of the document that
+the server already holds. `stored: false` stays a read-path rule, which is
+where its documentation always put it.
+
+Two things came with it. A capped document store (`--doc-cache-entries`)
+hydrates an evicted record from the index's verbatim body rather than from
+a typed reconstruction, because the reconstruction is the lossy copy the
+update is now reading the store to avoid. And an update writes the version
+and the body into the index the way an ordinary write does; it wrote
+neither before, so under a cap a document was rebuildable until the first
+time it was updated and afterwards answered
+
+```console
+document `target` was evicted from the store and the index holds no
+version for it, so it predates the version column
+```
+
+on a later, unrelated read. `KausIndex::update_doc`, the entry point an
+embedder gets with no document store beside it, is unchanged and still
+reads the index: there is nothing else for it to read, and it says so.
 
 ## 1.6.7 — 2026-12-18
 

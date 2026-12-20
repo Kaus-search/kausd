@@ -518,3 +518,45 @@ fn source_is_byte_identical_whether_or_not_a_document_is_resident() {
         );
     }
 }
+
+#[test]
+fn an_evicted_document_that_was_updated_still_reads_back() {
+    // `_update` used to reindex through `index_doc`, which writes neither
+    // the version nor the verbatim body into the index -- the two things
+    // eviction depends on to rebuild a record. So a document was rebuildable
+    // until the first time it was updated and unrebuildable afterwards, and
+    // the failure surfaced at a later, unrelated read:
+    //
+    //     document `target` was evicted from the store and the index holds
+    //     no version for it, so it predates the version column
+    //
+    // An update is a whole-document write and now writes both, as an
+    // ordinary index does.
+    let f = open(Some(256));
+    f.write("target", 1);
+    f.engine.refresh("t").expect("refresh");
+    f.engine
+        .apply(
+            "t",
+            WriteOp::Update {
+                id: DocId::from("target".to_string()),
+                ops: vec![kaus_core::event::UpdateOp::Set {
+                    field: "n".into(),
+                    value: Value::I64(7),
+                }],
+                upsert: None,
+            },
+        )
+        .expect("update");
+    f.engine.refresh("t").expect("refresh");
+    fill(&f, 4_000);
+
+    let (version, source) = f
+        .get("target")
+        .expect("an updated document must survive eviction");
+    assert_eq!(source["n"], 7, "the update was lost across an eviction");
+    assert_eq!(
+        version, 2,
+        "the version did not survive an update followed by an eviction"
+    );
+}

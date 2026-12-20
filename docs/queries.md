@@ -2911,11 +2911,19 @@ does not need posting lists.
 ]}
 ```
 
-**`stored: false` does not survive `_update`.** A partial update rebuilds the
-document from the fields the index stores, so an unstored field is not there
-to be rebuilt and is dropped: the update returns 200 and the field silently
-stops matching. In an index you update in place, store everything; use
-unstored fields where you replace whole documents with `index`.
+**`stored: false` survives `_update` as of 1.7.0.** Before it, a partial
+update rebuilt the document from the fields the *index* stores, so an
+unstored field was not there to be rebuilt and was dropped: the update
+returned 200 and the field silently stopped matching. It was intermittent on
+top of that -- a write and an update inside one commit window both saw the
+writer's uncommitted-write cache, which holds whole documents, so the same
+pair of requests kept the field or lost it depending on the clock.
+
+The update reads the document store's whole body now, which is what the
+store keeps one for; `stored: false` is applied where bodies become
+responses, not where they are written. So an unstored field is a field that
+is matched on and never shown, in an index you update in place as much as in
+one you rewrite.
 
 > Before 1.7.0 `stored: false` was accepted, recorded in the mapping, echoed
 > back by `GET /v1/indices/{index}` — and ignored on every read path, so the
