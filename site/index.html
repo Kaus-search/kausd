@@ -124,7 +124,7 @@ curl -XPOST localhost:8080/posts/_search \
     </div>
     <p class="fine" style="margin-top:1.5rem">
       OpenSearch indexes faster than Kaus with both left open, by a quarter.
-      That is not a rounding error and it is not in a footnote. <strong>It is a shard-count effect, and it goes the other way at one shard</strong>: Kaus indexes 59,355/s against OpenSearch's 31,183/s there, and falls to 42,556/s at sixteen while OpenSearch stays flat. Kaus commits each shard durably to make its documents visible; OpenSearch separates those two jobs, so its indexing does not care how many shards you asked for. That is <a href="https://github.com/Kaus-search/kausd/issues/33">the largest known gap</a>, it is understood, and it is not fixed.
+      That is not a rounding error and it is not in a footnote. <strong>It is a shard-count effect, and it goes the other way at one shard</strong>: Kaus indexes 59,355/s against OpenSearch's 31,183/s there, and falls to 42,556/s at sixteen while OpenSearch stays flat. Kaus commits each shard durably to make its documents visible; OpenSearch separates those two jobs, so its indexing does not care how many shards you asked for. That is <a href="https://github.com/Kaus-search/kausd/issues/33">the largest known gap</a>. Kaus can now separate them too — <code>--index-sync on-demand</code>, which makes its indexing flat across shard counts as well — but it is <strong>off by default and the table above was measured without it</strong>, because the fall is 27% on the laptop these figures come from and under 6% on a Linux server, and a default that changes how a server reaches the disk wants a number from a server.
       <a href="docs/comparison-results.html">Full results and how to reproduce them</a>.
     </p>
   </div>

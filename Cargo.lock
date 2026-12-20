@@ -1724,6 +1724,7 @@ dependencies = [
  "kaus-api",
  "kaus-auth",
  "kaus-core",
+ "kaus-index",
  "kaus-ingest",
  "metrics",
  "metrics-exporter-prometheus",

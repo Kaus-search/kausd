@@ -14,6 +14,24 @@
 //!
 //! The commit interval is ten minutes, so a commit has certainly not
 //! happened. Anything found after the restart came out of the log.
+//!
+//! # What SIGKILL cannot test, and the one part of it that can be faked
+//!
+//! SIGKILL takes the process and leaves the page cache, so every byte the
+//! server wrote and did not fsync is still handed to the next reader by the
+//! kernel. A power cut is the case where that does not happen. No test on one
+//! machine can produce one -- `scripts/power-loss-test.py` cuts the virtual
+//! power under an Azure VM for exactly that reason, and that is the test these
+//! are not a substitute for.
+//!
+//! One consequence of a power cut *can* be reproduced here, and it is the one
+//! that `kaus_index::Durability::OnDemand` introduced: an index directory
+//! whose `meta.json` reached the disk and whose segment bytes did not.
+//! `the_index_directory_can_be_torn_in_half_and_the_writes_still_come_back`
+//! writes that state by hand. It is a faithful stand-in for what a
+//! delayed-allocation filesystem leaves behind and nothing more: it says
+//! nothing about the write-ahead log's own durability, which is the other half
+//! of the claim and the half only real hardware can check.
 
 use serde_json::{json, Value};
 use std::io::Write;
@@ -31,7 +49,14 @@ use std::process::{Child, Command, Stdio};
 ///
 /// Binding `:0` and reading back what the kernel gave has no such window.
 fn start(dir: &std::path::Path) -> (Child, u16) {
+    start_with(dir, &[])
+}
+
+/// The same, with extra flags. Separate because exactly one test needs one
+/// and the rest should be reading the plain call.
+fn start_with(dir: &std::path::Path, extra: &[&str]) -> (Child, u16) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_kausd"))
+        .args(extra)
         .args([
             "--data-dir",
             dir.to_str().unwrap(),
@@ -247,6 +272,109 @@ fn every_acknowledged_write_survives_losing_the_process() {
     assert_eq!(
         found, 500,
         "every acknowledged document should have come back out of the log"
+    );
+}
+
+/// Every file under a directory named `index` that holds a `meta.json`,
+/// truncated to nothing, with `meta.json` itself left alone.
+///
+/// That is what an unsynced Tantivy commit can leave after a power cut: the
+/// rename of `meta.json` is a metadata operation and lands, while the segment
+/// bytes sat in the page cache and did not. The result names files that are
+/// there and empty, which Tantivy cannot read and could not distinguish from
+/// an index that is genuinely empty if it could.
+///
+/// Returns how many files it tore, because a test that tears nothing passes
+/// for the wrong reason.
+fn tear_index_directories(root: &std::path::Path) -> usize {
+    let mut torn = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+        let is_index = dir.file_name().and_then(|n| n.to_str()) == Some("index")
+            && files.iter().any(|p| p.ends_with("meta.json"));
+        if !is_index {
+            continue;
+        }
+        for path in files {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            if name == "meta.json" || name.starts_with('.') {
+                continue;
+            }
+            std::fs::write(&path, b"").expect("truncating a segment file");
+            torn += 1;
+        }
+    }
+    torn
+}
+
+fn refresh(port: u16) {
+    let (status, body) = send(
+        port,
+        "POST",
+        "/v1/indices/posts/_refresh",
+        "application/json",
+        "{}",
+    );
+    assert!((200..300).contains(&status), "refresh: {status} {body}");
+}
+
+/// The power-cut consequence that can be written by hand: a committed index
+/// directory whose segments are gone.
+///
+/// Without the `.unsynced` marker and the discard it drives, the restarted
+/// server hands Tantivy a directory it cannot open, and the node does not come
+/// up at all -- which is strictly worse than being a second behind. With them
+/// the directory is thrown away and the log puts every acknowledged document
+/// back.
+#[test]
+fn the_index_directory_can_be_torn_in_half_and_the_writes_still_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // `on-demand` explicitly, because it is not the default: this test is
+    // about the state that policy can leave behind, so asking for the
+    // default would make it pass by testing nothing.
+    let on_demand: &[&str] = &["--index-sync", "on-demand"];
+    let (server, port) = start_with(dir.path(), on_demand);
+    wait_ready(port);
+    create(port, 4);
+    write_acknowledged(port, 500);
+    // A commit, so that there are segment files to tear. Without it the
+    // documents live only in the log, which is the case the other tests
+    // cover and which tearing an empty directory would not exercise.
+    refresh(port);
+    assert_eq!(
+        count(port),
+        500,
+        "the refresh should have made them visible"
+    );
+    kill_hard(server);
+
+    let torn = tear_index_directories(dir.path());
+    assert!(
+        torn > 0,
+        "no segment files were torn, so this proves nothing"
+    );
+
+    let (server2, port2) = start_with(dir.path(), on_demand);
+    wait_ready(port2);
+    let found = count(port2);
+    kill_hard(server2);
+
+    assert_eq!(
+        found, 500,
+        "{torn} segment files were lost and the log did not put them back"
     );
 }
 

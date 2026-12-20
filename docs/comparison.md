@@ -170,14 +170,43 @@ Three things were measured to establish this, two of which were wrong:
   Spreading them across the interval changed throughput by nothing
   measurable, so the change was reverted rather than kept.
 - **The commit itself.** Raising the commit interval from 1s to 60s at
-  sixteen shards recovers +21%, almost exactly the gap. This is the cause.
+  sixteen shards recovers +21%, almost exactly the gap. This is the cause —
+  *on this machine*. Specifically it is the fsync inside the commit, which
+  the A/B below separates out, and that part of it is macOS's `F_FULLFSYNC`
+  and does not reproduce on Linux.
 
 Closing it means separating "visible" from "durable" in the index layer, as
-Lucene does. That changes what a power loss can take with it, and the test
-that would prove it safe does not exist: `crash_recovery.rs` kills the
-process with SIGKILL and proves every acknowledged write comes back out of
-the log, but SIGKILL leaves the page cache intact, so it says nothing about
-power loss. Until there is fault injection that does, the fsync stays.
+Lucene does. **That is now possible and is not switched on here.**
+`--index-sync on-demand` takes the fsync out of the commit, and measured as
+an A/B of one binary against itself it is worth +7.5% at 4 shards, +19.3% at
+8 and +25.9% at 16 — so Kaus's indexing stops moving with the shard count,
+which is the shape of the gap rather than only its size.
+
+Two reasons the table above was measured without it, and both are about
+honesty rather than caution.
+
+The first is that **the effect is mostly not there on Linux**. The figures
+on this page are macOS on Apple silicon, where an fsync is `F_FULLFSYNC`, a
+full device cache flush. Run the same A/B on a Linux Xeon
+(Standard_D16s_v5, kernel 6.8) and it is worth +3.6% at one shard, +4.7% at
+four, +3.9% at eight and +4.2% at sixteen -- four percent, and flat. The
+fall from 4 shards to 16 is -20.9% here and -3.6% there when committing
+durably, and -7.3% here and -4.2% there when not, so the fsync accounts for
+nearly all of the macOS penalty and none of the Linux one, and both
+platforms are left with the same unexplained few percent. On that VM Kaus's
+bulk-index path uses 1.3 of 16 cores while the client uses 5%, so something
+serial binds long before the disk does. The gap this section explains is
+largely a property of the laptop it was measured on, which is exactly what
+the note at the top of the table warns about.
+
+The second is that an unsynced commit can leave an index directory that
+Tantivy cannot open at all, so the fsync had to be replaced by an interlock
+rather than deleted: a marker file, and a boot that discards the directory
+and rebuilds it from the snapshot and the log. `crash_recovery.rs` writes
+that torn state by hand and checks that every acknowledged write comes back,
+and without the interlock the server does not start. That is still not a
+power cut — SIGKILL leaves the page cache intact — and
+`scripts/power-loss-test.py` has not been pointed at it.
 
 If your load is read-heavy, shard more. If it is write-heavy, shard less, or
 raise `commit_interval_ms` and accept that documents take longer to become

@@ -27,13 +27,13 @@ use kaus_core::event::UpdateOp;
 use kaus_core::{DocId, Document, IndexSchema, KausError, Result};
 use parking_lot::{Condvar, Mutex, RwLock};
 use tantivy::collector::TopDocs;
-use tantivy::directory::MmapDirectory;
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, TantivyDocument};
 use tantivy::tokenizer::TokenizerManager;
 use tantivy::{DocAddress, Index, IndexWriter, Searcher, SegmentReader};
 
 mod convert;
+pub mod durability;
 pub mod fastfields;
 pub mod fields;
 pub mod hnsw;
@@ -41,6 +41,7 @@ mod update;
 pub mod vectors;
 
 pub use convert::owned_to_value;
+pub use durability::{discard_if_unsynced, unsynced_marker, Durability};
 pub use fastfields::{FastColumn, SegmentFastFields};
 pub use fields::{FieldMap, MappedField, SubField, ValueKind};
 pub use vectors::VectorGraphs;
@@ -118,6 +119,15 @@ pub struct IndexOptions {
     /// graph to exist at a known moment needs -- a background build is by
     /// definition not finished when the commit returns.
     pub background_vector_graphs: bool,
+    /// Whether a commit is also an fsync. See [`durability`] for the whole
+    /// argument; the short version is that `OnDemand` is only correct for a
+    /// shard whose contents can be rebuilt from a snapshot and a log, and that
+    /// it leaves a marker on disk saying the directory must be discarded on
+    /// the next boot.
+    ///
+    /// The default is `EveryCommit`, so an index opened by code that has not
+    /// thought about recovery keeps Tantivy's own guarantees.
+    pub durability: Durability,
 }
 
 impl Default for IndexOptions {
@@ -129,6 +139,7 @@ impl Default for IndexOptions {
             background_commit: true,
             search_threads: 1,
             background_vector_graphs: true,
+            durability: Durability::EveryCommit,
         }
     }
 }
@@ -259,8 +270,7 @@ impl KausIndex {
         };
 
         std::fs::create_dir_all(dir)?;
-        let directory = MmapDirectory::open(dir)
-            .map_err(|e| KausError::Storage(format!("open {}: {e}", dir.display())))?;
+        let directory = durability::open_directory(dir, options.durability)?;
         let mut index = Index::builder()
             .schema(fields.tantivy_schema().clone())
             .tokenizers(tokenizers.clone())
@@ -1868,6 +1878,189 @@ mod tests {
         // Everything else about the document is intact.
         assert_eq!(index.num_docs(), 1);
         assert_eq!(term_search(&reader, "title", "indic"), 1);
+    }
+
+    /// Making a document *visible* and making it *durable* are two jobs, and
+    /// Tantivy does both on every commit. These are about doing only the
+    /// first, and about the marker that makes the second one's absence safe.
+    ///
+    /// See `crates/kaus-index/src/durability.rs` for the argument.
+    mod visible_without_durable {
+        use super::*;
+
+        /// The skipped-fsync counter is process-global, so every test here
+        /// takes this before touching an on-demand directory: one that only
+        /// the counting test took would still read the others' work.
+        static SERIALISE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+        fn open_with_durability(dir: &TempDir, durability: Durability) -> KausIndex {
+            KausIndex::open_with(
+                dir.path(),
+                test_schema(),
+                IndexOptions {
+                    background_commit: false,
+                    durability,
+                    ..IndexOptions::default()
+                },
+            )
+            .expect("open")
+        }
+
+        #[test]
+        fn an_on_demand_commit_is_still_a_commit() {
+            let _guard = SERIALISE.lock();
+            // Visibility is the half that must not change: a document is
+            // findable after a commit, and not before it, exactly as before.
+            let dir = TempDir::new().unwrap();
+            let index = open_with_durability(&dir, Durability::OnDemand);
+            index.index_doc(&doc("a")).unwrap();
+            assert_eq!(index.num_docs(), 0, "visible before the commit");
+            index.commit().unwrap();
+            assert_eq!(index.num_docs(), 1);
+            assert_eq!(term_search(&index.reader(), "title", "indic"), 1);
+            assert!(index.reader().get_document("a").unwrap().is_some());
+        }
+
+        #[test]
+        fn on_demand_skips_the_flushes_a_commit_would_have_issued() {
+            // A marker file proves the wrapper was installed. It does not
+            // prove the wrapper is on the path a commit takes, which is the
+            // only reason any of this is worth doing -- so count.
+            let _guard = SERIALISE.lock();
+
+            let dir = TempDir::new().unwrap();
+            let before = durability::syncs_skipped();
+            let index = open_with_durability(&dir, Durability::EveryCommit);
+            index.index_doc(&doc("a")).unwrap();
+            index.commit().unwrap();
+            drop(index);
+            assert_eq!(
+                durability::syncs_skipped(),
+                before,
+                "the default policy must reach Tantivy's own fsyncs"
+            );
+
+            let dir = TempDir::new().unwrap();
+            let before = durability::syncs_skipped();
+            let index = open_with_durability(&dir, Durability::OnDemand);
+            index.index_doc(&doc("a")).unwrap();
+            index.commit().unwrap();
+            drop(index);
+            assert!(
+                durability::syncs_skipped() > before,
+                "an on-demand commit issued every flush a durable one would have"
+            );
+        }
+
+        #[test]
+        fn the_marker_says_which_policy_wrote_the_directory() {
+            let _guard = SERIALISE.lock();
+            let every = TempDir::new().unwrap();
+            let on_demand = TempDir::new().unwrap();
+            let a = open_with_durability(&every, Durability::EveryCommit);
+            let b = open_with_durability(&on_demand, Durability::OnDemand);
+            a.index_doc(&doc("a")).unwrap();
+            b.index_doc(&doc("a")).unwrap();
+            a.commit().unwrap();
+            b.commit().unwrap();
+
+            assert!(
+                !unsynced_marker(every.path()).exists(),
+                "a durably committed directory must not be condemned"
+            );
+            assert!(
+                unsynced_marker(on_demand.path()).exists(),
+                "an unsynced directory with nothing on disk saying so is the \
+                 whole hazard"
+            );
+            // And the marker is beside the directory, so a snapshot of the
+            // directory cannot carry it.
+            assert!(!on_demand.path().join("index.unsynced").exists());
+        }
+
+        #[test]
+        fn opening_condemns_the_directory_without_waiting_for_a_commit() {
+            let _guard = SERIALISE.lock();
+            // Tantivy writes `meta.json` when it creates an index, before
+            // anybody has committed anything, so a marker written on the
+            // first commit would arrive after the first unsynced write.
+            //
+            // The *ordering inside* `open_directory` -- marker fsynced before
+            // Tantivy touches the directory -- is argued in `durability.rs`
+            // and is not what this checks: no test on one machine can observe
+            // it, because observing it needs the power to go between the two.
+            let dir = TempDir::new().unwrap();
+            let marker = unsynced_marker(dir.path());
+            assert!(!marker.exists());
+            let _index = open_with_durability(&dir, Durability::OnDemand);
+            assert!(
+                marker.exists(),
+                "an index that has not committed yet has still written meta.json"
+            );
+        }
+
+        /// What a power cut leaves behind, as close as a test on one machine
+        /// can get: the commit happened, `meta.json` is on disk naming the
+        /// segments, and the segment bytes never reached the platter.
+        ///
+        /// Tantivy cannot read that directory, and no amount of care inside
+        /// Tantivy could -- the information needed to repair it is not there.
+        /// The only correct answer is to not believe it, which is what the
+        /// marker buys.
+        #[test]
+        fn a_directory_torn_by_a_power_cut_is_discarded_rather_than_opened() {
+            let _guard = SERIALISE.lock();
+            let dir = TempDir::new().unwrap();
+            {
+                let index = open_with_durability(&dir, Durability::OnDemand);
+                index.index_doc(&doc("a")).unwrap();
+                index.index_doc(&doc("b")).unwrap();
+                index.commit().unwrap();
+                assert_eq!(index.num_docs(), 2);
+            }
+
+            // Zero every segment file, leaving meta.json intact: the shape a
+            // delayed-allocation filesystem leaves after losing power.
+            let mut torn = 0;
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name == "meta.json" || name.starts_with('.') || path.is_dir() {
+                    continue;
+                }
+                std::fs::write(&path, b"").unwrap();
+                torn += 1;
+            }
+            assert!(torn > 0, "the commit wrote no segment files to tear");
+
+            assert!(
+                discard_if_unsynced(dir.path()).unwrap(),
+                "the torn directory was accepted"
+            );
+            assert!(!dir.path().exists(), "it was accepted in part");
+
+            // And what comes back is an empty index that opens, which is what
+            // a replay of the log then fills.
+            let index = open_with_durability(&dir, Durability::OnDemand);
+            assert_eq!(index.num_docs(), 0);
+        }
+
+        #[test]
+        fn a_durably_committed_directory_survives_the_same_boot_check() {
+            let _guard = SERIALISE.lock();
+            // The other half, and the one that would make the mechanism
+            // useless if it were wrong: a directory nobody condemned keeps
+            // its documents.
+            let dir = TempDir::new().unwrap();
+            {
+                let index = open_with_durability(&dir, Durability::EveryCommit);
+                index.index_doc(&doc("a")).unwrap();
+                index.commit().unwrap();
+            }
+            assert!(!discard_if_unsynced(dir.path()).unwrap());
+            let index = open_with_durability(&dir, Durability::EveryCommit);
+            assert_eq!(index.num_docs(), 1);
+        }
     }
 
     #[test]

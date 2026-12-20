@@ -9,7 +9,8 @@ description = "The kausd server binary."
 # The engine crates reach this binary through `kaus-api`, which implements
 # `Engine` over them as `TantivyEngine`. The server depends on `kaus-ingest`
 # directly for one thing only: the write-ahead log behind `--engine mem`
-# (see `wal.rs`).
+# (see `wal.rs`), and on `kaus-index` for one thing only: the `Durability`
+# enum that `--index-sync` is a surface for.
 
 [lib]
 name = "kaus_server"
@@ -28,6 +29,7 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 axum-server.workspace = true
 kaus-ingest.workspace = true
+kaus-index.workspace = true
 tokio.workspace = true
 axum.workspace = true
 clap = { workspace = true, features = ["env"] }

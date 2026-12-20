@@ -465,6 +465,7 @@ fn boot(cfg: &Config) -> Result<(Engines, recover::Recovered)> {
             let engine = TantivyEngine::open(EngineOptions {
                 data_dir: cfg.data_dir.clone(),
                 wal_sync: cfg.wal_sync.into(),
+                index_durability: cfg.index_sync.into(),
                 wal_segment_bytes: cfg.wal_segment_bytes,
                 // Not optional in a long-running deployment: `kaus-ingest` only
                 // retires WAL segments at the last *published snapshot*, so an

@@ -16,6 +16,42 @@ pub enum WalSync {
     Never,
 }
 
+/// Whether making a document searchable also puts it on the platter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum IndexSync {
+    /// Every commit fsyncs. Tantivy's own behaviour, and the default. It
+    /// buys nothing the write-ahead log has not already bought; the reason
+    /// it is still the default is under `on-demand`.
+    EveryCommit,
+    /// A commit is visible only; the device flush is skipped, which makes
+    /// indexing throughput independent of the shard count.
+    ///
+    /// Durability comes from the write-ahead log and from snapshots, which
+    /// is where it came from before: the live index directory is replaced
+    /// wholesale on every boot that finds a snapshot, and replayed into from
+    /// offset zero on every boot that does not. An index directory left
+    /// unsynced carries a marker saying so and is discarded at boot, which
+    /// means a restart always rebuilds the index from the snapshot and the
+    /// log -- including a clean one.
+    ///
+    /// Not the default, and the reason is a measurement. It is worth +25.9%
+    /// at sixteen shards on macOS, where an fsync is a full device cache
+    /// flush; the shard-count penalty it removes is -27.4% there and between
+    /// -2.7% and -5.7% on a Linux Xeon. Measure your own machine before you
+    /// turn it on. See `docs/throughput.md`.
+    OnDemand,
+}
+
+impl From<IndexSync> for kaus_index::Durability {
+    fn from(s: IndexSync) -> Self {
+        match s {
+            IndexSync::OnDemand => kaus_index::Durability::OnDemand,
+            IndexSync::EveryCommit => kaus_index::Durability::EveryCommit,
+        }
+    }
+}
+
 /// Which implementation of `kaus_api::Engine` serves requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[value(rename_all = "lower")]
@@ -143,6 +179,10 @@ pub struct Config {
 
     #[arg(long, env = "KAUS_WAL_SYNC", value_enum, default_value_t = WalSync::Interval)]
     pub wal_sync: WalSync,
+
+    /// Whether an index commit is also a device flush. See [`IndexSync`].
+    #[arg(long, env = "KAUS_INDEX_SYNC", value_enum, default_value_t = IndexSync::EveryCommit)]
+    pub index_sync: IndexSync,
 
     /// `text` for humans, `json` for container log pipelines.
     #[arg(long, env = "KAUS_LOG_FORMAT", value_enum, default_value_t = LogFormat::Text)]
@@ -696,6 +736,7 @@ impl Config {
             commit_interval_ms: 50,
             snapshot_interval_s: 0,
             wal_sync: WalSync::Never,
+            index_sync: IndexSync::EveryCommit,
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             log_format: LogFormat::Text,
             log_level: "warn".to_string(),

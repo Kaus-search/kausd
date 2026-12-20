@@ -80,6 +80,7 @@ impl Fixture {
                 // through a test would change which path `knn` took between
                 // one assertion and the next.
                 background_vector_graphs: false,
+                ..IndexOptions::default()
             },
         )
         .expect("open index");

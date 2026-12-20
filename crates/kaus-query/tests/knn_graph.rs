@@ -107,6 +107,9 @@ fn options() -> IndexOptions {
         background_commit: false,
         background_vector_graphs: false,
         search_threads: 1,
+        // These assertions are about the graph, not about recovery;
+        // the durable commit is what the rest of the suite assumes.
+        durability: kaus_index::Durability::EveryCommit,
     }
 }
 

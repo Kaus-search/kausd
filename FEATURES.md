@@ -666,6 +666,23 @@ not handed to the writer as a corrupt event.
 In every policy the record reaches the OS before `append` returns, so only a
 machine-level failure loses data.
 
+`--index-sync` is a different fsync and a different question. A Tantivy
+commit both makes documents searchable and flushes them to the device;
+`--index-sync on-demand` keeps the first and drops the second, which is the
+split Lucene makes between `refresh` and `flush`. It loses nothing, because
+nothing is ever recovered from the live index directory: a boot replaces it
+from the newest snapshot, and a boot with no snapshot replays the log from
+offset zero. What it does cost is that a directory left unsynced is marked
+and then **discarded at the next boot whether or not the shutdown was
+clean**, so a restart always rebuilds from the snapshot and the log, and
+`discarded_unsynced` in the recovery log is not a fault. A shard this node
+*follows* ignores the setting and always commits durably: its events are in
+another node's log, so its directory is the only record of what it holds.
+
+The default is `every-commit` because the win is a property of the machine.
+It is +25.9% at sixteen shards on macOS, where an fsync is `F_FULLFSYNC`,
+and +4.2% on a Linux Xeon. See [docs/throughput.md](docs/throughput.md).
+
 ### Replay idempotence
 
 Three operations are **not** idempotent: `CounterOp::Incr`, `UpdateOp::Incr` and

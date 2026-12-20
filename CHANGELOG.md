@@ -250,6 +250,63 @@ file. The graph also builds on one thread -- 2,300 to 3,900 vectors a second
 at 64 dimensions and about 600 at 256 -- which is an order of magnitude
 behind hnswlib.
 
+### A commit can make documents visible without making them durable
+
+New, and **off by default**: `--index-sync on-demand` (`KAUS_INDEX_SYNC`)
+takes the `fdatasync` out of a Tantivy commit, so committing costs what
+sealing the segments costs and nothing more. This is the split Lucene makes
+between `refresh` and `flush`, and it is the whole of
+[issue #33](https://github.com/Kaus-search/kausd/issues/33).
+
+Measured as an A/B of one binary against itself, one flag apart, 600,000
+documents on one machine, seven interleaved repetitions, median: +7.5% at
+4 shards, +19.3% at 8, +25.9% at 16. More usefully, the on-demand column
+does not move with the shard count — 112,950, 105,349, 104,712 — which is
+the behaviour OpenSearch has and Kaus did not.
+
+**That machine was a laptop, and on Linux the change is worth four
+percent.** macOS implements an fsync as `F_FULLFSYNC`, a full device cache
+flush; Linux's `fdatasync` returns once the drive has the data and may leave
+it in a volatile cache. The same A/B on a Linux Xeon (Standard_D16s_v5,
+kernel 6.8) gives +3.6% at 1 shard, +4.7% at 4, +3.9% at 8 and +4.2% at 16 —
+flat, so on Linux the fsync is not what makes indexing fall with the shard
+count. It falls there by 3.6% from 4 shards to 16 with the fsync and 4.2%
+without it, which is the same fall; on the laptop it is 20.9% with and 7.3%
+without. That residual few percent is on both platforms and is not
+explained. So the flag ships and the default does not change. Turn it on if
+you have measured your own machine. See
+[docs/throughput.md](docs/throughput.md).
+
+What it is not is a durability trade. The fsync inside a commit was already
+redundant: the live index directory is not recoverable state. A boot
+replaces it wholesale from the newest snapshot, and a boot that finds no
+snapshot replays the write-ahead log from offset zero, so nothing has ever
+been read back out of it. What the fsync did buy, as a side effect, was that
+the directory was always *openable* — an unsynced commit can leave
+`meta.json` naming segments whose bytes never reached the platter, which is
+not a stale index but an unreadable one, and a node that does not boot.
+
+That is replaced by an interlock rather than by hope. An index committing on
+demand writes a marker file beside its directory — fsynced, before Tantivy
+is allowed to write a byte — and `kaus_index::discard_if_unsynced` deletes
+the whole directory at boot when it finds one, *before* the snapshot restore
+rather than after. The replay then rebuilds it, which it was going to do
+anyway. One consequence worth knowing: nothing clears the marker, so a
+restart of an on-demand index always discards and rebuilds and
+`discarded_unsynced` is non-zero in the recovery log even after a clean
+shutdown. A flag cleared on shutdown would be a promise made on a race with
+the merge threads.
+
+A shard this node *follows* ignores the setting and always commits durably.
+Its events are in another node's log, so its directory is the only record of
+what it holds, and the invariant above does not cover it.
+
+`crates/kaus-server/tests/crash_recovery.rs` now writes the torn-directory
+state by hand and checks that all 500 acknowledged documents come back.
+Without the interlock the server does not start at all. That is still not a
+power cut: `scripts/power-loss-test.py` is, and has not been pointed at
+this.
+
 ## 1.6.7 — 2026-12-18
 
 Two bugs in the operator install, both reported from a clean kind cluster.

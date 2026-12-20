@@ -107,6 +107,29 @@ pub struct EngineOptions {
     pub object_replication: Option<ObjectReplication>,
     /// When an append is handed to the OS and when it is fsynced.
     pub wal_sync: SyncPolicy,
+    /// Whether an index commit is also a device flush.
+    ///
+    /// A commit is how a document becomes searchable, so it happens once per
+    /// shard per `commit_interval_ms`; Tantivy's commit is also durable, so at
+    /// sixteen shards that is sixteen fsyncs a second buying a guarantee the
+    /// write-ahead log has already bought. [`kaus_index::Durability::OnDemand`]
+    /// separates the two, and is safe to turn on because nothing in Kaus
+    /// recovers from the live index directory — a boot restores the newest
+    /// snapshot over it, and with no snapshot the writer replays the log from
+    /// offset zero.
+    ///
+    /// The default is nonetheless `EveryCommit`, and the reason is a
+    /// measurement rather than a worry about correctness: the win is +25.9%
+    /// at sixteen shards on macOS, where an fsync is `F_FULLFSYNC`, and the
+    /// shard-count penalty it removes is between -2.7% and -5.7% on a Linux
+    /// Xeon against -27.4% on that laptop. Changing how a server reaches the
+    /// disk by default wants a number from the platform servers run on. See
+    /// `docs/throughput.md`.
+    ///
+    /// A shard this node *follows* ignores this and always commits durably:
+    /// its directory is the only record of its contents, because its events
+    /// are in another node's log.
+    pub index_durability: kaus_index::Durability,
     /// Size at which the log rolls to a new segment, and so the granularity at
     /// which a checkpoint can give log space back.
     pub wal_segment_bytes: u64,
@@ -207,6 +230,7 @@ impl Default for EngineOptions {
             data_dir: PathBuf::from("./data"),
             object_replication: None,
             wal_sync: SyncPolicy::Interval(Duration::from_millis(200)),
+            index_durability: kaus_index::Durability::EveryCommit,
             wal_segment_bytes: kaus_ingest::DEFAULT_SEGMENT_MAX_BYTES,
             // Unbounded: today's behaviour, unchanged.
             doc_cache_entries: None,
@@ -234,6 +258,12 @@ pub struct Recovered {
     pub indices: usize,
     pub snapshots_restored: usize,
     pub replayed: usize,
+    /// Index directories thrown away because a previous run left them
+    /// unsynced. Non-zero after any unclean stop of a node whose indices
+    /// commit [`kaus_index::Durability::OnDemand`], which is the default:
+    /// it says the contents were rebuilt from the snapshot and the log, not
+    /// that anything was lost.
+    pub discarded_unsynced: usize,
 }
 
 /// Where an index being rebuilt is assembled before it is swapped in.
@@ -912,6 +942,7 @@ impl TantivyEngine {
         tracing::info!(
             indices = recovered.indices,
             snapshots_restored = recovered.snapshots_restored,
+            discarded_unsynced = recovered.discarded_unsynced,
             replayed = recovered.replayed,
             "recovery complete"
         );
@@ -2366,6 +2397,32 @@ impl TantivyEngine {
         std::fs::create_dir_all(&dir)?;
         let live = LiveDirs::under(&dir);
 
+        // A shard whose events live in another node's log has nothing to
+        // replay, so its index directory is the only record of what it holds.
+        // It therefore keeps Tantivy's durable commit whatever the engine is
+        // configured to do -- see `kaus_index::durability` for the invariant
+        // this is the exception to.
+        let durability = if following.is_follower() {
+            kaus_index::Durability::EveryCommit
+        } else {
+            self.opts.index_durability
+        };
+
+        // (0) Throw away an index directory a previous run left unsynced.
+        //     Before the restore, not after: the restore puts files there
+        //     that *were* fsynced, and this would discard those too.
+        //
+        //     What is lost is nothing. If a snapshot exists, step (1) replaces
+        //     this directory wholesale anyway; if none does, the writer
+        //     replays the log from offset zero and re-upserts every document
+        //     that was in it. What is gained is that a directory a power cut
+        //     tore -- `meta.json` naming segments whose bytes never left the
+        //     page cache -- is never handed to Tantivy, which cannot open it
+        //     and could not tell it from an empty index if it could.
+        if kaus_index::discard_if_unsynced(&live.index)? {
+            recovered.discarded_unsynced += 1;
+        }
+
         // (1) Restore first, with no store open: `restore_latest` replaces the
         //     store directories on disk, it does not reload a running store.
         let snapshotter = LocalSnapshotter::new(
@@ -2431,6 +2488,7 @@ impl TantivyEngine {
                 // for the length of a graph. Its own thread, and `knn` scans
                 // the new segment until it lands.
                 background_vector_graphs: true,
+                durability,
             },
         )?);
 

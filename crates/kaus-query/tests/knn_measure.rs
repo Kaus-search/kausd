@@ -133,6 +133,9 @@ fn build(vectors: &[Vec<f32>], dims: usize) -> Built {
             // measurement owns rather than one it races.
             background_vector_graphs: false,
             search_threads: 1,
+            // These assertions are about the graph, not about recovery;
+            // the durable commit is what the rest of the suite assumes.
+            durability: kaus_index::Durability::EveryCommit,
         },
     )
     .expect("open");
