@@ -20,6 +20,13 @@
 //! falls through to the scan. **A missing or broken graph is a slow answer,
 //! never a wrong one and never an error.**
 //!
+//! **And the graph holds `i8`, so it chooses candidates rather than scores
+//! them.** What it hands back is over-fetched and rescored against the
+//! full-precision vectors the fast field already holds -- see
+//! `KnnQuery::rescored`. A score a caller sees, and a score a
+//! `script_score` multiplies a counter by, is therefore the exact
+//! similarity on every path, quantised graph included.
+//!
 //! The clause is a `Query`, so a `bool` can narrow what it ranks and a
 //! `script_score` can wrap it and read the similarity through `score()`. That
 //! is what lets a vector score meet a live counter in one expression.
@@ -35,12 +42,52 @@ use tantivy::{DocId, DocSet, Score, SegmentReader, TantivyError, TERMINATED};
 /// Candidate-list width used when a query does not name one.
 ///
 /// From the table in `docs/vector-search.md`: over 50,000 clustered vectors
-/// -- the shape a real embedding corpus has -- `ef=128` recalls 0.97 at 64
-/// dimensions and 0.94 at 256, and is still 8x to 24x faster than the scan.
-/// A lower default would buy latency nobody asked for at a recall the caller
-/// cannot see they lost; a caller who wants that trade makes it explicitly
-/// with `num_candidates`.
+/// -- the shape a real embedding corpus has -- `ef=128` recalls 0.967 at 64
+/// dimensions, 0.934 at 256 and 0.945 at 768, and is still 6x to 26x faster
+/// than the scan. A lower default would buy latency nobody asked for at a
+/// recall the caller cannot see they lost; a caller who wants that trade
+/// makes it explicitly with `num_candidates`.
 pub const DEFAULT_EF: usize = 128;
+
+/// Candidates fetched from the graph per neighbour wanted, before rescoring
+/// against the full-precision fast field.
+///
+/// The graph holds `i8` (see `kaus_index::hnsw::quantise`), so the order it
+/// returns is an order in a slightly distorted space. Over-fetching and
+/// rescoring the candidates against the `f32` vectors the fast field
+/// already holds puts the true order back over whatever the walk reached.
+///
+/// **Three, from two measurements that disagree about how much it matters
+/// and agree about the price.**
+///
+/// On 50,000 vectors at ef=128 it buys almost nothing: against the `f32`
+/// exhaustive oracle, `3x` and `10x` recovered 0.000 to 0.001 more
+/// recall@10 than `1x`, because what quantisation costs there is
+/// overwhelmingly candidates the walk never visited, and no over-fetch from
+/// the same walk can find those. `ef` is the knob for that, not this.
+///
+/// On a 1,200-node graph with the same ef=128 -- a tenth of the graph in
+/// the candidate list -- it buys a neighbour: at `1x` the clause stopped
+/// agreeing exactly with the exhaustive scan on one query in twenty, and at
+/// `3x` it agrees on all of them. That is a real misranking at the boundary
+/// of the top `k`, and it is the shape a small segment has.
+///
+/// The price is the same either way and it is small: the graph's search
+/// already carries an `ef`-wide candidate list and returns the best of it,
+/// so asking for `3k` costs **no extra graph traversal at all** while
+/// `3k <= ef` -- only `2k` more fast-field reads, measured at 3% of the
+/// query. `10x` costs 12% and was worth nothing on any corpus tried, which
+/// is where this stops.
+///
+/// Rescoring at all is worth its microseconds for a second reason the
+/// multiplier does not touch: a segment returns its own top `k` and the
+/// collector merges several segments' lists **by score**, so a quantised
+/// score is not a cosmetic imprecision -- it is the number a cross-segment
+/// merge is decided on, and the number a `script_score` multiplies a live
+/// counter by.
+///
+/// The tables are in `docs/vector-search.md`.
+pub const DEFAULT_RESCORE: usize = 3;
 
 /// A `knn` clause, compiled.
 #[derive(Clone)]
@@ -59,6 +106,13 @@ pub struct KnnQuery {
     /// had any. `None` is the scan, and so is every graph this one cannot
     /// use.
     graphs: Option<Arc<VectorGraphs>>,
+    /// Over-fetch multiplier for the rescoring pass, or `None` to take the
+    /// graph's own order and its quantised scores.
+    ///
+    /// `None` exists for the measurement: `docs/vector-search.md` publishes
+    /// recall with and without rescoring, and a knob that cannot be turned
+    /// off cannot be shown to be worth having.
+    rescore: Option<usize>,
 }
 
 impl KnnQuery {
@@ -83,6 +137,7 @@ impl KnnQuery {
             k,
             ef: DEFAULT_EF,
             graphs: None,
+            rescore: Some(DEFAULT_RESCORE),
         }
     }
 
@@ -101,6 +156,12 @@ impl KnnQuery {
         // asking for something that does not exist rather than something
         // wrong.
         self.ef = num_candidates.unwrap_or(DEFAULT_EF).max(self.k);
+        self
+    }
+
+    /// Set, or switch off, the full-precision rescoring pass.
+    pub fn with_rescore(mut self, rescore: Option<usize>) -> Self {
+        self.rescore = rescore.map(|m| m.max(1));
         self
     }
 }
@@ -215,23 +276,22 @@ impl KnnQuery {
         let deleted = reader.num_deleted_docs() as usize;
         let total = graph.len();
         let want = self.k.min(total);
-        let fetch = fetch_width(want, total, deleted);
+        let fetch = fetch_plan(want, total, deleted, self.rescore)?;
 
-        // Where the fetch would walk more than half the graph, the scan is
-        // both cheaper and exact: this is the segment that has been deleted
-        // into uselessness, and it is also what stops a pathological `k` from
-        // turning a graph walk into a slow full traversal.
-        if fetch * 2 > total {
-            return None;
-        }
-
-        let mut hits: Vec<(DocId, Score)> = graph
+        let candidates: Vec<(DocId, Score)> = graph
             .search(&self.vector, fetch, self.ef.max(fetch))
             .into_iter()
             .filter(|(doc, _)| alive.is_none_or(|a| a.is_alive(*doc)))
-            .take(self.k)
-            .map(|(doc, score)| (doc, score * boost))
             .collect();
+
+        let mut hits = match self.rescore {
+            None => candidates
+                .into_iter()
+                .take(self.k)
+                .map(|(doc, score)| (doc, score * boost))
+                .collect::<Vec<_>>(),
+            Some(_) => self.rescored(reader, &candidates, boost).ok()?,
+        };
 
         // The one case the estimate above cannot cover: deletes that are not
         // spread through the corpus but concentrated in exactly this query's
@@ -243,6 +303,51 @@ impl KnnQuery {
 
         hits.sort_unstable_by_key(|(doc, _)| *doc);
         Some(hits)
+    }
+
+    /// Re-rank the graph's candidates against the full-precision vectors,
+    /// keeping the best `k`.
+    ///
+    /// The graph stores `i8`, so the score it returns is a similarity in a
+    /// space that is half a quantisation step away from the real one. The
+    /// fast field still holds every vector as it was indexed, and reading
+    /// `3k` of them costs a few microseconds against a scan that reads every
+    /// one -- so there is no reason to return an approximate *score* just
+    /// because the candidate set was found approximately.
+    ///
+    /// This buys two different things and both matter. It puts the true
+    /// order back over the candidates the walk reached, which is recall; and
+    /// it makes `score()` -- the thing a `script_score` multiplies a live
+    /// counter by -- the exact similarity rather than a quantised one, which
+    /// is correctness. The second holds even at a multiplier of 1.
+    fn rescored(
+        &self,
+        reader: &SegmentReader,
+        candidates: &[(DocId, Score)],
+        boost: Score,
+    ) -> tantivy::Result<Vec<(DocId, Score)>> {
+        let ff = SegmentFastFields::open(&self.fields, reader)
+            .map_err(|e| TantivyError::InvalidArgument(e.to_string()))?;
+        let mut buf: Vec<f32> = Vec::with_capacity(self.vector.len());
+        let mut scored: Vec<(DocId, Score)> = Vec::with_capacity(candidates.len());
+        for &(doc, _) in candidates {
+            buf.clear();
+            ff.for_each_f64(self.slot, doc, |v| buf.push(v as f32));
+            // Same rule as both other paths: a vector of the wrong length is
+            // not scored against part of itself. It cannot normally happen
+            // here -- the builder applied the rule too, so such a document
+            // was never a node -- but the graph outlives the mapping and
+            // agreeing with the scan costs one comparison.
+            if buf.len() != self.vector.len() {
+                continue;
+            }
+            scored.push((doc, self.similarity.score(&self.vector, &buf) * boost));
+        }
+        // Best first, ties on document id so the answer does not depend on
+        // the order the graph happened to return its candidates in.
+        scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(self.k);
+        Ok(scored)
     }
 }
 
@@ -261,6 +366,47 @@ impl KnnQuery {
 /// many come back dead. Three sigma makes coming up short rare rather than
 /// routine, and when it does happen the caller falls through to the exact
 /// answer -- so being wrong costs latency on one query, never a neighbour.
+/// How many neighbours to ask the graph for, or `None` to scan instead.
+///
+/// A pure function of four numbers, extracted from `graph_hits` so that it
+/// can be asserted directly. It was inlined there, and a deliberate break
+/// of the delete arithmetic went unnoticed by every test in the suite: an
+/// integration test can see that the clause still used the graph and still
+/// agreed with the scan, which is true for a wide range of wrong widths.
+/// What it cannot see is *how many* candidates the rescoring pass got.
+///
+/// Three decisions live here:
+///
+/// 1. **Give up where the fetch would walk more than half the graph** --
+///    the scan is both cheaper and exact there. That is the
+///    deleted-into-uselessness segment, and it is also what stops a
+///    pathological `k` from turning a graph walk into a slow full
+///    traversal.
+/// 2. **Decide that on the un-multiplied width.** Deciding it on the
+///    over-fetched one would mean switching rescoring on had moved the line
+///    by a factor of three: a segment that used the graph at `k=600` would
+///    scan at `k=201`, and nothing about the answer would say why.
+///    Rescoring may change how many candidates are examined, never whether
+///    the graph is used.
+/// 3. **Cover the deletes over the over-fetched count, not over `k`.** The
+///    rescoring pass wants `3k` *live* candidates; asking for the width
+///    that delivers `k` live ones and then raising the floor to `3k` gives
+///    it `3k` candidates of which the dead share is still dead.
+fn fetch_plan(want: usize, total: usize, deleted: usize, rescore: Option<usize>) -> Option<usize> {
+    let base = fetch_width(want, total, deleted);
+    if base * 2 > total {
+        return None;
+    }
+    Some(match rescore {
+        // Clamped to the same half-graph ceiling, so a large `k` rescores
+        // fewer extras rather than tipping the clause into the scan.
+        Some(m) => fetch_width(want.saturating_mul(m).min(total), total, deleted)
+            .min(total / 2)
+            .max(base),
+        None => base,
+    })
+}
+
 fn fetch_width(want: usize, total: usize, deleted: usize) -> usize {
     if deleted == 0 {
         return want;
@@ -294,9 +440,18 @@ impl Weight for KnnQuery {
         // neighbour needs, and it is invisible from the outside: the two
         // return the same shape and usually the same documents. An
         // explanation that says "exhaustive" whatever ran is worse than none.
-        let how = match &graph {
-            Some(_) => format!("{measure}, HNSW graph at ef={}", self.ef),
-            None => format!("{measure}, exhaustive"),
+        let how = match (&graph, self.rescore) {
+            // Which path answered is half the story now that the graph is
+            // quantised: a reader of an explanation needs to know whether
+            // the number in front of them came out of the `i8` codes or out
+            // of the fast field.
+            (Some(_), Some(m)) => format!(
+                "{measure}, HNSW graph at ef={}, top {m}x rescored against the \
+                 full-precision vectors",
+                self.ef
+            ),
+            (Some(_), None) => format!("{measure}, HNSW graph at ef={}, quantised", self.ef),
+            (None, _) => format!("{measure}, exhaustive"),
         };
         let hits = match graph {
             Some(hits) => hits,
@@ -397,7 +552,61 @@ pub fn query_vector(field: &str, values: &[f32], dims: usize) -> Result<Vec<f32>
 
 #[cfg(test)]
 mod fetch_tests {
-    use super::fetch_width;
+    use super::{fetch_plan, fetch_width};
+
+    /// The rescoring pass must get its `3k` candidates *alive*, which means
+    /// covering the deletes over the over-fetched count and not over `k`.
+    ///
+    /// This test exists because the integration test that was supposed to
+    /// cover it did not: breaking the arithmetic on purpose left the clause
+    /// still using the graph and still agreeing with the scan, because a
+    /// too-narrow fetch still delivers ten live documents. It delivers them
+    /// from a candidate set a third the intended size, which is invisible
+    /// from outside and is the whole point of the pass.
+    #[test]
+    fn the_delete_cover_is_computed_over_the_over_fetched_count() {
+        // Half the segment dead, ten neighbours wanted, three times as many
+        // candidates asked for. Covering 30 against a 50% death rate needs
+        // about 60 plus its three sigma; covering 10 needs about 20, and
+        // raising that floor to 30 would hand the rescoring pass 15 live
+        // candidates where it asked for 30.
+        let wide = fetch_plan(10, 1_200, 600, Some(3)).expect("the graph is still worth it");
+        assert!(
+            wide >= 60,
+            "asked for {wide} candidates to get 30 live ones out of a segment \
+             that is half dead"
+        );
+        // And it is the delete-aware width of 3k, not 3x the delete-aware
+        // width of k -- those differ, and only the first is the right
+        // answer.
+        assert_eq!(wide, fetch_width(30, 1_200, 600).min(600));
+
+        // With nothing deleted it is exactly the over-fetch and no more.
+        assert_eq!(fetch_plan(10, 1_200, 0, Some(3)), Some(30));
+        assert_eq!(fetch_plan(10, 1_200, 0, Some(1)), Some(10));
+        assert_eq!(fetch_plan(10, 1_200, 0, None), Some(10));
+    }
+
+    /// Rescoring may change how many candidates are examined. It may never
+    /// change whether the graph is used at all.
+    #[test]
+    fn the_multiplier_does_not_move_the_line_where_the_graph_gives_up() {
+        for rescore in [None, Some(1), Some(3), Some(10)] {
+            // 300 of 1,200 is inside the half-graph line whatever the
+            // multiplier; 900 is outside it whatever the multiplier.
+            assert!(
+                fetch_plan(300, 1_200, 0, rescore).is_some(),
+                "{rescore:?} gave up at k=300 of 1,200"
+            );
+            assert!(
+                fetch_plan(900, 1_200, 0, rescore).is_none(),
+                "{rescore:?} used the graph at k=900 of 1,200"
+            );
+            // And the over-fetch never walks more than half the graph.
+            let fetch = fetch_plan(300, 1_200, 0, rescore).expect("some");
+            assert!(fetch <= 600, "{rescore:?} fetched {fetch} of 1,200");
+        }
+    }
 
     /// The property the measured regression was about: the width tracks the
     /// *proportion* of the segment that is dead, not the count. A thousand

@@ -1599,7 +1599,7 @@ What is not there:
 
 ### Other absences, for the avoidance of doubt
 
-No quantisation for vectors: a `dense_vector` is `f32`, so a 768-dimension embedding costs 3 KB a document and the HNSW graph over it holds its own copy. `i8` is four times smaller and is what makes a million-vector corpus affordable; [issue #43](https://github.com/Kaus-search/kausd/issues/43) tracks it, and [docs/vector-search.md](docs/vector-search.md) has what the graph itself costs. The graph is also built on one thread -- 2,300 to 3,900 vectors a second at 64 dimensions, about 600 at 256 -- so a freshly sealed segment answers `knn` by scanning until it lands.
+No quantisation of a *stored* vector: a `dense_vector` fast field is `f32`, so a 768-dimension embedding costs 3 KB a document. The HNSW graph over it is quantised to `i8` -- 923 bytes a vector at 768 dimensions rather than 3,190, for 0.000 to 0.013 of recall@10 against the exhaustive scan -- but the column is left alone on purpose, because it is the brute-force oracle that recall is measured against and the exact answer the graph's candidates are rescored with. [docs/vector-search.md](docs/vector-search.md) has the scheme, the tables and what was rejected. The graph is also built on one thread, at 2,800 to 6,200 vectors a second depending on the dimension, so a freshly sealed segment answers `knn` by scanning until it lands.
 No suggesters or "did you mean". No stop words. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no

@@ -112,6 +112,14 @@ cannot fix.
   `docs/sizing.md` must be re-measured rather than extrapolated.
 - **Quantisation is not optional at scale** and should be designed in, not
   retrofitted: `i8` is 4x smaller and is what makes the above affordable.
+  *Done, for the graph and not for the column.* The HNSW graph holds `i8`
+  codes and a per-vector scale; the fast field stays `f32`. That is not
+  half-finishing it — the `f32` column **is** the brute-force oracle this
+  record requires, and the thing the quantised graph's recall is measured
+  against. Quantise the column too and the comparison that proves the index
+  works stops existing. It is also what the query path rescores against, so
+  a score a caller reads is the full-precision similarity on every path.
+  See [vector-search.md](../vector-search.md).
 - **A vector cannot be a fast field**, so `script_filter` cannot read one.
   Filtering happens through the `bool` around the `knn`, which is where it
   belongs anyway.

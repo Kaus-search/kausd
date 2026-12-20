@@ -106,31 +106,50 @@ largest thing and the vectors become it. The numbers here are measured, from
 the bytes do not care what the numbers mean, but the build *time* does, so
 read that column as indicative.
 
-Per vector, at 50,000 vectors in one segment:
+A build time worth having here even so: a 50,000-vector segment of 768
+dimensions takes **17.5 seconds** to build a graph for, down from 325
+seconds before the graph was quantised. That is the number that decides how
+long a freshly sealed segment answers `knn` by scanning.
 
-| dimensions | the vectors themselves | the graph file | graph overhead |
+Per vector, at 50,000 vectors. **768 is measured now and was extrapolated
+before; the extrapolation was wrong in the direction that mattered least and
+is replaced anyway.**
+
+| dimensions | the `f32` fast field | the graph file | of that, edges |
 |---:|---:|---:|---:|
-| 64 | 256 B | 424 B | 168 B |
-| 256 | 1,024 B | 1,191 B | 167 B |
-| 768 (extrapolated) | 3,072 B | ~3,240 B | ~167 B |
+| 64 | 256 B | 236 B | ~168 B |
+| 256 | 1,024 B | 427 B | ~167 B |
+| 768 | 3,072 B | 923 B | ~151 B |
 
-**The edges cost about 167 bytes a node whatever the dimension**, which is
-63% on top of a 64-dimension vector and 5.4% on top of a 768-dimension one.
-At the sizes real embeddings use, the graph's own structure is noise.
+**The graph stores `i8`, one byte a dimension plus a four-byte scale a
+vector.** It did not when this table was last written, and the same three
+rows then read 424 B, 1,191 B and 3,190 B — so the graph is 1.8x, 2.8x and
+3.5x smaller than it was, and at every dimension above 64 it is now smaller
+than the column it indexes. [vector-search.md](vector-search.md) has the
+scheme, what it cost in recall (0.000 to 0.013 recall@10) and why the fast
+field is deliberately *not* quantised with it.
 
-What is not noise is the row the table does not have: **the graph holds its
-own copy of the vectors**, so a vector field that has a graph costs its fast
-field *plus* a graph file of the same vectors again. Budget **a little over
-twice the vector data on disk**, and the graph's share of that again in
-resident memory, because a loaded graph is on the heap rather than mapped.
-At a million 768-dimension vectors that is 3 GB of fast field, 3.2 GB of
-graph on disk, and 3.2 GB resident once it is loaded.
+The edges are what is left on top of the codes, at roughly 150–170 bytes a
+node whatever the dimension. That is 68% on top of a 64-dimension code and
+18% on top of a 768-dimension one: the structure stopped being noise when
+the vectors it indexes got four times smaller.
 
-That is the number [issue #43](https://github.com/Kaus-search/kausd/issues/43)
-leaves open: `i8` quantisation is four times smaller and is what makes those
-figures affordable. Nothing here is extrapolated from a non-vector corpus,
-and nothing here has been measured at a million vectors either -- the
-largest run behind this table is 50,000.
+**The graph still holds its own copy of the vectors**, so a vector field
+with a graph costs its `f32` fast field *plus* an `i8` copy. Budget **about
+a third again on top of the vector data on disk**, and that third in
+resident memory, because a loaded graph is on the heap rather than mapped
+while the fast field is mapped. At a million 768-dimension vectors that is
+3 GB of fast field and 0.9 GB of graph, of which the 0.9 GB is the resident
+part — against 3.2 GB resident before quantisation.
+
+**That is the part of [issue #43](https://github.com/Kaus-search/kausd/issues/43)
+that is done and the part that is not.** The resident cost fell by 3.5x. The
+3 GB of `f32` fast field did not move, and quantising *it* is a different
+decision: that column is the brute-force oracle every recall figure in
+[vector-search.md](vector-search.md) is measured against, and the exact
+answer the graph's candidates are rescored with. Nothing here is
+extrapolated from a non-vector corpus, and nothing here has been measured at
+a million vectors either -- the largest run behind this table is 50,000.
 
 ## CPU
 

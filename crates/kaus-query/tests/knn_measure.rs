@@ -39,6 +39,10 @@ use tantivy::collector::TopDocs;
 const K: usize = 10;
 const QUERIES: usize = 200;
 
+/// The rescoring the shipping clause does unless something turns it off.
+/// Spelled out here so that a table measured with it says so.
+const DEFAULT: Option<usize> = Some(kaus_query::knn::DEFAULT_RESCORE);
+
 fn rng(seed: u64) -> impl FnMut() -> f32 {
     let mut state = seed | 1;
     move || {
@@ -65,12 +69,35 @@ fn uniform(n: usize, dims: usize, seed: u64) -> Vec<Vec<f32>> {
 /// which is what a real embedding corpus looks like and what uniform noise
 /// deliberately is not.
 fn clustered(n: usize, dims: usize, clusters: usize, seed: u64) -> Vec<Vec<f32>> {
+    scattered(n, dims, clusters, seed, 0.25)
+}
+
+/// Clusters whose tightness does not dissolve as the dimension grows.
+///
+/// `clustered` adds the same per-dimension noise whatever the dimension, so
+/// the noise *vector* grows as `sqrt(dims)` against a unit centre: at 64
+/// dimensions it is 0.58 of the centre and at 768 it is 2.0, which is not a
+/// cluster at all. That is why the plain 768-dimension rows look like the
+/// uniform ones -- there is no structure left in them to find, and both the
+/// graph and the quantiser are being measured on a corpus with no answer.
+///
+/// Scaling the noise by `sqrt(64 / dims)` holds the geometry fixed, so this
+/// is *the same corpus shape* at every dimension and is identical to
+/// `clustered` at 64. A real embedding corpus is far closer to this than to
+/// uniform noise: the whole reason an embedding is useful is that it puts
+/// similar things near each other, and that property does not weaken as the
+/// model gets wider.
+fn tight(n: usize, dims: usize, clusters: usize, seed: u64) -> Vec<Vec<f32>> {
+    scattered(n, dims, clusters, seed, 0.25 * (64.0 / dims as f32).sqrt())
+}
+
+fn scattered(n: usize, dims: usize, clusters: usize, seed: u64, spread: f32) -> Vec<Vec<f32>> {
     let centres = uniform(clusters, dims, seed);
     let mut next = rng(seed.wrapping_mul(6_364_136_223_846_793_005));
     (0..n)
         .map(|i| {
             let c = &centres[i % clusters];
-            unit(c.iter().map(|x| x + next() * 0.25).collect())
+            unit(c.iter().map(|x| x + next() * spread).collect())
         })
         .collect()
 }
@@ -116,6 +143,16 @@ struct Built {
     /// Bytes the graph takes on disk, beside the segment it belongs to.
     graph_bytes: u64,
     build_ms: f64,
+    /// How many segments got a graph.
+    ///
+    /// Printed because it explains a result that is otherwise mysterious:
+    /// the full-precision rescoring pass raises recall even at a multiplier
+    /// of 1, where it reorders no candidate set at all. It cannot be
+    /// reordering *within* a segment -- the same `k` come back either way --
+    /// so the gain has to be at the collector, which merges several
+    /// segments' top-`k` lists **by score**. A quantised score is the wrong
+    /// number to merge on. One segment here and that explanation is wrong.
+    segments: usize,
 }
 
 fn build(vectors: &[Vec<f32>], dims: usize) -> Built {
@@ -168,18 +205,24 @@ fn build(vectors: &[Vec<f32>], dims: usize) -> Built {
         index,
         graph_bytes,
         build_ms,
+        segments: built,
     }
 }
 
 /// Top-`K` document ids for one query, through the compiled clause.
+///
+/// `rescore` is the over-fetch multiplier for the full-precision pass, or
+/// `None` for the quantised graph's own order -- the two halves of the
+/// comparison `what_quantisation_costs` publishes.
 fn ask(
     index: &KausIndex,
     query: &[f32],
     num_candidates: Option<usize>,
     graphs: bool,
+    rescore: Option<usize>,
 ) -> Vec<tantivy::DocAddress> {
     let reader = index.reader();
-    let ctx = QueryCtx::from_reader(&reader);
+    let ctx = QueryCtx::from_reader(&reader).with_rescore(rescore);
     let ctx = if graphs { ctx } else { ctx.with_graphs(None) };
     let compiled = compile(
         &Query::Knn {
@@ -208,18 +251,22 @@ fn measure(label: &str, vectors: Vec<Vec<f32>>, queries: Vec<Vec<f32>>, dims: us
     // The oracle, once. It does not depend on `ef`, and recomputing it inside
     // the loop would triple the wall clock for an identical answer.
     let start = Instant::now();
-    let truth: Vec<Vec<tantivy::DocAddress>> =
-        queries.iter().map(|q| ask(index, q, None, false)).collect();
+    let truth: Vec<Vec<tantivy::DocAddress>> = queries
+        .iter()
+        .map(|q| ask(index, q, None, false, DEFAULT))
+        .collect();
     let scan_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
 
     println!("\n  {label}: {n} vectors of {dims}");
     println!(
-        "    graph built in {:.0} ms ({:.0} vectors/sec), {} on disk, \
-         {:.0} bytes a vector",
+        "    {} graph(s) built in {:.0} ms ({:.0} vectors/sec), {} on disk, \
+         {:.0} bytes a vector against {} as f32",
+        built.segments,
         built.build_ms,
         n as f64 / (built.build_ms / 1e3),
         human(built.graph_bytes),
-        built.graph_bytes as f64 / n as f64
+        built.graph_bytes as f64 / n as f64,
+        dims * 4
     );
     // The similarity profile, because it is what explains the recall column
     // and the explanation was previously asserted rather than printed. A
@@ -248,7 +295,7 @@ fn measure(label: &str, vectors: Vec<Vec<f32>>, queries: Vec<Vec<f32>>, dims: us
         let start = Instant::now();
         let mut found = 0usize;
         for (q, want) in queries.iter().zip(&truth) {
-            let got = ask(index, q, Some(ef), true);
+            let got = ask(index, q, Some(ef), true, DEFAULT);
             found += want.iter().filter(|t| got.contains(t)).count();
         }
         let graph_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
@@ -299,6 +346,21 @@ fn recall_and_latency_through_the_query_path() {
         uniform(QUERIES, 256, 0x1357_9BDF_2468_ACE0),
         256,
     );
+    // 768 is the dimension issue #43 argues from and the one a real
+    // sentence-embedding model emits. Every figure above it is a toy next to
+    // it, and the memory argument for quantisation only bites here.
+    measure(
+        "clustered",
+        clustered(50_000, 768, 200, 0x243F),
+        clustered(QUERIES, 768, 200, 0x9999),
+        768,
+    );
+    measure(
+        "uniform",
+        uniform(50_000, 768, 0x243F_6A88_85A3_08D3),
+        uniform(QUERIES, 768, 0x1357_9BDF_2468_ACE0),
+        768,
+    );
     println!();
 }
 
@@ -331,14 +393,16 @@ fn what_deletes_cost_the_graph() {
         index.commit().expect("commit");
 
         let start = Instant::now();
-        let truth: Vec<Vec<tantivy::DocAddress>> =
-            queries.iter().map(|q| ask(index, q, None, false)).collect();
+        let truth: Vec<Vec<tantivy::DocAddress>> = queries
+            .iter()
+            .map(|q| ask(index, q, None, false, DEFAULT))
+            .collect();
         let scan_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
 
         let start = Instant::now();
         let mut found = 0usize;
         for (q, want) in queries.iter().zip(&truth) {
-            let got = ask(index, q, None, true);
+            let got = ask(index, q, None, true, DEFAULT);
             found += want.iter().filter(|t| got.contains(t)).count();
         }
         let graph_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
@@ -378,14 +442,16 @@ fn where_the_graph_starts_beating_the_scan() {
             let index = &built.index;
 
             let start = Instant::now();
-            let truth: Vec<Vec<tantivy::DocAddress>> =
-                queries.iter().map(|q| ask(index, q, None, false)).collect();
+            let truth: Vec<Vec<tantivy::DocAddress>> = queries
+                .iter()
+                .map(|q| ask(index, q, None, false, DEFAULT))
+                .collect();
             let scan_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
 
             let start = Instant::now();
             let mut found = 0usize;
             for (q, want) in queries.iter().zip(&truth) {
-                let got = ask(index, q, Some(128), true);
+                let got = ask(index, q, Some(128), true, DEFAULT);
                 found += want.iter().filter(|t| got.contains(t)).count();
             }
             let graph_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
@@ -393,6 +459,103 @@ fn where_the_graph_starts_beating_the_scan() {
                 "     {n:>7}  {graph_us:>7.0}us  {scan_us:>7.0}us    {:>5.1}x       {:.3}",
                 scan_us / graph_us.max(1e-9),
                 found as f64 / (queries.len() * K) as f64
+            );
+        }
+    }
+    println!();
+}
+
+/// What `i8` quantisation costs, and what rescoring buys back.
+///
+/// Issue #43 argues that an `f32` vector is unaffordable at scale and that
+/// `i8` is what fixes it. The number that decides whether that trade is any
+/// good is **recall of the quantised graph against the `f32` exhaustive
+/// oracle** -- not against the `f32` graph, which would hide a loss the two
+/// of them share. So the oracle here is the scan, exactly as everywhere else
+/// on this page, and the only thing that changed under it is what the graph
+/// stores.
+///
+/// The rows:
+///
+/// - `quantised` -- the graph's own order and its own scores. No fast-field
+///   read at all, which is the cheapest thing this feature can do.
+/// - `rescored Nx` -- `N * k` candidates from the same graph, reordered
+///   against the full-precision vectors. The graph search is identical;
+///   what changes is how many of its candidates get looked at properly.
+///
+/// 768 is in here because it is the dimension issue #43 names and the one
+/// where the saving is nearly all of the file. 64 is in here because it is
+/// the dimension where quantisation is worst-placed to win -- the edges are
+/// already most of the cost -- and publishing only the flattering end of
+/// that range would make this a sales document.
+#[test]
+#[ignore = "a measurement; run with --release --ignored --nocapture"]
+fn what_quantisation_costs() {
+    println!();
+    println!("  The quantised graph against the f32 exhaustive oracle, both");
+    println!("  through the compiled `knn` clause. k={K}, {QUERIES} queries, ef=128.");
+
+    for (label, dims, vectors, queries) in [
+        (
+            "clustered",
+            64usize,
+            clustered(50_000, 64, 200, 0x243F),
+            clustered(QUERIES, 64, 200, 0x9999),
+        ),
+        (
+            "clustered",
+            768,
+            clustered(50_000, 768, 200, 0x243F),
+            clustered(QUERIES, 768, 200, 0x9999),
+        ),
+        (
+            "tight",
+            768,
+            tight(50_000, 768, 200, 0x243F),
+            tight(QUERIES, 768, 200, 0x9999),
+        ),
+    ] {
+        let n = vectors.len();
+        let built = build(&vectors, dims);
+        let index = &built.index;
+
+        let start = Instant::now();
+        let truth: Vec<Vec<tantivy::DocAddress>> = queries
+            .iter()
+            .map(|q| ask(index, q, None, false, None))
+            .collect();
+        let scan_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+
+        println!("\n  {label}: {n} vectors of {dims}");
+        println!(
+            "    {} graph(s) built in {:.0} ms ({:.0} vectors/sec), {} on disk, \
+             {:.0} bytes a vector against {} as f32",
+            built.segments,
+            built.build_ms,
+            n as f64 / (built.build_ms / 1e3),
+            human(built.graph_bytes),
+            built.graph_bytes as f64 / n as f64,
+            dims * 4
+        );
+        println!("      pass          recall@{K}    graph       scan    speedup");
+
+        for (name, rescore) in [
+            ("quantised", None),
+            ("rescored 1x", Some(1usize)),
+            ("rescored 3x", Some(3)),
+            ("rescored 10x", Some(10)),
+        ] {
+            let start = Instant::now();
+            let mut found = 0usize;
+            for (q, want) in queries.iter().zip(&truth) {
+                let got = ask(index, q, Some(128), true, rescore);
+                found += want.iter().filter(|t| got.contains(t)).count();
+            }
+            let graph_us = start.elapsed().as_secs_f64() * 1e6 / queries.len() as f64;
+            let recall = found as f64 / (queries.len() * K) as f64;
+            println!(
+                "      {name:<13}    {recall:.3}  {graph_us:>7.0}us  {scan_us:>7.0}us    {:>5.1}x",
+                scan_us / graph_us.max(1e-9)
             );
         }
     }

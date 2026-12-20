@@ -21,6 +21,14 @@
 //! segment is immutable, so a graph is built once for a segment and thrown
 //! away with it. [`crate::vectors`] is where that lifecycle lives.
 //!
+//! **The graph stores `i8`, not `f32`.** See `quantise` for the scheme and
+//! what was rejected. The short version: the graph is a *candidate
+//! generator*, not a store of truth -- the fast field still holds every
+//! vector in full precision, and `kaus-query` rescores what the graph hands
+//! it against those. So the only thing a quantised graph can cost is the
+//! occasional neighbour that the walk never visits, which is measurable, and
+//! it is measured in `docs/vector-search.md`.
+//!
 //! **Why this is in `kaus-index` and not `kaus-query`.** It started in the
 //! query crate, which is where it is used; it has to be here because it is
 //! also *built* here, when a commit seals a segment, and `kaus-query`
@@ -55,11 +63,15 @@ pub struct Point<'a> {
     pub vector: &'a [f32],
 }
 
-/// An immutable graph over one segment's vectors.
+/// An immutable graph over one segment's vectors, held as `i8`.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Hnsw {
-    /// Flattened vectors, `dims` apart.
-    data: Vec<f32>,
+    /// Flattened quantised vectors, `dims` apart. Node `i`'s dimension `j`
+    /// reconstructs as `codes[i * dims + j] as f32 * scales[i]`.
+    codes: Vec<i8>,
+    /// `scales[i]` is node `i`'s quantisation step. One `f32` a node, not one
+    /// a dimension -- see `quantise`.
+    scales: Vec<f32>,
     dims: usize,
     /// `docs[i]` is the Tantivy doc id of node `i`.
     docs: Vec<u32>,
@@ -68,34 +80,96 @@ pub struct Hnsw {
     layers: Vec<Vec<Vec<u32>>>,
     entry: Option<u32>,
     similarity: Similarity,
-    /// `norms[i]` is the Euclidean length of node `i`'s vector.
+    /// `code_norms[i]` is `sqrt(sum of squares of node i's codes)` -- the
+    /// length of the *code* vector, before the scale is applied.
     ///
-    /// Derived, not stored: it is a pure function of `data`, so writing it
-    /// would grow every graph file by 4 bytes a node to hold something the
-    /// reader can recompute in one pass. `#[serde(skip)]` keeps the on-disk
-    /// format exactly as it was, and `load` fills this in.
+    /// Only cosine needs it, and cosine needs only this: the scale cancels
+    /// out of a cosine (see `quantise`), so the reconstructed length never
+    /// has to be formed. It is here because computing it inside the distance
+    /// function would mean recomputing the same two square roots millions of
+    /// times during a build.
     ///
-    /// It exists because cosine needs both operands' lengths, and computing
-    /// them inside the distance function means recomputing the same two
-    /// square roots millions of times during a build. See `distance`.
+    /// Derived, not stored: a pure function of `codes`, so writing it would
+    /// grow every graph file by 4 bytes a node to hold something the reader
+    /// recomputes in one pass. `load` fills it in.
     #[serde(skip)]
-    norms: Vec<f32>,
+    code_norms: Vec<f32>,
 }
 
-/// Euclidean length, summed in index order.
+/// Quantise one vector to `i8`, returning the scale that reconstructs it.
 ///
-/// The order matters and is not pedantry: float addition is not
-/// associative, and `Similarity::Cosine` accumulates `na` in exactly this
-/// order while walking the vector. Summing differently here would shift
-/// the last bits of some distances, which would change which of two nearly
-/// tied neighbours wins, which would change the graph -- and reproducibility
-/// is the property this index is built around.
+/// # The scheme, and what was rejected
+///
+/// **Per-vector, symmetric, max-absolute.** `scale = max|x| / 127` and
+/// `code = round(x / scale)`, so the codes land in `-127..=127` and the
+/// reconstruction is `code * scale`. One `f32` a vector on top of one byte a
+/// dimension: at 768 dimensions that is 772 bytes against 3,072, and the
+/// per-vector scale is 0.5% of the saving it enables.
+///
+/// *Per-dimension min/max* (what FAISS's `SQ8` does) was rejected. It is the
+/// better fit when dimensions have wildly different ranges, which is the
+/// case for raw feature vectors and is not the case for the output of an
+/// embedding model, where every dimension comes out of the same trained
+/// projection. It also costs `2 * dims` floats a *segment* -- negligible --
+/// but its asymmetric offset is what kills it: reconstructing `s_j * q_j +
+/// o_j` means a dot product no longer factorises into an integer sum times a
+/// scalar, so every comparison pays a per-dimension float multiply and the
+/// arithmetic saving goes with it.
+///
+/// *A global scale over the whole segment* was rejected because it is the
+/// same number of bytes as a per-vector one and strictly worse: one short
+/// vector among long ones gets crushed into a handful of levels, and
+/// embedding corpora are not length-normalised in general -- the mapping
+/// offers cosine precisely because callers do not normalise.
+///
+/// *Asymmetric (zero-point) quantisation* was rejected because embedding
+/// dimensions are roughly centred on zero, so the extra level a zero-point
+/// buys is worth less than the integer arithmetic it costs.
+///
+/// # Why this scheme is exactly right for cosine
+///
+/// Cosine is scale-invariant, and so is this quantiser's only free
+/// parameter. `cos(x̂, ŷ)` works out to `(q_x · q_y) / (|q_x| |q_y|)` -- the
+/// scales cancel completely. So for a cosine field the stored scale cannot
+/// bias a similarity at all, and the entire error is the direction error
+/// from rounding, bounded by half a step per dimension. A test asserts the
+/// cancellation.
+///
+/// **L2 and dot product are not scale-invariant** and do see the magnitude
+/// error: `|x - x̂| <= sqrt(dims) * scale / 2`. They are supported rather
+/// than refused because the error is bounded, small and -- for L2 -- mostly
+/// common-mode between candidates, and because `kaus-query` rescores the
+/// graph's output against the full-precision fast field, so a quantised
+/// distance decides *which* documents are looked at and never what they
+/// score.
+/// Euclidean length of a full-precision vector. Used for the query, which is
+/// the one vector in a search that is not quantised.
 fn norm_of(v: &[f32]) -> f32 {
     let mut n = 0.0f32;
     for x in v {
         n += x * x;
     }
     n.sqrt()
+}
+
+fn quantise(v: &[f32], out: &mut Vec<i8>) -> f32 {
+    let peak = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak == 0.0 || !peak.is_finite() {
+        // A zero vector has no direction and nothing to scale. Codes of zero
+        // and a scale of zero reconstruct it exactly, and every distance
+        // function already has a branch for a zero-length operand.
+        out.extend(std::iter::repeat_n(0i8, v.len()));
+        return 0.0;
+    }
+    let scale = peak / 127.0;
+    for &x in v {
+        // `round` is ties-away-from-zero and deterministic, which matters:
+        // the graph's whole claim is that building it twice gives the same
+        // edges, and a quantiser that rounded differently on two machines
+        // would break that before a single edge was chosen.
+        out.push((x / scale).round().clamp(-127.0, 127.0) as i8);
+    }
+    scale
 }
 
 /// How many nodes a segment needs before a graph is worth building.
@@ -115,28 +189,32 @@ impl Hnsw {
         points.sort_by_key(|p| p.doc);
 
         let n = points.len();
-        let mut data = Vec::with_capacity(n * dims);
+        let mut codes = Vec::with_capacity(n * dims);
+        let mut scales = Vec::with_capacity(n);
         let mut docs = Vec::with_capacity(n);
         for p in &points {
-            data.extend_from_slice(p.vector);
+            // Quantised on the way in, so every distance the build takes is
+            // a distance in the space the search will walk. Building over
+            // `f32` and searching over `i8` would choose edges for a
+            // geometry the query path does not have.
+            scales.push(quantise(p.vector, &mut codes));
             docs.push(p.doc);
         }
 
         let levels: Vec<usize> = docs.iter().map(|d| level_of(*d)).collect();
         let top = levels.iter().copied().max().unwrap_or(0);
 
-        let norms: Vec<f32> = (0..n)
-            .map(|i| norm_of(&data[i * dims..(i + 1) * dims]))
-            .collect();
         let mut g = Hnsw {
-            data,
+            codes,
+            scales,
             dims,
             docs,
             layers: vec![vec![Vec::new(); n]; top + 1],
             entry: None,
             similarity,
-            norms,
+            code_norms: Vec::new(),
         };
+        g.rebuild_norms();
         if n == 0 {
             return g;
         }
@@ -269,65 +347,142 @@ impl Hnsw {
             .map_or(0, Vec::len)
     }
 
-    fn vector(&self, i: usize) -> &[f32] {
-        &self.data[i * self.dims..(i + 1) * self.dims]
+    fn codes_of(&self, i: usize) -> &[i8] {
+        &self.codes[i * self.dims..(i + 1) * self.dims]
     }
 
-    /// Distance, so lower is nearer. The schema speaks in similarity, where
-    /// higher is nearer, and every one of its measures is already in 0..1.
-    /// Distance between two nodes.
+    /// Node `i`'s vector, reconstructed from its codes.
     ///
-    /// The cosine path is written out rather than deferred to
-    /// `Similarity::score` because that function recomputes both operands'
-    /// lengths on every call -- three passes over the vectors where one
-    /// will do. During a build each node is compared against hundreds of
-    /// others, so those square roots are most of the arithmetic.
+    /// Allocates, so it is not on any hot path -- the distance functions work
+    /// on the codes directly. It exists for tests and for anyone who needs to
+    /// see what the graph actually holds.
+    pub fn reconstructed(&self, i: usize) -> Vec<f32> {
+        let s = self.scales[i];
+        self.codes_of(i).iter().map(|&c| c as f32 * s).collect()
+    }
+
+    /// Dot product of two nodes' *codes*, exactly.
     ///
-    /// The result is bit-identical, not merely close: `norms[i]` is
-    /// `na.sqrt()` from the same sum in the same order, so this computes
-    /// the same expression on the same values. A test asserts that against
-    /// `Similarity::score` directly, because "it should be the same" is how
-    /// a graph quietly stops being reproducible.
+    /// Integer, and that is the point: `i8 * i8` is at most 16,129, and
+    /// `kaus-schema` caps a `dense_vector` at 8,192 dimensions, so the sum
+    /// cannot exceed 132 million and an `i32` holds it with a factor of 16
+    /// to spare. No rounding happens anywhere in it.
+    ///
+    /// That is *stronger* reproducibility than the `f32` version this
+    /// replaced, which had to document that it summed in index order because
+    /// float addition is not associative. Integer addition is, so this
+    /// returns the same value whatever order a future vectorised version
+    /// accumulates in -- and two nearly-tied neighbours are resolved the same
+    /// way on every machine.
+    fn dot_codes(&self, a: usize, b: usize) -> i32 {
+        let (ca, cb) = (self.codes_of(a), self.codes_of(b));
+        let mut acc: i32 = 0;
+        for (x, y) in ca.iter().zip(cb) {
+            acc += i32::from(*x) * i32::from(*y);
+        }
+        acc
+    }
+
+    /// Distance between two nodes, so lower is nearer. The schema speaks in
+    /// similarity, where higher is nearer, and this is `1 - that`.
+    ///
+    /// Written out per measure rather than deferred to `Similarity::score`,
+    /// which would need both vectors reconstructed into a buffer first.
+    /// During a build each node is compared against hundreds of others, so
+    /// that allocation and that second pass are most of the arithmetic.
     fn distance(&self, a: usize, b: usize) -> f32 {
         match self.similarity {
             Similarity::Cosine => {
-                let denom = self.norms[a] * self.norms[b];
+                // The scales cancel: `cos = s_a s_b (q_a·q_b) / (s_a|q_a| ·
+                // s_b|q_b|)`. See `quantise` -- this is why a per-vector
+                // symmetric scale is the right scheme for a cosine field.
+                let denom = self.code_norms[a] * self.code_norms[b];
                 if denom == 0.0 {
                     // A zero vector has no direction; score 0.0, distance 1.0.
                     return 1.0;
                 }
-                let (va, vb) = (self.vector(a), self.vector(b));
-                let mut dot = 0.0f32;
-                for (x, y) in va.iter().zip(vb) {
-                    dot += x * y;
-                }
-                1.0 - (1.0 + dot / denom) / 2.0
+                1.0 - (1.0 + self.dot_codes(a, b) as f32 / denom) / 2.0
             }
-            _ => 1.0 - self.similarity.score(self.vector(a), self.vector(b)),
+            Similarity::DotProduct => {
+                1.0 - self.scales[a] * self.scales[b] * self.dot_codes(a, b) as f32
+            }
+            // **Not** the expanded `|x|^2 - 2x·y + |y|^2`, which would let
+            // the integer dot product do the work here as it does above. The
+            // expansion cancels: for two nearby vectors the three terms are
+            // each about `|x|^2` and the answer is about zero, so an `f32`
+            // keeps none of it. Measured, the self-distance of a node came
+            // out as 4.9e-4 instead of 0, which is larger than the gap
+            // between a node's first and tenth neighbour -- the expansion
+            // reorders exactly the candidates L2 exists to tell apart.
+            //
+            // Differencing first has no cancellation and costs a float
+            // multiply a dimension. An L2 field builds slower than a cosine
+            // one and answers correctly, which is the right way round.
+            Similarity::L2 => {
+                let (sa, sb) = (self.scales[a], self.scales[b]);
+                let (ca, cb) = (self.codes_of(a), self.codes_of(b));
+                let mut d2 = 0.0f32;
+                for (x, y) in ca.iter().zip(cb) {
+                    let d = f32::from(*x) * sa - f32::from(*y) * sb;
+                    d2 += d * d;
+                }
+                1.0 - 1.0 / (1.0 + d2.sqrt())
+            }
         }
     }
 
     /// Distance from a node to the query, given the query's precomputed
     /// length.
     ///
+    /// **Asymmetric: the query is never quantised.** Quantising it too would
+    /// turn the integer dot product above into the inner loop here as well,
+    /// which is faster -- and it would add a second rounding error to every
+    /// comparison in the search, on the one vector the search has in full
+    /// precision for free. Recall is the bar this feature is judged on, so
+    /// the error that could have been avoided is avoided.
+    ///
     /// The query's norm is the same for every node visited in a search, so
     /// it is computed once in `search` and passed down rather than
     /// recomputed at each of the hundreds of nodes a walk touches.
     fn distance_to(&self, i: usize, query: &[f32], qnorm: f32) -> f32 {
+        if query.len() != self.dims {
+            // The query path checks `dims()` before it gets here; a caller
+            // that did not gets the furthest possible distance rather than a
+            // score over a prefix of the vector.
+            return 1.0;
+        }
+        let codes = self.codes_of(i);
         match self.similarity {
-            Similarity::Cosine if query.len() == self.dims => {
-                let denom = self.norms[i] * qnorm;
-                if denom == 0.0 {
-                    return 1.0;
-                }
-                let v = self.vector(i);
+            Similarity::Cosine | Similarity::DotProduct => {
                 let mut dot = 0.0f32;
-                for (x, y) in v.iter().zip(query) {
-                    dot += x * y;
+                for (c, y) in codes.iter().zip(query) {
+                    dot += f32::from(*c) * y;
                 }
-                1.0 - (1.0 + dot / denom) / 2.0
+                match self.similarity {
+                    Similarity::DotProduct => 1.0 - self.scales[i] * dot,
+                    // The node's scale cancels here too, against its own
+                    // code norm, so the query's length is the only one that
+                    // has to be formed.
+                    _ => {
+                        let denom = self.code_norms[i] * qnorm;
+                        if denom == 0.0 {
+                            return 1.0;
+                        }
+                        1.0 - (1.0 + dot / denom) / 2.0
+                    }
+                }
             }
-            _ => 1.0 - self.similarity.score(self.vector(i), query),
+            // Differenced rather than expanded, for the reason `distance`
+            // gives at length.
+            Similarity::L2 => {
+                let s = self.scales[i];
+                let mut d2 = 0.0f32;
+                for (c, y) in codes.iter().zip(query) {
+                    let d = f32::from(*c) * s - y;
+                    d2 += d * d;
+                }
+                1.0 - 1.0 / (1.0 + d2.sqrt())
+            }
         }
     }
 
@@ -552,7 +707,15 @@ const HNSW_MAGIC: &[u8; 8] = b"KAUSHNSW";
 
 /// The on-disk layout's version. Raise it whenever `Hnsw`'s fields change in
 /// a way that makes an older file decode wrongly rather than fail.
-const HNSW_FORMAT_VERSION: u32 = 1;
+///
+/// **2: vectors are `i8` codes and a per-vector scale, not `f32`.** A
+/// version-1 file is a `Vec<f32>` where this expects a `Vec<i8>` followed by
+/// a `Vec<f32>`; bincode would read the leading length word, take four times
+/// as many bytes as it should for the codes, and either fail somewhere in
+/// the middle or -- worse -- succeed on a graph whose every distance is
+/// nonsense. Refusing it by version means the segment scans until a merge
+/// rebuilds the graph, which is exactly the designed fallback.
+const HNSW_FORMAT_VERSION: u32 = 2;
 
 /// What can go wrong reading or writing a graph.
 #[derive(Debug, thiserror::Error)]
@@ -602,20 +765,34 @@ impl Hnsw {
             });
         }
         let mut g: Hnsw = bincode::deserialize_from(r)?;
-        // `norms` is `#[serde(skip)]`, so it comes back empty and every
-        // distance would index out of bounds. Recompute it here, which is
-        // one pass over the vectors and the reason the field is not written
+        // The norms are `#[serde(skip)]`, so they come back empty and every
+        // distance would index out of bounds. Recompute them here, which is
+        // one pass over the codes and the reason the fields are not written
         // to disk in the first place.
         g.rebuild_norms();
         Ok(g)
     }
 
-    /// Recompute the derived norms. Called after deserialising.
+    /// Recompute the derived norms. Called after building and after
+    /// deserialising, so the two produce the same arrays by construction
+    /// rather than by two implementations agreeing.
+    ///
+    /// `code_norms` is summed in `i64` and converted once: the sum of
+    /// squares of 8,192 codes reaches 132 million, which is past the 16.7
+    /// million where consecutive `f32`s stop being one apart, so an `f32`
+    /// accumulator would quietly lose the low bits of a long vector.
     fn rebuild_norms(&mut self) {
         let n = self.docs.len();
-        self.norms = (0..n)
-            .map(|i| norm_of(&self.data[i * self.dims..(i + 1) * self.dims]))
-            .collect();
+        self.code_norms = (0..n)
+            .map(|i| {
+                let sq: i64 = self
+                    .codes_of(i)
+                    .iter()
+                    .map(|&c| i64::from(c) * i64::from(c))
+                    .sum();
+                (sq as f64).sqrt() as f32
+            })
+            .collect::<Vec<f32>>();
     }
 
     /// Write the graph to a path, creating or truncating it.
@@ -641,19 +818,73 @@ impl Hnsw {
 mod tests {
     use super::*;
 
-    /// The precomputed-norm cosine path must equal `Similarity::score` to
-    /// the last bit, not merely to within an epsilon.
+    /// The integer distance path must agree with reconstructing both vectors
+    /// and calling `Similarity::score` on them.
     ///
-    /// Approximately-equal would be a reasonable bar for a distance and the
-    /// wrong one here. Two candidates at nearly the same distance are
-    /// resolved by comparing those distances, so a one-bit difference can
-    /// pick a different neighbour, which changes an edge, which changes the
-    /// graph -- and a graph that differs between builds is the thing this
-    /// index was written from scratch to avoid.
+    /// This used to assert bit-identity, which was the right bar when both
+    /// sides were the same `f32` sum in the same order. It cannot be now:
+    /// `distance` sums `i32` products exactly and scales once at the end,
+    /// and `Similarity::score` sums `f32` products with a rounding error at
+    /// every step. **The integer path is the more exact of the two**, so the
+    /// tolerance here is the float path's error, not this one's.
+    ///
+    /// What bit-identity was protecting -- that two builds break a tie the
+    /// same way -- is protected better than before: integer addition is
+    /// associative, so `dot_codes` has no order-dependence left to document.
     #[test]
-    fn the_fast_cosine_path_is_bit_identical_to_the_slow_one() {
-        let dims = 48;
-        let vectors = corpus(200, dims);
+    fn the_integer_distance_agrees_with_the_reconstructed_vectors() {
+        for similarity in [Similarity::Cosine, Similarity::DotProduct, Similarity::L2] {
+            let dims = 48;
+            let vectors = corpus(200, dims);
+            let points: Vec<Point<'_>> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Point {
+                    doc: i as u32,
+                    vector: v,
+                })
+                .collect();
+            let g = Hnsw::build(points, dims, similarity);
+
+            for a in 0..g.len() {
+                for b in 0..g.len() {
+                    let fast = g.distance(a, b);
+                    let slow = 1.0 - similarity.score(&g.reconstructed(a), &g.reconstructed(b));
+                    assert!(
+                        (fast - slow).abs() < 1e-5,
+                        "{similarity:?}: node {a} to {b}: integer {fast} vs float {slow}"
+                    );
+                }
+            }
+
+            // And the query path, with a query that is not in the graph and
+            // is not quantised.
+            let queries = corpus(20, dims);
+            for q in &queries {
+                let qnorm = norm_of(q);
+                for i in 0..g.len() {
+                    let fast = g.distance_to(i, q, qnorm);
+                    let slow = 1.0 - similarity.score(&g.reconstructed(i), q);
+                    assert!(
+                        (fast - slow).abs() < 1e-5,
+                        "{similarity:?}: query path differs at {i}: {fast} vs {slow}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Quantisation is lossy by construction, and this is the bound it
+    /// promises: no component moves by more than half a step.
+    ///
+    /// Without it the scheme could be wrong by an arbitrary amount and every
+    /// recall figure would still look plausible -- a graph navigates fine
+    /// over a space that is uniformly distorted, right up until it is
+    /// compared against the full-precision answer.
+    #[test]
+    fn no_component_moves_by_more_than_half_a_step() {
+        let dims = 64;
+        let vectors = corpus(300, dims);
         let points: Vec<Point<'_>> = vectors
             .iter()
             .enumerate()
@@ -664,58 +895,93 @@ mod tests {
             .collect();
         let g = Hnsw::build(points, dims, Similarity::Cosine);
 
-        for a in 0..g.len() {
-            for b in 0..g.len() {
-                let fast = g.distance(a, b);
-                let slow = 1.0 - Similarity::Cosine.score(g.vector(a), g.vector(b));
-                assert_eq!(
-                    fast.to_bits(),
-                    slow.to_bits(),
-                    "node {a} to {b}: fast {fast} != slow {slow}"
+        for (i, original) in vectors.iter().enumerate() {
+            let back = g.reconstructed(i);
+            let half_step = g.scales[i] / 2.0;
+            for (j, (x, y)) in original.iter().zip(&back).enumerate() {
+                assert!(
+                    (x - y).abs() <= half_step * 1.000_01,
+                    "node {i} dimension {j}: {x} became {y}, {} off a half-step of {half_step}",
+                    (x - y).abs()
                 );
             }
         }
+    }
 
-        // And the query path, including a query that is not in the graph.
-        let queries = corpus(20, dims);
-        for q in &queries {
-            let qnorm = norm_of(q);
-            for i in 0..g.len() {
-                let fast = g.distance_to(i, q, qnorm);
-                let slow = 1.0 - Similarity::Cosine.score(g.vector(i), q);
-                assert_eq!(fast.to_bits(), slow.to_bits(), "query path differs at {i}");
+    /// The property that makes a per-vector symmetric scale the right scheme
+    /// for cosine: the scale cancels, so a vector and the same vector ten
+    /// times longer quantise to the same codes and score identically.
+    ///
+    /// A global or per-dimension scale would fail this, and that is the
+    /// whole argument in `quantise`'s comment made checkable.
+    #[test]
+    fn the_scale_cancels_out_of_a_cosine() {
+        let dims = 32;
+        let base = corpus(40, dims);
+        let short: Vec<Vec<f32>> = base.iter().map(|v| v.to_vec()).collect();
+        let long: Vec<Vec<f32>> = base
+            .iter()
+            .map(|v| v.iter().map(|x| x * 1_000.0).collect())
+            .collect();
+
+        let build = |vs: &[Vec<f32>]| {
+            let points: Vec<Point<'_>> = vs
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Point {
+                    doc: i as u32,
+                    vector: v,
+                })
+                .collect();
+            Hnsw::build(points, dims, Similarity::Cosine)
+        };
+        let a = build(&short);
+        let b = build(&long);
+
+        for i in 0..a.len() {
+            assert_eq!(a.codes_of(i), b.codes_of(i), "codes differ at {i}");
+            for j in 0..a.len() {
+                assert_eq!(
+                    a.distance(i, j).to_bits(),
+                    b.distance(i, j).to_bits(),
+                    "cosine between {i} and {j} moved when the vectors were scaled"
+                );
             }
         }
     }
 
-    /// A zero vector has no direction. Both paths must agree that it is
-    /// maximally far rather than one of them producing a NaN.
+    /// A zero vector has no direction. Every measure must put it at the
+    /// furthest distance rather than produce a NaN -- which a cosine would,
+    /// since its denominator is zero, and an L2 would if the clamp were
+    /// missing.
     #[test]
-    fn a_zero_vector_is_handled_the_same_on_both_paths() {
+    fn a_zero_vector_never_produces_a_nan() {
         let dims = 8;
         let vectors = [vec![0.0f32; dims], vec![1.0f32; dims]];
-        let points: Vec<Point<'_>> = vectors
-            .iter()
-            .enumerate()
-            .map(|(i, v)| Point {
-                doc: i as u32,
-                vector: v,
-            })
-            .collect();
-        let g = Hnsw::build(points, dims, Similarity::Cosine);
-        for a in 0..2 {
-            for b in 0..2 {
-                let fast = g.distance(a, b);
-                let slow = 1.0 - Similarity::Cosine.score(g.vector(a), g.vector(b));
-                assert_eq!(fast.to_bits(), slow.to_bits());
-                assert!(!fast.is_nan());
+        for similarity in [Similarity::Cosine, Similarity::DotProduct, Similarity::L2] {
+            let points: Vec<Point<'_>> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Point {
+                    doc: i as u32,
+                    vector: v,
+                })
+                .collect();
+            let g = Hnsw::build(points, dims, similarity);
+            assert_eq!(g.scales[0], 0.0, "a zero vector has nothing to scale");
+            assert_eq!(g.reconstructed(0), vec![0.0f32; dims]);
+            for a in 0..2 {
+                for b in 0..2 {
+                    assert!(!g.distance(a, b).is_nan(), "{similarity:?} {a}->{b}");
+                }
+                assert!(!g.distance_to(a, &vectors[0], 0.0).is_nan());
             }
         }
     }
 
-    /// A graph read back from disk must answer identically. `norms` is not
-    /// written, so this is what catches a `load` that forgets to rebuild it
-    /// -- without this the field is empty and the first query panics.
+    /// A graph read back from disk must answer identically. The norms are
+    /// not written, so this is what catches a `load` that forgets to rebuild
+    /// them -- without this the fields are empty and the first query panics.
     #[test]
     fn a_loaded_graph_has_its_derived_norms() {
         let dims = 32;
@@ -734,8 +1000,12 @@ mod tests {
         g.write_to(&mut buf).unwrap();
         let back = Hnsw::read_from(&mut buf.as_slice()).unwrap();
 
-        assert_eq!(back.norms.len(), g.norms.len(), "norms were not rebuilt");
-        assert_eq!(back.norms, g.norms);
+        assert_eq!(
+            back.code_norms.len(),
+            g.code_norms.len(),
+            "the derived norms were not rebuilt"
+        );
+        assert_eq!(back.code_norms, g.code_norms);
         let q = &corpus(1, dims)[0];
         assert_eq!(g.search(q, 10, 64), back.search(q, 10, 64));
     }
@@ -825,6 +1095,78 @@ mod tests {
         assert!(
             wide >= 0.97,
             "ef=128 should be very close to exact: {wide:.3}"
+        );
+    }
+
+    /// L2 is the measure quantisation treats worst, because unlike cosine it
+    /// is not scale-invariant and so it feels the magnitude error as well as
+    /// the direction error. The mapping offers it, so it is measured rather
+    /// than assumed.
+    ///
+    /// The ground truth here is full-precision L2 over the original vectors,
+    /// not over the reconstructed ones -- measuring against the quantised
+    /// answer would be measuring the graph against its own mistake.
+    #[test]
+    fn an_l2_graph_finds_the_full_precision_neighbours() {
+        let (n, dims, k, ef) = (2_000usize, 32usize, 10usize, 64usize);
+        let vectors = corpus(n, dims);
+        let queries = corpus(50, dims);
+        let points: Vec<Point<'_>> = vectors
+            .iter()
+            .enumerate()
+            .map(|(i, v)| Point {
+                doc: i as u32,
+                vector: v,
+            })
+            .collect();
+        let g = Hnsw::build(points, dims, Similarity::L2);
+
+        let mut found = 0usize;
+        for q in &queries {
+            let mut all: Vec<(u32, f32)> = vectors
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, Similarity::L2.score(v, q)))
+                .collect();
+            all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let truth: Vec<u32> = all.into_iter().take(k).map(|(i, _)| i).collect();
+            let got: Vec<u32> = g.search(q, k, ef).into_iter().map(|(d, _)| d).collect();
+            found += truth.iter().filter(|t| got.contains(t)).count();
+        }
+        let recall = found as f64 / (queries.len() * k) as f64;
+        assert!(
+            recall >= 0.90,
+            "L2 recall@{k} at ef={ef} was {recall:.3}; quantisation costs L2 \
+             more than cosine and this is where that would show"
+        );
+    }
+
+    /// The memory claim, asserted rather than only printed.
+    ///
+    /// Issue #43 argues the whole feature from bytes a vector, so a change
+    /// that quietly put `f32` back -- or added a per-dimension scale table
+    /// per node -- should fail a test rather than be noticed in a sizing
+    /// document six months later.
+    #[test]
+    fn a_saved_graph_costs_about_one_byte_a_dimension() {
+        let (n, dims) = (1_200usize, 256usize);
+        let g = a_graph(n, dims);
+        let mut buf = Vec::new();
+        g.write_to(&mut buf).expect("writes");
+        let per_vector = buf.len() as f64 / n as f64;
+        // One byte a dimension, four for the scale, and the edges -- which
+        // the published table puts at about 167 bytes a node and which do
+        // not depend on the dimension at all.
+        assert!(
+            per_vector < (dims + 4 + 220) as f64,
+            "{per_vector:.0} bytes a vector at {dims} dimensions; \
+             f32 would be about {}",
+            dims * 4 + 170
+        );
+        assert!(
+            per_vector > dims as f64,
+            "{per_vector:.0} bytes a vector is below one byte a dimension, \
+             which means the codes are not all there"
         );
     }
 
@@ -1046,10 +1388,61 @@ mod tests {
         match Hnsw::read_from(&mut future.as_slice()) {
             Err(HnswIoError::BadVersion {
                 found: 99,
-                supported: 1,
+                supported: HNSW_FORMAT_VERSION,
             }) => {}
             Err(e) => panic!("expected BadVersion, got {e}"),
             Ok(_) => panic!("expected BadVersion, got a graph"),
+        }
+    }
+
+    /// The version bump that quantisation required, tested as the thing it
+    /// actually guards: a graph written by the *previous* release.
+    ///
+    /// Version 1 held `data: Vec<f32>` where version 2 holds `codes:
+    /// Vec<i8>` then `scales: Vec<f32>`. Bincode has no field names and no
+    /// type tags, so it would read the same leading length word and then
+    /// take a quarter of the bytes it should -- which does not reliably
+    /// fail. It produces a graph whose vectors are the bit patterns of other
+    /// vectors, and every neighbour it returns is wrong.
+    ///
+    /// Checking a hand-rolled version-99 header, which is what the suite did
+    /// before, proves the comparison runs. It does not prove the number was
+    /// ever raised. This does: drop the bump and it fails.
+    #[test]
+    fn a_graph_from_the_f32_release_is_refused_rather_than_misread() {
+        // A version-1 payload, laid out exactly as the old struct
+        // serialised: data (len + f32s), dims, docs, layers, entry,
+        // similarity. The values are plausible, so nothing but the version
+        // number stands between this and a decode.
+        #[derive(serde::Serialize)]
+        struct V1 {
+            data: Vec<f32>,
+            dims: usize,
+            docs: Vec<u32>,
+            layers: Vec<Vec<Vec<u32>>>,
+            entry: Option<u32>,
+            similarity: Similarity,
+        }
+        let old = V1 {
+            data: vec![0.25, -0.5, 0.75, 1.0, 0.0, -1.0],
+            dims: 3,
+            docs: vec![0, 1],
+            layers: vec![vec![vec![1], vec![0]]],
+            entry: Some(0),
+            similarity: Similarity::Cosine,
+        };
+        let mut file = HNSW_MAGIC.to_vec();
+        file.extend_from_slice(&1u32.to_le_bytes());
+        bincode::serialize_into(&mut file, &old).expect("serialise the old layout");
+
+        match Hnsw::read_from(&mut file.as_slice()) {
+            Err(HnswIoError::BadVersion { found: 1, .. }) => {}
+            Err(e) => panic!("expected BadVersion for a version-1 file, got {e}"),
+            Ok(g) => panic!(
+                "a version-1 f32 graph decoded as {} quantised nodes; every \
+                 distance it measures is nonsense",
+                g.len()
+            ),
         }
     }
 
@@ -1077,12 +1470,19 @@ mod tests {
             let g = a_graph(n, dims);
             let mut buf = Vec::new();
             g.write_to(&mut buf).expect("writes");
+            // The comparison is against the `f32` the fast field still
+            // holds, not against the codes: what the graph saves is measured
+            // against what a vector costs the index, which is `f32`.
             let vectors = n * dims * 4;
             let file_kb = buf.len() / 1024;
             let vec_kb = vectors / 1024;
-            let overhead = (buf.len() as f64 - vectors as f64) / vectors as f64 * 100.0;
+            let codes = n * (dims + 4);
+            let edges = (buf.len() - codes) as f64 / n as f64;
             println!(
-                "  n={n} dims={dims} file={file_kb} KB vectors={vec_kb} KB overhead={overhead:.1}%"
+                "  n={n} dims={dims} file={file_kb} KB f32-vectors={vec_kb} KB \
+                 per-vector={:.0} B edges={edges:.0} B f32-would-be={:.0} B",
+                buf.len() as f64 / n as f64,
+                (dims * 4) as f64 + edges
             );
         }
     }

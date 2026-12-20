@@ -186,11 +186,57 @@ impl Fixture {
             .collect()
     }
 
+    /// Top `k` ids *and the scores that came with them*, through whichever
+    /// path `rescore` and `graphs` select.
+    ///
+    /// The scores are what the quantisation tests are about: two paths can
+    /// return the same documents and disagree about how similar they are,
+    /// and it is the score a `script_score` multiplies a counter by.
+    fn scored(
+        &self,
+        query: &[f32],
+        k: usize,
+        graphs: bool,
+        rescore: Option<usize>,
+    ) -> Vec<(String, f32)> {
+        let reader = self.reader();
+        let ctx = QueryCtx::from_reader(&reader).with_rescore(rescore);
+        let ctx = if graphs { ctx } else { ctx.with_graphs(None) };
+        let q = Query::Knn {
+            field: "emb".into(),
+            vector: query.to_vec(),
+            k,
+            num_candidates: None,
+        };
+        let compiled = compile(&q, &ctx).expect("compile");
+        let searcher = reader.searcher();
+        searcher
+            .search(&compiled, &TopDocs::with_limit(k).order_by_score())
+            .expect("search")
+            .into_iter()
+            .map(|(score, addr)| {
+                (
+                    reader.document_at(addr).expect("document").id.to_string(),
+                    score,
+                )
+            })
+            .collect()
+    }
+
     /// What `explain` says answered this document: the only outward signal of
     /// which path ran.
     fn how_answered(&self, query: &[f32], k: usize) -> String {
+        self.explained(query, k, Some(3))
+    }
+
+    /// The same, with the rescoring pass switched off.
+    fn how_answered_without_rescoring(&self, query: &[f32], k: usize) -> String {
+        self.explained(query, k, None)
+    }
+
+    fn explained(&self, query: &[f32], k: usize, rescore: Option<usize>) -> String {
         let reader = self.reader();
-        let ctx = QueryCtx::from_reader(&reader);
+        let ctx = QueryCtx::from_reader(&reader).with_rescore(rescore);
         let q = Query::Knn {
             field: "emb".into(),
             vector: query.to_vec(),
@@ -455,6 +501,210 @@ fn a_graph_whose_segment_is_gone_is_swept() {
         "only the live segment's graph survives: {left:?}"
     );
     assert_eq!(left[0], real);
+}
+
+// ------------------------------------------------------------------------
+// The graph holds i8, and the fast field holds the truth
+// ------------------------------------------------------------------------
+
+/// A score that reaches a caller is the full-precision similarity, whatever
+/// path found the document.
+///
+/// This is the promise quantisation could have quietly broken. The graph
+/// stores `i8`, so its own notion of how near a neighbour is is off by up
+/// to half a step a dimension -- and that number would otherwise flow
+/// straight into `score()`, which is what a `script_score` multiplies a
+/// live counter by. Bit-for-bit against the scan, not within an epsilon:
+/// the rescoring pass computes the *same* expression on the *same*
+/// fast-field values as the scan does, so anything less than equality means
+/// it is reading something else.
+#[test]
+fn a_score_from_the_graph_is_the_full_precision_one() {
+    let f = Fixture::with_docs(DOCS);
+    f.index().build_vector_graphs();
+
+    for q in corpus(10, 0xB0A7) {
+        let graph = f.scored(&q, 10, true, Some(3));
+        let scan = f.scored(&q, 10, false, None);
+        assert_eq!(graph.len(), 10);
+        for ((gid, gs), (sid, ss)) in graph.iter().zip(&scan) {
+            assert_eq!(gid, sid, "the two paths disagreed about the documents");
+            assert_eq!(
+                gs.to_bits(),
+                ss.to_bits(),
+                "{gid}: the graph scored {gs} where the scan scored {ss}"
+            );
+        }
+    }
+    assert!(
+        f.how_answered(&corpus(1, 0xB0A7)[0], 10)
+            .contains("rescored"),
+        "explain should say the score was rescored: {}",
+        f.how_answered(&corpus(1, 0xB0A7)[0], 10)
+    );
+}
+
+/// The control that stops the test above from being vacuous.
+///
+/// If the rescoring pass were deleted -- or never wired up -- the graph
+/// would return its quantised scores and the test above would have to fail.
+/// It only fails if those scores are *different*, so this asserts that they
+/// are: switch rescoring off and the numbers move. A quantisation scheme
+/// accurate enough to be bit-identical to full precision would be one that
+/// was not quantising.
+#[test]
+fn without_rescoring_the_graph_returns_its_own_quantised_scores() {
+    let f = Fixture::with_docs(DOCS);
+    f.index().build_vector_graphs();
+
+    let mut differed = 0usize;
+    let mut compared = 0usize;
+    for q in corpus(10, 0xB0A7) {
+        let raw = f.scored(&q, 10, true, None);
+        let exact = f.scored(&q, 10, false, None);
+        for ((rid, rs), (eid, es)) in raw.iter().zip(&exact) {
+            if rid != eid {
+                continue;
+            }
+            compared += 1;
+            if rs.to_bits() != es.to_bits() {
+                differed += 1;
+            }
+            // Different, but not by much: half a quantisation step a
+            // dimension is a small angle, and a scheme whose error was
+            // larger than this would be losing neighbours, not just
+            // decimals.
+            assert!(
+                (rs - es).abs() < 0.01,
+                "{rid}: quantised {rs} against exact {es}, which is too far \
+                 apart to be rounding"
+            );
+        }
+    }
+    assert!(compared > 50, "only {compared} scores to compare");
+    assert!(
+        differed * 2 > compared,
+        "only {differed} of {compared} quantised scores differed from the \
+         exact ones; the rescoring pass is being credited with work it is \
+         not doing"
+    );
+    assert!(f
+        .how_answered_without_rescoring(&corpus(1, 0xB0A7)[0], 10)
+        .contains("quantised"));
+}
+
+/// The over-fetch multiplier earns its place, and this is the evidence.
+///
+/// `DEFAULT_RESCORE` is 3. On 50,000 vectors it could as well be 1 -- the
+/// measurement in `docs/vector-search.md` puts the difference at 0.001
+/// recall. On a graph this size, with `ef=128` reaching a tenth of it, it
+/// is the difference between agreeing exactly with the exhaustive scan and
+/// not: rescoring only the `k` the graph returns leaves a misranked
+/// neighbour at the boundary of the top ten.
+///
+/// So this asserts both halves. If the first ever stops holding -- if `1x`
+/// becomes exact here -- that is not a failure to paper over: it means the
+/// quantiser got better and the constant should be re-derived from a fresh
+/// measurement rather than left at 3 out of habit.
+#[test]
+fn the_over_fetch_multiplier_is_what_makes_the_graph_agree_with_the_scan() {
+    let f = Fixture::with_docs(DOCS);
+    f.index().build_vector_graphs();
+    let queries = corpus(20, 0x243F_6A88);
+
+    let disagreements = |multiplier: usize| {
+        queries
+            .iter()
+            .filter(|q| {
+                let graph: Vec<String> = f
+                    .scored(q, 10, true, Some(multiplier))
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let scan: Vec<String> = f
+                    .scored(q, 10, false, None)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                graph != scan
+            })
+            .count()
+    };
+
+    assert_eq!(
+        disagreements(3),
+        0,
+        "the shipping multiplier must reproduce the scan exactly here"
+    );
+    assert!(
+        disagreements(1) > 0,
+        "rescoring only k is already exact on this fixture, so the over-fetch \
+         is costing 3% of every query for nothing. Re-measure and lower \
+         DEFAULT_RESCORE rather than deleting this test"
+    );
+}
+
+/// Over-fetching for the rescoring pass must never be the reason the clause
+/// gives up on the graph.
+///
+/// The clause abandons the graph when the fetch would walk more than half
+/// of it, which is right. Deciding that on the *over-fetched* width would
+/// have moved the line by the multiplier: a 1,200-node graph that served
+/// `k=600` before rescoring existed would scan from `k=201` after, three
+/// times sooner, for a reason nothing in the response mentions. 300 of 1,200
+/// is inside the old line and three times outside it.
+///
+/// This is the test that would have caught that, and it is here because the
+/// first version of the over-fetch did exactly it.
+#[test]
+fn over_fetching_to_rescore_does_not_move_the_line_where_the_graph_gives_up() {
+    let f = Fixture::with_docs(DOCS);
+    f.index().build_vector_graphs();
+    let q = corpus(1, 0x5A5A)[0].clone();
+
+    // k=300 of 1,200 nodes: 300 is under half, 3 x 300 is well over it.
+    assert!(
+        f.how_answered(&q, 300).contains("HNSW graph"),
+        "rescoring turned the graph off at a k the scan-fallback allows: {}",
+        f.how_answered(&q, 300)
+    );
+    // And at a k that is genuinely over the line, it still gives up.
+    assert!(
+        f.how_answered(&q, 900).contains("exhaustive"),
+        "k=900 of 1,200 should be scanned: {}",
+        f.how_answered(&q, 900)
+    );
+}
+
+/// Deletes and the rescoring over-fetch together must still leave the
+/// clause on the graph with the right answer.
+///
+/// **This test is weaker than it looks, and the comment it used to carry
+/// claimed the strong version.** It said it covered the arithmetic that
+/// sizes the fetch against the delete rate. It does not: breaking that
+/// arithmetic on purpose leaves this passing, because a fetch a third of
+/// the intended width still returns ten live documents and still agrees
+/// with the scan. What is actually checked here is the end-to-end
+/// behaviour -- deletes present, graph used, answer exact. The width itself
+/// is asserted where it can be seen, in `fetch_tests` in `knn.rs`.
+#[test]
+fn rescoring_still_uses_the_graph_on_a_segment_with_deletes() {
+    let f = Fixture::with_docs(DOCS);
+    f.index().build_vector_graphs();
+    for i in 0..100 {
+        f.index()
+            .delete_doc(&kaus_core::DocId::from(format!("d{i:05}").as_str()))
+            .expect("delete");
+    }
+    f.index().commit().expect("commit");
+
+    let q = corpus(1, 0x5A5A)[0].clone();
+    assert_eq!(f.neighbours(&q, 10, true), f.neighbours(&q, 10, false));
+    assert!(
+        f.how_answered(&q, 10).contains("HNSW graph"),
+        "the over-fetch should still be covered by the graph: {}",
+        f.how_answered(&q, 10)
+    );
 }
 
 // ------------------------------------------------------------------------
