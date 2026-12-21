@@ -5,15 +5,27 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
-## Unreleased — 1.7.0
+## 1.7.0 — 2026-12-21
 
-Minor rather than major, deliberately, though the next two entries change
+Minor rather than major, deliberately, though several entries below change
 behaviour. **No correct request changes its answer.** Everything that
 starts failing was already failing: a body sending `order` was already
-sorted by the default and a field declared `stored: false` was already
-being returned against its own mapping. The change is that the failure is
+sorted by the default, a field declared `stored: false` was already being
+returned against its own mapping, and a search narrowed with `?q=` was
+already answering with the whole index. The change is that the failure is
 now visible. Raise it to 2.0.0 if you would rather be strict about the
 rule than about what it protects.
+
+Two places where that rule is strained, stated rather than glossed. A
+`_bulk` carrying a misspelt `?refresh` used to index the batch and skip
+the refresh; it is now refused and writes nothing, so a caller who had
+that typo and did not care about the refresh loses a write that used to
+land. And `WriteOp::Update`, `WriteOp::Delete`, `BulkOp` and the
+`IndexSink` trait all changed shape, which breaks code built against this
+workspace as a library. No crate here is published to crates.io -- the
+release is binaries and images -- so that reaches people building from
+source and nobody else.
+
 
 ### Breaking: a key the server does not read is now an error
 
@@ -352,11 +364,138 @@ what it holds, and the invariant above does not cover it.
 
 `crates/kaus-server/tests/crash_recovery.rs` now writes the torn-directory
 state by hand and checks that all 500 acknowledged documents come back.
-Without the interlock the server does not start at all. That is still not a
-power cut: `scripts/power-loss-test.py` is, and has not been pointed at
-this.
+Without the interlock the server does not start at all.
+
+That is not a power cut, so one was arranged. `scripts/power-loss-test.py`
+was pointed at a cloud VM and the power was cut under load five times, with
+every earlier generation re-checked after each: 1500 of 1500 acknowledged
+writes survived all five. The run that matters more is the control. The same
+harness against the same machine with `--wal-sync never` lost 84 of 1200
+acknowledged documents, and the missing ids were a contiguous tail -- the
+unsynced end of the log. A test that cannot fail proves nothing; this one
+fails when the promise is not kept, which is what makes the clean runs
+evidence. `docs/throughput.md` has both tables.
+
+### Seven wrong answers on the Elasticsearch write path, two of them losing data
+
+Found by sending a running server the calls a migration makes on its first
+day, rather than by reading the code.
+
+**`update` replaced the document instead of merging into it.** Changing one
+field deleted every field the request had not named, including fields
+declared `stored: false`, and answered `"result": "updated"` with
+`errors: false` and HTTP 201. A migration that bulk-loaded a corpus and then
+touched one field per document destroyed the corpus and reported success on
+every line.
+
+**`create` overwrote an existing id.** It shared an arm with `index` and
+passed no precondition, so the one action whose purpose is to refuse a taken
+id accepted it. The client leaning hardest on `create` is one replaying a
+bulk file after a partial failure; that replay silently discarded everything
+written since.
+
+Five more answered wrongly without losing anything. `_update/{id}` was routed
+to the whole-document handler, so `{"doc": {...}}` came back as a 400
+advising you to flatten a field called `doc` -- the update verb itself.
+`doc_as_upsert` was parsed and dropped by an `.and(None)`, which is `None`
+whatever the flag holds. `_version` was the literal `1` on every bulk item,
+so optimistic concurrency read 1 for a document on its fifth revision.
+Deleting an already-gone document failed the batch, where Elasticsearch calls
+it `not_found` and leaves `errors` false. And the envelope middleware rewrote
+every non-2xx into an error body, so a 404 from `GET _doc/{id}` lost its
+`found: false` and arrived as `illegal_argument_exception` -- telling a client
+that asked whether a document exists that its request was malformed.
+
+`PUT|POST /{index}/_create/{id}` was not routed at all and is added, with the
+privilege it needs. The router's own guard test caught that a route without an
+entry in the privilege table is refused for everybody.
+
+### Conditional writes, which were accepted and ignored
+
+`if_seq_no` and `if_primary_term` are how every Elasticsearch client does a
+safe read-modify-write. Nothing here read them. A stale writer holding a
+version two revisions old overwrote the document and was answered
+`200 "result": "updated"` -- indistinguishable from the response it would
+have had if its precondition had held. No route reported `_seq_no` or
+`_primary_term` either, so a client that wanted the guard could not reach it.
+
+The native surface had the same omission. `WriteParams` has carried
+`if_version` all along and only `_doc` read it, so `_update?if_version=` and
+`DELETE _doc/{id}?if_version=` took the precondition and dropped it. The sink
+trait's own doc comment had said what that costs since it was written:
+"silently dropping a precondition turns a failed CAS into a successful
+overwrite."
+
+So `WriteOp::Update` and `WriteOp::Delete` carry `if_version`, as `Index`
+already did, and the engine sink hands it to the document store -- the only
+thing that can refuse one -- before the index is touched. A sink with no
+document store rejects it rather than ignoring it. The field is
+`#[serde(default)]`, so an existing log replays unchanged.
+
+On the Elasticsearch surface `_seq_no` is the document's version and
+`_primary_term` is always `1`. A sequence number in Elasticsearch counts
+operations across a shard while a version counts revisions of one document;
+there is one number here and it does both, and what a conditional write needs
+from it -- a value that changes whenever the document does and can be handed
+back -- it does. Both are reported on a get, on every single-document write
+and on every bulk item.
+
+Three things are refused rather than applied in part: half the pair, `create`
+together with `if_seq_no`, and `version`/`version_type`. External versioning
+decides which of two writes wins, so accepting it and ignoring it makes the
+last writer win instead -- the outcome it exists to avoid.
+
+### Query-string parameters that were read and dropped
+
+`_search` read four keys and ignored the rest. Four of the ignored ones decide
+which documents come back:
+
+```
+?q=title:alpha      every document in the index
+?size=100           ten, the default
+?from=20            page one, every time
+?sort=n:desc        whatever order scoring produced
+```
+
+Each answered 200 with a well-formed result. `?q=` is the worst: a caller
+filtering with a URI search was handed the whole corpus.
+
+The body already had a guard against this one layer in -- `unknown_search_keys`
+reports a top-level key the server does not read, because a typo there "turns
+a filtered search into a match_all over the whole index". The query string had
+no such guard.
+
+`size`, `from` and `sort` are read from the URL now, with the body winning
+where it sets the same thing. `q` is refused with a 400 pointing at the body:
+it is a Lucene query string and there is no parser for one here, and
+`query_string` in the body was already refused by name, so the two spellings
+of one feature now answer the same way. **A query-string parameter the server
+does not read is reported under `kaus_notes`**, so the next one says so by
+itself.
+
+The same sweep over the other read routes. `_count?q=` counted the whole
+index, which is worse to meet than on a search because a count is read as an
+answer rather than inspected; it is refused, and `_count` reports an unread
+parameter too. `_delete_by_query?q=` was already harmless -- the route demands
+a body -- but it failed with a JSON parse error about the empty body rather
+than naming the problem. `GET _doc/{id}?_source=` did nothing: `?_source=title`
+returned every field and `?_source=false` returned the body a caller had just
+asked not to be sent, while `_source_includes` beside it worked.
+
+And `_bulk` matched `refresh` against the three spellings that mean "refresh"
+and let everything else fall through to none, so `?refresh=ture` indexed the
+batch, left it unsearchable and answered 200. It is validated now, before the
+first write, so a batch refused over its query string is a batch that was not
+applied.
+
+`_msearch`, `_reindex` and `_search/scroll` were audited the same way and
+needed nothing. `_reindex` refuses unsupported body keys by name and refuses
+`wait_for_completion=false` because there is no task API to report against; it
+ignores other query-string parameters, none of which can change its result,
+since the destination is searchable as soon as it returns.
 
 ## 1.6.7 — 2026-12-18
+
 
 Two bugs in the operator install, both reported from a clean kind cluster.
 

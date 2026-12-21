@@ -48,7 +48,7 @@ docker compose up          # kausd on :8080, demo corpus, dashboard
 Or straight from the published image, no clone:
 
 ```bash
-docker run -p 8080:8080 ghcr.io/kaus-search/kausd:1.6.7
+docker run -p 8080:8080 ghcr.io/kaus-search/kausd:1.7.0
 ```
 
 It is public and needs no login. Open <http://localhost:8080> in a browser

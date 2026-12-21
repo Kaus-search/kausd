@@ -23,7 +23,15 @@ note() {
   fail=1
 }
 
+# `.claude/` is excluded alongside `target/`: it holds agent worktrees,
+# which are whole checkouts of this repository at other commits. Their
+# READMEs name whatever version they were cut at, nobody is told to pull
+# from them, and a stale one failed this check locally while CI -- which
+# has no such directory -- passed. A check that only fails on the
+# developer's machine teaches people to ignore it.
+#
 # kausd's own image, in the README's "no clone" one-liner. The most
+
 # copied command in the project and the one nothing was checking: it is
 # not under operator/, so the loops below never looked at it, and a
 # release that bumped the workspace version left it pointing at the
@@ -35,7 +43,8 @@ while IFS= read -r line; do
   [ "$want" = "$got" ] || note "$file:$ln pulls kausd:$got" "$got"
 done < <(grep -rnE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' \
            --include='*.md' --include='*.yml' --include='*.yaml' . \
-           2>/dev/null | grep -v '^\./target/')
+           2>/dev/null | grep -vE '^\./(target|\.claude)/')
+
 
 # The operator's own image, in the Deployment that installs it.
 got=$(grep -oE 'ghcr\.io/kaus-search/kaus-operator:[^ ]+' operator/deploy/deployment.yaml \

@@ -1449,7 +1449,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-analysis"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-core",
  "proptest",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-api"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-auth"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "arc-swap",
  "argon2",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-cli"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1537,7 +1537,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-collect"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "ahash",
  "kaus-core",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-core"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-counters"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -1582,7 +1582,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-docstore"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "ahash",
  "bincode",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-es"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-core",
  "kaus-expr",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-expr"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-core",
  "proptest",
@@ -1623,7 +1623,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-index"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "arc-swap",
  "bincode",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-ingest"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-core",
  "kaus-counters",
@@ -1658,14 +1658,14 @@ dependencies = [
 
 [[package]]
 name = "kaus-painless"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-core",
 ]
 
 [[package]]
 name = "kaus-parity"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-query"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-analysis",
  "kaus-core",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-schema"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "kaus-analysis",
  "kaus-core",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-server"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "kaus-snapshot"
-version = "1.6.7"
+version = "1.7.0"
 dependencies = [
  "bytes",
  "futures",
