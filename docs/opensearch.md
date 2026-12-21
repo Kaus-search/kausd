@@ -286,7 +286,14 @@ notice was too long. `_delete_by_query` refuses `?q=` by name too, where it
 used to fail on the empty body with a JSON parse error that said nothing
 about the query the caller thought they had sent.
 
+`_bulk` validates `?refresh` the same way, and does it before the first
+write so a batch is never applied and then refused over its query string.
+Until 1.7.0 the value was matched against the three spellings that mean
+"refresh" and anything else fell through to no refresh: `?refresh=ture`
+wrote the batch, left it unsearchable, and answered 200.
+
 On `GET /{index}/_doc/{id}`, `?_source=false` leaves `_source` out of the
+
 reply and `?_source=a,b` narrows it, as `_source_includes` already did.
 Until 1.7.0 the short spelling did nothing: `?_source=title` returned every
 field and `?_source=false` returned the body a caller had just asked not to

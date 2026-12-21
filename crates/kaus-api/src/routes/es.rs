@@ -1832,6 +1832,15 @@ async fn bulk_inner(
     params: UrlQuery<RefreshParams>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
+    // Before anything is written, so a batch is never half-applied and then
+    // refused over its query string. The value was matched against a list of
+    // the three spellings that mean "refresh" and anything else fell through
+    // to no refresh at all, so `?refresh=ture` wrote the batch and left it
+    // unsearchable, with a 200 and nothing to say the request had not been
+    // understood -- the same typo hole the single-document routes had.
+    let refresh = params.refresh()?;
+    params.no_external_versioning()?;
+
     let text =
         std::str::from_utf8(&body).map_err(|e| bad(format!("the bulk body is not UTF-8: {e}")))?;
     let ops = kaus_es::bulk::parse(text)?;
@@ -2071,10 +2080,10 @@ async fn bulk_inner(
     }
 
     // `?refresh=true` means the caller wants to search what it just wrote.
-    if matches!(
-        params.refresh.as_deref(),
-        Some("true") | Some("wait_for") | Some("")
-    ) {
+    // `wait_for` is answered by refreshing too: the caller asked to be able
+    // to see the write, and doing it now rather than at the next scheduled
+    // commit gives them that sooner, not later.
+    if refresh != super::Refresh::No {
         for index in touched {
             let engine = state.engine.clone();
             blocking(move || engine.refresh(&index)).await?;

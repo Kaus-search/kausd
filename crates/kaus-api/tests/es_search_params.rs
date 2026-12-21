@@ -309,6 +309,95 @@ async fn a_uri_query_on_delete_by_query_is_refused_by_name() {
     assert_eq!(count["count"], json!(12), "{count}");
 }
 
+// --- `_bulk`, which had the same typo hole --------------------------------
+
+async fn ndjson(app: &Router, uri: &str, lines: &[&str]) -> (StatusCode, Value) {
+    let mut body = lines.join("\n");
+    body.push('\n');
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    (status, json)
+}
+
+#[tokio::test]
+async fn a_misspelt_refresh_on_bulk_is_refused_not_quietly_skipped() {
+    let app = seeded().await;
+    let (st, body) = ndjson(
+        &app,
+        "/t/_bulk?refresh=ture",
+        &[r#"{"index":{"_id":"99"}}"#, r#"{"title":"typo","n":99}"#],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "`?refresh=ture` fell through to no refresh at all, so the batch was \
+         written and left unsearchable with a 200: {body}"
+    );
+}
+
+/// The refusal has to come before the writes, or a rejected batch is a
+/// half-applied one.
+#[tokio::test]
+async fn a_bulk_refused_over_its_query_string_writes_nothing() {
+    let app = seeded().await;
+    let (st, _) = ndjson(
+        &app,
+        "/t/_bulk?refresh=ture",
+        &[r#"{"index":{"_id":"99"}}"#, r#"{"title":"typo","n":99}"#],
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, body) = json_call(&app, "GET", "/t/_doc/99", json!({})).await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "the refused batch was applied anyway: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_good_refresh_on_bulk_still_works() {
+    let app = seeded().await;
+    let (st, body) = ndjson(
+        &app,
+        "/t/_bulk?refresh=true",
+        &[r#"{"index":{"_id":"99"}}"#, r#"{"title":"typo","n":99}"#],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["errors"], json!(false), "{body}");
+    let (st, _) = json_call(&app, "GET", "/t/_doc/99", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refresh_false_on_bulk_is_accepted() {
+    let app = seeded().await;
+    let (st, body) = ndjson(
+        &app,
+        "/t/_bulk?refresh=false",
+        &[r#"{"index":{"_id":"98"}}"#, r#"{"title":"nf","n":98}"#],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["errors"], json!(false), "{body}");
+}
+
 #[tokio::test]
 async fn the_parameters_the_server_does_read_are_not_reported() {
     let app = seeded().await;
