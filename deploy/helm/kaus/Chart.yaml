@@ -10,10 +10,19 @@ description: >-
 type: application
 
 # Chart version. Bump on every change to the chart itself.
-version: 1.0.0
+# Kept equal to appVersion, and checked against the workspace version by
+# scripts/check-operator-image-tag.sh.
+version: 1.7.0
 
-# The kausd version this chart ships by default. Also the default image tag.
-appVersion: "1.0.0"
+# The kausd version this chart ships by default. Also the default image tag:
+# `image.tag` is empty in values.yaml and the template reads
+# `default .Chart.AppVersion .Values.image.tag`, so this string is what a
+# plain `helm install` pulls. It sat at 1.0.0 until 1.7.0 while the engine
+# went to 1.6.7, so the documented install quietly ran a seven-releases-old
+# kausd. CI could not catch it: the chart job installs with
+# `--set image.tag=ci`, so the default this line feeds is never exercised.
+appVersion: "1.7.0"
+
 
 keywords:
   - search

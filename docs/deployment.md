@@ -309,6 +309,12 @@ helm install kaus deploy/helm/kaus \
 Chart at `deploy/helm/kaus`. `helm lint deploy/helm/kaus` and
 `helm template deploy/helm/kaus` before anything else.
 
+The image tag comes from the chart's `appVersion` unless you set
+`image.tag`, so a plain install runs the kausd the chart shipped with.
+`helm template deploy/helm/kaus | grep image:` tells you which one before
+you install it.
+
+
 ### What it creates
 
 | Object | Why |

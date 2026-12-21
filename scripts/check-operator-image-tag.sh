@@ -23,7 +23,14 @@ note() {
   fail=1
 }
 
+# CHANGELOG.md is excluded too, for the opposite reason: it is a record of
+# what happened, so it names old tags on purpose -- the 1.7.0 entry quotes
+# the `kausd:1.0.0` the Helm chart used to render. Nobody installs from a
+# changelog. Without this, every future entry about a stale pin would fail
+# the check that entry exists to describe.
+#
 # `.claude/` is excluded alongside `target/`: it holds agent worktrees,
+
 # which are whole checkouts of this repository at other commits. Their
 # READMEs name whatever version they were cut at, nobody is told to pull
 # from them, and a stale one failed this check locally while CI -- which
@@ -43,7 +50,8 @@ while IFS= read -r line; do
   [ "$want" = "$got" ] || note "$file:$ln pulls kausd:$got" "$got"
 done < <(grep -rnE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' \
            --include='*.md' --include='*.yml' --include='*.yaml' . \
-           2>/dev/null | grep -vE '^\./(target|\.claude)/')
+           2>/dev/null | grep -vE '^\./(target|\.claude)/' | grep -v '^\./CHANGELOG\.md:')
+
 
 
 # The operator's own image, in the Deployment that installs it.
@@ -65,5 +73,31 @@ while IFS=: read -r file line rest; do
 done < <(grep -rnE '^\s*version: "[0-9]+\.[0-9]+\.[0-9]+"' \
            operator/examples/*.yaml operator/README.md)
 
+# The Helm chart's appVersion, which is the default image tag. values.yaml
+# leaves `image.tag` empty and the template reads
+#   default .Chart.AppVersion .Values.image.tag
+# so appVersion alone decides what `helm install kaus deploy/helm/kaus`
+# pulls. It sat at 1.0.0 while the engine went to 1.6.7, and because 1.0.0
+# is a real published tag the install did not fail -- it quietly ran an
+# engine seven minor releases old. The chart job in CI cannot see this: it
+# installs with `--set image.tag=ci`, so the default is never the thing
+# under test. Hence a static check here.
+chart=deploy/helm/kaus/Chart.yaml
+got=$(grep -m1 '^appVersion:' "$chart" | cut -d'"' -f2)
+[ "$want" = "$got" ] || note "$chart sets appVersion \"$got\", the default image tag" "$got"
+got=$(grep -m1 '^version:' "$chart" | awk '{print $2}')
+[ "$want" = "$got" ] || note "$chart sets chart version \"$got\"" "$got"
+
+# And a direct check of the rendered default, when helm is available, so
+# this survives a change to how the template picks the tag.
+if command -v helm >/dev/null 2>&1; then
+  rendered=$(helm template kaus "$(dirname "$(dirname "$chart")")/kaus" 2>/dev/null \
+             | grep -oE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
+  if [ -n "$rendered" ] && [ "$want" != "$rendered" ]; then
+    note "a plain \`helm install\` renders kausd:$rendered" "$rendered"
+  fi
+fi
+
 [ "$fail" -eq 0 ] || exit 1
-echo "version pins (kausd and operator): every one matches the workspace version, $want"
+echo "version pins (kausd, operator and the Helm chart): every one matches the workspace version, $want"
+

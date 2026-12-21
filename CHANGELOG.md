@@ -5,7 +5,41 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## Unreleased
+
+### The Helm chart installed a kausd seven releases old
+
+`helm install kaus deploy/helm/kaus`, the command `docs/deployment.md`
+gives, rendered `ghcr.io/kaus-search/kausd:1.0.0`. `values.yaml` leaves
+`image.tag` empty and the template reads
+`default .Chart.AppVersion .Values.image.tag`, so the chart's `appVersion`
+alone decides the tag, and it had sat at 1.0.0 since it was written while
+the engine went to 1.6.7.
+
+The install did not fail, which is the worst part. 1.0.0 is a real
+published tag, so the pods came up, the cluster answered searches, and the
+engine serving them was seven minor releases behind -- without the write
+path fixes in 1.7.0, so a documented Helm install was running the three
+data-loss bugs this release exists to fix.
+
+Nothing could have caught it. `scripts/check-operator-image-tag.sh` checks
+the operator Deployment, the README and every example, and was written
+after exactly this class of drift, but it never looked at the chart. The
+chart job in CI installs with `--set image.repository=kausd
+--set image.tag=ci`, so the default is overridden before it is ever
+exercised: the one test that runs the chart on a real cluster could not
+see the bug by construction.
+
+`appVersion` and the chart version are 1.7.0, and the check now covers
+both, plus the tag a plain `helm template` actually renders -- so it still
+bites if the template changes how it picks the tag. Reverting either pin
+fails the check.
+
+The kustomize manifests were checked for the same drift and have none:
+they carry no image tags of their own and inherit the operator Deployment's.
+
 ## 1.7.0 — 2026-12-21
+
 
 Minor rather than major, deliberately, though several entries below change
 behaviour. **No correct request changes its answer.** Everything that
