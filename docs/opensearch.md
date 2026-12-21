@@ -279,6 +279,20 @@ it changes nothing and asking to skip it only saves time Kaus does not
 spend. `terminate_after` is accepted and ignored; it can only make an answer
 less complete, never wrong.
 
+`_count` refuses `?q=` the same way and reports an unread parameter the same
+way. Until 1.7.0 it read no query-string parameter at all, so `?q=` counted
+the whole index -- and a count is read as an answer, not as a list you might
+notice was too long. `_delete_by_query` refuses `?q=` by name too, where it
+used to fail on the empty body with a JSON parse error that said nothing
+about the query the caller thought they had sent.
+
+On `GET /{index}/_doc/{id}`, `?_source=false` leaves `_source` out of the
+reply and `?_source=a,b` narrows it, as `_source_includes` already did.
+Until 1.7.0 the short spelling did nothing: `?_source=title` returned every
+field and `?_source=false` returned the body a caller had just asked not to
+be sent, while the long spelling beside it worked.
+
+
 
 **Query clauses** — `match_all`, `match_none`, `term`, `terms`, `range`,
 `exists`, `ids`, `match`, `match_phrase`, `match_phrase_prefix`,

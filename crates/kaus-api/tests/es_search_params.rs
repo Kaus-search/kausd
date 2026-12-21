@@ -204,6 +204,111 @@ async fn a_query_string_parameter_the_server_does_not_read_is_reported() {
     );
 }
 
+// --- `_count`, where a dropped filter reads as a number ----------------
+
+#[tokio::test]
+async fn a_uri_query_on_count_is_refused_rather_than_counting_everything() {
+    let app = seeded().await;
+    let (st, body) = json_call(&app, "GET", "/t/_count?q=title:doc1", json!({})).await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "`?q=` on a count was dropped, so a narrowed count returned the \
+         whole index's total and looked like an answer: {body}"
+    );
+}
+
+#[tokio::test]
+async fn count_still_counts_a_body_query() {
+    let app = seeded().await;
+    let (st, body) = json_call(
+        &app,
+        "POST",
+        "/t/_count",
+        json!({"query": {"match": {"title": "doc1"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], json!(1), "{body}");
+}
+
+#[tokio::test]
+async fn an_unread_parameter_on_count_is_reported() {
+    let app = seeded().await;
+    let (st, body) = json_call(&app, "POST", "/t/_count?rooting=x", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], json!(12), "{body}");
+    let notes = body["kaus_notes"].as_array().cloned().unwrap_or_default();
+    assert!(
+        notes.iter().any(|n| n["key"] == json!("?rooting")),
+        "{body}"
+    );
+}
+
+// --- `?_source=` on a get, the short spelling that did nothing ---------
+
+#[tokio::test]
+async fn source_false_leaves_the_body_out() {
+    let app = seeded().await;
+    let (st, body) = json_call(&app, "GET", "/t/_doc/1?_source=false", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["found"], json!(true), "{body}");
+    assert!(
+        body.get("_source").is_none(),
+        "a caller that asked not to be sent the body was sent it: {body}"
+    );
+}
+
+#[tokio::test]
+async fn source_with_a_field_list_narrows_the_body() {
+    let app = seeded().await;
+    let (st, body) = json_call(&app, "GET", "/t/_doc/1?_source=title", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let src = body["_source"].as_object().cloned().unwrap_or_default();
+    assert!(src.contains_key("title"), "{body}");
+    assert!(
+        !src.contains_key("n"),
+        "`?_source=title` returned every field, while `_source_includes=title` \
+         beside it did not -- two spellings of one instruction disagreeing: {body}"
+    );
+}
+
+#[tokio::test]
+async fn source_true_is_the_default_and_keeps_the_body() {
+    let app = seeded().await;
+    let (_, body) = json_call(&app, "GET", "/t/_doc/1?_source=true", json!({})).await;
+    assert!(body["_source"]["title"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn the_long_spelling_still_works_alongside_it() {
+    let app = seeded().await;
+    let (_, body) = json_call(&app, "GET", "/t/_doc/1?_source_includes=title", json!({})).await;
+    let src = body["_source"].as_object().cloned().unwrap_or_default();
+    assert!(
+        src.contains_key("title") && !src.contains_key("n"),
+        "{body}"
+    );
+}
+
+// --- the endpoint where guessing again is expensive --------------------
+
+#[tokio::test]
+async fn a_uri_query_on_delete_by_query_is_refused_by_name() {
+    let app = seeded().await;
+    let (st, body) = json_call(&app, "POST", "/t/_delete_by_query?q=title:doc1", json!({})).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let reason = body["error"]["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("Lucene query string"),
+        "the refusal should name the problem, not report a parse error on \
+         the empty body: {body}"
+    );
+    // And nothing was deleted.
+    let (_, count) = json_call(&app, "POST", "/t/_count", json!({})).await;
+    assert_eq!(count["count"], json!(12), "{count}");
+}
+
 #[tokio::test]
 async fn the_parameters_the_server_does_read_are_not_reported() {
     let app = seeded().await;

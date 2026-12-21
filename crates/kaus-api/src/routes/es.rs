@@ -1016,12 +1016,8 @@ fn apply_url_search_params(
     // in the body is refused by name for the same reason -- and the answer
     // to an unparsed `?q=` was every document in the index, which is the one
     // answer a caller filtering with `q` must never be handed.
-    if let Some(q) = params.get("q") {
-        return Err(bad(format!(
-            "`?q={q}` is a Lucene query string, which Kaus does not parse. \
-             Send the query in the body instead, as `{{\"query\": {{...}}}}`"
-        )));
-    }
+    reject_uri_query(params)?;
+
     if let Some(raw_size) = params.get("size") {
         if raw.get("size").is_none() {
             req.size = raw_size
@@ -1042,6 +1038,23 @@ fn apply_url_search_params(
         }
     }
     Ok(())
+}
+
+/// `?q=`, the URI search.
+///
+/// Kaus has no Lucene query-string parser -- `query_string` in the body is
+/// refused by name for the same reason -- and the answer to an unparsed
+/// `?q=` was every document in the index on `_search` and every document
+/// counted on `_count`. That is the one answer a caller narrowing a request
+/// must never be handed, so it is a refusal rather than a default.
+fn reject_uri_query(params: &std::collections::HashMap<String, String>) -> ApiResult<()> {
+    match params.get("q") {
+        Some(q) => Err(bad(format!(
+            "`?q={q}` is a Lucene query string, which Kaus does not parse. \
+             Send the query in the body instead, as `{{\"query\": {{...}}}}`"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Elasticsearch's URL sort: `field`, `field:asc`, `field:desc`, comma-joined.
@@ -1583,6 +1596,7 @@ pub async fn clear_scroll(
 pub async fn count(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let raw: Value = if body.is_empty() {
@@ -1600,18 +1614,30 @@ pub async fn count(
         )
         .into());
     }
+    // `?q=` counted the whole index. A count is read as an answer -- is this
+    // empty, how many will I have to page through, did the migration land --
+    // so a filter that was dropped does not look like a dropped filter, it
+    // looks like a number.
+    reject_uri_query(&params)?;
     let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
         Some(q) => kaus_es::query::translate_query_at(q, &request_ctx())?,
         None => kaus_core::Query::MatchAll,
     };
+
     let engine = state.engine.clone();
     state.limits.check_query(&query)?;
     let total = blocking(move || engine.count(&index, &query)).await?;
-    Ok(Json(json!({
+    let mut out = json!({
         "count": total,
         "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0}
-    })))
+    });
+    // The same report `_search` makes. A count is a number a caller acts on
+    // -- whether anything matched, how much there is to page through -- so a
+    // parameter that was meant to narrow it and did not is worth saying out
+    // loud rather than leaving in the difference between two numbers.
+    note_ignored_keys(&mut out, &unknown_url_params(&params));
+    Ok(Json(out))
 }
 
 /// `POST /_bulk` -- every action must name its own index.
@@ -2392,26 +2418,45 @@ pub async fn get_doc(
     let target = index.clone();
     let did = DocId::from(id.clone());
     let found = blocking(move || engine.doc_get(&target, &did)).await?;
-    let includes = source_param(&params, "_source_includes");
+    let mut includes = source_param(&params, "_source_includes");
     let excludes = source_param(&params, "_source_excludes");
+    // `?_source=` is the short spelling of the same thing, and it was the
+    // one that did nothing: `?_source=title` handed back every field and
+    // `?_source=false` handed back the body a caller had just asked not to
+    // be sent. `_source_includes` beside it worked, so the two spellings of
+    // one instruction disagreed.
+    let want_source = match params.get("_source").map(String::as_str) {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(list) => {
+            includes.extend(
+                list.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
+            true
+        }
+    };
     Ok(match found {
         Some(doc) => {
-            let mut source = serde_json::to_value(&doc.source).unwrap_or(Value::Null);
-            filter_source(&mut source, &includes, &excludes);
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "_index": name, "_id": id, "_version": doc.version,
-                    // The pair a conditional write needs. Without them on
-                    // the read there is no way to start a read-modify-write
-                    // that the server can refuse, so the guard existed and
-                    // nothing could reach it.
-                    "_seq_no": doc.version, "_primary_term": PRIMARY_TERM,
-                    "found": true, "_source": source
-                })),
-            )
-                .into_response()
+            let mut body = json!({
+                "_index": name, "_id": id, "_version": doc.version,
+                // The pair a conditional write needs. Without them on
+                // the read there is no way to start a read-modify-write
+                // that the server can refuse, so the guard existed and
+                // nothing could reach it.
+                "_seq_no": doc.version, "_primary_term": PRIMARY_TERM,
+                "found": true
+            });
+            if want_source {
+                let mut source = serde_json::to_value(&doc.source).unwrap_or(Value::Null);
+                filter_source(&mut source, &includes, &excludes);
+                body["_source"] = source;
+            }
+            (StatusCode::OK, Json(body)).into_response()
         }
+
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({"_index": name, "_id": id, "found": false})),
@@ -2539,8 +2584,19 @@ pub async fn delete_doc(
 pub async fn delete_by_query(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
+    // Refused here as everywhere else, and most of all here. A `?q=` that
+    // this route had parsed would have named the documents to delete; one
+    // it ignored used to fail on the empty body with "EOF while parsing a
+    // value", which says nothing about the query the caller thought they
+    // had sent, on the one endpoint where guessing again is expensive.
+    reject_uri_query(&params)?;
+    if body.is_empty() {
+        return Err(bad("`_delete_by_query` needs a query in the body, as \
+             `{\"query\": {...}}`"));
+    }
     let raw: Value = serde_json::from_slice(&body)?;
     let query = match raw.get("query") {
         Some(q) => kaus_es::query::translate_query_at(q, &request_ctx())?,
