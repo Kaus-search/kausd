@@ -16,6 +16,10 @@ pub struct BulkOp {
     pub index: Option<String>,
     pub id: Option<String>,
     pub doc: Option<Value>,
+    /// `doc_as_upsert` on an `update`: create the document from `doc` when it
+    /// is not there, instead of failing the line. Elasticsearch's own default
+    /// is false, and an update of a document that does not exist is an error.
+    pub doc_as_upsert: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +100,7 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
         // most visibly of all, since that is the first row of a fresh table.
         let id = meta.get("_id").and_then(scalar_as_id);
 
+        let mut doc_as_upsert = false;
         let doc = if action == Action::Delete {
             None
         } else {
@@ -109,17 +114,21 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
                 serde_json::from_str(body).map_err(|e| bad(format!("line {}: {e}", dl + 1)))?;
             // An update wraps the document in `doc`, and may ask for an upsert.
             if action == Action::Update {
-                v = v
-                    .get("doc")
-                    .cloned()
-                    .or_else(|| v.get("doc_as_upsert").and(None))
-                    .ok_or_else(|| {
-                        bad(format!(
-                            "line {}: an `update` needs a `doc`. Kaus has no scripted \
-                             updates, so `script` is not accepted here",
-                            dl + 1
-                        ))
-                    })?;
+                // `doc_as_upsert` is read before `v` is replaced by its `doc`.
+                // It used to be read with `.and(None)`, which is always None
+                // whatever the flag said -- so the flag was parsed, discarded,
+                // and had no effect on anything.
+                doc_as_upsert = v
+                    .get("doc_as_upsert")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                v = v.get("doc").cloned().ok_or_else(|| {
+                    bad(format!(
+                        "line {}: an `update` needs a `doc`. Kaus has no scripted \
+                         updates, so `script` is not accepted here",
+                        dl + 1
+                    ))
+                })?;
             }
             Some(v)
         };
@@ -129,6 +138,7 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
             index,
             id,
             doc,
+            doc_as_upsert,
         });
     }
     Ok(out)

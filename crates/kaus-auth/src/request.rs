@@ -198,6 +198,10 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
             _ => None,
         },
         [i, "_update", _id] => act(Action::Write(i.to_string())),
+        // `_create/{id}` writes, exactly as `_update/{id}` and `PUT _doc/{id}`
+        // do. It refuses an id that is taken, but a refusal is still a write
+        // attempt and must not be reachable with read-only rights.
+        [i, "_create", _id] => act(Action::Write(i.to_string())),
 
         _ => None,
     }
@@ -265,6 +269,16 @@ mod tests {
 
     #[test]
     fn the_same_path_needs_different_things_by_method() {
+        // `_create/{id}` is a write even though it may refuse: reaching it
+        // with read-only rights must not be possible.
+        assert_eq!(
+            action("PUT", "/posts/_create/1"),
+            Action::Write("posts".into())
+        );
+        assert_eq!(
+            action("POST", "/posts/_create/1"),
+            Action::Write("posts".into())
+        );
         assert_eq!(action("GET", "/posts/_doc/1"), Action::Read("posts".into()));
         assert_eq!(
             action("PUT", "/posts/_doc/1"),

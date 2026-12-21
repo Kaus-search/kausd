@@ -1802,12 +1802,46 @@ async fn bulk_inner(
         let result = apply_one(&state, headers, &target, &op).await;
         let action = op.action.as_str();
         match result {
-            Ok(id) => items.push(json!({action: {
-                "_index": named, "_id": id, "_version": 1,
-                "result": result_word(op.action),
-                "status": if op.action == kaus_es::bulk::Action::Delete { 200 } else { 201 },
+            // `_version` was the literal 1 on every line, and the status
+            // was 201 on everything but a delete. A client that reads the
+            // version back for optimistic concurrency was handed 1 for a
+            // document on its fifth revision, and an update of a document
+            // that already existed reported "created" with 201.
+            Ok((id, ack)) => {
+                let mut item = json!({
+                "_index": named, "_id": id,
+                "_version": ack.version,
+                "result": result_word(op.action, ack.created),
+                "status": match op.action {
+                    kaus_es::bulk::Action::Delete => 200,
+                    _ if ack.created => 201,
+                    _ => 200,
+                },
                 "_shards": {"total": 1, "successful": 1, "failed": 0}
-            }})),
+                });
+                if item["_version"].is_null() {
+                    item.as_object_mut().unwrap().remove("_version");
+                }
+                items.push(json!({ action: item }));
+            }
+            // Elasticsearch answers a bulk delete of a document that is not
+            // there with `result: "not_found"` and status 404, carries no
+            // `error`, and leaves the batch's `errors` false: deleting
+            // something already gone is the ordinary outcome of idempotent
+            // cleanup, not a failure. This reported it as a failed item and
+            // flipped `errors` to true, so a client retrying its own
+            // cleanup saw the whole batch fail over work that was done.
+            Err(e)
+                if op.action == kaus_es::bulk::Action::Delete
+                    && crate::error::error_type(&e.0) == "doc_not_found" =>
+            {
+                items.push(json!({action: {
+                    "_index": named, "_id": op.id,
+                    "result": "not_found",
+                    "status": 404,
+                    "_shards": {"total": 1, "successful": 1, "failed": 0}
+                }}));
+            }
             Err(e) => {
                 errored = true;
                 // The item carries its own error type, not a blanket one: a
@@ -1815,7 +1849,12 @@ async fn bulk_inner(
                 // which it fixes by creating it, from "this document is wrong",
                 // which it cannot fix by retrying.
                 let status = e.status().as_u16();
-                let kind = es_error_type(crate::error::error_type(&e.0));
+                let kaus_kind = crate::error::error_type(&e.0);
+                let kind = if op.action == kaus_es::bulk::Action::Create {
+                    create_error_type(kaus_kind)
+                } else {
+                    es_error_type(kaus_kind)
+                };
                 let reason = e.0.to_string();
                 items.push(json!({action: {
                     "_index": named,
@@ -1845,12 +1884,15 @@ async fn bulk_inner(
     })))
 }
 
-fn result_word(action: kaus_es::bulk::Action) -> &'static str {
+/// Elasticsearch reports what the write did, not what was asked for: an
+/// `index` of a document that already existed is `updated`, and an `update`
+/// that created one through `doc_as_upsert` is `created`.
+fn result_word(action: kaus_es::bulk::Action, created: bool) -> &'static str {
     use kaus_es::bulk::Action;
     match action {
-        Action::Index | Action::Create => "created",
-        Action::Update => "updated",
         Action::Delete => "deleted",
+        _ if created => "created",
+        _ => "updated",
     }
 }
 
@@ -1860,7 +1902,7 @@ async fn apply_one(
     headers: &axum::http::HeaderMap,
     index: &str,
     op: &kaus_es::bulk::BulkOp,
-) -> ApiResult<String> {
+) -> ApiResult<(String, crate::engine::WriteAck)> {
     use kaus_es::bulk::Action;
 
     let mut schema = {
@@ -1909,10 +1951,11 @@ async fn apply_one(
             let engine = state.engine.clone();
             let target = index.to_string();
             let did = DocId::from(id.clone());
-            blocking(move || engine.apply(&target, WriteOp::Delete { id: did })).await?;
-            Ok(id)
+            let ack = blocking(move || engine.apply(&target, WriteOp::Delete { id: did })).await?;
+            Ok((id, ack))
         }
         Action::Index | Action::Create | Action::Update => {
+            let partial = op.action == Action::Update;
             let doc = op
                 .doc
                 .clone()
@@ -1982,17 +2025,61 @@ async fn apply_one(
             };
             let engine = state.engine.clone();
             let target = index.to_string();
-            blocking(move || {
-                engine.apply(
-                    &target,
-                    WriteOp::Index {
-                        doc: document,
-                        if_version: None,
-                    },
-                )
-            })
-            .await?;
-            Ok(id)
+
+            // An Elasticsearch `update` merges `doc` into the document that is
+            // there. This arm used to fall through to `WriteOp::Index` with the
+            // rest, which replaces it -- so updating one field dropped every
+            // field the caller had not mentioned, answered `"result": "updated"`
+            // with `errors: false`, and lost the data silently. That is the
+            // first call a migration makes after a bulk load.
+            //
+            // `WriteOp::Update` is the same read-modify-write the native
+            // `_update` uses, which reads the document store rather than
+            // rebuilding from the index, so an unstored field survives here too.
+            let write = if partial {
+                let ops = document
+                    .fields
+                    .iter()
+                    // The id field is skipped. Every write through this
+                    // function has the id put into the document as a field,
+                    // because that is what Kaus searches and sorts on -- but as
+                    // an update op it is a write to the id field, which the
+                    // engine refuses, so an ordinary partial update that never
+                    // mentioned the id failed with "field `id` is the id field
+                    // and cannot be updated". It is already the identity of the
+                    // document being updated, and an update cannot change it.
+                    .filter(|(field, _)| **field != id_field)
+                    .map(|(field, value)| kaus_core::event::UpdateOp::Set {
+                        field: field.clone(),
+                        value: value.clone(),
+                    })
+                    .collect::<Vec<_>>();
+                WriteOp::Update {
+                    id: DocId::from(id.clone()),
+                    ops,
+                    // Without `doc_as_upsert` an update of a document that is
+                    // not there fails the line, as Elasticsearch's does.
+                    upsert: op.doc_as_upsert.then(|| document.clone()),
+                }
+            } else {
+                WriteOp::Index {
+                    doc: document,
+                    // `create` means create: Elasticsearch refuses an id that
+                    // is already there with a 409 rather than replacing it,
+                    // and that refusal is the whole reason the action exists.
+                    // This passed `None` for every action, so `create`
+                    // overwrote, reported success, and told a client that
+                    // replaying a bulk file to recover from a partial failure
+                    // was safe when it had just destroyed newer data.
+                    //
+                    // `Some(0)` is the store's existing spelling of "must not
+                    // exist", and the conflict it raises already maps to
+                    // `version_conflict_engine_exception` with 409.
+                    if_version: (op.action == Action::Create).then_some(0),
+                }
+            };
+            let ack = blocking(move || engine.apply(&target, write)).await?;
+            Ok((id, ack))
         }
     }
 }
@@ -2085,14 +2172,16 @@ pub async fn put_doc(
         index: Some(index.clone()),
         id: Some(id.clone()),
         doc: Some(doc),
+        doc_as_upsert: false,
     };
-    apply_one(&state, &headers, &index, &op).await?;
+    let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
     if params.refresh.is_some() {
         let engine = state.engine.clone();
         blocking(move || engine.refresh(&index)).await?;
     }
     Ok(Json(json!({
-        "_index": name, "_id": id, "_version": 1, "result": "created",
+        "_index": name, "_id": id, "_version": ack.version,
+        "result": if ack.created { "created" } else { "updated" },
         "_shards": {"total": 1, "successful": 1, "failed": 0}
     })))
 }
@@ -2101,15 +2190,30 @@ pub async fn put_doc(
 pub async fn delete_doc(
     State(state): State<AppState>,
     Path((name, id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
     let engine = state.engine.clone();
     let did = DocId::from(id.clone());
-    blocking(move || engine.apply(&index, WriteOp::Delete { id: did })).await?;
-    Ok(Json(json!({
-        "_index": name, "_id": id, "result": "deleted",
+    // Elasticsearch answers a delete of a document that is not there with a
+    // 404 whose body is `result: "not_found"` -- a result, not an error
+    // envelope. This raised `document_missing_exception`, so a client doing
+    // idempotent cleanup could not tell "already gone", which is fine, from a
+    // request it got wrong.
+    let deleted = match blocking(move || engine.apply(&index, WriteOp::Delete { id: did })).await {
+        Ok(_) => true,
+        Err(e) if crate::error::error_type(&e.0) == "doc_not_found" => false,
+        Err(e) => return Err(e),
+    };
+    let body = Json(json!({
+        "_index": name, "_id": id,
+        "result": if deleted { "deleted" } else { "not_found" },
         "_shards": {"total": 1, "successful": 1, "failed": 0}
-    })))
+    }));
+    if deleted {
+        Ok(body.into_response())
+    } else {
+        Ok((StatusCode::NOT_FOUND, body).into_response())
+    }
 }
 
 /// `POST /{index}/_delete_by_query`
@@ -2271,6 +2375,108 @@ pub async fn put_settings(Path(name): Path<String>, body: Bytes) -> ApiResult<Js
     Ok(Json(json!({"acknowledged": true})))
 }
 
+/// `POST /{index}/_update/{id}` -- merge `doc` into the document that is there.
+///
+/// This route used to be wired straight to [`put_doc`], which indexes whatever
+/// body it is given. An Elasticsearch partial update sends `{"doc": {...}}`, so
+/// the body was read as a document with one field named `doc` holding an
+/// object, and the caller got a 400 explaining that Kaus has no nested
+/// documents and offering to let them declare a field called `doc` -- advice
+/// about the update verb itself, which no amount of following could fix.
+pub async fn update_doc(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let whole: Value = serde_json::from_slice(&body)?;
+    if whole.get("script").is_some() {
+        return Err(bad(
+            "Kaus has no scripted updates, so `script` is not accepted here. \
+             Send the fields to change under `doc`",
+        ));
+    }
+    let doc = whole.get("doc").cloned().ok_or_else(|| {
+        bad("an `_update` needs the fields to change under `doc`, as `{\"doc\": {...}}`")
+    })?;
+    let doc_as_upsert = whole
+        .get("doc_as_upsert")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let index = state.aliases.resolve_one(&name)?;
+    let op = kaus_es::bulk::BulkOp {
+        action: kaus_es::bulk::Action::Update,
+        index: Some(index.clone()),
+        id: Some(id.clone()),
+        doc: Some(doc),
+        doc_as_upsert,
+    };
+    let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
+    if params.refresh.is_some() {
+        let engine = state.engine.clone();
+        blocking(move || engine.refresh(&index)).await?;
+    }
+    Ok(Json(json!({
+        "_index": name, "_id": id, "_version": ack.version,
+        "result": if ack.created { "created" } else { "updated" },
+    })))
+}
+
+/// `PUT|POST /{index}/_create/{id}` -- index only if the id is free.
+///
+/// The single-document form of the bulk `create` action. Elasticsearch clients
+/// reach for it as the idempotent insert, and it was not routed at all, so it
+/// answered `no such route` while `_doc/{id}` beside it worked.
+pub async fn create_doc(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+    params: UrlQuery<RefreshParams>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let doc: Value = serde_json::from_slice(&body)?;
+    let index = state.aliases.resolve_one(&name)?;
+    let op = kaus_es::bulk::BulkOp {
+        action: kaus_es::bulk::Action::Create,
+        index: Some(index.clone()),
+        id: Some(id.clone()),
+        doc: Some(doc),
+        doc_as_upsert: false,
+    };
+    let ack = match apply_one(&state, &headers, &index, &op).await {
+        Ok((_, ack)) => ack,
+        // Reported here rather than left to the generic envelope, which would
+        // call a document that already exists an existing *index*.
+        Err(e) => {
+            let kind = create_error_type(crate::error::error_type(&e.0));
+            let status = e.status();
+            return Ok((
+                status,
+                Json(kaus_es::response::error(
+                    status.as_u16(),
+                    kind,
+                    &e.0.to_string(),
+                )),
+            )
+                .into_response());
+        }
+    };
+    if params.refresh.is_some() {
+        let engine = state.engine.clone();
+        blocking(move || engine.refresh(&index)).await?;
+    }
+    // A create that happened is 201, as Elasticsearch answers it.
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "_index": name, "_id": id, "_version": ack.version, "result": "created",
+            "_shards": {"total": 1, "successful": 1, "failed": 0}
+        })),
+    )
+        .into_response())
+}
+
 /// `POST /{index}/_doc` -- index a document and let the server pick the id.
 pub async fn post_doc(
     State(state): State<AppState>,
@@ -2286,17 +2492,19 @@ pub async fn post_doc(
         index: Some(index.clone()),
         id: None,
         doc: Some(doc),
+        doc_as_upsert: false,
     };
     // No id on the line and none in the document is an error here rather than a
     // generated one: a document Kaus cannot be asked for again is not useful,
     // and a client that meant to send an id should hear about it.
-    let id = apply_one(&state, &headers, &index, &op).await?;
+    let (id, ack) = apply_one(&state, &headers, &index, &op).await?;
     if params.refresh.is_some() {
         let engine = state.engine.clone();
         blocking(move || engine.refresh(&index)).await?;
     }
     Ok(Json(json!({
-        "_index": name, "_id": id, "_version": 1, "result": "created",
+        "_index": name, "_id": id, "_version": ack.version,
+        "result": if ack.created { "created" } else { "updated" },
         "_shards": {"total": 1, "successful": 1, "failed": 0}
     })))
 }
@@ -2331,6 +2539,42 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
     if is_native || resp.status().is_success() || resp.status().is_redirection() {
         return resp;
     }
+    // Not every non-2xx from an Elasticsearch endpoint is an error. A `GET
+    // /{index}/_doc/{id}` for a document that is not there answers 404 with
+    // `{"found": false}`, and that is the documented response every official
+    // client reads -- `found` is how they tell absent from broken. Rewriting
+    // it into an error envelope dropped the `found` key entirely and labelled
+    // it `illegal_argument_exception` with the reason "Not Found", so a client
+    // asking whether a document exists was told it had sent a bad request.
+    //
+    // A body that already carries `found` or `result` is such a response, and
+    // is passed through as it is. One carrying `error` is an error and still
+    // goes through the envelope below.
+    let resp = {
+        let (parts, body) = resp.into_parts();
+        let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    parts.status,
+                    Json(kaus_es::response::error(
+                        parts.status.as_u16(),
+                        "internal_error",
+                        "the error body could not be read",
+                    )),
+                )
+                    .into_response()
+            }
+        };
+        if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes) {
+            if !map.contains_key("error")
+                && (map.contains_key("found") || map.contains_key("result"))
+            {
+                return (parts.status, Json(Value::Object(map))).into_response();
+            }
+        }
+        Response::from_parts(parts, axum::body::Body::from(bytes))
+    };
 
     let (parts, body) = resp.into_parts();
     let status = parts.status;
@@ -2365,11 +2609,23 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
                 .and_then(Value::as_str)
                 .unwrap_or_else(|| status.canonical_reason().unwrap_or("request failed"))
                 .to_string();
-            (es_error_type(&kind), reason)
+            // `es_error_type` maps a *Kaus* error name. A handler that has
+            // already produced an Elasticsearch one -- `_create/{id}` does,
+            // because only it knows a document that exists is a version
+            // conflict rather than an existing index -- must not be mapped a
+            // second time: no ES name is a Kaus name, so the second pass sent
+            // every one of them to the `illegal_argument_exception` catch-all
+            // and threw the handler's answer away.
+            let kind = if kind.ends_with("_exception") {
+                kind
+            } else {
+                es_error_type(&kind).to_string()
+            };
+            (kind, reason)
         }
         // Not our envelope at all -- a body from somewhere else, or empty.
         Err(_) => (
-            es_error_type(""),
+            es_error_type("").to_string(),
             String::from_utf8_lossy(&bytes).trim().to_string(),
         ),
     };
@@ -2384,7 +2640,7 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
     };
     (
         status,
-        Json(kaus_es::response::error(status.as_u16(), kind, &reason)),
+        Json(kaus_es::response::error(status.as_u16(), &kind, &reason)),
     )
         .into_response()
 }
@@ -2394,6 +2650,22 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
 /// Clients branch on these. `index_not_found_exception` in particular is how a
 /// client tells "this index has not been created yet", which it recovers from by
 /// creating it, apart from "your request was wrong", which it must not retry.
+/// The ES error type for a failed document *create*.
+///
+/// `already_exists` is `resource_already_exists_exception` when the thing that
+/// exists is an index. When it is a document -- which is what a `create` is
+/// about -- Elasticsearch calls it a version conflict, and that is what a
+/// client catches to tell "someone else got there first" from "this request is
+/// wrong". Shared by the bulk `create` action and `PUT /{index}/_create/{id}`
+/// so the two cannot drift.
+fn create_error_type(kaus_type: &str) -> &'static str {
+    if kaus_type == "already_exists" {
+        "version_conflict_engine_exception"
+    } else {
+        es_error_type(kaus_type)
+    }
+}
+
 fn es_error_type(kaus_type: &str) -> &'static str {
     match kaus_type {
         "index_not_found" => "index_not_found_exception",

@@ -178,7 +178,31 @@ measuring that is local.
 
 **Writes** — `POST /_bulk` and `POST /{index}/_bulk` (index, create, update,
 delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
+`POST /{index}/_update/{id}`, `PUT|POST /{index}/_create/{id}`,
 `POST /{index}/_refresh`, `POST /{index}/_delete_by_query`.
+
+An `update` merges: the fields under `doc` are written and the rest of the
+document is left alone, including fields that are `stored: false` and so
+cannot be read back. An update of a document that is not there is a 404
+`document_missing_exception`, unless the line carries `doc_as_upsert: true`,
+which creates it from `doc`. There are no scripted updates, so `script` is
+refused rather than ignored. Until 1.7.0 an `update` replaced the whole
+document, dropping every field it did not name and reporting success.
+
+`create` refuses an id that already exists, with a 409 and
+`version_conflict_engine_exception`, and leaves the document alone; `index`
+replaces it. Until 1.7.0 `create` replaced it too, so replaying a bulk file
+overwrote whatever had been written since. A `delete` of a document that is
+not there is `result: "not_found"` with status 404 and no error, and does
+not set the batch's `errors` -- deleting something already gone is the
+ordinary outcome of idempotent cleanup.
+
+The same holds for the single-document routes. `GET /{index}/_doc/{id}` for a
+document that is not there is a 404 whose body is `{"found": false}`, which
+is what a client reads to tell absent from broken, and `DELETE` of one is a
+404 carrying `result: "not_found"`. Until 1.7.0 both came back as error
+envelopes typed `illegal_argument_exception`, so a client asking whether a
+document existed was told its request was malformed.
 
 **Reads** — `POST|GET /{index}/_search`, `POST /{index}/_count`.
 

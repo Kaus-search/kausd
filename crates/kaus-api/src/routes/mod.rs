@@ -275,7 +275,11 @@ pub fn router(state: AppState) -> Router {
                 .delete(es::delete_doc),
         )
         .route("/{index}/_doc", post(es::post_doc))
-        .route("/{index}/_update/{id}", post(es::put_doc))
+        .route("/{index}/_update/{id}", post(es::update_doc))
+        .route(
+            "/{index}/_create/{id}",
+            put(es::create_doc).post(es::create_doc),
+        )
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
