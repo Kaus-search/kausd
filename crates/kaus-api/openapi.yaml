@@ -200,6 +200,8 @@ paths:
     parameters:
       - $ref: "#/components/parameters/Index"
       - $ref: "#/components/parameters/Refresh"
+      - $ref: "#/components/parameters/IfVersion"
+
     post:
       tags: [write]
       summary: Field-level update, optional upsert.
@@ -371,6 +373,8 @@ paths:
       operationId: deleteDoc
       parameters:
         - $ref: "#/components/parameters/Refresh"
+        - $ref: "#/components/parameters/IfVersion"
+
       responses:
         "200":
           description: Deleted.
@@ -859,7 +863,13 @@ components:
       description: |
         Document-store precondition. `0` requires the document be absent
         (create-if-absent); any other value requires the current version to
-        match (compare-and-set).
+        match (compare-and-set). A precondition that does not hold is a 409
+        and changes nothing.
+
+        Honoured on `_doc`, `_update` and `DELETE _doc/{id}`. Until 1.7.0 the
+        last two accepted it and ignored it, so a guarded read-modify-write
+        ran unguarded and reported success.
+
       schema: { type: integer, format: int64 }
 
   responses:

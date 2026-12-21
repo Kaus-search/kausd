@@ -89,10 +89,25 @@ pub enum WriteOp {
         ops: Vec<UpdateOp>,
         #[serde(default)]
         upsert: Option<crate::doc::Document>,
+        /// Compare-and-set against the document store's current version, as
+        /// on `Index`. `None` updates whatever is there.
+        ///
+        /// A read-modify-write driven from outside the server -- read the
+        /// document, change a field, write it back -- is only safe if the
+        /// write can refuse a record that moved in between. Without this,
+        /// two clients that both read version 4 both succeed and the first
+        /// one's change is gone, with nothing in either response to say so.
+        #[serde(default)]
+        if_version: Option<Version>,
     },
     Delete {
         id: DocId,
+        /// Compare-and-set against the document store's current version, as
+        /// on `Index`. `None` deletes whatever is there.
+        #[serde(default)]
+        if_version: Option<Version>,
     },
+
     /// Counter-only change. The hot path: applied in place with no reindex.
     Counters {
         id: DocId,

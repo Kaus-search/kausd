@@ -111,6 +111,7 @@ fn a_follower_refuses_a_delete_too() {
             "t",
             WriteOp::Delete {
                 id: DocId::from("1".to_string()),
+                if_version: None,
             },
         )
         .unwrap_err();

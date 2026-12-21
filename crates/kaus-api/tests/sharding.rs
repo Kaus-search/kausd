@@ -215,7 +215,13 @@ fn a_delete_finds_the_shard_holding_the_document() {
     for i in (0..100).step_by(7) {
         let id = DocId::from(format!("d{i:04}"));
         engine
-            .apply("t", WriteOp::Delete { id: id.clone() })
+            .apply(
+                "t",
+                WriteOp::Delete {
+                    id: id.clone(),
+                    if_version: None,
+                },
+            )
             .unwrap_or_else(|e| panic!("deleting {id} failed: {e}"));
     }
     engine.refresh("t").expect("refresh");
@@ -237,6 +243,7 @@ fn deleting_something_absent_is_still_not_found() {
             "t",
             WriteOp::Delete {
                 id: DocId::from("never-existed".to_string()),
+                if_version: None,
             },
         )
         .expect_err("deleting a document that does not exist should fail");

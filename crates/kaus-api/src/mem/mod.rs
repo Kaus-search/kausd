@@ -210,8 +210,14 @@ impl MemEngine {
                 live.insert(doc.id.clone(), doc.clone());
                 Ok((Some(version), created))
             }
-            WriteOp::Update { id, ops, upsert } => {
+            WriteOp::Update {
+                id,
+                ops,
+                upsert,
+                if_version,
+            } => {
                 let mut live = st.live.write().expect("live lock");
+
                 let (mut doc, created) = match live.get(id) {
                     Some(d) => (d.clone(), false),
                     None => match upsert {
@@ -224,12 +230,33 @@ impl MemEngine {
                     },
                 };
                 apply_update_ops(&mut doc, ops)?;
+                // The store goes first, as it does on `Index`, because it is
+                // the only thing here that can refuse the precondition and a
+                // refusal has to leave the live view exactly as it was. The
+                // `live` write lock is still held across the call, so no
+                // reader can see the two disagree. This is the only place
+                // that holds both at once -- `Index` lets `put` return, and
+                // with it the store lock, before it takes `live` -- so there
+                // is no second order for this one to deadlock against.
+
+                let version = st.docs.put(id, source_json(&doc), *if_version)?;
                 live.insert(id.clone(), doc.clone());
-                drop(live);
-                let version = st.docs.put(id, source_json(&doc), None)?;
                 Ok((Some(version), created))
             }
-            WriteOp::Delete { id } => {
+            WriteOp::Delete { id, if_version } => {
+                if let Some(want) = *if_version {
+                    // `actual: 0` for an absent record, as the document
+                    // store itself reports it.
+                    let have = st.docs.get(id)?.map_or(0, |(v, _)| v);
+
+                    if have != want {
+                        return Err(KausError::VersionConflict {
+                            id: id.to_string(),
+                            expected: want,
+                            actual: have,
+                        });
+                    }
+                }
                 let existed = st.live.write().expect("live lock").remove(id).is_some();
                 st.counters.remove(id)?;
                 let in_store = st.docs.delete(id)?;
@@ -238,6 +265,7 @@ impl MemEngine {
                 }
                 Ok((None, false))
             }
+
             WriteOp::Counters { id, ops } => {
                 // Asked before the apply, because after it the record always
                 // exists. A counter write is the one write whose "created"
@@ -1135,6 +1163,7 @@ mod tests {
                     id: "missing".into(),
                     ops: vec![],
                     upsert: None,
+                    if_version: None,
                 },
             )
             .unwrap_err();

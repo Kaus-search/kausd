@@ -250,6 +250,7 @@ fn deletes_find_their_documents_across_streams() {
         .take(40)
         .map(|id| WriteOp::Delete {
             id: DocId::from(id.clone()),
+            if_version: None,
         })
         .collect();
     for result in engine.apply_batch("t", deletes) {
@@ -413,6 +414,7 @@ fn an_update_sees_the_write_it_follows_even_before_a_commit() {
                 value: Value::Str("updated".into()),
             }],
             upsert: None,
+            if_version: None,
         });
     }
     for result in engine.apply_batch("t", ops) {

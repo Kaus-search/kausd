@@ -208,7 +208,13 @@ impl IndexSink for EngineSink {
     /// cannot survive a read-modify-write *of the index* -- but it would
     /// refuse a whole class of correct requests to protect a copy of the
     /// document that exists and is complete three lines away.
-    fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()> {
+    fn update_doc(
+        &self,
+        id: &DocId,
+        ops: &[UpdateOp],
+        upsert: Option<&Document>,
+        if_version: Option<Version>,
+    ) -> Result<()> {
         // Against a bounded store the record may merely have been evicted;
         // this puts it back, from the verbatim body the index keeps whenever
         // eviction is possible.
@@ -262,14 +268,49 @@ impl IndexSink for EngineSink {
         } else {
             None
         };
-        let version = self.docs.put(id, source, None)?;
+        // The precondition goes to the store, which is the only thing that
+        // can refuse one, and it refuses before the index is touched. It is
+        // checked here rather than against the version read at the top of
+        // this function because that read and this write must be one
+        // decision: the store takes its own lock for the compare-and-set,
+        // and a check up there would be a separate decision that the write
+        // down here could not honour.
+        let version = self.docs.put(id, source, if_version)?;
         self.index()
             .index_doc_versioned(&doc, version, stored_source.as_deref())?;
         Ok(())
     }
 
-    fn delete_doc(&self, id: &DocId) -> Result<()> {
-        self.inner.delete_doc(id)?;
+    fn delete_doc(&self, id: &DocId, if_version: Option<Version>) -> Result<()> {
+        // Check before either store is touched. A delete that removed the
+        // index entry and then refused on the store would leave a document
+        // that reads as present and matches nothing.
+        //
+        // The check and the delete are two steps rather than one atomic
+        // compare-and-delete, which is sound only because every write
+        // reaches this sink from the single writer that drains the log: no
+        // second write can land between them. If writes are ever applied
+        // from more than one thread, this needs to move into the store.
+
+        if let Some(want) = if_version {
+            // A bounded store may merely have evicted the record; put it
+            // back from the index before concluding the document is gone,
+            // exactly as the write paths do.
+            self.hydrate_for_write(id)?;
+            // `actual: 0` for an absent record is the document store's own
+            // convention for this error, and it is kept here so a client
+            // sees one shape whichever path refused it.
+            let have = self.docs.get(id)?.map_or(0, |(v, _)| v);
+            if have != want {
+                return Err(KausError::VersionConflict {
+                    id: id.to_string(),
+                    expected: want,
+                    actual: have,
+                });
+            }
+        }
+
+        self.inner.delete_doc(id, None)?;
         self.docs.delete(id)?;
         Ok(())
     }

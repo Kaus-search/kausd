@@ -119,8 +119,17 @@ pub trait IndexSink: Send + Sync {
     /// ignore it: silently dropping a precondition turns a failed CAS into a
     /// successful overwrite.
     fn index_doc(&self, doc: &Document, if_version: Option<Version>) -> Result<()>;
-    fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()>;
-    fn delete_doc(&self, id: &DocId) -> Result<()>;
+    /// `if_version` is the same precondition as on `index_doc`, and carries
+    /// the same obligation: a sink that cannot honour it must refuse.
+    fn update_doc(
+        &self,
+        id: &DocId,
+        ops: &[UpdateOp],
+        upsert: Option<&Document>,
+        if_version: Option<Version>,
+    ) -> Result<()>;
+    fn delete_doc(&self, id: &DocId, if_version: Option<Version>) -> Result<()>;
+
     fn delete_by_query(&self, query: &Query) -> Result<()>;
     /// Make everything written so far visible to new readers.
     fn commit(&self) -> Result<()>;
@@ -163,11 +172,27 @@ impl IndexSink for KausIndexSink {
         self.index.index_doc(doc)
     }
 
-    fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()> {
+    fn update_doc(
+        &self,
+        id: &DocId,
+        ops: &[UpdateOp],
+        upsert: Option<&Document>,
+        if_version: Option<Version>,
+    ) -> Result<()> {
+        if if_version.is_some() {
+            return Err(KausError::BadRequest(
+                "this sink has no document store, so it cannot honour if_version".into(),
+            ));
+        }
         self.index.update_doc(id, ops, upsert)
     }
 
-    fn delete_doc(&self, id: &DocId) -> Result<()> {
+    fn delete_doc(&self, id: &DocId, if_version: Option<Version>) -> Result<()> {
+        if if_version.is_some() {
+            return Err(KausError::BadRequest(
+                "this sink has no document store, so it cannot honour if_version".into(),
+            ));
+        }
         self.index.delete_doc(id)
     }
 
@@ -783,12 +808,19 @@ impl Writer {
                 self.index.index_doc(doc, *if_version)?;
                 Ok(true)
             }
-            WriteOp::Update { id, ops, upsert } => {
-                self.index.update_doc(id, ops, upsert.as_ref())?;
+            WriteOp::Update {
+                id,
+                ops,
+                upsert,
+                if_version,
+            } => {
+                self.index
+                    .update_doc(id, ops, upsert.as_ref(), *if_version)?;
                 Ok(true)
             }
-            WriteOp::Delete { id } => {
-                self.index.delete_doc(id)?;
+            WriteOp::Delete { id, if_version } => {
+                self.index.delete_doc(id, *if_version)?;
+
                 // Drop the counters too: otherwise a document indexed later
                 // under the same id silently inherits the old counts.
                 self.counters.remove(id)?;
@@ -1375,6 +1407,7 @@ mod tests {
                         value: Value::Str("A2".into()),
                     }],
                     upsert: None,
+                    if_version: None,
                 },
             ),
             ev(
@@ -1416,7 +1449,13 @@ mod tests {
         );
 
         h.writer
-            .apply(&ev(5, WriteOp::Delete { id: "a".into() }))
+            .apply(&ev(
+                5,
+                WriteOp::Delete {
+                    id: "a".into(),
+                    if_version: None,
+                },
+            ))
             .unwrap();
         assert_eq!(h.index.deleted(), vec!["a"]);
         assert_eq!(h.index.calls(), 3);
@@ -1466,7 +1505,13 @@ mod tests {
             .unwrap();
         assert_eq!(h.counters.get(&"a".to_string(), "likes"), Value::I64(7));
         h.writer
-            .apply(&ev(1, WriteOp::Delete { id: "a".into() }))
+            .apply(&ev(
+                1,
+                WriteOp::Delete {
+                    id: "a".into(),
+                    if_version: None,
+                },
+            ))
             .unwrap();
         // The row is dropped, so the id reads its declared default again
         // rather than the 7 it accumulated. A reused id starts clean, which is

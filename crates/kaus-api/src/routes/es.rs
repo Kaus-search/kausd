@@ -779,6 +779,42 @@ async fn rollover_inner(
 pub struct RefreshParams {
     #[serde(default)]
     pub refresh: Option<String>,
+    /// Optimistic concurrency, Elasticsearch's spelling. See [`precondition`].
+    #[serde(default)]
+    pub if_seq_no: Option<u64>,
+    #[serde(default)]
+    pub if_primary_term: Option<u64>,
+    /// External versioning. Not supported, and refused rather than ignored:
+    /// a client that drives versions from a source database is using them to
+    /// decide which of two writes wins, and silently dropping that makes the
+    /// last writer win instead -- which is the thing it was avoiding.
+    #[serde(default)]
+    pub version: Option<u64>,
+    #[serde(default)]
+    pub version_type: Option<String>,
+}
+
+impl RefreshParams {
+    fn refresh(&self) -> ApiResult<super::Refresh> {
+        super::Refresh::parse(self.refresh.as_deref())
+    }
+
+    /// The write preconditions this request carries, after refusing the ones
+    /// this server cannot honour.
+    fn precondition(&self, id: &str) -> ApiResult<Option<u64>> {
+        self.no_external_versioning()?;
+        precondition(id, self.if_seq_no, self.if_primary_term)
+    }
+
+    fn no_external_versioning(&self) -> ApiResult<()> {
+        if self.version.is_some() || self.version_type.is_some() {
+            return Err(bad(
+                "`version` and `version_type` are not supported; use `if_seq_no` \
+                 and `if_primary_term` for conditional writes",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `POST /{index}/_refresh`
@@ -1817,11 +1853,17 @@ async fn bulk_inner(
                     _ if ack.created => 201,
                     _ => 200,
                 },
+                "_primary_term": PRIMARY_TERM,
                 "_shards": {"total": 1, "successful": 1, "failed": 0}
                 });
                 if item["_version"].is_null() {
                     item.as_object_mut().unwrap().remove("_version");
+                } else {
+                    // Same number as `_version`, under the name a client
+                    // reads when it is about to send `if_seq_no` back.
+                    item["_seq_no"] = json!(ack.version);
                 }
+
                 items.push(json!({ action: item }));
             }
             // Elasticsearch answers a bulk delete of a document that is not
@@ -1897,6 +1939,56 @@ fn result_word(action: kaus_es::bulk::Action, created: bool) -> &'static str {
 }
 
 /// Turn one bulk operation into a Kaus write.
+/// Elasticsearch's `_primary_term`, which this server always reports.
+///
+/// A primary term counts how many times a shard's primary has been
+/// reassigned. Nothing here reassigns one, so it never moves off its initial
+/// value, and a client that sends any other value is guarding against a
+/// handover that cannot have happened.
+pub(crate) const PRIMARY_TERM: u64 = 1;
+
+/// Translate `if_seq_no` / `if_primary_term` into the document store's
+/// `if_version` precondition.
+///
+/// `_seq_no` is the document-store version. In Elasticsearch a sequence
+/// number counts operations across a whole shard and a version counts
+/// revisions of one document; here there is one number and it does both.
+/// What a client needs from `_seq_no` is that the value it read changes
+/// whenever the document changes and can be handed back to make the write
+/// conditional, and the version does that.
+///
+/// The pair must be given together, as Elasticsearch requires. Accepting
+/// one alone and ignoring it is the failure this whole function exists to
+/// prevent: the caller asked for a guarded write and would get an unguarded
+/// one, with a 200 saying it worked.
+fn precondition(
+    id: &str,
+    if_seq_no: Option<u64>,
+    if_primary_term: Option<u64>,
+) -> ApiResult<Option<u64>> {
+    match (if_seq_no, if_primary_term) {
+        (None, None) => Ok(None),
+        (Some(seq), Some(term)) => {
+            if term != PRIMARY_TERM {
+                // A term that cannot match is a precondition that cannot
+                // hold, and the honest answer is the conflict rather than a
+                // complaint about the request: the client's reasoning was
+                // sound, its premise about this server is not.
+                return Err(ApiError::from(kaus_core::KausError::VersionConflict {
+                    id: id.to_string(),
+                    expected: term,
+
+                    actual: PRIMARY_TERM,
+                }));
+            }
+            Ok(Some(seq))
+        }
+        _ => Err(bad(
+            "`if_seq_no` and `if_primary_term` must be given together",
+        )),
+    }
+}
+
 async fn apply_one(
     state: &AppState,
     headers: &axum::http::HeaderMap,
@@ -1942,6 +2034,19 @@ async fn apply_one(
         }
     }
 
+    let if_version = precondition(
+        op.id.as_deref().unwrap_or_default(),
+        op.if_seq_no,
+        op.if_primary_term,
+    )?;
+
+    if if_version.is_some() && op.action == Action::Create {
+        return Err(bad(
+            "`create` already requires the document to be absent, so it cannot \
+             also carry `if_seq_no`",
+        ));
+    }
+
     match op.action {
         Action::Delete => {
             let id = op
@@ -1951,9 +2056,19 @@ async fn apply_one(
             let engine = state.engine.clone();
             let target = index.to_string();
             let did = DocId::from(id.clone());
-            let ack = blocking(move || engine.apply(&target, WriteOp::Delete { id: did })).await?;
+            let ack = blocking(move || {
+                engine.apply(
+                    &target,
+                    WriteOp::Delete {
+                        id: did,
+                        if_version,
+                    },
+                )
+            })
+            .await?;
             Ok((id, ack))
         }
+
         Action::Index | Action::Create | Action::Update => {
             let partial = op.action == Action::Update;
             let doc = op
@@ -2060,6 +2175,7 @@ async fn apply_one(
                     // Without `doc_as_upsert` an update of a document that is
                     // not there fails the line, as Elasticsearch's does.
                     upsert: op.doc_as_upsert.then(|| document.clone()),
+                    if_version,
                 }
             } else {
                 WriteOp::Index {
@@ -2075,9 +2191,15 @@ async fn apply_one(
                     // `Some(0)` is the store's existing spelling of "must not
                     // exist", and the conflict it raises already maps to
                     // `version_conflict_engine_exception` with 409.
-                    if_version: (op.action == Action::Create).then_some(0),
+                    //
+                    // `create` and `if_seq_no` are refused together above:
+                    // one says the document must be absent and the other
+                    // says it must be at a given version, so a line asking
+                    // for both is a mistake rather than a stricter request.
+                    if_version: if_version.or_else(|| (op.action == Action::Create).then_some(0)),
                 }
             };
+
             let ack = blocking(move || engine.apply(&target, write)).await?;
             Ok((id, ack))
         }
@@ -2144,6 +2266,11 @@ pub async fn get_doc(
                 StatusCode::OK,
                 Json(json!({
                     "_index": name, "_id": id, "_version": doc.version,
+                    // The pair a conditional write needs. Without them on
+                    // the read there is no way to start a read-modify-write
+                    // that the server can refuse, so the guard existed and
+                    // nothing could reach it.
+                    "_seq_no": doc.version, "_primary_term": PRIMARY_TERM,
                     "found": true, "_source": source
                 })),
             )
@@ -2167,43 +2294,99 @@ pub async fn put_doc(
 ) -> ApiResult<Json<Value>> {
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
+    let refresh = params.refresh()?;
+    let (if_seq_no, if_primary_term) = match params.precondition(&id)? {
+        Some(seq) => (Some(seq), Some(PRIMARY_TERM)),
+        None => (None, None),
+    };
     let op = kaus_es::bulk::BulkOp {
         action: kaus_es::bulk::Action::Index,
         index: Some(index.clone()),
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert: false,
+        if_seq_no,
+        if_primary_term,
     };
     let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
-    if params.refresh.is_some() {
-        let engine = state.engine.clone();
-        blocking(move || engine.refresh(&index)).await?;
-    }
-    Ok(Json(json!({
-        "_index": name, "_id": id, "_version": ack.version,
-        "result": if ack.created { "created" } else { "updated" },
+    super::settle(&state, &index, ack.offset, refresh).await?;
+    Ok(Json(doc_write_response(
+        &name,
+        &id,
+        &ack,
+        if ack.created { "created" } else { "updated" },
+    )))
+}
+
+/// The body every single-document write answers with.
+///
+/// `_seq_no` and `_primary_term` are here because a client cannot do a
+/// conditional write without them: it reads them off one response and sends
+/// them back on the next. Leaving them out of the write responses while
+/// accepting them on the way in would make the guard reachable only by a
+/// client that had done a separate `GET` first.
+fn doc_write_response(index: &str, id: &str, ack: &crate::engine::WriteAck, result: &str) -> Value {
+    let mut body = json!({
+        "_index": index, "_id": id, "_version": ack.version,
+        "result": result,
+        "_primary_term": PRIMARY_TERM,
         "_shards": {"total": 1, "successful": 1, "failed": 0}
-    })))
+    });
+    match ack.version {
+        Some(v) => {
+            body["_seq_no"] = json!(v);
+        }
+        // No version means the write did not touch the document store, so
+        // there is no sequence number to quote and a made-up one would be
+        // worse than none: a client would send it back as a precondition.
+        None => {
+            body.as_object_mut().expect("object").remove("_version");
+        }
+    }
+    body
 }
 
 /// `DELETE /{index}/_doc/{id}`
 pub async fn delete_doc(
     State(state): State<AppState>,
     Path((name, id)): Path<(String, String)>,
+    params: UrlQuery<RefreshParams>,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
+    let refresh = params.refresh()?;
+    let if_version = params.precondition(&id)?;
     let engine = state.engine.clone();
     let did = DocId::from(id.clone());
+    let target = index.clone();
+
     // Elasticsearch answers a delete of a document that is not there with a
     // 404 whose body is `result: "not_found"` -- a result, not an error
     // envelope. This raised `document_missing_exception`, so a client doing
     // idempotent cleanup could not tell "already gone", which is fine, from a
     // request it got wrong.
-    let deleted = match blocking(move || engine.apply(&index, WriteOp::Delete { id: did })).await {
-        Ok(_) => true,
-        Err(e) if crate::error::error_type(&e.0) == "doc_not_found" => false,
+    let ack = match blocking(move || {
+        engine.apply(
+            &target,
+            WriteOp::Delete {
+                id: did,
+                if_version,
+            },
+        )
+    })
+    .await
+    {
+        Ok(ack) => Some(ack),
+        // A delete asked to hold a precondition and refused by it is a real
+        // failure, not "already gone": the document is there, at a version
+        // the caller did not expect. Letting it fall into the arm below
+        // would answer `not_found` for a document that plainly exists.
+        Err(e) if crate::error::error_type(&e.0) == "doc_not_found" && if_version.is_none() => None,
         Err(e) => return Err(e),
     };
+    let deleted = ack.is_some();
+    if let Some(ack) = &ack {
+        super::settle(&state, &index, ack.offset, refresh).await?;
+    }
     let body = Json(json!({
         "_index": name, "_id": id,
         "result": if deleted { "deleted" } else { "not_found" },
@@ -2241,9 +2424,18 @@ pub async fn delete_by_query(
         blocking(move || e.count(&i, &q)).await?
     };
     blocking(move || engine.apply(&index, WriteOp::DeleteByQuery { query })).await?;
+    // The same field set `_reindex` already answers with. A typed client
+    // deserialises this into a struct with all of them, and the ones left
+    // out here are not optional in every client library.
     Ok(Json(json!({
         "took": 0, "timed_out": false, "deleted": before,
-        "total": before, "failures": []
+        "total": before, "failures": [],
+        "batches": u64::from(before > 0), "version_conflicts": 0, "noops": 0,
+
+        "retries": {"bulk": 0, "search": 0},
+        "throttled_millis": 0, "requests_per_second": -1.0,
+        "throttled_until_millis": 0
+
     })))
 }
 
@@ -2405,22 +2597,28 @@ pub async fn update_doc(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let index = state.aliases.resolve_one(&name)?;
+    let refresh = params.refresh()?;
+    let (if_seq_no, if_primary_term) = match params.precondition(&id)? {
+        Some(seq) => (Some(seq), Some(PRIMARY_TERM)),
+        None => (None, None),
+    };
     let op = kaus_es::bulk::BulkOp {
         action: kaus_es::bulk::Action::Update,
         index: Some(index.clone()),
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert,
+        if_seq_no,
+        if_primary_term,
     };
     let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
-    if params.refresh.is_some() {
-        let engine = state.engine.clone();
-        blocking(move || engine.refresh(&index)).await?;
-    }
-    Ok(Json(json!({
-        "_index": name, "_id": id, "_version": ack.version,
-        "result": if ack.created { "created" } else { "updated" },
-    })))
+    super::settle(&state, &index, ack.offset, refresh).await?;
+    Ok(Json(doc_write_response(
+        &name,
+        &id,
+        &ack,
+        if ack.created { "created" } else { "updated" },
+    )))
 }
 
 /// `PUT|POST /{index}/_create/{id}` -- index only if the id is free.
@@ -2437,13 +2635,20 @@ pub async fn create_doc(
 ) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
+    let refresh = params.refresh()?;
+    // `_create` is its own precondition, so there is nothing for one of
+    // these to add; `precondition` refuses the pair rather than ignore it.
+    let _ = params.precondition(&id)?;
     let op = kaus_es::bulk::BulkOp {
         action: kaus_es::bulk::Action::Create,
         index: Some(index.clone()),
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert: false,
+        if_seq_no: params.if_seq_no,
+        if_primary_term: params.if_primary_term,
     };
+
     let ack = match apply_one(&state, &headers, &index, &op).await {
         Ok((_, ack)) => ack,
         // Reported here rather than left to the generic envelope, which would
@@ -2462,17 +2667,11 @@ pub async fn create_doc(
                 .into_response());
         }
     };
-    if params.refresh.is_some() {
-        let engine = state.engine.clone();
-        blocking(move || engine.refresh(&index)).await?;
-    }
+    super::settle(&state, &index, ack.offset, refresh).await?;
     // A create that happened is 201, as Elasticsearch answers it.
     Ok((
         StatusCode::CREATED,
-        Json(json!({
-            "_index": name, "_id": id, "_version": ack.version, "result": "created",
-            "_shards": {"total": 1, "successful": 1, "failed": 0}
-        })),
+        Json(doc_write_response(&name, &id, &ack, "created")),
     )
         .into_response())
 }
@@ -2487,26 +2686,39 @@ pub async fn post_doc(
 ) -> ApiResult<Json<Value>> {
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
+    let refresh = params.refresh()?;
+    params.no_external_versioning()?;
+    // A conditional write has to name the document it is guarding, and this
+    // is the route where the server picks the id. `PUT _doc/{id}` is where
+    // the pair belongs; accepting it here would be a guard with nothing to
+    // bind to.
+    if params.if_seq_no.is_some() || params.if_primary_term.is_some() {
+        return Err(bad(
+            "`if_seq_no` needs an id to guard: send it to `PUT /{index}/_doc/{id}`, \
+             not to the route that lets the server pick the id",
+        ));
+    }
     let op = kaus_es::bulk::BulkOp {
         action: kaus_es::bulk::Action::Index,
         index: Some(index.clone()),
         id: None,
         doc: Some(doc),
         doc_as_upsert: false,
+        if_seq_no: None,
+        if_primary_term: None,
     };
     // No id on the line and none in the document is an error here rather than a
+
     // generated one: a document Kaus cannot be asked for again is not useful,
     // and a client that meant to send an id should hear about it.
     let (id, ack) = apply_one(&state, &headers, &index, &op).await?;
-    if params.refresh.is_some() {
-        let engine = state.engine.clone();
-        blocking(move || engine.refresh(&index)).await?;
-    }
-    Ok(Json(json!({
-        "_index": name, "_id": id, "_version": ack.version,
-        "result": if ack.created { "created" } else { "updated" },
-        "_shards": {"total": 1, "successful": 1, "failed": 0}
-    })))
+    super::settle(&state, &index, ack.offset, refresh).await?;
+    Ok(Json(doc_write_response(
+        &name,
+        &id,
+        &ack,
+        if ack.created { "created" } else { "updated" },
+    )))
 }
 
 /// Rewrite error bodies on the Elasticsearch surface into Elasticsearch's shape.

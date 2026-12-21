@@ -20,6 +20,12 @@ pub struct BulkOp {
     /// is not there, instead of failing the line. Elasticsearch's own default
     /// is false, and an update of a document that does not exist is an error.
     pub doc_as_upsert: bool,
+    /// `if_seq_no` / `if_primary_term` on the action line: the optimistic
+    /// concurrency precondition. Elasticsearch requires the pair, and so
+    /// does this. Dropping one of these silently is how a client that
+    /// believes it is protected against a lost update is not.
+    pub if_seq_no: Option<u64>,
+    pub if_primary_term: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,8 +105,21 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
         // strings here dropped the id and failed the write -- for `"_id": 0`
         // most visibly of all, since that is the first row of a fresh table.
         let id = meta.get("_id").and_then(scalar_as_id);
+        let if_seq_no = meta.get("if_seq_no").and_then(Value::as_u64);
+        let if_primary_term = meta.get("if_primary_term").and_then(Value::as_u64);
+        // Elasticsearch requires the pair, and refusing a half-given
+        // precondition is the point: a line carrying only `if_seq_no` was
+        // written by someone who meant to guard the write, and applying it
+        // unguarded is the one outcome they did not ask for.
+        if if_seq_no.is_some() != if_primary_term.is_some() {
+            return Err(bad(format!(
+                "line {}: `if_seq_no` and `if_primary_term` must be given together",
+                lineno + 1
+            )));
+        }
 
         let mut doc_as_upsert = false;
+
         let doc = if action == Action::Delete {
             None
         } else {
@@ -139,6 +158,8 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
             id,
             doc,
             doc_as_upsert,
+            if_seq_no,
+            if_primary_term,
         });
     }
     Ok(out)

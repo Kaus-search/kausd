@@ -31,7 +31,7 @@ fn op_id(op: &WriteOp) -> Option<DocId> {
     match op {
         WriteOp::Index { doc, .. } => Some(doc.id.clone()),
         WriteOp::Update { id, .. }
-        | WriteOp::Delete { id }
+        | WriteOp::Delete { id, .. }
         | WriteOp::Counters { id, .. }
         | WriteOp::DocPut { id, .. }
         | WriteOp::DocDelete { id } => Some(id.clone()),
@@ -114,6 +114,11 @@ pub async fn update(
             id: id.clone(),
             ops,
             upsert,
+            // `WriteParams` has carried this all along and only `_doc`
+            // read it, so `_update?if_version=` was accepted and dropped:
+            // the caller asked for a guarded read-modify-write and got an
+            // unguarded one, reported as success.
+            if_version: params.if_version,
         },
     )
     .await?;
@@ -166,7 +171,15 @@ pub async fn delete_doc(
     Query(params): Query<WriteParams>,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
-    let ack = apply(&state, &index, WriteOp::Delete { id: id.clone() }).await?;
+    let ack = apply(
+        &state,
+        &index,
+        WriteOp::Delete {
+            id: id.clone(),
+            if_version: params.if_version,
+        },
+    )
+    .await?;
     settle(&state, &index, ack.offset, refresh).await?;
     Ok(write_response(&index, Some(id), ack, "deleted", "deleted"))
 }

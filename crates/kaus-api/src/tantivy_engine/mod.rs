@@ -451,7 +451,7 @@ fn routing_id(op: &WriteOp) -> Option<&str> {
     match op {
         WriteOp::Index { doc, .. } => Some(doc.id.as_str()),
         WriteOp::Update { id, .. }
-        | WriteOp::Delete { id }
+        | WriteOp::Delete { id, .. }
         | WriteOp::Counters { id, .. }
         | WriteOp::DocPut { id, .. }
         | WriteOp::DocDelete { id } => Some(id.as_str()),
@@ -1762,7 +1762,7 @@ fn stamp_and_apply(
             _ => None,
         };
         match &op {
-            WriteOp::Delete { id } | WriteOp::DocDelete { id } => {
+            WriteOp::Delete { id, .. } | WriteOp::DocDelete { id } => {
                 if !ctx.docs.contains(id) && ctx.index.get_document(id)?.is_none() {
                     return Err(KausError::DocNotFound(id.clone()));
                 }
@@ -5006,7 +5006,7 @@ fn write_op_id(op: &WriteOp) -> Option<&str> {
     match op {
         WriteOp::Index { doc, .. } => Some(doc.id.as_str()),
         WriteOp::Update { id, .. }
-        | WriteOp::Delete { id }
+        | WriteOp::Delete { id, .. }
         | WriteOp::Counters { id, .. }
         | WriteOp::DocPut { id, .. }
         | WriteOp::DocDelete { id } => Some(id.as_str()),

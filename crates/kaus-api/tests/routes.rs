@@ -312,6 +312,84 @@ async fn compare_and_set_on_a_stale_version_is_409() {
     assert_error(&body, "version_conflict");
 }
 
+/// `?if_version=` was read on `_doc` and silently dropped on `_update`, so a
+/// guarded read-modify-write ran unguarded and said it had worked.
+#[tokio::test]
+async fn an_update_honours_if_version() {
+    let app = with_index().await;
+    call(
+        &app,
+        "POST",
+        "/v1/indices/posts/_doc",
+        Some(json!({"id": "p1", "title": "v1", "lang": "en"})),
+    )
+    .await;
+    let ops = json!({"id": "p1", "ops": [{"kind": "set", "field": "title", "value": "v2"}]});
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/indices/posts/_update?if_version=99",
+        Some(ops.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "version_conflict");
+
+    // The document is untouched, which is the point of refusing.
+    let (_, got) = call(&app, "GET", "/v1/indices/posts/_doc/p1", None).await;
+    assert_eq!(got["source"]["title"], json!("v1"), "{got}");
+
+    // And the current version is still accepted.
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/indices/posts/_update?if_version=1",
+        Some(ops),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The same omission on `DELETE _doc/{id}`.
+#[tokio::test]
+async fn a_delete_honours_if_version() {
+    let app = with_index().await;
+    call(
+        &app,
+        "POST",
+        "/v1/indices/posts/_doc",
+        Some(json!({"id": "p1", "title": "v1", "lang": "en"})),
+    )
+    .await;
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/indices/posts/_doc/p1?if_version=99",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "version_conflict");
+
+    let (status, _) = call(&app, "GET", "/v1/indices/posts/_doc/p1", None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the refused delete removed it anyway"
+    );
+
+    let (status, body) = call(
+        &app,
+        "DELETE",
+        "/v1/indices/posts/_doc/p1?if_version=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
 #[tokio::test]
 async fn bad_refresh_value_is_rejected() {
     let app = with_index().await;

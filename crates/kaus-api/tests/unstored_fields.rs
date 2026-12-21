@@ -129,6 +129,7 @@ impl Fixture {
                         value: Value::Str(to.into()),
                     }],
                     upsert: None,
+                    if_version: None,
                 },
             )
             .unwrap_or_else(|e| panic!("update {id}: {e}"));

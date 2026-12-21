@@ -284,6 +284,7 @@ fn a_deleted_document_stays_deleted_after_eviction_pressure() {
             "t",
             WriteOp::Delete {
                 id: DocId::from("gone".to_string()),
+                if_version: None,
             },
         )
         .expect("delete");
@@ -545,6 +546,7 @@ fn an_evicted_document_that_was_updated_still_reads_back() {
                     value: Value::I64(7),
                 }],
                 upsert: None,
+                if_version: None,
             },
         )
         .expect("update");

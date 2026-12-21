@@ -204,7 +204,55 @@ is what a client reads to tell absent from broken, and `DELETE` of one is a
 envelopes typed `illegal_argument_exception`, so a client asking whether a
 document existed was told its request was malformed.
 
-**Reads** — `POST|GET /{index}/_search`, `POST /{index}/_count`.
+### Conditional writes
+
+A read-modify-write driven from a client -- read a document, change a field,
+write it back -- needs the server to refuse the write if the document moved
+in between. Elasticsearch does that with `_seq_no` and `_primary_term`: both
+come back on a read and on a write, and you send them back as `if_seq_no`
+and `if_primary_term` on the next write.
+
+Kaus reports both and honours both, on `PUT|POST /{index}/_doc/{id}`,
+`POST /{index}/_update/{id}`, `DELETE /{index}/_doc/{id}`, and on a bulk
+action line. A write whose precondition does not hold is a 409
+`version_conflict_engine_exception` and changes nothing; in a bulk request
+it fails its own item and leaves the rest of the batch alone.
+
+`_seq_no` here is the document's version. In Elasticsearch a sequence number
+counts operations across a whole shard while a version counts revisions of
+one document; Kaus has one number and it does both. What a conditional write
+needs from `_seq_no` is that the value changes whenever the document does
+and can be handed back to make the next write conditional, and the version
+does that. `_primary_term` is always `1`: a primary term counts how many
+times a shard's primary has been reassigned, and nothing here reassigns one.
+A request that sends any other term is guarding against a handover that
+cannot have happened, so it gets the conflict.
+
+The two must be sent together, as Elasticsearch requires, and `create`
+cannot carry them -- it already requires the document to be absent, so a
+request asking for both is a mistake rather than a stricter request. Both
+are refused with a 400 rather than applied in part.
+
+`version` and `version_type` (external versioning) are **not** supported and
+are refused with a 400. A client that drives versions from a source database
+uses them to decide which of two writes wins; accepting the parameter and
+ignoring it would make the last writer win instead, which is the outcome it
+was avoiding.
+
+Until 1.7.0 all of this was parsed and dropped. `if_seq_no` and
+`if_primary_term` had no effect, no route reported `_seq_no` or
+`_primary_term` at all, and a stale writer holding a version two revisions
+old overwrote the document and was answered `200 "result": "updated"` --
+indistinguishable from the response it would have got if its precondition
+had held. `version` and `version_type` were ignored the same way.
+
+`?refresh` takes `true`, `false` or `wait_for` on these routes, and anything
+else is a 400. Until 1.7.0 the single-document routes tested only whether
+the parameter was present, so `?refresh=false` committed and a typo in
+`wait_for` silently stopped waiting.
+
+**Reads**
+ — `POST|GET /{index}/_search`, `POST /{index}/_count`.
 
 **Query clauses** — `match_all`, `match_none`, `term`, `terms`, `range`,
 `exists`, `ids`, `match`, `match_phrase`, `match_phrase_prefix`,

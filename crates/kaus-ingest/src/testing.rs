@@ -110,7 +110,18 @@ impl IndexSink for RecordingIndex {
         Ok(())
     }
 
-    fn update_doc(&self, id: &DocId, ops: &[UpdateOp], upsert: Option<&Document>) -> Result<()> {
+    fn update_doc(
+        &self,
+        id: &DocId,
+        ops: &[UpdateOp],
+        upsert: Option<&Document>,
+        if_version: Option<Version>,
+    ) -> Result<()> {
+        if if_version.is_some() {
+            return Err(KausError::BadRequest(
+                "this sink keeps no versions, so it cannot honour if_version".into(),
+            ));
+        }
         {
             let mut log = self.log.lock();
             log.updated.push(id.clone());
@@ -178,10 +189,16 @@ impl IndexSink for RecordingIndex {
         Ok(())
     }
 
-    fn delete_doc(&self, id: &DocId) -> Result<()> {
+    fn delete_doc(&self, id: &DocId, if_version: Option<Version>) -> Result<()> {
+        if if_version.is_some() {
+            return Err(KausError::BadRequest(
+                "this sink keeps no versions, so it cannot honour if_version".into(),
+            ));
+        }
         {
             let mut log = self.log.lock();
             log.deleted.push(id.clone());
+
             log.calls += 1;
         }
         self.state.lock().pending.insert(id.clone(), None);
