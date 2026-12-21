@@ -254,6 +254,32 @@ the parameter was present, so `?refresh=false` committed and a typo in
 **Reads**
  — `POST|GET /{index}/_search`, `POST /{index}/_count`.
 
+### Search parameters on the query string
+
+`size`, `from` and `sort` are read from the URL as well as from the body,
+and the body wins where it sets the same thing. `sort` takes Elasticsearch's
+URL spelling: `field`, `field:asc` or `field:desc`, comma-joined.
+
+`q` is **not** supported. It is a Lucene query string, which Kaus does not
+parse -- `query_string` in the body is refused by name for the same reason
+-- so `?q=` is a 400 pointing at the body instead.
+
+A query-string parameter Kaus does not read is reported under `kaus_notes`
+rather than passed over in silence, the same way an unread top-level key in
+the body already was. A misspelt `size` returns the default page and a
+misspelt filter returns everything, and both look like ordinary results.
+
+Until 1.7.0 the query string was read for `routing`, `scroll`, `search_type`
+and the two `_source` lists only. Everything else was dropped: `?size=100`
+returned ten, `?from=` never paged, `?sort=` left the order to scoring, and
+`?q=title:something` returned every document in the index.
+
+`track_total_hits` is accepted and the total is always exact, so asking for
+it changes nothing and asking to skip it only saves time Kaus does not
+spend. `terminate_after` is accepted and ignored; it can only make an answer
+less complete, never wrong.
+
+
 **Query clauses** — `match_all`, `match_none`, `term`, `terms`, `range`,
 `exists`, `ids`, `match`, `match_phrase`, `match_phrase_prefix`,
 `match_bool_prefix`, `multi_match` (with `field^boost` and `best_fields` /

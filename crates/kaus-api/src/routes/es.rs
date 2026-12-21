@@ -894,6 +894,15 @@ async fn search_one(
     // matching documents, as it does in Elasticsearch. On an unsharded index
     // it means nothing and is ignored, which is also what happens there.
     req.routing = params.get("routing").cloned();
+    // The URL spellings of the three things that decide which documents come
+    // back. All three were ignored: `?size=100` returned ten, `?from=` never
+    // paged, and `?sort=` left the order to scoring -- each of them a wrong
+    // answer to an ordinary request, delivered with HTTP 200.
+    //
+    // The body wins where it set the value, because it is the more specific
+    // of the two and Elasticsearch resolves it the same way.
+    apply_url_search_params(&mut req, &raw, params)?;
+    ignored.extend(unknown_url_params(params));
 
     let engine = state.engine.clone();
     let started = Instant::now();
@@ -941,6 +950,127 @@ async fn search_one(
 /// The same shape `PUT /{index}` uses for a mapping field it could not
 /// represent: the request is answered, and the caller is told exactly which
 /// part of what it sent had no effect.
+/// The query-string parameters a search reads.
+///
+/// Anything outside this list is reported in `kaus_notes` rather than passed
+/// over, for the reason the body already had the same check: a parameter the
+/// server does not read is a filter, a page size or a sort order that the
+/// caller believes is in force, and the results look ordinary without it.
+const SEARCH_URL_PARAMS: &[&str] = &[
+    "routing",
+    "scroll",
+    "search_type",
+    "_source_includes",
+    "_source_excludes",
+    "size",
+    "from",
+    "sort",
+    // Read and deliberately answered exactly: Kaus always counts, so asking
+    // it to count is not a change and asking it not to only costs time.
+    "track_total_hits",
+    // An early-termination hint. Ignoring it returns the complete answer
+    // rather than a truncated one, so it cannot make a result wrong.
+    "terminate_after",
+    // Nothing here is distributed across nodes, so there is no replica to
+    // prefer and no timing to report differently.
+    "preference",
+    "ignore_unavailable",
+    "allow_no_indices",
+    "expand_wildcards",
+    // `_msearch` shares this path and carries its own parameters on the
+    // URL. These are concurrency and transport hints: like `preference`
+    // above, none of them can change which documents an answer contains,
+    // so reporting them would be a false alarm against the one check that
+    // exists to catch real ones.
+    "max_concurrent_searches",
+    "max_concurrent_shard_requests",
+    "ccs_minimize_roundtrips",
+    "typed_keys",
+    "rest_total_hits_as_int",
+    "pretty",
+    "human",
+    "error_trace",
+    "filter_path",
+];
+
+fn unknown_url_params(params: &std::collections::HashMap<String, String>) -> Vec<String> {
+    let mut out: Vec<String> = params
+        .keys()
+        .filter(|k| !SEARCH_URL_PARAMS.contains(&k.as_str()))
+        .map(|k| format!("?{k}"))
+        .collect();
+    // A HashMap has no order and a response that changes between identical
+    // requests is its own small bug.
+    out.sort();
+    out
+}
+
+/// `?size=`, `?from=` and `?sort=`, which Elasticsearch takes on the URL as
+/// well as in the body.
+fn apply_url_search_params(
+    req: &mut kaus_core::search::SearchRequest,
+    raw: &Value,
+    params: &std::collections::HashMap<String, String>,
+) -> ApiResult<()> {
+    // A URI search. Kaus has no Lucene query-string parser -- `query_string`
+    // in the body is refused by name for the same reason -- and the answer
+    // to an unparsed `?q=` was every document in the index, which is the one
+    // answer a caller filtering with `q` must never be handed.
+    if let Some(q) = params.get("q") {
+        return Err(bad(format!(
+            "`?q={q}` is a Lucene query string, which Kaus does not parse. \
+             Send the query in the body instead, as `{{\"query\": {{...}}}}`"
+        )));
+    }
+    if let Some(raw_size) = params.get("size") {
+        if raw.get("size").is_none() {
+            req.size = raw_size
+                .parse()
+                .map_err(|_| bad(format!("`?size={raw_size}` is not a whole number")))?;
+        }
+    }
+    if let Some(raw_from) = params.get("from") {
+        if raw.get("from").is_none() {
+            req.from = raw_from
+                .parse()
+                .map_err(|_| bad(format!("`?from={raw_from}` is not a whole number")))?;
+        }
+    }
+    if let Some(raw_sort) = params.get("sort") {
+        if raw.get("sort").is_none() {
+            req.sort = parse_url_sort(raw_sort)?;
+        }
+    }
+    Ok(())
+}
+
+/// Elasticsearch's URL sort: `field`, `field:asc`, `field:desc`, comma-joined.
+fn parse_url_sort(raw: &str) -> ApiResult<Vec<kaus_core::search::SortKey>> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|clause| {
+            let (field, desc) = match clause.split_once(':') {
+                Some((f, "asc")) => (f, false),
+                Some((f, "desc")) => (f, true),
+                Some((_, other)) => {
+                    return Err(bad(format!(
+                        "`?sort=` takes `field`, `field:asc` or `field:desc`; \
+                         `{other}` is neither a direction nor a field"
+                    )))
+                }
+                None => (clause, false),
+            };
+            Ok(kaus_core::search::SortKey {
+                field: field.to_string(),
+                desc,
+                expr: None,
+                missing_last: false,
+            })
+        })
+        .collect()
+}
+
 fn note_ignored_keys(out: &mut Value, ignored: &[String]) {
     if ignored.is_empty() {
         return;
@@ -951,7 +1081,13 @@ fn note_ignored_keys(out: &mut Value, ignored: &[String]) {
             json!({
                 "key": k,
                 "ignored": true,
-                "reason": format!("Kaus does not read `{k}` in a search body; it had no effect"),
+                "reason": match k.strip_prefix('?') {
+                    Some(p) => format!(
+                        "Kaus does not read `{p}` as a query-string parameter; it had no effect"
+                    ),
+                    None => format!("Kaus does not read `{k}` in a search body; it had no effect"),
+                },
+
             })
         })
         .collect();
