@@ -8,15 +8,12 @@ import { api, parseMetrics, sumMetric } from '../api.js';
 
 /** Previous metrics sample, so counters can be shown as a rate. */
 let previous = null;
-let timer = null;
 
 export default {
   id: 'overview',
   title: 'Overview',
 
   async mount(root, ctx) {
-    if (timer) { clearInterval(timer); timer = null; }
-
     const health = el('div', { class: 'grid cols-4' });
     const indicesBox = el('div');
     const metricsBox = el('div');
@@ -31,7 +28,7 @@ export default {
             el('span', { class: 'tiny muted', text: 'scraped from /metrics' }),
           ]),
           panel('Log checkpoint', checkpointBox, [
-            el('span', { class: 'tiny muted', text: 'POST /v1/_snapshot writes these offsets' }),
+            el('span', { class: 'tiny muted', text: 'the last snapshot, from /readyz' }),
           ]),
         ]),
       ]),
@@ -45,12 +42,14 @@ export default {
       ]);
     };
 
-    await draw();
-    timer = setInterval(() => {
-      // Stop once this view is gone from the document.
-      if (!root.isConnected) { clearInterval(timer); timer = null; return; }
-      draw();
-    }, 5000);
+    // Each poll is scheduled by the one before it, so a slow server is never
+    // asked again while it is still answering, and stops once the view is left.
+    const poll = async () => {
+      if (!root.isConnected) return;
+      await draw();
+      setTimeout(poll, 5000);
+    };
+    await poll();
   },
 };
 
@@ -91,7 +90,7 @@ async function drawHealth(node, checkpointNode) {
     const takenAt = ready.checkpoint && ready.checkpoint.taken_at;
     node.append(
       stat('Checkpoint', takenAt ? maybeDate(takenAt) || String(takenAt) : '—', {
-        sub: 'last snapshot offsets taken at',
+        sub: takenAt ? 'oldest of the last snapshots' : 'no snapshot taken yet',
       }),
     );
     drawCheckpoint(checkpointNode, ready.checkpoint);
@@ -101,18 +100,21 @@ async function drawHealth(node, checkpointNode) {
 function drawCheckpoint(node, checkpoint) {
   clear(node);
   const offsets = (checkpoint && checkpoint.offsets) || {};
-  const names = Object.keys(offsets);
-  if (!names.length) {
+  // Every shard is in `replay`; one missing from `offsets` has no snapshot.
+  const replay = (checkpoint && checkpoint.replay) || {};
+  const names = Object.keys(replay);
+  if (!Object.keys(offsets).length) {
     node.append(
-      el('p', { class: 'panel-note', text: 'No snapshot has been taken yet, so the checkpoint is empty. A booting replica would replay the whole log.' }),
+      el('p', { class: 'panel-note', text: 'No snapshot has been taken yet, so the checkpoint is empty. A restart would replay the whole log.' }),
     );
     return;
   }
   node.append(
-    el('p', { class: 'panel-note', html: 'The offset each index would replay from after a restart. The log before it is disposable.' }),
-    table(['index', { label: 'checkpoint offset', num: true }], names.map((name) => el('tr', {}, [
+    el('p', { class: 'panel-note', html: 'What the last snapshot of each shard covers. A restart restores it and replays the log from there.' }),
+    table(['shard', { label: 'checkpoint offset', num: true }, { label: 'would replay', num: true }], names.map((name) => el('tr', {}, [
       el('td', { text: name }),
-      el('td', { class: 'num', text: fmtInt(offsets[name]) }),
+      el('td', { class: 'num', text: name in offsets ? fmtInt(offsets[name]) : 'no snapshot' }),
+      el('td', { class: 'num', text: fmtInt(replay[name]) }),
     ]))),
   );
 }

@@ -5,7 +5,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tracing::Instrument;
 
 static HANDLE: OnceLock<Option<PrometheusHandle>> = OnceLock::new();
@@ -79,11 +79,35 @@ pub fn record_write(index: &str, op: &'static str) {
     metrics::counter!("kaus_writes_total", "index" => index.to_string(), "op" => op).increment(1);
 }
 
-pub fn record_search(index: &str, took_ms: u64, timed_out: bool) {
+/// `took` is this node's wall clock for the whole search, and a [`Duration`]
+/// rather than the response's `took_ms`: a whole number of milliseconds is zero
+/// for most searches against a warm index, so the summary read as no time at all.
+pub fn record_search(index: &str, took: Duration, timed_out: bool) {
     metrics::counter!("kaus_searches_total", "index" => index.to_string()).increment(1);
     metrics::histogram!("kaus_search_duration_seconds", "index" => index.to_string())
-        .record(took_ms as f64 / 1000.0);
+        .record(took.as_secs_f64());
     if timed_out {
         metrics::counter!("kaus_search_timeouts_total", "index" => index.to_string()).increment(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_faster_than_a_millisecond_is_not_recorded_as_zero() {
+        let handle = install().expect("nothing else in this binary installs a recorder");
+        record_search("fast", Duration::from_micros(250), false);
+        record_search("fast", Duration::from_micros(250), false);
+
+        let text = handle.render();
+        let sum: f64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("kaus_search_duration_seconds_sum{index=\"fast\"} "))
+            .expect("the summary is rendered")
+            .parse()
+            .unwrap();
+        assert!((sum - 0.0005).abs() < 1e-9, "two 250us searches: {sum}");
     }
 }

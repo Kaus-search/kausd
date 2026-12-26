@@ -56,6 +56,7 @@ const ctx = {
     if (name) localStorage.setItem(LS.index, name);
     const picker = $('#index-picker');
     if (picker && [...picker.options].some((o) => o.value === name)) picker.value = name;
+    drawTopology();
   },
   navigate(view) {
     location.hash = `#/${view}`;
@@ -119,6 +120,7 @@ function selectIndex(name) {
   else localStorage.removeItem(LS.index);
   const picker = $('#index-picker');
   if (picker.value !== (name || '')) picker.value = name || '';
+  drawTopology();
   renderView(state.view);
 }
 
@@ -142,6 +144,36 @@ async function loadIndices() {
     }
     picker.value = state.index;
   }
+  drawTopology();
+}
+
+/**
+ * Where the current index lives, from its declared placement. Said about the
+ * index rather than the deployment because that is what is known: placement is
+ * per index, and one node can hold an unplaced index beside a replicated one.
+ */
+async function drawTopology() {
+  const node = $('#status-topology');
+  const index = state.index;
+  let text = '';
+  if (index) {
+    try {
+      const { schema } = await ctx.schema(index);
+      text = `${index} · ${describePlacement(schema)}`;
+    } catch { /* the view reports a schema that cannot be read; the footer stays blank */ }
+  }
+  if (index === state.index) node.textContent = text;
+}
+
+function describePlacement(schema) {
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const shards = count(schema.shards || 1, 'shard', 'shards');
+  if (!schema.shard_nodes) return `${shards} · not placed on named nodes`;
+  // One node per shard, or a list of copies per shard.
+  const placed = schema.shard_nodes.map((nodes) => [].concat(nodes));
+  const nodes = new Set(placed.flat()).size;
+  const copies = Math.max(...placed.map((p) => p.length));
+  return `${shards} · ${count(copies, 'copy', 'copies')} · ${count(nodes, 'node', 'nodes')}`;
 }
 
 // ----------------------------------------------------------------- router --
@@ -162,12 +194,18 @@ async function renderView(name) {
   }
   const token = ++renderToken;
   clear(root);
+  // Each mount gets a node of its own. A view still waiting for its schema when
+  // the tab changes goes on to append its panels, and it must be appending them
+  // to something no longer on the page. It is also what a view checks to know
+  // it has been left: `#main` itself is always connected.
+  const own = el('div');
+  root.append(own);
   try {
-    await view.mount(root, ctx);
+    await view.mount(own, ctx);
   } catch (err) {
     if (token !== renderToken) return;
-    clear(root);
-    root.append(errorBox(err));
+    clear(own);
+    own.append(errorBox(err));
   }
 }
 

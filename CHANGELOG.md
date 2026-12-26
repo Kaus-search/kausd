@@ -7,6 +7,41 @@ you.
 
 ## Unreleased
 
+### `/readyz` said recovery was covered when it was not
+
+`checkpoint` in `GET /readyz` was the writer's live offset and the current
+time. Both look like a snapshot's offset and age, so an index that had never
+been snapshotted reported a snapshot taken a moment ago that covered
+everything, and the dashboard repeated it as fact (#50).
+
+It is now what the last published snapshot of each shard covers. `taken_at` is
+the oldest of those, and `null` when there is none; a new `replay` counts the
+events a restart would read back from the log. **A client that parses
+`taken_at` as a plain integer has to accept `null`.**
+
+`kaus_search_duration_seconds` was recorded from a whole number of
+milliseconds, so a search faster than one was recorded as zero (#51). It is
+the measured time now, taken on the node that answered the request.
+
+An index whose `id_field` is not `id` refused the documents its own schema
+describes on the native write routes: `{"sku": "s1"}` was "missing field
+`id`". `_doc`, `_bulk` and `_update`'s `upsert` accept the declared field, and
+still accept `id`.
+
+### The dashboard rendered cleanly and said things that were not so
+
+Eight of them, found by one person using it (#52 to #59): token slices cut by
+UTF-16 unit instead of byte, which garbled every non-ASCII sample; two views on
+the page at once after a quick tab switch; Overview polling forever after it
+was left; editors holding the previous index's document; a ranking run compared
+with a run that did not exist, and not compared when the mode changed; an `id`
+field invented for an index that calls it something else; a caption outside its
+card; and a footer that said "single node" whatever the deployment. The footer
+now gives the selected index's placement.
+
+The dashboard had no test of any kind. `scripts/dashboard-check.mjs` drives it
+in a browser in CI, and every check in it fails against the previous dashboard.
+
 ### The Helm chart installed a kausd seven releases old
 
 `helm install kaus deploy/helm/kaus`, the command `docs/deployment.md`

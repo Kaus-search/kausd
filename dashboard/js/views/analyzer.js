@@ -93,12 +93,13 @@ function renderTokens(text, data, request) {
     el('span', { class: 'm', text: `pos ${t.position} · ${t.start_offset}–${t.end_offset}` }),
   ])));
 
+  const slice = byteSlicer(text);
   const rows = tokens.map((t) => el('tr', {}, [
     el('td', { class: 'num mono', text: String(t.position) }),
     el('td', { class: 'mono', text: t.token }),
     el('td', { class: 'num mono', text: String(t.start_offset) }),
     el('td', { class: 'num mono', text: String(t.end_offset) }),
-    el('td', { class: 'mono tiny', text: text.slice(t.start_offset, t.end_offset) }),
+    el('td', { class: 'mono tiny', text: slice(t.start_offset, t.end_offset) }),
     el('td', { class: 'num mono tiny', text: String([...t.token].length) }),
   ]));
 
@@ -125,21 +126,26 @@ function renderTokens(text, data, request) {
   ]);
 }
 
+/** Slice by UTF-8 byte offset, which is what the engine reports. `String.slice` counts UTF-16 units. */
+function byteSlicer(text) {
+  const bytes = new TextEncoder().encode(text);
+  const decoder = new TextDecoder();
+  return (start, end) => decoder.decode(bytes.subarray(start, end));
+}
+
 /** The input with each token's span marked, so a dropped character is visible. */
 function highlightOffsets(text, tokens) {
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  const bytes = encoder.encode(text);
+  const slice = byteSlicer(text);
   let html = '';
   let cursor = 0;
   const sorted = [...tokens].sort((a, b) => a.start_offset - b.start_offset);
   for (const t of sorted) {
     if (t.start_offset < cursor) continue;
-    html += `<span class="muted">${escapeHtml(decoder.decode(bytes.slice(cursor, t.start_offset)))}</span>`;
-    html += `<span style="background:var(--accent-bg);border-bottom:2px solid var(--accent)">${escapeHtml(decoder.decode(bytes.slice(t.start_offset, t.end_offset)))}</span>`;
+    html += `<span class="muted">${escapeHtml(slice(cursor, t.start_offset))}</span>`;
+    html += `<span style="background:var(--accent-bg);border-bottom:2px solid var(--accent)">${escapeHtml(slice(t.start_offset, t.end_offset))}</span>`;
     cursor = t.end_offset;
   }
-  html += `<span class="muted">${escapeHtml(decoder.decode(bytes.slice(cursor)))}</span>`;
+  html += `<span class="muted">${escapeHtml(slice(cursor))}</span>`;
   return el('div', {
     class: 'mono',
     style: 'font-size:15px;line-height:2;word-break:break-word;background:var(--panel-2);padding:9px 11px;border-radius:6px',

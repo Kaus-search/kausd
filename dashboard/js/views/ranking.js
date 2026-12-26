@@ -10,12 +10,16 @@ import {
   el, panel, table, clear, fmtInt, fmtNum, fmtMs, errorBox, empty, jsonBlock, pretty,
 } from '../dom.js';
 import { api } from '../api.js';
+import { perIndex } from '../session.js';
 import { Editor, editorFoot } from '../editor.js';
 import { RANK_FEATURES, EXPR_SNIPPETS, roles, homeFeedRequest } from '../examples.js';
 
-/** The last run, kept so the next one can be compared against it. */
-let baseline = null;     // {expr, hits: [{id, score}], mode}
-let session = null;      // {expr, params, base, size, mode}
+/**
+ * Per index, because a before/after across two indices compares nothing.
+ * `inputs` is what the editors held; `baseline` is the last run, kept so the
+ * next one can be compared against it.
+ */
+const sessions = perIndex();   // {inputs: {expr, params, base, size, mode}, baseline: {inputs, hits, ...}}
 
 export default {
   id: 'ranking',
@@ -36,7 +40,8 @@ export default {
       size: 10,
       mode: 'replace',
     };
-    const start = session || defaults;
+    const session = sessions(index);
+    const start = session.inputs || defaults;
 
     const output = el('div');
     const snippets = el('div', { class: 'stack' });
@@ -67,7 +72,7 @@ export default {
             }),
             el('button', {
               class: 'chip', text: 'clear baseline',
-              onclick: () => { baseline = null; clear(output); output.append(empty('Baseline cleared. The next run becomes the new before.')); },
+              onclick: () => { session.baseline = null; clear(output); output.append(empty('Baseline cleared. The next run becomes the new before.')); },
             }),
           ]),
           el('div', { class: 'row', style: 'margin-top:10px' }, [
@@ -99,7 +104,7 @@ export default {
       if (!expr) { show(errorBox({ name: 'expr', message: 'the expression is empty' })); return; }
 
       const size = Math.max(1, Math.min(200, Number(sizeInput.value) || 10));
-      session = { expr, base: baseEditor.get(), params: paramsEditor.get(), size, mode: modeSelect.value };
+      session.inputs = { expr, base: baseEditor.get(), params: paramsEditor.get(), size, mode: modeSelect.value };
 
       const body = {
         query: { type: 'script_score', query: base, expr, mode: modeSelect.value },
@@ -116,15 +121,18 @@ export default {
         const clientMs = performance.now() - started;
         const current = {
           expr,
-          mode: modeSelect.value,
+          mode: body.query.mode,
+          // Re-encoded, so reindenting an editor is not a change.
+          base: JSON.stringify(base),
+          params: JSON.stringify(params),
           hits: data.hits.map((h) => ({ id: h.id, score: h.score, source: h.source })),
           took_ms: data.took_ms,
           total: data.total,
           timed_out: data.timed_out,
           clientMs,
         };
-        show(renderRun(current, baseline, body));
-        baseline = current;
+        show(renderRun(current, session.baseline, body));
+        session.baseline = current;
       } catch (err) {
         show(errorBox(err));
       } finally {
@@ -173,8 +181,14 @@ function drawSnippets(node, editor, schema) {
   ]));
 }
 
+/** Everything a score depends on that the request decides. */
+const SCORING_INPUTS = { expr: 'expression', mode: 'mode', base: 'base query', params: 'params' };
+
 function renderRun(current, before, request) {
-  const changed = before && before.expr !== current.expr;
+  const differs = before
+    ? Object.keys(SCORING_INPUTS).filter((key) => before[key] !== current[key])
+    : [];
+  const changed = differs.length > 0;
   const wrap = el('div', { class: 'stack' });
 
   wrap.append(panel('Scores', [
@@ -185,14 +199,17 @@ function renderRun(current, before, request) {
       el('span', { class: 'pill', html: `<span class="dot"></span>mode ${current.mode}` }),
       current.timed_out ? el('span', { class: 'pill pill-warn', html: '<span class="dot"></span>timed_out' }) : null,
       changed
-        ? el('span', { class: 'pill pill-ok', html: '<span class="dot"></span>expression changed — comparing' })
-        : el('span', { class: 'pill', html: '<span class="dot"></span>same expression as the last run' }),
+        ? el('span', { class: 'pill pill-ok', html: `<span class="dot"></span>${differs.map((key) => SCORING_INPUTS[key]).join(', ')} changed — comparing` })
+        : null,
+      before && !changed
+        ? el('span', { class: 'pill', html: '<span class="dot"></span>same inputs as the last run' })
+        : null,
     ]),
     changed ? comparison(before, current) : single(current),
     el('details', { class: 'src' }, [el('summary', { text: 'request sent' }), jsonBlock(request)]),
   ]));
 
-  if (changed) {
+  if (differs.includes('expr')) {
     wrap.append(panel('Expression before / after', [
       el('div', { class: 'grid cols-2' }, [
         el('div', {}, [
@@ -221,7 +238,7 @@ function single(current) {
     ])]),
   ]));
   return el('div', {}, [
-    el('p', { class: 'panel-note tiny', text: 'Edit the expression and run again to get a before/after.' }),
+    el('p', { class: 'panel-note tiny', text: 'Change the expression, mode, base query or params and run again to get a before/after.' }),
     current.hits.length ? table([{ label: '#', num: true }, 'id', { label: 'score', num: true }, 'relative'], rows) : empty('No hits.'),
   ]);
 }

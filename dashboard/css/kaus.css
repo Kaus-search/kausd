@@ -218,7 +218,7 @@ main { padding: 14px; max-width: 1500px; margin: 0 auto; }
   display: block; margin-bottom: 3px;
 }
 .stat .v { font-family: var(--mono); font-size: 19px; font-weight: 600; letter-spacing: -.01em; }
-.stat .sub { font-family: var(--mono); font-size: 11px; color: var(--faint); margin-top: 2px; }
+.stat .sub { font-family: var(--mono); font-size: 11px; color: var(--faint); margin-top: 2px; overflow-wrap: anywhere; }
 .stat.ok   .v { color: var(--ok); }
 .stat.err  .v { color: var(--err); }
 .stat.warn .v { color: var(--warn); }

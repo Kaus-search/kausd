@@ -6,9 +6,10 @@ import {
   el, panel, table, clear, fmtInt, fmtMs, errorBox, okBox, empty, jsonBlock, pretty, truncate,
 } from '../dom.js';
 import { api } from '../api.js';
+import { perIndex } from '../session.js';
 import { Editor, editorFoot } from '../editor.js';
 
-let lastDoc = null;
+const sessions = perIndex();   // {doc}
 
 export default {
   id: 'documents',
@@ -21,6 +22,7 @@ export default {
     let info;
     try { info = await ctx.schema(); } catch (err) { root.append(errorBox(err)); return; }
     const idField = info.schema.id_field || 'id';
+    const session = sessions(index);
 
     const getOut = el('div');
     const mgetOut = el('div');
@@ -29,8 +31,8 @@ export default {
     const idInput = el('input', { type: 'text', placeholder: 'document id', 'aria-label': 'document id' });
     const idsInput = el('input', { type: 'text', placeholder: 'p1, p2, p3', style: 'flex:1', 'aria-label': 'document ids' });
 
-    const starter = lastDoc || pretty(skeleton(info.schema));
-    const docEditor = new Editor({ language: 'json', rows: 14, value: starter, onRun: () => indexDoc(), onChange: (v) => { lastDoc = v; } });
+    const starter = session.doc || pretty(skeleton(info.schema));
+    const docEditor = new Editor({ language: 'json', rows: 14, value: starter, onRun: () => indexDoc(), onChange: (v) => { session.doc = v; } });
     const updateEditor = new Editor({
       language: 'json', rows: 8,
       value: pretty({ id: '', ops: [{ kind: 'set', field: 'title', value: 'hello again' }] }),
@@ -89,6 +91,15 @@ export default {
     mgetOut.append(empty('No ids requested.'));
     writeOut.append(empty('No write yet.'));
 
+    /** A stored document as the body that would write it again. */
+    function asDocument({ id, source }) {
+      const doc = { [idField]: id, ...source };
+      // The stored body carries `id` whatever the schema calls it. Shown here it
+      // would read as a field the index does not have.
+      if (idField !== 'id') delete doc.id;
+      return pretty(doc);
+    }
+
     async function pick() {
       clear(getOut);
       try {
@@ -112,8 +123,8 @@ export default {
             el('span', { class: 'pill', html: `<span class="dot"></span>${fmtMs(ms)}` }),
           ]),
           el('div', { class: 'row tight', style: 'margin-bottom:6px' }, [
-            el('button', { class: 'chip', text: 'load into the editor', onclick: () => docEditor.set(pretty({ id: data.id, ...data.source })) }),
-            el('button', { class: 'chip', text: 'compare-and-set on this version', onclick: () => { ifVersion.value = String(data.version); docEditor.set(pretty({ id: data.id, ...data.source })); } }),
+            el('button', { class: 'chip', text: 'load into the editor', onclick: () => docEditor.set(asDocument(data)) }),
+            el('button', { class: 'chip', text: 'compare-and-set on this version', onclick: () => { ifVersion.value = String(data.version); docEditor.set(asDocument(data)); } }),
           ]),
           jsonBlock(data.source),
         );
@@ -165,7 +176,7 @@ export default {
         writeOut.append(okBox(`${status} ${data.result} · id ${data.id} · offset ${data.offset}${data.version !== undefined ? ` · version ${data.version}` : ''} · ${fmtMs(ms)}`));
         writeOut.append(jsonBlock(data));
         ctx.invalidate(index);
-        if (doc.id) { idInput.value = doc.id; await getDoc(); }
+        if (data.id) { idInput.value = data.id; await getDoc(); }
       } catch (err) { writeOut.append(errorBox(err)); }
     }
 

@@ -18,7 +18,8 @@ pub use stores::{MemCounters, MemDocs};
 
 use crate::engine::{
     AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
-    ExplainResponse, ExprEngine, IndexInfo, IndexStats, NullLog, StoredDoc, WriteAck, WriteLog,
+    ExplainResponse, ExprEngine, IndexInfo, IndexStats, NullLog, SnapshotCoverage, StoredDoc,
+    WriteAck, WriteLog,
 };
 use crate::exprs::KausExprEngine;
 use kaus_core::event::{Checkpoint, UpdateOp};
@@ -122,6 +123,8 @@ pub struct MemEngine {
     /// a toy store; the server turns it off and drives commits on a timer.
     auto_commit: AtomicBool,
     data_dir: Option<PathBuf>,
+    /// The last snapshot taken or restored.
+    last_snapshot: RwLock<Option<Checkpoint>>,
 }
 
 impl Default for MemEngine {
@@ -139,6 +142,7 @@ impl MemEngine {
             ready: AtomicBool::new(true),
             auto_commit: AtomicBool::new(true),
             data_dir: None,
+            last_snapshot: RwLock::new(None),
         }
     }
 
@@ -381,6 +385,7 @@ impl MemEngine {
             dir.join("checkpoint.json"),
             serde_json::to_vec(&cp).map_err(|e| KausError::Storage(e.to_string()))?,
         )?;
+        *self.last_snapshot.write().expect("snapshot lock") = Some(cp);
         Ok(())
     }
 
@@ -414,7 +419,10 @@ impl MemEngine {
         let cp_path = dir.join("checkpoint.json");
         if cp_path.exists() {
             let bytes = std::fs::read(cp_path)?;
-            return serde_json::from_slice(&bytes).map_err(|e| KausError::Storage(e.to_string()));
+            let cp: Checkpoint =
+                serde_json::from_slice(&bytes).map_err(|e| KausError::Storage(e.to_string()))?;
+            *self.last_snapshot.write().expect("snapshot lock") = Some(cp.clone());
+            return Ok(cp);
         }
         Ok(Checkpoint::default())
     }
@@ -912,6 +920,13 @@ impl Engine for MemEngine {
             offsets,
             taken_at: now_ms(),
         }
+    }
+
+    fn last_snapshot(&self) -> SnapshotCoverage {
+        let mut coverage = SnapshotCoverage::default();
+        let last = self.last_snapshot.read().expect("snapshot lock").clone();
+        coverage.add("wal", last.as_ref(), self.log.next_offset());
+        coverage
     }
 }
 

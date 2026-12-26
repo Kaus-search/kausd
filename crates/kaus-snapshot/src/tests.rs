@@ -176,6 +176,11 @@ fn round_trips_all_three_stores_and_the_checkpoint() {
     sys.writer.drain(&mut source).unwrap();
 
     let before = sys.observable();
+    assert_eq!(
+        sys.snapshotter.last_checkpoint(),
+        None,
+        "24 events applied is not a snapshot"
+    );
     let id = sys.snapshotter.snapshot_now().unwrap();
     assert_eq!(sys.snapshotter.list().unwrap(), vec![id.clone()]);
 
@@ -188,6 +193,7 @@ fn round_trips_all_three_stores_and_the_checkpoint() {
         Some(sys.writer.next_offset())
     );
     assert!(cp.taken_at > 0);
+    assert_eq!(sys.snapshotter.last_checkpoint(), Some(cp.clone()));
 
     // Throw everything away and restore into fresh stores.
     drop(sys);
@@ -197,6 +203,11 @@ fn round_trips_all_three_stores_and_the_checkpoint() {
         .unwrap()
         .expect("a snapshot exists");
     assert_eq!(restored_cp, cp);
+    assert_eq!(
+        restorer.last_checkpoint(),
+        Some(cp),
+        "a restart must still know when the snapshot was taken"
+    );
 
     let after = Booted::boot(
         &tmp.path().join("snapshots"),

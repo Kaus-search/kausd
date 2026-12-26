@@ -185,6 +185,9 @@ cargo run --release --bin kausd -- --data-dir /tmp/kaus --addr 127.0.0.1:8080
 # edit dashboard/js/views/search.js, reload
 ```
 
+`scripts/dashboard-check.mjs` drives it in a real browser against a running
+`kausd`, and CI runs it. Its header says how.
+
 ```
 dashboard/
   index.html            the shell: header, tabs, main, status bar
@@ -193,11 +196,13 @@ dashboard/
   js/api.js             the HTTP client and the Prometheus text parser
   js/dom.js             element helpers, formatting, the JSON/expression highlighters
   js/editor.js          the editor: a textarea over a highlighted <pre>
+  js/session.js         what a view remembers, kept apart per index
   js/examples.js        the query, aggregation and analyzer libraries
   js/views/*.js         one module per view, each exporting `{ id, title, mount }`
 ```
 
-A view is a module with `mount(root, ctx)`. `ctx` carries the selected index, a
+A view is a module with `mount(root, ctx)`. `root` is a node of its own, detached
+when the view is left, so `root.isConnected` is how a view with a timer knows to stop. `ctx` carries the selected index, a
 cached `schema()`, `invalidate()`, `reloadIndices()`, `setIndex()` and `rerender()`.
 Adding a view means adding the module, importing it in `app.js`, and adding a link
 to the tab bar in `index.html`.
