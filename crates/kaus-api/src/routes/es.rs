@@ -578,6 +578,64 @@ pub async fn delete_index_template(
     Ok(Json(json!({"acknowledged": true})))
 }
 
+fn component_entry(name: &str, body: &Value) -> Value {
+    json!({"name": name, "component_template": body})
+}
+
+fn no_component(name: &str) -> ApiError {
+    ApiError::from(KausError::IndexNotFound(format!(
+        "no component template [{name}]"
+    )))
+}
+
+/// `PUT /_component_template/{name}`
+pub async fn put_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    state
+        .templates
+        .put_component(&name, serde_json::from_slice(&body)?)?;
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// `GET /_component_template/{name}`
+pub async fn get_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let body = state
+        .templates
+        .component(&name)
+        .ok_or_else(|| no_component(&name))?;
+    Ok(Json(
+        json!({"component_templates": [component_entry(&name, &body)]}),
+    ))
+}
+
+/// `GET /_component_template`
+pub async fn get_component_templates(State(state): State<AppState>) -> Json<Value> {
+    let all: Vec<Value> = state
+        .templates
+        .components()
+        .iter()
+        .map(|(name, body)| component_entry(name, body))
+        .collect();
+    Json(json!({ "component_templates": all }))
+}
+
+/// `DELETE /_component_template/{name}`
+pub async fn delete_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !state.templates.delete_component(&name)? {
+        return Err(no_component(&name));
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
 /// Create `index` from the template that governs it, if it is not there yet.
 ///
 /// Kaus does not create an index because something wrote to it: a schema

@@ -35,6 +35,16 @@ single-word synonyms are built now. Any other says what stopped it.
 
 `_analyze` refused an index's own analyzers as unknown. It runs them.
 
+### Templates made of parts, and a shard count that was ignored
+
+`/_component_template` registers a piece of an index template, and
+`composed_of` names the pieces one is made from. `composed_of` used to be
+accepted and ignored, so an index born from such a template was missing
+whatever its pieces declared. A name that is not registered is an error now.
+
+`{"settings": {"number_of_shards": 4}}` made one shard. Only the spellings with
+`index` in them were read. All three are.
+
 ### `/readyz` said recovery was covered when it was not
 
 `checkpoint` in `GET /readyz` was the writer's live offset and the current

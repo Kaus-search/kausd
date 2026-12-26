@@ -384,3 +384,20 @@ fn a_field_naming_no_analyzer_gets_the_one_called_default() {
     let title = t.schema.fields.iter().find(|f| f.name == "title").unwrap();
     assert!(matches!(&title.ftype, FieldType::Text { analyzer, .. } if analyzer == "default"));
 }
+
+#[test]
+fn the_shard_count_is_read_however_it_is_spelled() {
+    for settings in [
+        json!({"number_of_shards": 3}),
+        json!({"index.number_of_shards": "3"}),
+        json!({"index": {"number_of_shards": 3}}),
+    ] {
+        let t = translate(
+            "x",
+            "id",
+            &json!({"settings": settings, "mappings": {"properties": {}}}),
+        )
+        .expect("translate");
+        assert_eq!(t.schema.shards, 3, "{settings}");
+    }
+}

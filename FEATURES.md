@@ -1356,8 +1356,11 @@ The subset, stated plainly:
 - Rollover needs the write index's shards to be on the node taking the call.
   Measuring one reads its statistics, which no single node reports for an index
   spread across machines. The refusal names the shards it cannot see.
-- Component templates (`composed_of`) are not implemented. A template here is
-  whole.
+- A template may be `composed_of` component templates
+  (`PUT|GET|DELETE /_component_template/{name}`), merged when an index is made:
+  in the order listed, the template's own part last, and a field defined twice
+  taken whole from the later one. A part that does not exist, that would break a
+  template using it, or that is deleted while one still does, is refused.
 
 `PUT /{index}`, an index born from a template, and the index a rollover starts
 all go through the same path as `PUT /v1/indices/{index}`: the schema is sent to
@@ -1606,8 +1609,6 @@ No quantisation of a *stored* vector: a `dense_vector` fast field is `f32`, so a
 No suggesters or "did you mean". Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
-index names the indices there are and refuses. No component templates — an
-[index template](#index-templates-and-rollover) is whole and cannot be composed
-from pieces. No named time zone on a histogram, only a fixed offset, and
+index names the indices there are and refuses. No named time zone on a histogram, only a fixed offset, and
 no sub-aggregations other than under `terms`, `filter` and `filters`. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).

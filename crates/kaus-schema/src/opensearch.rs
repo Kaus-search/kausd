@@ -130,26 +130,83 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
     })
 }
 
+/// Index settings as one tree, whichever way they were spelled.
+///
+/// OpenSearch takes `number_of_shards`, `index.number_of_shards` and
+/// `index: { number_of_shards }` for the same setting, and a dotted key at any
+/// depth. Reading one spelling and not another is silent: the index is created,
+/// with the default.
+#[must_use]
+pub fn index_settings(settings: &Value) -> Value {
+    let mut root = Value::Object(serde_json::Map::new());
+    spread(settings, &mut root);
+    let Value::Object(mut tree) = root else {
+        unreachable!("spread keeps the root an object")
+    };
+    if let Some(index) = tree.remove("index") {
+        let mut merged = Value::Object(tree);
+        merge(&mut merged, index);
+        return merged;
+    }
+    Value::Object(tree)
+}
+
+/// Copy `from` into `into`, giving each part of a dotted key its own level.
+fn spread(from: &Value, into: &mut Value) {
+    let Some(entries) = from.as_object() else {
+        return;
+    };
+    for (key, value) in entries {
+        let mut nested = if value.is_object() {
+            let mut inner = Value::Object(serde_json::Map::new());
+            spread(value, &mut inner);
+            inner
+        } else {
+            value.clone()
+        };
+        for part in key.rsplit('.') {
+            let mut level = serde_json::Map::new();
+            level.insert(part.to_string(), nested);
+            nested = Value::Object(level);
+        }
+        merge(into, nested);
+    }
+}
+
+/// Lay `over` on `base`: objects are merged key by key, and anything else in
+/// `over` replaces what was there.
+pub fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                match base.get_mut(&key) {
+                    Some(existing) => merge(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, over) => *base = over,
+    }
+}
+
 /// `number_of_shards` out of an OpenSearch create-index body, and the field a
 /// `_routing` path names if one is set.
 ///
 /// A mapping arrives with the settings that were used to create the index, and
 /// the shard count there is a real decision someone made about their data, not
-/// a detail to drop on the floor. Both the flat (`index.number_of_shards`) and
-/// nested (`index: { number_of_shards }`) spellings are accepted, because
-/// OpenSearch accepts both and a mapping exported from a live index uses the
-/// nested one.
+/// a detail to drop on the floor. [`index_settings`] reads whichever spelling it
+/// came in.
 ///
 /// `number_of_replicas` is deliberately not read: a Kaus replica is a whole
 /// copy of the index, configured by how many nodes follow the log, so the
 /// number in an OpenSearch mapping would not mean the same thing.
 fn routing_from_settings(body: &Value) -> (usize, Option<String>) {
-    let settings = body.get("settings");
+    let settings = body.get("settings").map(index_settings);
     let shards = settings
-        .and_then(|s| {
-            s.get("index.number_of_shards")
-                .or_else(|| s.get("index").and_then(|i| i.get("number_of_shards")))
-        })
+        .as_ref()
+        .and_then(|s| s.get("number_of_shards"))
         // OpenSearch writes this as a string at least as often as a number.
         .and_then(|v| {
             v.as_u64()

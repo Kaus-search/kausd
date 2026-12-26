@@ -13,6 +13,12 @@
 //! difference. Someone has said in advance what an index of this name should
 //! be, so creating one is following an instruction rather than guessing.
 //!
+//! Templates for different series tend to say the same things: the same three
+//! fields, the same shard count. Those can be registered once as *component*
+//! templates, and an index template names the ones it is composed of. The
+//! merging happens when an index is made, so changing a part changes every
+//! index born afterwards and none born before.
+//!
 //! Like aliases, templates are small, change rarely and are consulted on write
 //! paths, so they live in memory behind a lock and are written through to one
 //! JSON file beside `aliases.json`.
@@ -29,6 +35,10 @@ use serde_json::{json, Value};
 struct Stored {
     /// name -> the template body exactly as it was sent.
     templates: BTreeMap<String, Value>,
+    /// name -> a part that templates are composed of. Absent from a file
+    /// written before there were any.
+    #[serde(default)]
+    components: BTreeMap<String, Value>,
 }
 
 #[derive(Debug)]
@@ -72,8 +82,17 @@ impl Templates {
         // cannot represent is refused by whoever is registering it rather than
         // at the midnight when the first index matching it is written to and a
         // log shipper is the only thing awake to hear about it.
-        apply(name, &body)?;
         let mut state = self.state.write().expect("templates lock");
+        let absent = missing_parts(&state, &body);
+        if !absent.is_empty() {
+            return Err(KausError::BadRequest(format!(
+                "`composed_of` names component templates that do not exist: {}. \
+                 Register them first, or list the ones that may be absent under \
+                 `ignore_missing_component_templates`",
+                absent.join(", ")
+            )));
+        }
+        apply(name, &composed(&state, &body))?;
         state.templates.insert(name.to_string(), body);
         self.persist(&state)
     }
@@ -101,7 +120,78 @@ impl Templates {
         Ok(had)
     }
 
-    /// The template that governs an index of this name, if any.
+    /// Store a component template, replacing any of that name.
+    ///
+    /// Every index template built on it is checked with the new part in place.
+    /// The next index one of them creates is made from it, and a part that
+    /// breaks one should be refused here rather than then.
+    pub fn put_component(&self, name: &str, body: Value) -> Result<()> {
+        validate_component(name, &body)?;
+        let mut alone = body.clone();
+        if let Some(template) = alone.get_mut("template").and_then(Value::as_object_mut) {
+            // Placement and routing may refer to fields and shards that
+            // another part declares, so they are only checked in company.
+            template.remove("kaus");
+        }
+        apply(name, &alone)?;
+
+        let mut state = self.state.write().expect("templates lock");
+        let mut next = state.clone();
+        next.components.insert(name.to_string(), body);
+        for (user, template) in &next.templates {
+            if parts_of(template).contains(&name) {
+                apply(user, &composed(&next, template)).map_err(|e| {
+                    KausError::BadRequest(format!(
+                        "this would break index template `{user}`, which is composed of \
+                         `{name}`: {e}"
+                    ))
+                })?;
+            }
+        }
+        self.persist(&next)?;
+        *state = next;
+        Ok(())
+    }
+
+    pub fn component(&self, name: &str) -> Option<Value> {
+        let state = self.state.read().expect("templates lock");
+        state.components.get(name).cloned()
+    }
+
+    pub fn components(&self) -> BTreeMap<String, Value> {
+        self.state
+            .read()
+            .expect("templates lock")
+            .components
+            .clone()
+    }
+
+    /// Forget a component template. `false` if there was none of that name, and
+    /// an error while an index template still needs it.
+    pub fn delete_component(&self, name: &str) -> Result<bool> {
+        let mut state = self.state.write().expect("templates lock");
+        if !state.components.contains_key(name) {
+            return Ok(false);
+        }
+        let users: Vec<&str> = state
+            .templates
+            .iter()
+            .filter(|(_, t)| parts_of(t).contains(&name) && !may_be_missing(t).contains(&name))
+            .map(|(user, _)| user.as_str())
+            .collect();
+        if !users.is_empty() {
+            return Err(KausError::BadRequest(format!(
+                "component template `{name}` is still used by: {}",
+                users.join(", ")
+            )));
+        }
+        state.components.remove(name);
+        self.persist(&state)?;
+        Ok(true)
+    }
+
+    /// The template that governs an index of this name, if any, with the parts
+    /// it is composed of already merged in.
     ///
     /// Highest `priority` wins, and a template with no `priority` is priority
     /// zero, which is what Elasticsearch does. Two templates that match the
@@ -120,7 +210,7 @@ impl Templates {
             // maximum, so the comparison carries the name reversed to make the
             // first-sorting name win a tie.
             .max_by_key(|(name, body)| (priority_of(body), std::cmp::Reverse((*name).clone())))
-            .map(|(name, body)| (name.clone(), body.clone()))
+            .map(|(name, body)| (name.clone(), composed(&state, body)))
     }
 
     fn persist(&self, state: &Stored) -> Result<()> {
@@ -138,6 +228,129 @@ impl Templates {
             .map_err(|e| KausError::Internal(format!("cannot rename {}: {e}", tmp.display())))?;
         Ok(())
     }
+}
+
+fn strings<'a>(body: &'a Value, key: &str) -> Vec<&'a str> {
+    body.get(key)
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// The component templates this one is made from, in the order they apply.
+fn parts_of(body: &Value) -> Vec<&str> {
+    strings(body, "composed_of")
+}
+
+fn may_be_missing(body: &Value) -> Vec<&str> {
+    strings(body, "ignore_missing_component_templates")
+}
+
+fn missing_parts<'a>(state: &Stored, body: &'a Value) -> Vec<&'a str> {
+    let excused = may_be_missing(body);
+    parts_of(body)
+        .into_iter()
+        .filter(|p| !state.components.contains_key(*p) && !excused.contains(p))
+        .collect()
+}
+
+/// A template with its parts merged in: each in the order `composed_of` lists
+/// them, a later one winning, and the template's own words last of all.
+fn composed(state: &Stored, body: &Value) -> Value {
+    let parts = parts_of(body);
+    if parts.is_empty() {
+        return body.clone();
+    }
+    let mut merged = json!({});
+    let layers = parts
+        .into_iter()
+        .filter_map(|p| state.components.get(p))
+        .chain(std::iter::once(body))
+        .filter_map(|layer| layer.get("template"));
+    for layer in layers {
+        lay_over(&mut merged, layer);
+    }
+    let mut out = body.clone();
+    out["template"] = merged;
+    out
+}
+
+/// Lay one `template` object over what the parts before it came to.
+fn lay_over(merged: &mut Value, layer: &Value) {
+    let Some(layer) = layer.as_object() else {
+        return;
+    };
+    for (key, value) in layer {
+        match key.as_str() {
+            // One spelling first, or `number_of_shards` in one part and
+            // `index.number_of_shards` in the next would both survive.
+            "settings" => kaus_schema::opensearch::merge(
+                &mut merged["settings"],
+                kaus_schema::opensearch::index_settings(value),
+            ),
+            "mappings" => lay_mappings(&mut merged["mappings"], value),
+            // By name: an alias or a `kaus` setting defined twice is the later
+            // one whole, not a mixture of two.
+            _ => match (merged[key].as_object_mut(), value.as_object()) {
+                (Some(base), Some(over)) => {
+                    base.extend(over.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                _ => merged[key] = value.clone(),
+            },
+        }
+    }
+}
+
+/// Mappings merge through their objects, down to the fields, and a field
+/// defined twice is the later definition whole. Mixing the options of two
+/// definitions would make a field neither part describes.
+fn lay_mappings(base: &mut Value, over: &Value) {
+    let (Some(from), true) = (over.as_object(), base.is_object()) else {
+        *base = over.clone();
+        return;
+    };
+    for (key, value) in from {
+        if key != "properties" || !base["properties"].is_object() {
+            base[key] = value.clone();
+            continue;
+        }
+        for (field, spec) in value.as_object().into_iter().flatten() {
+            let existing = &mut base["properties"][field];
+            let both_objects =
+                existing.get("properties").is_some() && spec.get("properties").is_some();
+            if both_objects {
+                lay_mappings(existing, spec);
+            } else {
+                *existing = spec.clone();
+            }
+        }
+    }
+}
+
+fn validate_component(name: &str, body: &Value) -> Result<()> {
+    if name.starts_with('_') {
+        return Err(KausError::BadRequest(format!(
+            "`{name}` cannot be a component template name: a leading underscore is \
+             reserved for Kaus's own paths"
+        )));
+    }
+    if !body.get("template").is_some_and(Value::is_object) {
+        return Err(KausError::BadRequest(
+            "a component template needs `template`, an object holding `settings`, \
+             `mappings` and `aliases`"
+                .into(),
+        ));
+    }
+    // Which indices it reaches is the index template's to say. Accepting these
+    // here would look like it had been said.
+    for key in ["index_patterns", "composed_of", "priority"] {
+        if body.get(key).is_some() {
+            return Err(KausError::BadRequest(format!(
+                "`{key}` belongs to an index template, not to a component template"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a template that cannot mean anything, at registration rather than at
@@ -194,6 +407,18 @@ fn validate(name: &str, body: &Value) -> Result<()> {
         }
     }
 
+    for key in ["composed_of", "ignore_missing_component_templates"] {
+        let names = obj.get(key).map(|v| {
+            v.as_array()
+                .is_some_and(|a| a.iter().all(|n| n.as_str().is_some_and(|s| !s.is_empty())))
+        });
+        if names == Some(false) {
+            return Err(KausError::BadRequest(format!(
+                "`{key}` must be an array of component template names"
+            )));
+        }
+    }
+
     if let Some(t) = obj.get("template") {
         if !t.is_object() {
             return Err(KausError::BadRequest(
@@ -207,10 +432,7 @@ fn validate(name: &str, body: &Value) -> Result<()> {
 }
 
 fn patterns_of(body: &Value) -> Vec<&str> {
-    body.get("index_patterns")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default()
+    strings(body, "index_patterns")
 }
 
 fn priority_of(body: &Value) -> i64 {

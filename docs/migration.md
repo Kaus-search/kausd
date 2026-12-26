@@ -58,7 +58,7 @@ These routes exist at the same paths, on the same port as `/v1`.
 | Reads | `POST`/`GET /{index}/_search`, `POST`/`GET /{index}/_count` |
 | Scroll | `POST`/`GET /_search/scroll`, `DELETE /_search/scroll`, `DELETE /_search/scroll/{scroll_id}` |
 | Aliases | `GET /_alias`, `GET`/`HEAD /_alias/{name}`, `POST /_aliases`, `GET /{index}/_alias` |
-| Templates and rollover | `GET /_index_template`, `PUT`/`GET`/`DELETE /_index_template/{name}`, `POST /{index}/_rollover[/{new_index}]` |
+| Templates and rollover | `GET /_index_template`, `PUT`/`GET`/`DELETE /_index_template/{name}`, the same for `/_component_template`, `POST /{index}/_rollover[/{new_index}]` |
 | Cluster and cat | `GET /_cluster/health[/{index}]`, `GET /_cat/health`, `/_cat/indices`, `/_cat/shards`, `/_cat/nodes` |
 
 Query shapes that translate: `match` (with `operator`), `match_phrase`,

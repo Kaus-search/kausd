@@ -103,6 +103,24 @@ keyword even though the string `"info"` would have been inferred as analysed
 text; a `latency_ms` the template never mentions is inferred from its value as
 usual.
 
+**Component templates** — `PUT|GET|DELETE /_component_template/{name}` and
+`GET /_component_template`. A piece of a template, registered once and named by
+each index template that is made from it:
+
+```json
+PUT /_component_template/time   {"template": {"mappings": {"properties": {"at": {"type": "date"}}}}}
+PUT /_index_template/logs       {"index_patterns": ["logs-*"], "composed_of": ["time"],
+                                 "template": {"settings": {"number_of_shards": 4}}}
+```
+
+The pieces are merged in the order `composed_of` lists them, and the template's
+own `template` goes on last. Settings merge key by key, mappings merge field by
+field, and a field or an alias that two pieces define is the later definition
+whole. This happens when an index is created, so changing a piece changes the
+next index and none that exist. A name that is not registered is refused unless
+`ignore_missing_component_templates` lists it, and a piece cannot be deleted
+while a template needs it.
+
 Three Kaus-only keys live under `template.kaus`, named so they cannot be
 mistaken for anything Elasticsearch defines: `id_field`, the field holding the
 document id; `routing_field`, the field whose value decides a document's shard;
@@ -403,7 +421,6 @@ for exactly what it takes and what it refuses.
 | `more_like_this` | Not implemented. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
 | `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
-| `_component_template`, `composed_of` | Not implemented. An index template here is whole; it cannot be assembled from pieces registered separately. |
 | `max_primary_shard_size`, `max_primary_shard_docs` on a rollover | Kaus measures the whole index, not one shard of it. Use `max_size` and `max_docs`, which mean the index. |
 | A write to an index no template governs | Kaus will not invent a schema from whichever document arrived first. Create the index, or register a template that covers the name. |
 | Loops, `try`, `throw` in Painless | A Kaus expression is evaluated once per document and has no mutable state. `+=`, `++` and `--` as whole statements *are* taken: each one rebinds a name, which is something an expression can say. |
