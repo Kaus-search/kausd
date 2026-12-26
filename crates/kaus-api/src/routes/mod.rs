@@ -219,6 +219,13 @@ pub fn router(state: AppState) -> Router {
         // Index templates and rollover: what an index should be before one
         // exists, and when to start the next one. Both fixed paths, so they
         // go with the other fixed ones, before `/{index}` can swallow them.
+        .route("/_component_template", get(es::get_component_templates))
+        .route(
+            "/_component_template/{name}",
+            put(es::put_component_template)
+                .get(es::get_component_template)
+                .delete(es::delete_component_template),
+        )
         .route("/_index_template", get(es::get_index_templates))
         .route(
             "/_index_template/{name}",

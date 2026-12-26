@@ -26,11 +26,8 @@ impl Analysis {
 }
 
 pub(super) fn from_settings(body: &Value) -> Analysis {
-    let settings = body.get("settings");
-    let analysis = settings.and_then(|s| {
-        s.get("analysis")
-            .or_else(|| s.get("index").and_then(|i| i.get("analysis")))
-    });
+    let settings = body.get("settings").map(super::index_settings);
+    let analysis = settings.as_ref().and_then(|s| s.get("analysis"));
     let mut out = Analysis::default();
     let Some(analyzers) = analysis
         .and_then(|a| a.get("analyzer"))
