@@ -133,7 +133,7 @@ fn reject_unknown_schema_keys(raw: &serde_json::Value) -> Result<(), crate::erro
     ];
     const FIELD_COMMON: &[&str] = &["name", "type", "stored", "indexed", "fast", "multi"];
     const COUNTER: &[&str] = &["name", "type", "default"];
-    const ANALYZER: &[&str] = &["name", "base", "synonyms"];
+    const ANALYZER: &[&str] = &["name", "base", "synonyms", "stopwords"];
 
     fn per_type(ty: &str) -> &'static [&'static str] {
         match ty {
@@ -219,7 +219,7 @@ mod unknown_key_tests {
             "name": "x", "id_field": "b", "fields": fields,
             "counters": [{"name": "likes", "type": "i64", "default": 0}],
             "analyzers": [{"name": "syn", "base": "english",
-                           "synonyms": [["a", "b"]]}],
+                           "synonyms": [["a", "b"]], "stopwords": ["_english_"]}],
             "streaming": "h", "commit_interval_ms": 1000, "shards": 2,
             "routing_field": "b", "shard_nodes": [],
         });

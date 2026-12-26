@@ -71,16 +71,23 @@ Caveats:
 
 - **Stemming covers the eighteen Snowball languages**, under the names
   Elasticsearch uses (`english`, `french`, `german`, ...), so a mapping that
-  names one carries over. **There is still no stop-word removal, no synonym
-  expansion and no ASCII folding**, and the first of those is a deliberate
-  difference: Elasticsearch's language analyzers drop stop words and these do
-  not, so `the` is a term here and is not there. Matching is unaffected;
-  scores differ.
-- **Custom analyzers cannot be defined over HTTP.** `AnalyzerRegistry::register`
-  exists (`crates/kaus-analysis/src/registry.rs`) but no API route reaches it; a
-  schema can only *name* a built-in. Naming an unregistered analyzer is an error at
-  query time, not at index creation, because schema validation only checks that the
-  name is non-empty (`crates/kaus-schema/src/validate.rs:186`).
+  names one carries over. **There is no ASCII folding.** Stop words are
+  dropped only where asked: Elasticsearch's language analyzers drop them
+  unprompted and these do not, so by default `the` is a term here and is not
+  there. Matching is unaffected; scores differ.
+- **An index can define an analyzer**: a base (`standard` or a language) with
+  `stopwords`, `synonyms` or both, as `analyzers` in a native schema or
+  `settings.analysis` in an Elasticsearch one. Stop words are single words or a
+  whole list by name (`_english_` and twelve others), dropped when writing and
+  when searching. A phrase keeps the gap: `state of the art` does not match
+  `state art`. They are part of the index, so changing them means reindexing,
+  where changing synonyms does not. A `search_as_you_type` field refuses them.
+  An Elasticsearch definition using any other tokenizer or filter is reported
+  in `kaus_notes` on each field naming it, with the reason, and that field
+  falls back to `standard`.
+- Naming an analyzer that neither the engine nor the index has is an error at
+  query time, not at index creation: schema validation only checks that the name
+  is non-empty.
 - Replacing a registered analyzer does **not** re-analyse anything already indexed.
   The code logs a warning; treat it as a reindex.
 
@@ -1596,7 +1603,7 @@ What is not there:
 ### Other absences, for the avoidance of doubt
 
 No quantisation of a *stored* vector: a `dense_vector` fast field is `f32`, so a 768-dimension embedding costs 3 KB a document. The HNSW graph over it is quantised to `i8` -- 923 bytes a vector at 768 dimensions rather than 3,190, for 0.000 to 0.013 of recall@10 against the exhaustive scan -- but the column is left alone on purpose, because it is the brute-force oracle that recall is measured against and the exact answer the graph's candidates are rescored with. [docs/vector-search.md](docs/vector-search.md) has the scheme, the tables and what was rejected. The graph is also built on one thread, at 2,800 to 6,200 vectors a second depending on the dimension, so a freshly sealed segment answers `knn` by scanning until it lands.
-No suggesters or "did you mean". No stop words. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
+No suggesters or "did you mean". Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
 index names the indices there are and refuses. No component templates — an

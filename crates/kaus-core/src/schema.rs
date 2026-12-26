@@ -177,7 +177,7 @@ impl FieldDef {
 /// An analyzer this index defines, built on one that already exists.
 ///
 /// A field names this by name exactly as it would name a built-in, and the
-/// index writes with `base`. The synonyms are added only to the chain used
+/// index writes with `base`, less any stop words. The synonyms are added only to the chain used
 /// to compile a query, so the list can be changed by updating the mapping
 /// and the documents never have to be rewritten.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -196,6 +196,14 @@ pub struct AnalyzerDef {
     /// cannot make one token occupy the several positions a phrase occupies.
     #[serde(default)]
     pub synonyms: Vec<Vec<String>>,
+    /// Words this analyzer drops, when writing and when searching: single
+    /// words, or a whole list by name, `_english_`.
+    ///
+    /// Opt-in, because dropping a word somebody typed is hard to see from the
+    /// outside, and unlike the synonyms it is part of the index: changing the
+    /// list means reindexing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopwords: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,8 +217,8 @@ pub struct IndexSchema {
     pub counters: Vec<CounterDef>,
     /// Analyzers this index defines for itself, over the built-in ones.
     ///
-    /// The only thing one can add today is synonyms, and they are applied
-    /// when searching and not when indexing. See
+    /// One can add stop words, which are dropped on both sides, and synonyms,
+    /// which are applied when searching and not when indexing. See
     /// [ADR 0005](../../../docs/adr/0005-synonyms.md): expanding at index
     /// time would make the list unchangeable without a reindex, and would
     /// skew IDF so that the rarest member of a group scored like the
