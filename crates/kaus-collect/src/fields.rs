@@ -20,6 +20,7 @@
 //! here rounds: a sort on a date orders by the millisecond the document carries.
 
 use kaus_core::{IndexSchema, KausError, Result, Value};
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
@@ -185,6 +186,20 @@ pub fn value_of(ff: &SegmentFastFields, slot: usize, doc: u32) -> Value {
     }
 }
 
+/// A float as its bits. JSON has no infinity and no NaN, and the accumulators
+/// that cross between nodes hold both: an empty `min` is infinity.
+pub(crate) mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(v.to_bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        u64::deserialize(d).map(f64::from_bits)
+    }
+}
+
 /// A bucket or group key: one value of a fast field, typed.
 ///
 /// `Ord` is a total order used for deterministic tie-breaking. Numeric variants
@@ -192,12 +207,12 @@ pub fn value_of(ff: &SegmentFastFields, slot: usize, doc: u32) -> Value {
 /// compare lexicographically, and the variants themselves are ranked when the types
 /// differ — a field whose column type differs between segments still produces one
 /// stable order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AggKey {
     Bool(bool),
     I64(i64),
     U64(u64),
-    F64(f64),
+    F64(#[serde(with = "f64_bits")] f64),
     Str(String),
 }
 

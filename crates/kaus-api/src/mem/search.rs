@@ -664,27 +664,47 @@ fn phrase_hit(haystack: &[String], needles: &[String], slop: usize, prefix_last:
 
 /// Order two hits by the request's sort keys. `_score` descending is the default.
 pub fn compare_hits(a: &Hit, b: &Hit, sort: &[SortKey]) -> Ordering {
+    compare_order(a, b, sort).then_with(|| a.id.cmp(&b.id))
+}
+
+/// Whether `hit` ranks strictly after the position `search_after` names. A tie
+/// on every key is a document the previous page may already have returned.
+pub fn is_after(hit: &Hit, search_after: &[Value], sort: &[SortKey]) -> bool {
+    let position = Hit {
+        id: String::new(),
+        score: search_after
+            .first()
+            .and_then(Value::as_f64)
+            .unwrap_or(f64::NEG_INFINITY) as f32,
+        source: None,
+        sort_values: search_after.to_vec(),
+        inner_hits: Vec::new(),
+        highlight: Default::default(),
+    };
+    compare_order(hit, &position, sort) == Ordering::Greater
+}
+
+fn compare_order(a: &Hit, b: &Hit, sort: &[SortKey]) -> Ordering {
     if sort.is_empty() {
-        return b
-            .score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id));
+        return b.score.partial_cmp(&a.score).unwrap_or(Ordering::Equal);
     }
     for (i, key) in sort.iter().enumerate() {
         let av = a.sort_values.get(i).unwrap_or(&Value::Null);
         let bv = b.sort_values.get(i).unwrap_or(&Value::Null);
+        // A missing value is the smallest one, as `kaus_collect::sort` has it:
+        // first ascending and last descending, unless told to go last.
+        let missing_last = key.missing_last || key.desc;
         let ord = match (av.is_null(), bv.is_null()) {
             (true, true) => Ordering::Equal,
             (true, false) => {
-                if key.missing_last {
+                if missing_last {
                     Ordering::Greater
                 } else {
                     Ordering::Less
                 }
             }
             (false, true) => {
-                if key.missing_last {
+                if missing_last {
                     Ordering::Less
                 } else {
                     Ordering::Greater
@@ -703,7 +723,7 @@ pub fn compare_hits(a: &Hit, b: &Hit, sort: &[SortKey]) -> Ordering {
             return ord;
         }
     }
-    a.id.cmp(&b.id)
+    Ordering::Equal
 }
 
 /// Compute one aggregation over the matched documents.

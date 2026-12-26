@@ -1481,3 +1481,83 @@ async fn an_elasticsearch_bulk_is_split_across_nodes_like_the_native_one() {
 
     c.stop().await;
 }
+
+/// Every aggregation, sorted page and count over an index split between two
+/// nodes, against the same documents on one.
+///
+/// Aggregations used to come back empty with a 200: each node computed its own
+/// and the coordinator merged only the hits. Sorting and counting were refused.
+#[tokio::test]
+async fn aggregations_sorting_and_counts_span_nodes() {
+    let (a_url, b_url, a, b, _da, _db) = start_pair(split()).await;
+    let mut whole = schema(["a"; 4]);
+    whole.as_object_mut().unwrap().remove("shard_nodes");
+    whole["shards"] = json!(1);
+    let dir = tempfile::tempdir().unwrap();
+    let one = kaus_server::start(Config::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("a single node starts");
+    let one_url = format!("http://{}", one.addr);
+    let (status, body) = put(&one_url, "/v1/indices/posts", whole).await;
+    assert_eq!(status, 201, "{body}");
+
+    let lines: Vec<Value> = (0..200)
+        .map(|n| {
+            json!({"op": "index", "doc": {
+                "id": format!("p{n:03}"),
+                "tenant": format!("t{}", (n * n) % 8),
+                "title": if n % 3 == 0 { "rust and more rust" } else { "a post about rust" },
+            }})
+        })
+        .collect();
+    for base in [&a_url, &one_url] {
+        let (_, body) = bulk(base, "posts", &lines).await;
+        assert_eq!(body["errors"], false, "{body}");
+    }
+    let _ = post(&b_url, "/v1/indices/posts/_refresh", json!({})).await;
+
+    let searches = [
+        // `size` under the number of tenants: the case a merge of finished
+        // results gets wrong.
+        json!({"size": 0, "aggs": {
+            "tenants": {"terms": {"field": "tenant", "size": 3}, "aggs": {
+                "best": {"top_hits": {"size": 2}}}},
+            "distinct": {"cardinality": {"field": "id"}},
+            "rusty": {"filter": {"match": {"title": "more"}}, "aggs": {
+                "n": {"value_count": {"field": "id"}}}},
+        }}),
+        json!({"size": 9, "from": 4, "sort": [{"tenant": "desc"}, {"_id": "asc"}]}),
+        json!({"size": 9, "sort": [{"tenant": "asc"}, {"_id": "desc"}],
+               "search_after": ["t1", "p100"]}),
+        json!({"size": 200, "query": {"match": {"title": "rust"}},
+               "sort": [{"_score": "desc"}, {"_id": "asc"}]}),
+        json!({"size": 5, "sort": [{"_id": "asc"}],
+               "post_filter": {"term": {"tenant": "t4"}},
+               "aggs": {"tenants": {"terms": {"field": "tenant"}}}}),
+    ];
+    for search in &searches {
+        let (status, want) = post(&one_url, "/posts/_search", search.clone()).await;
+        assert_eq!(status, 200, "{search}: {want}");
+        for base in [&a_url, &b_url] {
+            let (status, got) = post(base, "/posts/_search", search.clone()).await;
+            assert_eq!(status, 200, "{search}: {got}");
+            assert_eq!(got["hits"], want["hits"], "{search}");
+            assert_eq!(got["aggregations"], want["aggregations"], "{search}");
+        }
+    }
+
+    let query = json!({"query": {"match": {"title": "more"}}});
+    for base in [&one_url, &a_url, &b_url] {
+        let (status, got) = post(base, "/posts/_count", query.clone()).await;
+        assert_eq!((status, &got["count"]), (200, &json!(67)), "{base}: {got}");
+        // A request that is wrong is the caller's to fix, whichever node
+        // noticed, and not a node that failed to answer.
+        let bad = json!({"sort": [{"tenant": "asc"}], "search_after": [4]});
+        let (status, got) = post(base, "/posts/_search", bad).await;
+        assert_eq!(status, 400, "{base}: {got}");
+    }
+
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+    let _ = one.shutdown().await;
+}

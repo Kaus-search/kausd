@@ -354,9 +354,7 @@ impl Collector for CollapseCollector {
         groups.sort_by(|a, b| sort.compare_full(a.docs[0].key(), b.docs[0].key()));
 
         if let Some(after) = &self.after {
-            groups.retain(|g| {
-                after.accepts(sort, &g.docs[0].sort, &g.docs[0].id) == std::cmp::Ordering::Greater
-            });
+            groups.retain(|g| after.accepts(sort, &g.docs[0].sort, &g.docs[0].id));
         }
 
         let window = if self.from >= groups.len() {

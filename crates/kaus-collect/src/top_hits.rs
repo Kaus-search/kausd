@@ -199,8 +199,10 @@ impl SegmentCollector for TopHitsSegmentCollector {
                 // A tie on the sort values alone; only the id can decide, and it is
                 // worth resolving precisely because this is the boundary.
                 Ordering::Equal => {
-                    let id = eval.doc_id(doc);
-                    if id.as_str() <= after.id.as_str() {
+                    let Some(last) = after.id.as_deref() else {
+                        return;
+                    };
+                    if eval.doc_id(doc).as_str() <= last {
                         return;
                     }
                     top.offer_ref_with(key, score, segment, doc, || eval.doc_id_ord(doc));

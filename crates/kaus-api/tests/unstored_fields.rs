@@ -163,6 +163,8 @@ impl Fixture {
                     routing: None,
                     cursor: None,
                     highlight: None,
+                    search_after: Vec::new(),
+                    post_filter: None,
                 },
                 None,
             )

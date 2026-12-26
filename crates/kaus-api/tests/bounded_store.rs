@@ -228,6 +228,8 @@ fn search_is_unaffected_by_eviction() {
                 routing: None,
                 cursor: None,
                 highlight: None,
+                search_after: Vec::new(),
+                post_filter: None,
             },
             None,
         )
@@ -396,6 +398,8 @@ fn search_hits(f: &Fixture, text: &str, size: usize) -> Vec<kaus_core::search::H
                 routing: None,
                 cursor: None,
                 highlight: None,
+                search_after: Vec::new(),
+                post_filter: None,
             },
             None,
         )
@@ -456,6 +460,8 @@ fn highlights_survive_eviction() {
                 track_total_hits: false,
                 routing: None,
                 cursor: None,
+                search_after: Vec::new(),
+                post_filter: None,
                 highlight: Some(kaus_core::search::Highlight {
                     fields: [(
                         "body".to_string(),

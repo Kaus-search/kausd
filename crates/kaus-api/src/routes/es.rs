@@ -902,6 +902,19 @@ async fn search_one(
     // The body wins where it set the value, because it is the more specific
     // of the two and Elasticsearch resolves it the same way.
     apply_url_search_params(&mut req, &raw, params)?;
+    if !req.search_after.is_empty() && req.sort.is_empty() {
+        return Err(bad(
+            "`search_after` needs a `sort`: its values are the last hit's sort values",
+        ));
+    }
+    // `_id` is the tie-break nearly every `search_after` walk ends its sort
+    // with. Here it is a declared field, under whatever name the index gave it.
+    if req.sort.iter().any(|k| k.field == "_id") {
+        let id_field = state.engine.schema_of(&index)?.id_field;
+        for key in req.sort.iter_mut().filter(|k| k.field == "_id") {
+            key.field.clone_from(&id_field);
+        }
+    }
     ignored.extend(unknown_url_params(params));
 
     let engine = state.engine.clone();
@@ -914,6 +927,14 @@ async fn search_one(
     state.limits.check(&req)?;
     if let Some(ttl) = params.get("scroll") {
         let ttl = scroll_ttl_ms(ttl)?;
+        let (req, aggs) = req.split_post_filter();
+        if aggs.is_some() {
+            return Err(bad(
+                "a scroll cannot carry both `post_filter` and aggregations: they are two \
+                 searches, and a scroll holds one. Ask for the aggregations in a search of \
+                 their own",
+            ));
+        }
         let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
         let mut out = kaus_es::response::search(&name, &resp);
         with_scroll_id(&mut out, &id);
@@ -1597,6 +1618,7 @@ pub async fn count(
     State(state): State<AppState>,
     Path(name): Path<String>,
     UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let raw: Value = if body.is_empty() {
@@ -1625,9 +1647,7 @@ pub async fn count(
         None => kaus_core::Query::MatchAll,
     };
 
-    let engine = state.engine.clone();
-    state.limits.check_query(&query)?;
-    let total = blocking(move || engine.count(&index, &query)).await?;
+    let total = crate::routes::read::run_count(&state, &index, query, &headers).await?;
     let mut out = json!({
         "count": total,
         "_shards": {"total": 1, "successful": 1, "skipped": 0, "failed": 0}

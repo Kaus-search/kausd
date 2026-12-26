@@ -328,9 +328,14 @@ pub fn search_outcome(
     ));
     let pit = reader.generation();
 
+    req.check_search_after(&schema)?;
+
     // An empty token opens an iteration; a non-empty one continues it.
     let after = match req.cursor.as_deref() {
-        Some("") | None => None,
+        None if !req.search_after.is_empty() => {
+            Some(Arc::new(AfterPoint::from_values(&req.search_after)))
+        }
+        None | Some("") => None,
         Some(token) => Some(Arc::new(cursor::decode(
             ctx.cursor_key,
             token,
@@ -340,7 +345,8 @@ pub fn search_outcome(
         )?)),
     };
 
-    let mut collector = SearchCollector::new(reader.fields().clone(), deadline.clone());
+    let mut collector = SearchCollector::new(reader.fields().clone(), deadline.clone())
+        .scoring_for_query(req.query.matches_by_score());
 
     match &req.collapse {
         Some(collapse) => {

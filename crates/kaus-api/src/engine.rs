@@ -486,8 +486,23 @@ pub trait Engine: Send + Sync + 'static {
         _stats: Option<&kaus_core::stats::ClusterStats>,
         _only: Option<&[usize]>,
         deadline: Option<Instant>,
-    ) -> Result<SearchResponse> {
-        self.search(req, deadline)
+    ) -> Result<LocalSearch> {
+        Ok(LocalSearch {
+            response: self.search(req, deadline)?,
+            agg_fruits: None,
+        })
+    }
+
+    /// Merge the aggregations of several [`Engine::search_local`] answers and
+    /// render them: the second half of a search that spans nodes.
+    fn merge_aggs(
+        &self,
+        _req: &kaus_core::SearchRequest,
+        _parts: Vec<kaus_collect::AggFruits>,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>> {
+        Err(KausError::Internal(
+            "this engine does not split an index across nodes, so it has no parts to merge".into(),
+        ))
     }
 
     /// Where each shard of this index can be read from, in preference
@@ -726,4 +741,36 @@ impl ExprEngine for UnavailableExprEngine {
             "expression engine not wired in this build (kaus-expr); cannot compile {source:?}"
         )))
     }
+}
+
+/// One node's part of a search: its hits, and its aggregations not yet cut to
+/// size. Reads as a plain [`SearchResponse`] to a node that knows no better.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalSearch {
+    #[serde(flatten)]
+    pub response: SearchResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agg_fruits: Option<kaus_collect::AggFruits>,
+}
+
+/// The order the parts of a search are merged in. A second ranking phase
+/// replaces whatever order the first one had with its own scores.
+pub(crate) fn merge_order(req: &kaus_core::SearchRequest) -> &[kaus_core::SortKey] {
+    if req.rerank.is_some() {
+        &[]
+    } else {
+        &req.sort
+    }
+}
+
+/// `post_filter` is resolved into searches without one by the route, through
+/// [`kaus_core::SearchRequest::split_post_filter`]. An engine handed one that
+/// was not would return the documents it exists to leave out, so it says so.
+pub(crate) fn refuse_unresolved_post_filter(req: &kaus_core::SearchRequest) -> Result<()> {
+    if req.post_filter.is_some() {
+        return Err(kaus_core::KausError::BadRequest(
+            "`post_filter` is not supported on this kind of search".into(),
+        ));
+    }
+    Ok(())
 }

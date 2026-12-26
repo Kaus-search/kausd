@@ -27,7 +27,10 @@ kaus-auth      = { path = "crates/kaus-auth" }
 
 tantivy    = "0.26"
 serde      = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a sort value a client echoes back in `search_after`, or one
+# node sends another, has to parse to the float it was printed from. The default
+# parser is allowed to be one bit out, which repeats a document at a page edge.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror  = "2"
 anyhow     = "1"
 tokio      = { version = "1", features = ["full"] }

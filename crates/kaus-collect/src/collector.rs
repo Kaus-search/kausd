@@ -61,9 +61,18 @@ pub struct SearchCollector {
     /// Whether the query matches every document. See
     /// [`SearchCollector::matching_every_doc`].
     matches_every_doc: bool,
+    /// Whether the query itself needs scores. See
+    /// [`Query::matches_by_score`](kaus_core::Query::matches_by_score).
+    query_needs_score: bool,
 }
 
 impl SearchCollector {
+    /// Score even when nothing the request returns is ordered by score.
+    pub fn scoring_for_query(mut self, yes: bool) -> Self {
+        self.query_needs_score = yes;
+        self
+    }
+
     /// The error the aggregation collector raised, if any. See
     /// [`AggsCollector::take_failure`].
     pub fn take_agg_failure(&self) -> Option<kaus_core::KausError> {
@@ -79,6 +88,7 @@ impl SearchCollector {
             defer_aggs: false,
             deadline,
             matches_every_doc: false,
+            query_needs_score: false,
         }
     }
 
@@ -187,7 +197,9 @@ impl Collector for SearchCollector {
     }
 
     fn requires_scoring(&self) -> bool {
-        self.top.as_ref().is_some_and(|c| c.sort().needs_score())
+        self.query_needs_score
+            || self.aggs.as_ref().is_some_and(AggsCollector::needs_score)
+            || self.top.as_ref().is_some_and(|c| c.sort().needs_score())
             || self
                 .collapse
                 .as_ref()

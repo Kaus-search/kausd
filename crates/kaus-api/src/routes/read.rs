@@ -1,7 +1,9 @@
 //! Reads: search, count, analyze, explain and the document-store endpoints.
 
 use super::{blocking, parse_json, search_deadline, AppState};
-use crate::engine::{AnalyzeRequest, AnalyzeResponse, ExplainRequest, ExplainResponse, StoredDoc};
+use crate::engine::{
+    AnalyzeRequest, AnalyzeResponse, ExplainRequest, ExplainResponse, LocalSearch, StoredDoc,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::obs;
 use axum::body::Bytes;
@@ -45,8 +47,11 @@ fn request_from(index: &str, body: &[u8]) -> ApiResult<SearchRequest> {
 pub(crate) async fn run_search(
     state: &AppState,
     req: SearchRequest,
+    headers: &axum::http::HeaderMap,
 ) -> ApiResult<Json<SearchResponse>> {
-    run_search_from(state, req, None, None, Scatter::default()).await
+    let from = crate::forward::Peers::already_forwarded(headers);
+    let auth = crate::forward::Peers::authorization(headers);
+    run_search_from(state, req, from, auth, Scatter::default()).await
 }
 
 /// [`run_search`], knowing whether another node sent this request here.
@@ -63,6 +68,38 @@ pub(crate) async fn run_search_from(
     // The caller's credentials, sent on with anything this node forwards or
     // scatters, so a peer authorizes the identity that asked rather than
     // trusting the node that relayed it.
+    authorization: Option<String>,
+    opts: Scatter,
+) -> ApiResult<Json<SearchResponse>> {
+    // `post_filter` narrows the hits and not the aggregations, which is two
+    // searches wherever both are asked for. Splitting here means every path
+    // below -- forwarded, scattered, local -- needs to know nothing about it.
+    let (hits, aggs) = req.split_post_filter();
+    let Some(aggs) = aggs else {
+        return search_once(state, hits, forwarded_by, authorization, opts).await;
+    };
+    let (hits, aggs) = tokio::try_join!(
+        search_once(
+            state,
+            hits,
+            forwarded_by.clone(),
+            authorization.clone(),
+            opts
+        ),
+        search_once(state, aggs, forwarded_by, authorization, opts),
+    )?;
+    let mut response = hits.0;
+    response.timed_out |= aggs.0.timed_out;
+    response.took_ms = response.took_ms.max(aggs.0.took_ms);
+    response.aggs = aggs.0.aggs;
+    Ok(Json(response))
+}
+
+/// One search without a `post_filter`; see [`run_search_from`].
+async fn search_once(
+    state: &AppState,
+    req: SearchRequest,
+    forwarded_by: Option<String>,
     authorization: Option<String>,
     opts: Scatter,
 ) -> ApiResult<Json<SearchResponse>> {
@@ -293,14 +330,48 @@ pub struct CountResponse {
 pub async fn count(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<CountResponse>> {
     let CountBody { query } = parse_json(&body)?;
-    let engine = state.engine.clone();
-    let idx = index.clone();
-    state.limits.check_query(&query)?;
-    let count = blocking(move || engine.count(&idx, &query)).await?;
+    let count = run_count(&state, &index, query, &headers).await?;
     Ok(Json(CountResponse { index, count }))
+}
+
+/// Count a query's matches, asking the other nodes when they hold shards of
+/// the index. Shared by the native and the Elasticsearch-compatible routes.
+pub(crate) async fn run_count(
+    state: &AppState,
+    index: &str,
+    query: KQuery,
+    headers: &axum::http::HeaderMap,
+) -> ApiResult<usize> {
+    state.limits.check_query(&query)?;
+    if crate::forward::Peers::already_forwarded(headers).is_none()
+        && state.engine.must_scatter(index, None)
+    {
+        // A search for no hits: the total is the count, and summing it is
+        // what the scatter already does. The round trip that makes scores
+        // comparable is only worth making if a score decides what matches.
+        let req = SearchRequest {
+            size: 0,
+            track_total_hits: true,
+            ..SearchRequest::new(index, query)
+        };
+        let opts = Scatter {
+            global_idf: req.query.matches_by_score(),
+            allow_partial: false,
+        };
+        let auth = crate::forward::Peers::authorization(headers);
+        let found = scatter(state, &req, auth.as_deref(), opts).await?;
+        if found.timed_out {
+            return Err(ApiError::from(KausError::Timeout(found.took_ms)));
+        }
+        return Ok(found.total);
+    }
+    let engine = state.engine.clone();
+    let index = index.to_string();
+    blocking(move || engine.count(&index, &query)).await
 }
 
 /// `POST /v1/indices/{index}/_analyze` — what the analyzer does to this text.
@@ -511,7 +582,7 @@ async fn ask_peers(
     path: &str,
     body: &serde_json::Value,
     authorization: Option<&str>,
-) -> (Vec<(String, axum::body::Bytes)>, Vec<(String, String)>) {
+) -> ApiResult<(Vec<(String, axum::body::Bytes)>, Vec<(String, String)>)> {
     let sends = plan.remote.iter().map(|(url, shards)| {
         let peers = state.peers.clone();
         let (url, path) = (url.clone(), path.to_string());
@@ -521,7 +592,7 @@ async fn ask_peers(
         async move {
             let bytes = match serde_json::to_vec(&body) {
                 Ok(b) => axum::body::Bytes::from(b),
-                Err(e) => return (url, Err(format!("could not encode the request: {e}"))),
+                Err(e) => return (url, Ok(Err(format!("could not encode the request: {e}")))),
             };
             let sent = peers
                 .forward(
@@ -534,12 +605,17 @@ async fn ask_peers(
                 )
                 .await;
             let answer = match sent {
-                Err(e) => Err(e),
-                Ok((status, bytes)) if status.is_success() => Ok(bytes),
-                Ok((status, bytes)) => Err(format!(
+                Err(e) => Ok(Err(e)),
+                Ok((status, bytes)) if status.is_success() => Ok(Ok(bytes)),
+                // The request is wrong, not the node. Every other copy would
+                // say the same, and "no copy answered" would hide what.
+                Ok((status, bytes)) if status == axum::http::StatusCode::BAD_REQUEST => {
+                    Err(ApiError::from_peer(status, &bytes))
+                }
+                Ok((status, bytes)) => Ok(Err(format!(
                     "answered {status}: {}",
                     String::from_utf8_lossy(&bytes)
-                )),
+                ))),
             };
             (url, answer)
         }
@@ -548,12 +624,12 @@ async fn ask_peers(
     let mut got = Vec::new();
     let mut failed = Vec::new();
     for (url, answer) in futures::future::join_all(sends).await {
-        match answer {
+        match answer? {
             Ok(bytes) => got.push((url, bytes)),
             Err(e) => failed.push((url, e)),
         }
     }
-    (got, failed)
+    Ok((got, failed))
 }
 
 /// Ask every shard's holder, moving a shard on to its next copy when the
@@ -609,7 +685,7 @@ where
             }
         }
 
-        let (got, failed) = ask_peers(state, &plan, path, body, authorization).await;
+        let (got, failed) = ask_peers(state, &plan, path, body, authorization).await?;
         for (url, bytes) in got {
             from_peers.push(bytes);
             for shard in plan.remote.get(&url).into_iter().flatten() {
@@ -718,7 +794,7 @@ async fn scatter(
             let stats = stats_for_local.clone();
             async move {
                 if shards.is_empty() {
-                    return Ok(SearchResponse::default());
+                    return Ok(LocalSearch::default());
                 }
                 blocking(move || {
                     engine.search_local(&req, stats.as_ref(), Some(&shards), Some(deadline))
@@ -734,17 +810,33 @@ async fn scatter(
         }
     }
 
-    let mut response = SearchResponse::default();
-    for part in mine {
-        response.total += part.total;
-        response.timed_out |= part.timed_out;
-        response.hits.extend(part.hits);
-    }
+    let mut parts = mine;
     for bytes in &theirs {
-        let part: SearchResponse = decode("a peer", bytes)?;
-        response.total += part.total;
-        response.timed_out |= part.timed_out;
-        response.hits.extend(part.hits);
+        parts.push(decode("a peer", bytes)?);
+    }
+    let mut response = SearchResponse::default();
+    let mut fruits = Vec::with_capacity(parts.len());
+    for part in parts {
+        response.total += part.response.total;
+        response.timed_out |= part.response.timed_out;
+        response.hits.extend(part.response.hits);
+        match part.agg_fruits {
+            Some(f) => fruits.push(f),
+            None if req.aggs.is_empty() => {}
+            // A node from before aggregations crossed the wire. Leaving its
+            // documents out of the counts would be an answer that is wrong
+            // and looks right.
+            None => {
+                return Err(ApiError::from(KausError::Internal(
+                    "a node holding shards of this index returned no aggregations for \
+                     them; every node has to run a version that can send them"
+                        .to_string(),
+                )))
+            }
+        }
+    }
+    if !req.aggs.is_empty() {
+        response.aggs = state.engine.merge_aggs(req, fruits)?;
     }
 
     if !missing.is_empty() {
@@ -762,12 +854,10 @@ async fn scatter(
     // `query_then_fetch`, not comparable, which is what that asked for. The
     // id breaks ties so two runs over the same data agree; float equality
     // across nodes would not.
-    response.hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let order = crate::engine::merge_order(req);
+    response
+        .hits
+        .sort_by(|a, b| crate::mem::search::compare_hits(a, b, order));
     response.hits = response
         .hits
         .into_iter()

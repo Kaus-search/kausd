@@ -8,10 +8,11 @@
 //! an index through a peer grants no more than reaching it directly.
 
 use super::{blocking, search_deadline, AppState};
+use crate::engine::LocalSearch;
 use crate::error::{ApiError, ApiResult};
 use axum::extract::{Path, State};
 use axum::Json;
-use kaus_core::search::{SearchRequest, SearchResponse};
+use kaus_core::search::SearchRequest;
 use kaus_core::stats::ClusterStats;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -85,7 +86,7 @@ pub async fn shard_search(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Json(body): Json<ShardSearch>,
-) -> ApiResult<Json<SearchResponse>> {
+) -> ApiResult<Json<LocalSearch>> {
     same_index(&index, &body.req.index.clone())?;
     state.limits.check(&body.req)?;
     let (_, budget) = search_deadline(&state, body.req.timeout_ms);
