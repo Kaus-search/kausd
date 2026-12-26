@@ -182,9 +182,12 @@ enum AggSpec {
     Stats {
         slot: usize,
     },
+    /// `percentiles`, or `percentile_ranks` when `ranks`: one sketch, read
+    /// one way or the other.
     Percentiles {
         slot: usize,
-        percents: Vec<f64>,
+        points: Vec<f64>,
+        ranks: bool,
     },
     /// The best `size` documents of the enclosing bucket.
     ///
@@ -198,7 +201,7 @@ enum AggSpec {
     },
     DateHistogram {
         slot: usize,
-        interval_ms: i64,
+        cut: kaus_core::date::Buckets,
         min_doc_count: u64,
         /// The most live buckets one segment may hold before the search is
         /// failed. A histogram's bucket count comes from the spread of the
@@ -350,24 +353,32 @@ impl AggsPlan {
                 Aggregation::DateHistogram {
                     field,
                     interval_ms,
+                    calendar,
+                    offset_ms,
                     min_doc_count,
                 } => {
-                    if *interval_ms <= 0 {
-                        return Err(kaus_core::KausError::BadRequest(format!(
-                            "date_histogram on {field:?} asks for an interval of \
-                             {interval_ms}ms; it must be positive"
-                        )));
-                    }
+                    let cut = kaus_core::date::Buckets {
+                        interval_ms: *interval_ms,
+                        calendar: *calendar,
+                        offset_ms: *offset_ms,
+                    };
+                    cut.check()?;
                     AggSpec::DateHistogram {
                         slot: (with.slot)(field)?,
-                        interval_ms: *interval_ms,
+                        cut,
                         min_doc_count: *min_doc_count,
                         max_buckets: kaus_core::limits::Limits::default().max_agg_buckets,
                     }
                 }
                 Aggregation::Percentiles { field, percents } => AggSpec::Percentiles {
                     slot: (with.slot)(field)?,
-                    percents: percents.clone(),
+                    points: percents.clone(),
+                    ranks: false,
+                },
+                Aggregation::PercentileRanks { field, values } => AggSpec::Percentiles {
+                    slot: (with.slot)(field)?,
+                    points: values.clone(),
+                    ranks: true,
                 },
                 Aggregation::Stats { field } => AggSpec::Stats {
                     slot: (with.slot)(field)?,
@@ -802,23 +813,13 @@ impl AggsPlan {
                 (SegAgg::ValueCount(n), AggSpec::ValueCount { slot }) => {
                     *n += fields::count_values(ff, *slot, doc);
                 }
-                (
-                    SegAgg::DateHistogram(h),
-                    AggSpec::DateHistogram {
-                        slot, interval_ms, ..
-                    },
-                ) => {
+                (SegAgg::DateHistogram(h), AggSpec::DateHistogram { slot, cut, .. }) => {
                     // One document counts once in a bucket even when it holds
                     // several values that floor to the same one, matching how
                     // `terms` counts documents rather than values.
                     let mut last: Option<i64> = None;
                     fields::for_each_num(ff, *slot, doc, |v| {
-                        let ms = v as i64;
-                        // Floor towards negative infinity, not towards zero:
-                        // Rust's `/` truncates, which would put a timestamp
-                        // before 1970 in the bucket above the one it belongs
-                        // to and leave a gap at the boundary.
-                        let bucket = ms.div_euclid(*interval_ms) * *interval_ms;
+                        let bucket = cut.start(v as i64);
                         if last == Some(bucket) {
                             return;
                         }
@@ -1119,7 +1120,7 @@ impl AggSpec {
             }
             (
                 AggSpec::DateHistogram {
-                    interval_ms,
+                    cut,
                     min_doc_count,
                     max_buckets,
                     ..
@@ -1141,8 +1142,7 @@ impl AggSpec {
                         // keys, never to now and never to a bound in the
                         // request, so an index holding one old document and one
                         // new one is the worst case and it is capped below.
-                        let span = (last - first) / interval_ms;
-                        let n = span.saturating_add(1).max(0) as usize;
+                        let n = cut.at_most_between(first, last);
                         if n > *max_buckets {
                             // Fail the search rather than answer with fewer
                             // buckets than were asked for. A truncated
@@ -1151,7 +1151,7 @@ impl AggSpec {
                             // from the response that the tail is missing.
                             return Err(kaus_core::KausError::TooCostly(format!(
                                 "date_histogram would fill {n} buckets between \
-                                 {first} and {last} at {interval_ms}ms, over the limit \
+                                 {first} and {last}, over the limit \
                                  of {max_buckets}. Widen the interval, or set \
                                  min_doc_count to 1 to return only the buckets that \
                                  hold something"
@@ -1163,7 +1163,7 @@ impl AggSpec {
                                 "key": at,
                                 "doc_count": counts.get(&at).copied().unwrap_or(0),
                             }));
-                            at += interval_ms;
+                            at = cut.next(at);
                         }
                     } else {
                         for k in keys {
@@ -1193,22 +1193,11 @@ impl AggSpec {
             }
             (AggSpec::ValueCount { .. }, AggFruit::ValueCount(n)) => json!({ "value": n }),
             (AggSpec::Stats { .. }, AggFruit::Stats(acc)) => acc.to_json(),
-            (AggSpec::Percentiles { percents, .. }, AggFruit::Percentiles(sketch)) => {
-                // Keyed by percentile, as Elasticsearch answers it. A null
-                // means nothing was counted, which is a different fact from a
-                // zero and is worth keeping apart.
-                let mut values = serde_json::Map::new();
-                for p in percents {
-                    values.insert(
-                        // `50.0` rather than `50`, matching Elasticsearch's keys.
-                        format!("{p:.1}"),
-                        match sketch.percentile(*p) {
-                            Some(v) => json!(v),
-                            None => serde_json::Value::Null,
-                        },
-                    );
-                }
-                json!({ "values": serde_json::Value::Object(values) })
+            (AggSpec::Percentiles { points, ranks, .. }, AggFruit::Percentiles(sketch)) => {
+                crate::sketch::Percentiles::keyed(points, |p| match ranks {
+                    true => sketch.rank(p),
+                    false => sketch.percentile(p),
+                })
             }
             (
                 AggSpec::Filter { children, .. },

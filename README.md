@@ -19,8 +19,7 @@ python3 scripts/demo.py  # a like reorders the results; no document is rewritten
 
 **It is not a drop-in replacement for OpenSearch.** A large part of the API is
 there and a differential suite checks 60 query shapes against a real
-OpenSearch, but there are no suggesters, no cross-index
-`/_search`, and no document- or field-level security. A stored vector is
+OpenSearch, but there is no cross-index `/_search`, and no document- or field-level security. A stored vector is
 `f32` -- only the HNSW graph over it is quantised to `i8` -- so a
 768-dimension corpus still costs 3 KB a document in the index itself.
 [FEATURES.md](FEATURES.md#not-implemented) is the specific list, with the

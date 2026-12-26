@@ -89,6 +89,7 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["v1", "indices", i, "_search"]
         | ["v1", "indices", i, "_count"]
         | ["v1", "indices", i, "_analyze"]
+        | ["v1", "indices", i, "_suggest"]
         | ["v1", "indices", i, "_explain"]
         | ["v1", "indices", i, "_mget"] => act(Action::Read(i.to_string())),
 
@@ -137,7 +138,10 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // under its pattern, including ones nobody has named. Reading one is
         // administrative for the same reason: it describes indices the
         // caller may hold no grant over.
-        ["_index_template"] | ["_index_template", _] => act(Action::Administer),
+        // A component template is a piece of one, and changing it changes
+        // every template built on it.
+        ["_index_template" | "_component_template"]
+        | ["_index_template" | "_component_template", _] => act(Action::Administer),
         ["_bulk"] => act(Action::WriteAny),
         // `_mget` is the same shape, a document at a time.
         // `_msearch` is `_search` in bulk: its header lines each name their
@@ -153,7 +157,7 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // One node asking another during a scatter-gather. Reading an index
         // this way is reading that index: the same permission, checked the
         // same way, so a coordinator cannot launder a request past it.
-        ["_internal", name, "_term_stats"] | ["_internal", name, "_shard_search"] => {
+        ["_internal", name, "_term_stats" | "_shard_search" | "_suggest"] => {
             act(Action::Read((*name).to_string()))
         }
         // Taking a primary's events is writing to the index, and is checked
@@ -373,7 +377,7 @@ mod tests {
         // the one it does serve is not a read of an index called
         // `_index_template`.
         assert_eq!(required("GET", "/_index_templates"), None);
-        assert_eq!(required("GET", "/_component_template/logs"), None);
+        assert_eq!(required("GET", "/_component_templates"), None);
         assert_eq!(
             required("PUT", "/_index_template/logs"),
             Some(Required::Action(Action::Administer))
@@ -453,7 +457,12 @@ mod tests {
         // creates one and moves an alias onto it. Neither is covered by a
         // grant to write to the index in the path, which is the mistake this
         // test exists to catch.
-        for path in ["/_index_template", "/_index_template/logs"] {
+        for path in [
+            "/_index_template",
+            "/_index_template/logs",
+            "/_component_template",
+            "/_component_template/logs",
+        ] {
             for m in ["GET", "PUT", "DELETE"] {
                 assert_eq!(action(m, path), Action::Administer, "{m} {path}");
             }

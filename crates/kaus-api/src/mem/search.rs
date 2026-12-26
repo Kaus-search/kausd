@@ -43,6 +43,17 @@ fn terms_of(v: &Value) -> Vec<String> {
     out
 }
 
+/// Each term of a field once, which is what a document frequency counts.
+pub(super) fn distinct_terms(doc: &Document, field: &str, keyword: bool) -> BTreeSet<String> {
+    let value = doc.get(field);
+    let terms = if keyword {
+        keyword_of(&value)
+    } else {
+        terms_of(&value)
+    };
+    terms.into_iter().collect()
+}
+
 fn keyword_of(v: &Value) -> Vec<String> {
     v.iter_values()
         .filter(|x| !x.is_null())
@@ -750,31 +761,38 @@ pub fn aggregate(
     };
     tracing::trace!(agg = name, "computing aggregation");
     Ok(match agg {
-        Aggregation::Percentiles { field, percents } => {
+        Aggregation::Percentiles { field, .. } | Aggregation::PercentileRanks { field, .. } => {
             // The same sketch the Tantivy engine uses, so the two answer
             // alike: a test that passes here and fails there would be
             // measuring the engines rather than the aggregation.
-            let mut sketch = kaus_collect::sketch::Percentiles::default();
+            use kaus_collect::sketch::Percentiles;
+            let mut sketch = Percentiles::default();
             for v in numeric(field) {
                 sketch.push(v);
             }
-            let mut values = serde_json::Map::new();
-            for p in percents {
-                values.insert(
-                    format!("{p:.1}"),
-                    match sketch.percentile(*p) {
-                        Some(v) => serde_json::json!(v),
-                        None => serde_json::Value::Null,
-                    },
-                );
+            match agg {
+                Aggregation::PercentileRanks { values, .. } => {
+                    Percentiles::keyed(values, |v| sketch.rank(v))
+                }
+                Aggregation::Percentiles { percents, .. } => {
+                    Percentiles::keyed(percents, |p| sketch.percentile(p))
+                }
+                _ => unreachable!("matched above"),
             }
-            serde_json::json!({ "values": serde_json::Value::Object(values) })
         }
         Aggregation::DateHistogram {
             field,
             interval_ms,
+            calendar,
+            offset_ms,
             min_doc_count,
         } => {
+            let cut = kaus_core::date::Buckets {
+                interval_ms: *interval_ms,
+                calendar: *calendar,
+                offset_ms: *offset_ms,
+            };
+            cut.check()?;
             let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
             for (d, _) in docs {
                 // One document counts once per bucket, as in the Tantivy
@@ -787,7 +805,7 @@ pub fn aggregate(
                     raw
                 };
                 for v in raw.iter_values().filter_map(|x| x.as_f64()) {
-                    let b = (v as i64).div_euclid(*interval_ms) * *interval_ms;
+                    let b = cut.start(v as i64);
                     if !seen.contains(&b) {
                         seen.push(b);
                         *counts.entry(b).or_insert(0) += 1;
@@ -803,7 +821,7 @@ pub fn aggregate(
                             "key": at,
                             "doc_count": counts.get(&at).copied().unwrap_or(0),
                         }));
-                        at += interval_ms;
+                        at = cut.next(at);
                     }
                 } else {
                     for (k, n) in &counts {

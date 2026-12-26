@@ -39,6 +39,7 @@ pub mod knn;
 mod patterns;
 mod script;
 mod sloppy_phrase;
+pub mod suggest;
 mod terms_bitmap;
 mod text;
 

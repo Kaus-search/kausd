@@ -753,3 +753,145 @@ async fn settings_report_the_shard_count_the_index_really_has() {
         "the template's shard count did not reach the index: {body}"
     );
 }
+
+fn part(template: Value) -> Option<Value> {
+    Some(json!({ "template": template }))
+}
+
+#[tokio::test]
+async fn an_index_is_made_from_the_parts_its_template_names() {
+    let app = app();
+    for (name, body) in [
+        (
+            "base",
+            part(json!({
+                "settings": {"number_of_shards": 2},
+                "mappings": {"properties": {
+                    "at": {"type": "date"},
+                    "host": {"properties": {"name": {"type": "keyword"}}},
+                    "level": {"type": "text", "analyzer": "english"}
+                }},
+                "aliases": {"everything": {}}
+            })),
+        ),
+        (
+            "levels",
+            part(json!({
+                "settings": {"index.number_of_shards": 3},
+                "mappings": {"properties": {
+                    "host": {"properties": {"ip": {"type": "keyword"}}},
+                    "level": {"type": "keyword"}
+                }}
+            })),
+        ),
+    ] {
+        let (status, body) = call(&app, "PUT", &format!("/_component_template/{name}"), body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/_index_template/logs",
+        Some(json!({
+            "index_patterns": ["logs-*"],
+            "composed_of": ["base", "levels"],
+            "template": {"mappings": {"properties": {"msg": {"type": "text"}}}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = call(&app, "POST", "/logs-1/_doc", Some(json!({"msg": "hello"}))).await;
+    assert!(status.is_success(), "{body}");
+    let (_, body) = call(&app, "GET", "/logs-1", None).await;
+    let index = &body["logs-1"];
+    // The later part wins, whichever way each spelled the setting.
+    assert_eq!(index["settings"]["index"]["number_of_shards"], "3");
+    assert!(index["aliases"].get("everything").is_some(), "{body}");
+    let (_, schema) = call(&app, "GET", "/v1/indices/logs-1", None).await;
+    let text = schema.to_string();
+    for field in ["at", "host.name", "host.ip", "level", "msg"] {
+        assert!(text.contains(&format!("\"{field}\"")), "{field}: {text}");
+    }
+    // Taken whole from the later part: no analyzer left over from the first.
+    assert!(!text.contains("english"), "{text}");
+
+    // What comes back is what was sent, not what it was merged into.
+    let (_, body) = call(&app, "GET", "/_index_template/logs", None).await;
+    let stored = &body["index_templates"][0]["index_template"];
+    assert_eq!(stored["composed_of"], json!(["base", "levels"]));
+    assert!(stored["template"].get("settings").is_none());
+    let (_, body) = call(&app, "GET", "/_component_template", None).await;
+    assert_eq!(body["component_templates"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_part_that_is_missing_or_still_needed_is_refused() {
+    let app = app();
+    let logs = json!({"index_patterns": ["logs-*"], "composed_of": ["base"]});
+    let (status, body) = call(&app, "PUT", "/_index_template/logs", Some(logs.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("base"), "{body}");
+
+    let mut excused = logs.clone();
+    excused["ignore_missing_component_templates"] = json!(["base"]);
+    let (status, body) = call(&app, "PUT", "/_index_template/logs", Some(excused)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let shape = part(json!({"mappings": {"properties": {"tenant": {"type": "keyword"}}}}));
+    call(&app, "PUT", "/_component_template/base", shape).await;
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/_index_template/logs",
+        Some(json!({
+            "index_patterns": ["logs-*"],
+            "composed_of": ["base"],
+            "template": {"kaus": {"routing_field": "tenant"}}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The template routes on a field only this part declares.
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/_component_template/base",
+        part(json!({"mappings": {"properties": {}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("`logs`"), "{body}");
+
+    let (status, body) = call(&app, "DELETE", "/_component_template/base", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    call(&app, "DELETE", "/_index_template/logs", None).await;
+    let (status, _) = call(&app, "DELETE", "/_component_template/base", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&app, "GET", "/_component_template/base", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn parts_survive_a_restart_and_a_file_from_before_them_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("index_templates.json"),
+        json!({"templates": {"old": {"index_patterns": ["old-*"]}}}).to_string(),
+    )
+    .unwrap();
+    let app = app_on(dir.path());
+    let (status, _) = call(&app, "GET", "/_index_template/old", None).await;
+    assert_eq!(status, StatusCode::OK);
+    call(
+        &app,
+        "PUT",
+        "/_component_template/base",
+        part(json!({"settings": {"number_of_shards": 2}})),
+    )
+    .await;
+    let app = app_on(dir.path());
+    let (status, _) = call(&app, "GET", "/_component_template/base", None).await;
+    assert_eq!(status, StatusCode::OK);
+}

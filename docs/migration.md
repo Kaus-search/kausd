@@ -58,7 +58,7 @@ These routes exist at the same paths, on the same port as `/v1`.
 | Reads | `POST`/`GET /{index}/_search`, `POST`/`GET /{index}/_count` |
 | Scroll | `POST`/`GET /_search/scroll`, `DELETE /_search/scroll`, `DELETE /_search/scroll/{scroll_id}` |
 | Aliases | `GET /_alias`, `GET`/`HEAD /_alias/{name}`, `POST /_aliases`, `GET /{index}/_alias` |
-| Templates and rollover | `GET /_index_template`, `PUT`/`GET`/`DELETE /_index_template/{name}`, `POST /{index}/_rollover[/{new_index}]` |
+| Templates and rollover | `GET /_index_template`, `PUT`/`GET`/`DELETE /_index_template/{name}`, the same for `/_component_template`, `POST /{index}/_rollover[/{new_index}]` |
 | Cluster and cat | `GET /_cluster/health[/{index}]`, `GET /_cat/health`, `/_cat/indices`, `/_cat/shards`, `/_cat/nodes` |
 
 Query shapes that translate: `match` (with `operator`), `match_phrase`,
@@ -121,10 +121,9 @@ not take children, and say so by name rather than dropping them.
 
 **Two shapes that need editing rather than replacing:**
 
-- `calendar_interval` is refused; use `fixed_interval` with an explicit width.
-  A calendar month is 28 to 31 days and a calendar year 365 or 366, so
-  honouring it needs a civil calendar and a time zone that Kaus does not
-  carry. `time_zone` is refused for the same reason.
+- `time_zone` takes `UTC` or a fixed offset such as `+05:30`. A named zone is
+  refused: most have two offsets a year, and Kaus carries no table of which
+  applies when.
 - `cardinality` is exact, not a HyperLogLog sketch, so it does not take
   `precision_threshold` and never reports an approximate count. The cost is
   memory proportional to the distinct values seen.
@@ -147,7 +146,7 @@ them before you load a document:
 |---|---|
 | `keyword`, `boolean` | exact |
 | `long`, `integer`, `short`, `byte` → `i64`; `unsigned_long` → `u64`; `double`, `float`, `half_float`, `scaled_float` → `f64` | exact |
-| `text`, `match_only_text`, `search_as_you_type` | translated; **a non-`standard` analyzer is forced to `standard` and reported as an approximation** |
+| `text`, `match_only_text`, `search_as_you_type` | translated; a language analyzer, or one defined in `settings.analysis` from the `standard` tokenizer, lowercasing, stop words, a stemmer and single-word synonyms, carries over; **any other becomes `standard` and is reported with the reason** |
 | `date`, `date_nanos` | **always an approximation**: Kaus dates are epoch milliseconds only, whatever the source `format` said. `date_nanos` loses sub-millisecond precision. |
 | `constant_keyword` | approximation: the value is stored per document |
 | `rank_feature` | becomes `f64`; the query must name `saturation`, `log_feature` or `sigmoid` explicitly |
@@ -405,10 +404,10 @@ Concretely, before you turn OpenSearch off:
 
 ## What you give up, and what you gain
 
-**Give up:** vector search, highlighting, suggesters, stemming and synonyms,
-date-histogram and percentile aggregations, cross-index search, document- and
-field-level security, index lifecycle management, `_reindex`, a managed
-service, Kibana, and everyone else's production experience.
+**Give up:** nested documents, geo queries, `more_like_this`, phrase and
+completion suggesters, pipeline aggregations, cross-index search, document- and
+field-level security, index lifecycle management, a managed service, Kibana,
+and everyone else's production experience.
 
 **Gain:** counter updates that do not reindex the document (0.05 ms at p50
 against 0.37 ms for the equivalent scripted update, from the generated

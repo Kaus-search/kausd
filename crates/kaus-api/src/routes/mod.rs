@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         // One node asking another, during a search that spans nodes. The
         // index is in the path so the ordinary authorization check applies.
         .route("/_internal/{index}/_term_stats", post(internal::term_stats))
+        .route("/_internal/{index}/_suggest", post(internal::suggest))
         .route(
             "/_internal/{index}/_shard_search",
             post(internal::shard_search),
@@ -162,6 +163,7 @@ pub fn router(state: AppState) -> Router {
             post(crate::replicate::receive),
         )
         .route("/v1/indices/{index}/_analyze", post(read::analyze))
+        .route("/v1/indices/{index}/_suggest", post(read::suggest))
         .route("/v1/indices/{index}/_explain", post(read::explain))
         .route("/v1/indices/{index}/_mget", post(read::mget))
         // Named queries.
@@ -219,6 +221,13 @@ pub fn router(state: AppState) -> Router {
         // Index templates and rollover: what an index should be before one
         // exists, and when to start the next one. Both fixed paths, so they
         // go with the other fixed ones, before `/{index}` can swallow them.
+        .route("/_component_template", get(es::get_component_templates))
+        .route(
+            "/_component_template/{name}",
+            put(es::put_component_template)
+                .get(es::get_component_template)
+                .delete(es::delete_component_template),
+        )
         .route("/_index_template", get(es::get_index_templates))
         .route(
             "/_index_template/{name}",

@@ -50,6 +50,7 @@ use kaus_core::query::Query;
 use kaus_core::search::{Hit, SearchRequest, SearchResponse};
 use kaus_core::stats::ClusterStats;
 use kaus_core::store::{CounterStore, CounterView, DocStore};
+use kaus_core::suggest::{Candidates, TermSuggest};
 use kaus_core::{
     DocId, Epoch, FieldType, IndexSchema, KausError, LogOffset, Result, Value, WriteEvent, WriteOp,
 };
@@ -4030,6 +4031,31 @@ impl Engine for TantivyEngine {
         self.search_local_partial(&shards, req, stats, only, deadline)
     }
 
+    fn suggest_local(
+        &self,
+        index: &str,
+        specs: &BTreeMap<String, TermSuggest>,
+        only: Option<&[usize]>,
+    ) -> Result<BTreeMap<String, Vec<Candidates>>> {
+        let shards = self.shards(index)?;
+        let here = shards.chosen(only)?;
+        let Some(first) = here.first() else {
+            return Ok(BTreeMap::new());
+        };
+        let qctx = kaus_query::QueryCtx::from_reader(&first.index.reader());
+        let searchers: Vec<tantivy::Searcher> = here
+            .iter()
+            .map(|ctx| ctx.index.reader().searcher().clone())
+            .collect();
+        specs
+            .iter()
+            .map(|(name, spec)| {
+                let found = kaus_query::suggest::candidates(&qctx, &searchers, spec)?;
+                Ok((name.clone(), found))
+            })
+            .collect()
+    }
+
     fn merge_aggs(
         &self,
         req: &SearchRequest,
@@ -4683,15 +4709,28 @@ impl Engine for TantivyEngine {
             (None, Some(a)) => a.clone(),
             (None, None) => kaus_analysis::STANDARD.to_string(),
         };
-        let tokens = kaus_analysis::analyze(&analyzer, &req.text)?
-            .into_iter()
-            .map(|t| AnalyzeToken {
-                token: t.text,
+        // Asked of this index and not of the process-wide set, which does not
+        // hold the analyzers an index defines for itself. This refused those
+        // as unknown, and they are the ones worth asking about.
+        let mut pipeline = ctx.index.tokenizers().get(&analyzer).ok_or_else(|| {
+            let mut known = kaus_analysis::default_registry().names();
+            known.extend(ctx.schema.analyzers.iter().map(|a| a.name.clone()));
+            KausError::BadRequest(format!(
+                "unknown analyzer {analyzer:?}; registered: {}",
+                known.join(", ")
+            ))
+        })?;
+        let mut tokens = Vec::new();
+        let mut stream = pipeline.token_stream(&req.text);
+        while stream.advance() {
+            let t = stream.token();
+            tokens.push(AnalyzeToken {
+                token: t.text.clone(),
                 start_offset: t.offset_from,
                 end_offset: t.offset_to,
                 position: t.position,
-            })
-            .collect();
+            });
+        }
         Ok(AnalyzeResponse { analyzer, tokens })
     }
 

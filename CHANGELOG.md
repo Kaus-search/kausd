@@ -7,6 +7,52 @@ you.
 
 ## Unreleased
 
+### Buckets of a month, and which percentile a value is
+
+`date_histogram` takes `calendar_interval`: a minute, hour, day, week, month,
+quarter or year. It was refused because a month has no fixed width and Kaus was
+said to have no calendar, which it did, for date math. `time_zone` takes `UTC`
+or a fixed offset. A named zone is still refused, because most have two offsets
+a year.
+
+`percentile_ranks` answers which percentage of values is at or below each of
+those given. The migration guide already listed it.
+
+`percentiles` wrote its keys to one decimal place, so asking for 99.99 and 100
+returned one answer under `100.0`. Keys are the number in full now.
+
+### Stop words, and analyzers from `settings.analysis`
+
+An index can define an analyzer that drops stop words: `stopwords` beside
+`synonyms` in the native schema, holding words or a list by name
+(`_english_`). It is opt-in. The built-in language analyzers still keep every
+word.
+
+`settings.analysis` in a create-index body was ignored, so a field naming its
+own analyzer got `standard` and a note that did not say why. Definitions made
+of the `standard` tokenizer, lowercasing, stop words, a stemmer and
+single-word synonyms are built now. Any other says what stopped it.
+
+`_analyze` refused an index's own analyzers as unknown. It runs them.
+
+### "Did you mean"
+
+`POST /v1/indices/{index}/_suggest`, and `suggest` with a `term` suggester in an
+Elasticsearch search body, return the terms an index holds within one or two
+edits of each word of a text. On an index spread across nodes the frequencies
+are added up first. `phrase` and `completion` suggesters are refused by name;
+`suggest` used to be ignored with a note.
+
+### Templates made of parts, and a shard count that was ignored
+
+`/_component_template` registers a piece of an index template, and
+`composed_of` names the pieces one is made from. `composed_of` used to be
+accepted and ignored, so an index born from such a template was missing
+whatever its pieces declared. A name that is not registered is an error now.
+
+`{"settings": {"number_of_shards": 4}}` made one shard. Only the spellings with
+`index` in them were read. All three are.
+
 ### `/readyz` said recovery was covered when it was not
 
 `checkpoint` in `GET /readyz` was the writer's live offset and the current

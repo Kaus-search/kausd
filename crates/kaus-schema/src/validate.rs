@@ -40,6 +40,8 @@
 //!     none of the three cannot be returned, searched or ranked on.
 //! 11. **`commit_interval_ms >= 10`.** Readers see writes after a commit; committing
 //!     more often than every 10ms buries the writer in segment merges.
+//! 12. **A search-as-you-type field keeps its stop words.** Its subfields hold runs
+//!     of words as written, which a query missing some of them cannot name.
 
 use kaus_core::schema::{CounterDef, FieldDef, FieldType};
 use kaus_core::{IndexSchema, KausError, Result, SortKey};
@@ -121,6 +123,7 @@ pub fn validate(schema: &IndexSchema) -> Result<()> {
 
     for field in &schema.fields {
         validate_field(field)?;
+        validate_stopwords(schema, field)?;
     }
 
     // Derived search-as-you-type subfields must not shadow anything declared.
@@ -512,6 +515,35 @@ pub fn validate_sort_key(schema: &IndexSchema, sort: &SortKey) -> Result<()> {
         }
         field => require_fast(schema, field),
     }
+}
+
+/// Rule 12.
+fn validate_stopwords(schema: &IndexSchema, field: &FieldDef) -> Result<()> {
+    let FieldType::Text {
+        analyzer,
+        search_as_you_type: true,
+        ..
+    } = &field.ftype
+    else {
+        return Ok(());
+    };
+    let drops_words = schema
+        .analyzers
+        .iter()
+        .any(|a| a.name == *analyzer && !a.stopwords.is_empty());
+    if drops_words {
+        // The pairs and triples beside the field are cut from the text as it
+        // was written, so a query with its stop words gone asks for pairs that
+        // were never adjacent and finds nothing.
+        return Err(schema_err(format!(
+            "field {:?} is search_as_you_type and its analyzer {analyzer:?} removes stop \
+             words. Completion matches the words as they were typed, one after another, \
+             so use an analyzer that keeps them, and index the text a second time under \
+             {analyzer:?} if full-text search should drop them",
+            field.name
+        )));
+    }
+    Ok(())
 }
 
 /// Whether this field asks for the search-as-you-type subfields.

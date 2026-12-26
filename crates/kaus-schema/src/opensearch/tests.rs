@@ -302,3 +302,102 @@ fn a_plain_text_field_does_not_get_search_as_you_type() {
         }
     );
 }
+
+#[test]
+fn an_analyzer_the_index_defines_comes_across_with_its_stop_words_and_synonyms() {
+    let body = json!({
+        "settings": {"index": {"analysis": {
+            "filter": {
+                "our_stop": {"type": "stop", "stopwords": ["the", "of"]},
+                "our_stem": {"type": "stemmer", "language": "english"},
+                "our_words": {"type": "synonym", "synonyms": ["laptop, notebook"]}
+            },
+            "analyzer": {
+                "plain": {"type": "standard", "stopwords": "_english_"},
+                "full": {
+                    "tokenizer": "standard",
+                    "filter": ["lowercase", "our_stop", "our_stem", "our_words"]
+                }
+            }
+        }}},
+        "mappings": {"properties": {
+            "title": {"type": "text", "analyzer": "full"},
+            "body": {"type": "text", "analyzer": "plain"}
+        }}
+    });
+    let t = translate("x", "id", &body).expect("translate");
+    assert!(t.is_exact(), "{:?}", t.approximations);
+    let def = |n: &str| {
+        t.schema
+            .analyzers
+            .iter()
+            .find(|a| a.name == n)
+            .unwrap_or_else(|| panic!("{n} was dropped"))
+    };
+    assert_eq!(def("plain").base, "standard");
+    assert_eq!(def("plain").stopwords, ["_english_"]);
+    assert_eq!(def("full").base, "english");
+    assert_eq!(def("full").stopwords, ["the", "of"]);
+    assert_eq!(def("full").synonyms, [["laptop", "notebook"]]);
+}
+
+#[test]
+fn an_analyzer_that_cannot_be_built_says_why_on_the_field_that_names_it() {
+    for (spec, why) in [
+        (json!({"type": "pattern"}), "no `pattern` analyzer"),
+        (json!({"tokenizer": "whitespace"}), "`whitespace` tokenizer"),
+        (
+            json!({"tokenizer": "standard", "filter": ["lowercase", "asciifolding"]}),
+            "`asciifolding`",
+        ),
+        (
+            json!({"tokenizer": "standard", "filter": ["stop", "lowercase"]}),
+            "after lowercasing",
+        ),
+        (json!({"tokenizer": "standard"}), "does not lowercase"),
+        (
+            json!({"type": "standard", "max_token_length": 5}),
+            "`max_token_length`",
+        ),
+    ] {
+        let body = json!({
+            "settings": {"analysis": {"analyzer": {"mine": spec}}},
+            "mappings": {"properties": {"title": {"type": "text", "analyzer": "mine"}}}
+        });
+        let t = translate("x", "id", &body).expect("translate");
+        assert!(t.schema.analyzers.is_empty());
+        let note = &t.approximations[0];
+        assert_eq!(note.field, "title");
+        assert!(note.reason.contains(why), "{spec}: {}", note.reason);
+    }
+}
+
+#[test]
+fn a_field_naming_no_analyzer_gets_the_one_called_default() {
+    let body = json!({
+        "settings": {"analysis": {"analyzer": {
+            "default": {"type": "english", "stopwords": "_english_"}
+        }}},
+        "mappings": {"properties": {"title": {"type": "text"}}}
+    });
+    let t = translate("x", "id", &body).expect("translate");
+    let title = t.schema.fields.iter().find(|f| f.name == "title").unwrap();
+    assert!(matches!(&title.ftype, FieldType::Text { analyzer, .. } if analyzer == "default"));
+}
+
+#[test]
+fn the_shard_count_is_read_however_it_is_spelled() {
+    for settings in [
+        json!({"number_of_shards": 3}),
+        json!({"index.number_of_shards": "3"}),
+        json!({"index": {"number_of_shards": 3}}),
+    ] {
+        let t = translate(
+            "x",
+            "id",
+            &json!({"settings": settings, "mappings": {"properties": {}}}),
+        )
+        .expect("translate");
+        assert_eq!(t.schema.shards, 3, "{settings}");
+    }
+}

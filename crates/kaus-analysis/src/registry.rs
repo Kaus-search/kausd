@@ -9,10 +9,11 @@ use std::sync::{OnceLock, RwLock};
 
 use kaus_core::{KausError, Result};
 use tantivy::tokenizer::{
-    Language, RawTokenizer, Stemmer, TextAnalyzer, TokenStream, TokenizerManager,
+    Language, RawTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TokenStream, TokenizerManager,
 };
 
 use crate::filters::{EdgeNgramFilter, LowerCaser, ShingleFilter};
+use crate::synonyms::{SynonymFilter, SynonymSet};
 use crate::token::Token;
 use crate::tokenizer::UnicodeWordTokenizer;
 
@@ -487,12 +488,17 @@ pub fn search_variant_of(name: &str) -> String {
     format!("{name}\u{0}search")
 }
 
-/// A base chain rebuilt with synonym expansion inserted.
+/// A base chain rebuilt with stop-word removal and synonym expansion inserted.
 ///
 /// Rebuilt rather than wrapped because a [`TextAnalyzer`] is opaque once
 /// built: there is no way to reach inside one and add a filter.
 ///
-/// Expansion goes **after** stemming, and the list is stemmed to match.
+/// Stop words go **before** stemming, because a list is written in words and a
+/// stemmer may already have changed them. A removed word leaves its position
+/// behind it, so the phrase `state of the art` does not start matching `state
+/// art`, which nobody wrote.
+///
+/// Synonym expansion goes **after** stemming, and the list is stemmed to match.
 /// The first version put it before, reasoning that a list written in stems
 /// (`runn`, not `running`) is unmaintainable -- which is true, and is not
 /// what that ordering bought. A query arrives unstemmed, so `notebooks`
@@ -500,54 +506,119 @@ pub fn search_variant_of(name: &str) -> String {
 /// fired for any inflected word. Stemming the list at build time gives the
 /// same thing the ordering was meant to: the file is written in plain
 /// words, and matching happens in the form the index actually holds.
-fn with_synonyms(base: &str, raw: &[Vec<String>]) -> Result<TextAnalyzer> {
-    let stem = |lang: Language, word: &str| -> String {
-        let mut a = TextAnalyzer::builder(UnicodeWordTokenizer::new())
-            .filter(LowerCaser)
-            .filter(Stemmer::new(lang))
-            .build();
-        let mut out = String::new();
-        let mut stream = a.token_stream(word);
-        while stream.advance() {
-            if !out.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(&stream.token().text);
-        }
-        out
-    };
+fn chain(
+    base: &str,
+    stopwords: &[StopWordFilter],
+    synonyms: &[Vec<String>],
+) -> Result<TextAnalyzer> {
+    let language = STEMMING_ANALYZERS
+        .iter()
+        .find(|(n, _)| *n == base)
+        .map(|(_, lang)| *lang);
+    if base != STANDARD && language.is_none() {
+        return Err(KausError::BadRequest(format!(
+            "neither stop words nor synonyms can be added to `{base}`. They are a \
+             text thing, and that analyzer either does not split text into words or \
+             is not one this engine can rebuild with a filter inserted. Build on \
+             `{STANDARD}` or on a language analyzer"
+        )));
+    }
 
-    if base == STANDARD {
-        let set = crate::synonyms::SynonymSet::new(raw.to_vec())
-            .map_err(|e| KausError::BadRequest(e.to_string()))?;
-        return Ok(TextAnalyzer::builder(UnicodeWordTokenizer::new())
-            .filter(LowerCaser)
-            .filter(crate::synonyms::SynonymFilter::new(set))
-            .build());
+    let mut built = TextAnalyzer::builder(UnicodeWordTokenizer::new())
+        .filter(LowerCaser)
+        .dynamic();
+    for stop in stopwords {
+        built = built.filter_dynamic(stop.clone());
     }
-    if let Some((_, lang)) = STEMMING_ANALYZERS.iter().find(|(n, _)| *n == base) {
-        // Validate the list as written, so a refusal names the word the
-        // user typed and not something a stemmer produced from it.
-        crate::synonyms::SynonymSet::new(raw.to_vec())
-            .map_err(|e| KausError::BadRequest(e.to_string()))?;
-        let stemmed: Vec<Vec<String>> = raw
-            .iter()
-            .map(|group| group.iter().map(|w| stem(*lang, w)).collect())
-            .collect();
-        let set = crate::synonyms::SynonymSet::new(stemmed)
-            .map_err(|e| KausError::BadRequest(e.to_string()))?;
-        return Ok(TextAnalyzer::builder(UnicodeWordTokenizer::new())
-            .filter(LowerCaser)
-            .filter(Stemmer::new(*lang))
-            .filter(crate::synonyms::SynonymFilter::new(set))
-            .build());
+    if let Some(lang) = language {
+        built = built.filter_dynamic(Stemmer::new(lang));
     }
-    Err(KausError::BadRequest(format!(
-        "synonyms cannot be added to `{base}`. They are a text thing, and that \
-         analyzer either does not split text into words or is not one this engine \
-         can rebuild with a filter inserted. Build on `{STANDARD}` or on a language \
-         analyzer"
-    )))
+    if !synonyms.is_empty() {
+        // Validated as written, so a refusal names the word the user typed and
+        // not something a stemmer produced from it.
+        let as_written =
+            SynonymSet::new(synonyms.to_vec()).map_err(|e| KausError::BadRequest(e.to_string()))?;
+        let set = match language {
+            None => as_written,
+            Some(lang) => {
+                let stemmed: Vec<Vec<String>> = synonyms
+                    .iter()
+                    .map(|group| group.iter().map(|w| stem(lang, w)).collect())
+                    .collect();
+                SynonymSet::new(stemmed).map_err(|e| KausError::BadRequest(e.to_string()))?
+            }
+        };
+        built = built.filter_dynamic(SynonymFilter::new(set));
+    }
+    Ok(built.build())
+}
+
+/// One entry of a synonym list, in the form a stemmed index holds it.
+fn stem(language: Language, word: &str) -> String {
+    let mut analyzer = stemming_analyzer(language);
+    let mut stream = analyzer.token_stream(word);
+    let mut out = String::new();
+    while stream.advance() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(&stream.token().text);
+    }
+    out
+}
+
+/// The filters a definition's `stopwords` asks for.
+///
+/// An entry is either a word or the name of a whole list, spelled the way
+/// Elasticsearch spells it: `_english_`. The lists are Tantivy's, and the
+/// English one is Lucene's, word for word.
+fn stopword_filters(entries: &[String]) -> Result<Vec<StopWordFilter>> {
+    let mut filters = Vec::new();
+    let mut words = Vec::new();
+    for entry in entries {
+        let word = entry.trim().to_lowercase();
+        if let Some(name) = word.strip_prefix('_').and_then(|w| w.strip_suffix('_')) {
+            if name == "none" {
+                continue;
+            }
+            filters.push(stopwords_of(name).ok_or_else(|| {
+                let known: Vec<String> = STEMMING_ANALYZERS
+                    .iter()
+                    .filter(|(n, _)| stopwords_of(n).is_some())
+                    .map(|(n, _)| format!("_{n}_"))
+                    .collect();
+                KausError::BadRequest(format!(
+                    "there is no stop-word list called `{entry}`. The lists are: {}",
+                    known.join(", ")
+                ))
+            })?);
+            continue;
+        }
+        // Compared a token at a time, so an entry the tokenizer would split
+        // could never be removed and would sit in the list looking as if it
+        // had been.
+        let mut analyzer = standard_analyzer();
+        let mut stream = analyzer.token_stream(&word);
+        let whole = stream.advance() && stream.token().text == word && !stream.advance();
+        if !whole {
+            return Err(KausError::BadRequest(format!(
+                "stop word `{entry}` is not one word, so no token would ever equal \
+                 it. List each word separately"
+            )));
+        }
+        words.push(word.clone());
+    }
+    if !words.is_empty() {
+        filters.push(StopWordFilter::remove(words));
+    }
+    Ok(filters)
+}
+
+/// The stop words of one language, or `None` where there is no list. There
+/// are fewer lists than stemmers.
+fn stopwords_of(language: &str) -> Option<StopWordFilter> {
+    let (_, lang) = STEMMING_ANALYZERS.iter().find(|(n, _)| *n == language)?;
+    StopWordFilter::new(*lang)
 }
 
 /// Install the analyzers an index defines for itself.
@@ -566,17 +637,27 @@ pub fn register_index_analyzers(
                 def.name, def.base
             ))
         })?;
+        let named = |e: KausError| KausError::BadRequest(format!("analyzer `{}`: {e}", def.name));
+        let stopwords = stopword_filters(&def.stopwords).map_err(named)?;
+        // Stop words are removed when writing as well as when searching. Left
+        // in the index they would still be scored by nothing and matched by
+        // nothing, at the price of their posting lists, which are the longest
+        // there are.
+        let indexing = if stopwords.is_empty() {
+            base
+        } else {
+            chain(&def.base, &stopwords, &[]).map_err(named)?
+        };
         if def.synonyms.is_empty() {
-            // No synonyms is just an alias. Harmless, and a reasonable thing
+            // Neither list is just an alias. Harmless, and a reasonable thing
             // to want when a mapping is generated.
-            registry.register(def.name.clone(), base);
+            registry.register(def.name.clone(), indexing);
             continue;
         }
-        let searching = with_synonyms(&def.base, &def.synonyms)
-            .map_err(|e| KausError::BadRequest(format!("analyzer `{}`: {e}", def.name)))?;
-        // Indexing writes with the base chain, untouched. This is the half
-        // that makes the list changeable without a reindex.
-        registry.register(def.name.clone(), base);
+        let searching = chain(&def.base, &stopwords, &def.synonyms).map_err(named)?;
+        // Indexing writes without the synonyms. This is the half that makes
+        // that list changeable without a reindex.
+        registry.register(def.name.clone(), indexing);
         registry.register(search_variant_of(&def.name), searching);
     }
     Ok(())

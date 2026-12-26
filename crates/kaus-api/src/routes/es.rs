@@ -578,6 +578,64 @@ pub async fn delete_index_template(
     Ok(Json(json!({"acknowledged": true})))
 }
 
+fn component_entry(name: &str, body: &Value) -> Value {
+    json!({"name": name, "component_template": body})
+}
+
+fn no_component(name: &str) -> ApiError {
+    ApiError::from(KausError::IndexNotFound(format!(
+        "no component template [{name}]"
+    )))
+}
+
+/// `PUT /_component_template/{name}`
+pub async fn put_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    state
+        .templates
+        .put_component(&name, serde_json::from_slice(&body)?)?;
+    Ok(Json(json!({"acknowledged": true})))
+}
+
+/// `GET /_component_template/{name}`
+pub async fn get_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let body = state
+        .templates
+        .component(&name)
+        .ok_or_else(|| no_component(&name))?;
+    Ok(Json(
+        json!({"component_templates": [component_entry(&name, &body)]}),
+    ))
+}
+
+/// `GET /_component_template`
+pub async fn get_component_templates(State(state): State<AppState>) -> Json<Value> {
+    let all: Vec<Value> = state
+        .templates
+        .components()
+        .iter()
+        .map(|(name, body)| component_entry(name, body))
+        .collect();
+    Json(json!({ "component_templates": all }))
+}
+
+/// `DELETE /_component_template/{name}`
+pub async fn delete_component_template(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !state.templates.delete_component(&name)? {
+        return Err(no_component(&name));
+    }
+    Ok(Json(json!({"acknowledged": true})))
+}
+
 /// Create `index` from the template that governs it, if it is not there yet.
 ///
 /// Kaus does not create an index because something wrote to it: a schema
@@ -881,6 +939,14 @@ async fn search_one(
                 .map(|path| format!("aggs.{path}")),
         );
     }
+    let suggesters = match raw.get("suggest") {
+        None | Some(Value::Null) => None,
+        Some(s) => {
+            let (specs, unread) = kaus_es::suggest::translate(s)?;
+            ignored.extend(unread);
+            Some(specs)
+        }
+    };
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     // The query-string spellings, which Elasticsearch accepts alongside the
     // `_source` object in the body. Ignored here until 1.6.5, so a caller who
@@ -940,6 +1006,12 @@ async fn search_one(
     // the index as it was now, rather than a single page of it.
     state.limits.check(&req)?;
     if let Some(ttl) = params.get("scroll") {
+        if suggesters.is_some() {
+            return Err(bad(
+                "a scroll cannot carry `suggest`: every page would repeat it. Ask for the \
+                 suggestions in a search of their own",
+            ));
+        }
         let ttl = scroll_ttl_ms(ttl)?;
         let (req, aggs) = req.split_post_filter();
         if aggs.is_some() {
@@ -972,10 +1044,17 @@ async fn search_one(
     )?;
     let authorization = crate::forward::Peers::authorization(headers);
     let forwarded_by = crate::forward::Peers::already_forwarded(headers);
+    if kaus_es::suggest::suggest_only(&raw) {
+        req.query = kaus_core::Query::MatchNone;
+    }
     let resp = crate::routes::read::run_search_from(state, req, forwarded_by, authorization, opts)
         .await?
         .0;
     let mut out = kaus_es::response::search(&name, &resp);
+    if let Some(specs) = suggesters {
+        let found = crate::routes::read::run_suggest(state, &index, &specs, headers).await?;
+        out["suggest"] = kaus_es::suggest::render(&specs, &found);
+    }
     note_ignored_keys(&mut out, &ignored);
     Ok(out)
 }

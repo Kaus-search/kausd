@@ -71,8 +71,9 @@ library, and Kaus is a Rust process. Listed only because it comes up.
 Tantivy's feature set bounds the engine's, and where it provides a piece the
 cost of using it is wiring rather than invention: highlighting is Tantivy's
 offsets, and the eighteen language analyzers are its Snowball binding. What it
-does not provide, Kaus does not have in the index: there are no stop words or
-synonyms in the shipped analysers. Vector search is the one place Kaus went
+does not provide, Kaus does not have in the index: the shipped
+analysers remove no stop words and add no synonyms, and an index that wants
+either says so. Vector search is the one place Kaus went
 past it -- Tantivy has no kNN, so `knn` reads a fast-field column itself,
 either scanning it exactly or walking an HNSW graph written here and kept
 beside the segment. Where Kaus goes beyond
