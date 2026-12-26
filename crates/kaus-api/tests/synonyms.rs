@@ -136,6 +136,7 @@ impl Fixture {
 
 fn gear() -> Vec<AnalyzerDef> {
     vec![AnalyzerDef {
+        stopwords: Vec::new(),
         name: "gear".into(),
         base: "english".into(),
         synonyms: vec![vec![

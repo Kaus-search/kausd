@@ -21,6 +21,20 @@ those given. The migration guide already listed it.
 `percentiles` wrote its keys to one decimal place, so asking for 99.99 and 100
 returned one answer under `100.0`. Keys are the number in full now.
 
+### Stop words, and analyzers from `settings.analysis`
+
+An index can define an analyzer that drops stop words: `stopwords` beside
+`synonyms` in the native schema, holding words or a list by name
+(`_english_`). It is opt-in. The built-in language analyzers still keep every
+word.
+
+`settings.analysis` in a create-index body was ignored, so a field naming its
+own analyzer got `standard` and a note that did not say why. Definitions made
+of the `standard` tokenizer, lowercasing, stop words, a stemmer and
+single-word synonyms are built now. Any other says what stopped it.
+
+`_analyze` refused an index's own analyzers as unknown. It runs them.
+
 ### `/readyz` said recovery was covered when it was not
 
 `checkpoint` in `GET /readyz` was the writer's live offset and the current

@@ -59,6 +59,7 @@ fn rule(words: &[&str]) -> Vec<String> {
 
 fn gear() -> Vec<AnalyzerDef> {
     vec![AnalyzerDef {
+        stopwords: Vec::new(),
         name: "gear".into(),
         base: "standard".into(),
         synonyms: vec![rule(&["laptop", "notebook", "ultrabook"])],
@@ -154,6 +155,7 @@ fn the_list_is_read_at_query_time_not_baked_into_the_index() {
     let second = open(
         schema(
             vec![AnalyzerDef {
+                stopwords: Vec::new(),
                 name: "gear".into(),
                 base: "standard".into(),
                 synonyms: vec![rule(&["laptop", "desktop"])],
@@ -202,6 +204,7 @@ fn the_list_is_written_in_words_and_stemmed_for_you() {
     let f = open(
         schema(
             vec![AnalyzerDef {
+                stopwords: Vec::new(),
                 name: "gear_en".into(),
                 base: "english".into(),
                 synonyms: vec![rule(&["laptop", "notebook"])],
@@ -221,6 +224,7 @@ fn the_list_is_written_in_words_and_stemmed_for_you() {
 fn a_multi_word_rule_is_refused_when_the_index_opens() {
     let err = try_open(schema(
         vec![AnalyzerDef {
+            stopwords: Vec::new(),
             name: "places".into(),
             base: "standard".into(),
             synonyms: vec![rule(&["ny", "new york"])],
@@ -240,6 +244,7 @@ fn a_multi_word_rule_is_refused_when_the_index_opens() {
 fn an_unknown_base_is_refused_rather_than_defaulted() {
     let err = try_open(schema(
         vec![AnalyzerDef {
+            stopwords: Vec::new(),
             name: "gear".into(),
             base: "klingon".into(),
             synonyms: vec![rule(&["a", "b"])],
@@ -259,6 +264,7 @@ fn two_indices_may_define_the_same_name_differently() {
     let b = open(
         schema(
             vec![AnalyzerDef {
+                stopwords: Vec::new(),
                 name: "gear".into(),
                 base: "standard".into(),
                 synonyms: vec![rule(&["laptop", "desktop"])],

@@ -21,6 +21,10 @@ use kaus_core::schema::{CounterDef, FieldDef, FieldType, IndexSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::analysis::Analysis;
+
+mod analysis;
+
 /// Something in the source mapping that the Kaus schema does not carry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Unsupported {
@@ -62,6 +66,7 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
         .and_then(Value::as_object)
         .ok_or_else(|| "mapping has no `properties` object".to_string())?;
 
+    let analysis = analysis::from_settings(body);
     let mut fields = Vec::new();
     let mut unsupported = Vec::new();
     let mut approximations = Vec::new();
@@ -70,6 +75,7 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
         walk(
             key,
             spec,
+            &analysis,
             &mut fields,
             &mut unsupported,
             &mut approximations,
@@ -105,7 +111,7 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
     Ok(Translation {
         schema: IndexSchema {
             streaming: None,
-            analyzers: Vec::new(),
+            analyzers: analysis.analyzers,
             name: name.to_string(),
             id_field: id_field.to_string(),
             commit_interval_ms: 1000,
@@ -186,6 +192,7 @@ fn locate_mappings(body: &Value) -> Result<&serde_json::Map<String, Value>, Stri
 fn walk(
     path: &str,
     spec: &Value,
+    analysis: &Analysis,
     fields: &mut Vec<FieldDef>,
     unsupported: &mut Vec<Unsupported>,
     approximations: &mut Vec<Unsupported>,
@@ -209,6 +216,7 @@ fn walk(
             walk(
                 &format!("{path}.{key}"),
                 child,
+                analysis,
                 fields,
                 unsupported,
                 approximations,
@@ -232,7 +240,14 @@ fn walk(
         for (sub, sub_spec) in subs {
             let name = format!("{path}.{sub}");
             let before = fields.len();
-            walk(&name, sub_spec, fields, unsupported, approximations);
+            walk(
+                &name,
+                sub_spec,
+                analysis,
+                fields,
+                unsupported,
+                approximations,
+            );
             // Only report one that actually became a field; a subfield of a type
             // Kaus cannot represent has already been reported as unsupported.
             if fields.len() > before {
@@ -284,19 +299,38 @@ fn walk(
             Some(FieldType::Keyword { lowercase: false })
         }
         "text" | "match_only_text" | "search_as_you_type" => {
+            // An analyzer defined under the name `default` is what every field
+            // naming none gets.
+            let fallback =
+                if analysis.defines("default") || analysis.refused.contains_key("default") {
+                    "default"
+                } else {
+                    "standard"
+                };
             let named = spec
                 .get("analyzer")
                 .and_then(Value::as_str)
-                .unwrap_or("standard");
+                .unwrap_or(fallback);
             // A language analyzer -- `english`, `french` -- is registered here
             // under the same name Elasticsearch uses, so the mapping carries
             // over instead of being flattened to `standard`.
-            let known = named == "standard"
+            let own = analysis.defines(named);
+            let known = own
+                || named == "standard"
                 || kaus_analysis::STEMMING_ANALYZERS
                     .iter()
                     .any(|(n, _)| *n == named);
             let analyzer = if known { named } else { "standard" };
-            if !known {
+            if let Some(why) = analysis.refused.get(named) {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: format!("text, analyzer `{named}`"),
+                    reason: format!(
+                        "the `{named}` analyzer in `settings.analysis` was not carried \
+                         over: {why}. `{analyzer}` is used, so tokenisation will differ"
+                    ),
+                });
+            } else if !known {
                 approximations.push(Unsupported {
                     field: path.to_string(),
                     source_type: format!("text, analyzer `{named}`"),
@@ -306,7 +340,7 @@ fn walk(
                          matching analyzer before loading documents if this matters"
                     ),
                 });
-            } else if named != "standard" {
+            } else if !own && named != "standard" {
                 approximations.push(Unsupported {
                     field: path.to_string(),
                     source_type: format!("text, analyzer `{named}`"),
@@ -314,7 +348,24 @@ fn walk(
                         "`{named}` stems with the same Snowball algorithm Elasticsearch \
                          uses, but Kaus does not remove stop words and Elasticsearch's \
                          `{named}` analyzer does. Matching is the same; scores differ, \
-                         because a stop word is a term here and is not there"
+                         because a stop word is a term here and is not there. To \
+                         drop them, define an analyzer in `settings.analysis` with \
+                         `\"type\": \"{named}\"` and `\"stopwords\": \"_{named}_\"`"
+                    ),
+                });
+            }
+            if let Some(searching) = spec
+                .get("search_analyzer")
+                .and_then(Value::as_str)
+                .filter(|s| *s != named)
+            {
+                approximations.push(Unsupported {
+                    field: path.to_string(),
+                    source_type: format!("text, search_analyzer `{searching}`"),
+                    reason: format!(
+                        "a field here has one analyzer, so queries are analysed with \
+                         `{analyzer}` as well. Synonyms do not need a second one: they \
+                         are applied to queries and never written to the index"
                     ),
                 });
             }

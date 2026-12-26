@@ -4683,15 +4683,28 @@ impl Engine for TantivyEngine {
             (None, Some(a)) => a.clone(),
             (None, None) => kaus_analysis::STANDARD.to_string(),
         };
-        let tokens = kaus_analysis::analyze(&analyzer, &req.text)?
-            .into_iter()
-            .map(|t| AnalyzeToken {
-                token: t.text,
+        // Asked of this index and not of the process-wide set, which does not
+        // hold the analyzers an index defines for itself. This refused those
+        // as unknown, and they are the ones worth asking about.
+        let mut pipeline = ctx.index.tokenizers().get(&analyzer).ok_or_else(|| {
+            let mut known = kaus_analysis::default_registry().names();
+            known.extend(ctx.schema.analyzers.iter().map(|a| a.name.clone()));
+            KausError::BadRequest(format!(
+                "unknown analyzer {analyzer:?}; registered: {}",
+                known.join(", ")
+            ))
+        })?;
+        let mut tokens = Vec::new();
+        let mut stream = pipeline.token_stream(&req.text);
+        while stream.advance() {
+            let t = stream.token();
+            tokens.push(AnalyzeToken {
+                token: t.text.clone(),
                 start_offset: t.offset_from,
                 end_offset: t.offset_to,
                 position: t.position,
-            })
-            .collect();
+            });
+        }
         Ok(AnalyzeResponse { analyzer, tokens })
     }
 
