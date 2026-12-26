@@ -1561,3 +1561,73 @@ async fn aggregations_sorting_and_counts_span_nodes() {
     let _ = b.shutdown().await;
     let _ = one.shutdown().await;
 }
+
+/// A document sent without an id gets one before it is placed, because on an
+/// index with no routing field the id is what places it.
+#[tokio::test]
+async fn documents_without_ids_are_named_and_then_placed() {
+    let c = Cluster::start(["a", "a", "b", "b"]).await;
+    let mut by_id = schema(["a", "a", "b", "b"]);
+    by_id.as_object_mut().unwrap().remove("routing_field");
+    let (status, body) = put(&c.a_url, "/v1/indices/logs", by_id).await;
+    assert_eq!(status, 201, "{body}");
+
+    let line = "{\"index\":{}}\n{\"title\":\"no id\"}\n";
+    let res = reqwest::Client::new()
+        .post(format!("{}/logs/_bulk?refresh=true", c.a_url))
+        .header("content-type", "application/x-ndjson")
+        .body(line.repeat(40))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["errors"], false, "{body}");
+    let mut ids: Vec<String> = body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["index"]["_id"].as_str().unwrap().to_string())
+        .collect();
+    for base in [&c.a_url, &c.b_url].repeat(4) {
+        let (status, body) = post(base, "/logs/_doc?refresh=true", json!({"title": "no id"})).await;
+        assert!((200..300).contains(&status), "{body}");
+        ids.push(body["_id"].as_str().unwrap().to_string());
+    }
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 48, "every document has an id of its own");
+    for base in [&c.a_url, &c.b_url] {
+        let all = json!({"size": 100, "sort": [{"_id": "asc"}]});
+        let (_, body) = post(base, "/logs/_search", all).await;
+        let found: Vec<&str> = body["hits"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(found, ids, "the ids in the answers are the ids stored");
+    }
+
+    // What has to name a document still has to.
+    for action in ["update", "delete"] {
+        let doc = if action == "update" {
+            "{\"doc\":{}}\n"
+        } else {
+            ""
+        };
+        let res = reqwest::Client::new()
+            .post(format!("{}/logs/_bulk", c.a_url))
+            .header("content-type", "application/x-ndjson")
+            .body(format!("{{\"{action}\":{{}}}}\n{doc}"))
+            .send()
+            .await
+            .unwrap();
+        let status = res.status().as_u16();
+        let body: Value = res.json().await.unwrap();
+        assert!(
+            status == 400 || body["errors"] == true,
+            "{action} without an id: {status} {body}"
+        );
+    }
+    c.stop().await;
+}

@@ -41,6 +41,8 @@ unicode-segmentation.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 base64.workspace = true
+# Ids for documents sent without one. Already in the lockfile.
+uuid.workspace = true
 # Per-file digests in a shard relocation manifest, so a target can tell a
 # whole shard from a truncated one. Already in the lockfile via kaus-auth.
 sha2.workspace = true

@@ -1500,6 +1500,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "unicode-segmentation",
+ "uuid",
 ]
 
 [[package]]

@@ -1863,7 +1863,7 @@ async fn bulk_inner(
 
     let text =
         std::str::from_utf8(&body).map_err(|e| bad(format!("the bulk body is not UTF-8: {e}")))?;
-    let ops = kaus_es::bulk::parse(text)?;
+    let mut ops = kaus_es::bulk::parse(text)?;
 
     let started = Instant::now();
     let mut items = Vec::with_capacity(ops.len());
@@ -1897,7 +1897,7 @@ async fn bulk_inner(
         use std::collections::BTreeMap;
         let mut remote: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
         let mut schemas: BTreeMap<String, Option<kaus_core::schema::IndexSchema>> = BTreeMap::new();
-        for (i, op) in ops.iter().enumerate() {
+        for (i, op) in ops.iter_mut().enumerate() {
             let Some(named) = op.index.clone().or_else(|| default_index.clone()) else {
                 continue;
             };
@@ -1914,6 +1914,13 @@ async fn bulk_inner(
                     target.clone(),
                     blocking(move || engine.schema_of(&t)).await.ok(),
                 );
+            }
+            // Named before it is placed: the id is what places it, on an index
+            // with no routing field of its own.
+            if let Some(schema) = &schemas[&target] {
+                if op.id.is_none() {
+                    op.id = generated_id(schema, op);
+                }
             }
             let key = routing_key_of(schemas[&target].as_ref(), op);
             if let Ok(Some(url)) = state.engine.route_to_peer(&target, key.as_deref()) {
@@ -2270,13 +2277,8 @@ async fn apply_one(
                 .as_object()
                 .ok_or_else(|| bad("a bulk document must be an object"))?;
 
-            // The id may be on the action line, in the document under the
-            // schema's id field, or under Elasticsearch's `_id`.
-            let id = op
-                .id
-                .clone()
-                .or_else(|| obj.get(&id_field).and_then(value_as_id))
-                .or_else(|| obj.get("_id").and_then(value_as_id))
+            let id = given_id(op, &id_field)
+                .or_else(|| generated_id(&schema, op))
                 .ok_or_else(|| {
                     bad(format!(
                         "this bulk action has no id: give `_id` on the action line, \
@@ -2395,6 +2397,42 @@ async fn apply_one(
             Ok((id, ack))
         }
     }
+}
+
+/// The id a write names: on the action line, in the document under the schema's
+/// id field, or under Elasticsearch's `_id`.
+fn given_id(op: &kaus_es::bulk::BulkOp, id_field: &str) -> Option<String> {
+    let in_doc = |key: &str| op.doc.as_ref()?.get(key).and_then(value_as_id);
+    op.id
+        .clone()
+        .or_else(|| in_doc(id_field))
+        .or_else(|| in_doc("_id"))
+}
+
+/// An id for a write that names none, as Elasticsearch gives one.
+///
+/// `None` where one would be wrong: an update or a delete is about a document
+/// that already has an id, a conditional write has to say which document it
+/// guards, and an id field that holds numbers cannot hold this.
+///
+/// Time-ordered, so the ids of one load sort together and share prefixes in
+/// the term dictionary, where random ones would share nothing.
+fn generated_id(
+    schema: &kaus_core::schema::IndexSchema,
+    op: &kaus_es::bulk::BulkOp,
+) -> Option<String> {
+    use kaus_core::schema::FieldType;
+    let creates = matches!(
+        op.action,
+        kaus_es::bulk::Action::Index | kaus_es::bulk::Action::Create
+    );
+    let holds_text = schema
+        .field(&schema.id_field)
+        .is_none_or(|f| matches!(f.ftype, FieldType::Keyword { .. }));
+    let conditional = op.if_seq_no.is_some() || op.if_primary_term.is_some();
+    let named = given_id(op, &schema.id_field).is_some();
+    (creates && holds_text && !conditional && !named)
+        .then(|| uuid::Uuid::now_v7().simple().to_string())
 }
 
 fn value_as_id(v: &Value) -> Option<String> {
@@ -2928,10 +2966,8 @@ pub async fn post_doc(
         if_seq_no: None,
         if_primary_term: None,
     };
-    // No id on the line and none in the document is an error here rather than a
-
-    // generated one: a document Kaus cannot be asked for again is not useful,
-    // and a client that meant to send an id should hear about it.
+    // The id comes back in the answer, which is what makes the document one
+    // the caller can ask for again.
     let (id, ack) = apply_one(&state, &headers, &index, &op).await?;
     super::settle(&state, &index, ack.offset, refresh).await?;
     Ok(Json(doc_write_response(
