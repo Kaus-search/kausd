@@ -146,7 +146,7 @@ them before you load a document:
 |---|---|
 | `keyword`, `boolean` | exact |
 | `long`, `integer`, `short`, `byte` → `i64`; `unsigned_long` → `u64`; `double`, `float`, `half_float`, `scaled_float` → `f64` | exact |
-| `text`, `match_only_text`, `search_as_you_type` | translated; **a non-`standard` analyzer is forced to `standard` and reported as an approximation** |
+| `text`, `match_only_text`, `search_as_you_type` | translated; a language analyzer, or one defined in `settings.analysis` from the `standard` tokenizer, lowercasing, stop words, a stemmer and single-word synonyms, carries over; **any other becomes `standard` and is reported with the reason** |
 | `date`, `date_nanos` | **always an approximation**: Kaus dates are epoch milliseconds only, whatever the source `format` said. `date_nanos` loses sub-millisecond precision. |
 | `constant_keyword` | approximation: the value is stored per document |
 | `rank_feature` | becomes `f64`; the query must name `saturation`, `log_feature` or `sigmoid` explicitly |
@@ -404,10 +404,10 @@ Concretely, before you turn OpenSearch off:
 
 ## What you give up, and what you gain
 
-**Give up:** vector search, highlighting, suggesters, stemming and synonyms,
-date-histogram and percentile aggregations, cross-index search, document- and
-field-level security, index lifecycle management, `_reindex`, a managed
-service, Kibana, and everyone else's production experience.
+**Give up:** nested documents, geo queries, `more_like_this`, phrase and
+completion suggesters, pipeline aggregations, cross-index search, document- and
+field-level security, index lifecycle management, a managed service, Kibana,
+and everyone else's production experience.
 
 **Gain:** counter updates that do not reindex the document (0.05 ms at p50
 against 0.37 ms for the equivalent scripted update, from the generated

@@ -11,6 +11,7 @@ use kaus_core::event::Checkpoint;
 use kaus_core::query::Query;
 use kaus_core::search::{SearchRequest, SearchResponse};
 use kaus_core::store::EvalContext;
+use kaus_core::suggest::{Candidates, TermSuggest};
 use kaus_core::{DocId, IndexSchema, KausError, LogOffset, Result, Value, Version, WriteEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -575,6 +576,18 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Wiring: `kaus_analysis`'s analyzer registry.
     fn analyze(&self, index: &str, req: &AnalyzeRequest) -> Result<AnalyzeResponse>;
+
+    /// The terms this node's shards hold near each word of each suggester's
+    /// text. `only` names the shards to read, as in [`Engine::search_local`].
+    ///
+    /// Candidates and not suggestions: see [`kaus_core::suggest`] for why the
+    /// choosing waits until every node has answered.
+    fn suggest_local(
+        &self,
+        index: &str,
+        specs: &BTreeMap<String, TermSuggest>,
+        only: Option<&[usize]>,
+    ) -> Result<BTreeMap<String, Vec<Candidates>>>;
 
     fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse>;
 

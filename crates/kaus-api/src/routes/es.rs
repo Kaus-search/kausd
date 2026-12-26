@@ -939,6 +939,14 @@ async fn search_one(
                 .map(|path| format!("aggs.{path}")),
         );
     }
+    let suggesters = match raw.get("suggest") {
+        None | Some(Value::Null) => None,
+        Some(s) => {
+            let (specs, unread) = kaus_es::suggest::translate(s)?;
+            ignored.extend(unread);
+            Some(specs)
+        }
+    };
     let mut req = kaus_es::search::translate_search_at(&index, &raw, &request_ctx())?;
     // The query-string spellings, which Elasticsearch accepts alongside the
     // `_source` object in the body. Ignored here until 1.6.5, so a caller who
@@ -998,6 +1006,12 @@ async fn search_one(
     // the index as it was now, rather than a single page of it.
     state.limits.check(&req)?;
     if let Some(ttl) = params.get("scroll") {
+        if suggesters.is_some() {
+            return Err(bad(
+                "a scroll cannot carry `suggest`: every page would repeat it. Ask for the \
+                 suggestions in a search of their own",
+            ));
+        }
         let ttl = scroll_ttl_ms(ttl)?;
         let (req, aggs) = req.split_post_filter();
         if aggs.is_some() {
@@ -1030,10 +1044,17 @@ async fn search_one(
     )?;
     let authorization = crate::forward::Peers::authorization(headers);
     let forwarded_by = crate::forward::Peers::already_forwarded(headers);
+    if kaus_es::suggest::suggest_only(&raw) {
+        req.query = kaus_core::Query::MatchNone;
+    }
     let resp = crate::routes::read::run_search_from(state, req, forwarded_by, authorization, opts)
         .await?
         .0;
     let mut out = kaus_es::response::search(&name, &resp);
+    if let Some(specs) = suggesters {
+        let found = crate::routes::read::run_suggest(state, &index, &specs, headers).await?;
+        out["suggest"] = kaus_es::suggest::render(&specs, &found);
+    }
     note_ignored_keys(&mut out, &ignored);
     Ok(out)
 }

@@ -67,6 +67,18 @@ leaves it where it was. An alias with no mark and more than one index is still
 refused for a write, because there is no answer to give. The mark comes back on
 `GET /_alias/{name}` and `GET /{index}`, and only where it is true.
 
+**Suggestions** — `suggest` in a search body, with `term` suggesters:
+
+```json
+{"suggest": {"text": "serach engines", "fix": {"term": {"field": "title"}}}}
+```
+
+`size`, `suggest_mode`, `sort`, `max_edits`, `prefix_length`,
+`min_word_length` and `accuracy` are read. `shard_size` and `max_inspections`
+are accepted and change nothing, because every near term is looked at. Any
+other option is listed in `kaus_notes`. A body that asks for suggestions and no
+query finds no hits, as in Elasticsearch.
+
 **Index templates** — `PUT|GET|DELETE /_index_template/{name}` and
 `GET /_index_template`. A template says what an index matching a pattern should
 be, before anyone has created one:
@@ -419,6 +431,7 @@ for exactly what it takes and what it refuses.
 | `geo_*` | Kaus has no geospatial support. |
 | `span_*` | Not implemented. `match_phrase` with `slop` covers terms near each other. |
 | `more_like_this` | Not implemented. |
+| `phrase` and `completion` suggesters | Not implemented. A `term` suggester corrects each word, and a `search_as_you_type` field completes them. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
 | `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
 | `max_primary_shard_size`, `max_primary_shard_docs` on a rollover | Kaus measures the whole index, not one shard of it. Use `max_size` and `max_docs`, which mean the index. |
@@ -525,7 +538,7 @@ like a search that worked.
 
 The keys Kaus reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
 (or `aggregations`), `timeout`, `highlight`, `track_total_hits`,
-`search_after`, `min_score` and `post_filter`. Anything else is listed in the
+`search_after`, `min_score`, `post_filter` and `suggest`. Anything else is listed in the
 note.
 
 `post_filter` with aggregations is two searches, one narrowed and one not, run

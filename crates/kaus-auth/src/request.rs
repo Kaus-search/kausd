@@ -89,6 +89,7 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         ["v1", "indices", i, "_search"]
         | ["v1", "indices", i, "_count"]
         | ["v1", "indices", i, "_analyze"]
+        | ["v1", "indices", i, "_suggest"]
         | ["v1", "indices", i, "_explain"]
         | ["v1", "indices", i, "_mget"] => act(Action::Read(i.to_string())),
 
@@ -156,7 +157,7 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // One node asking another during a scatter-gather. Reading an index
         // this way is reading that index: the same permission, checked the
         // same way, so a coordinator cannot launder a request past it.
-        ["_internal", name, "_term_stats"] | ["_internal", name, "_shard_search"] => {
+        ["_internal", name, "_term_stats" | "_shard_search" | "_suggest"] => {
             act(Action::Read((*name).to_string()))
         }
         // Taking a primary's events is writing to the index, and is checked

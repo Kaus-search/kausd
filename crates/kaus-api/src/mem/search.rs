@@ -43,6 +43,17 @@ fn terms_of(v: &Value) -> Vec<String> {
     out
 }
 
+/// Each term of a field once, which is what a document frequency counts.
+pub(super) fn distinct_terms(doc: &Document, field: &str, keyword: bool) -> BTreeSet<String> {
+    let value = doc.get(field);
+    let terms = if keyword {
+        keyword_of(&value)
+    } else {
+        terms_of(&value)
+    };
+    terms.into_iter().collect()
+}
+
 fn keyword_of(v: &Value) -> Vec<String> {
     v.iter_values()
         .filter(|x| !x.is_null())

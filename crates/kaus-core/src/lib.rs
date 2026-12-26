@@ -15,6 +15,7 @@ pub mod schema;
 pub mod search;
 pub mod stats;
 pub mod store;
+pub mod suggest;
 pub mod value;
 
 pub use doc::Document;

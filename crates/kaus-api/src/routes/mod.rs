@@ -150,6 +150,7 @@ pub fn router(state: AppState) -> Router {
         // One node asking another, during a search that spans nodes. The
         // index is in the path so the ordinary authorization check applies.
         .route("/_internal/{index}/_term_stats", post(internal::term_stats))
+        .route("/_internal/{index}/_suggest", post(internal::suggest))
         .route(
             "/_internal/{index}/_shard_search",
             post(internal::shard_search),
@@ -162,6 +163,7 @@ pub fn router(state: AppState) -> Router {
             post(crate::replicate::receive),
         )
         .route("/v1/indices/{index}/_analyze", post(read::analyze))
+        .route("/v1/indices/{index}/_suggest", post(read::suggest))
         .route("/v1/indices/{index}/_explain", post(read::explain))
         .route("/v1/indices/{index}/_mget", post(read::mget))
         // Named queries.

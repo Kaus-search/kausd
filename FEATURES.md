@@ -1258,6 +1258,7 @@ no second set of semantics. Frame format and limits:
 | `POST` | `/v1/indices/{index}/_search` | — |
 | `POST` | `/v1/indices/{index}/_count` | — |
 | `POST` | `/v1/indices/{index}/_analyze` | inspect the analyzer pipeline |
+| `POST` | `/v1/indices/{index}/_suggest` | spelling suggestions, word by word |
 | `POST` | `/v1/indices/{index}/_explain` | why a document scored what it did |
 | `POST` | `/v1/indices/{index}/_mget` | doc-store multi-get |
 | `GET` | `/v1/q` | list templates |
@@ -1273,9 +1274,10 @@ no second set of semantics. Frame format and limits:
 | `GET`, `PUT` | `/v1/_logging` | read or change the log filter at runtime |
 | `GET` | `/healthz`, `/readyz`, `/metrics`, `/openapi.yaml` | — |
 
-Three internal routes exist for one node to ask another and are not part of the
-API anyone should call: `/_internal/{index}/_term_stats` and
-`/_internal/{index}/_shard_search` during a search that spans nodes, and
+Four internal routes exist for one node to ask another and are not part of the
+API anyone should call: `/_internal/{index}/_term_stats` ,
+`/_internal/{index}/_shard_search` and `/_internal/{index}/_suggest` during a
+search that spans nodes, and
 `/_internal/{index}/_replicate` for a leader handing its writes to the other
 copies. The index is in the path so that the ordinary authorization check
 applies to them too.
@@ -1287,6 +1289,21 @@ There is also an Elasticsearch-compatible surface at the root —
 `/_msearch`, `/_reindex`, `/_search/scroll` and their kin. It is a translation layer over the same engine,
 not a second implementation, and [docs/opensearch.md](docs/opensearch.md) says
 where it differs.
+
+### Suggestions
+
+`POST /v1/indices/{index}/_suggest`, or `suggest` with a `term` suggester in an
+Elasticsearch search body, answers "did you mean": for each word of a text, the
+terms of a field within one or two edits of it, and how many documents hold
+each. A word the index holds is not corrected unless `mode` says to.
+
+- Frequencies are added up over every node before anything is chosen, so a word
+  only one node holds is not reported as a mistake.
+- Suggestions are terms as the field was indexed. On a stemmed field they are
+  stems, so point a suggester at a `standard` field.
+- A deleted document counts until its segment merges, as it does in scoring.
+- `phrase` and `completion` suggesters are refused by name. For completion, map
+  the field as `search_as_you_type`.
 
 ### Reindex
 
@@ -1606,7 +1623,7 @@ What is not there:
 ### Other absences, for the avoidance of doubt
 
 No quantisation of a *stored* vector: a `dense_vector` fast field is `f32`, so a 768-dimension embedding costs 3 KB a document. The HNSW graph over it is quantised to `i8` -- 923 bytes a vector at 768 dimensions rather than 3,190, for 0.000 to 0.013 of recall@10 against the exhaustive scan -- but the column is left alone on purpose, because it is the brute-force oracle that recall is measured against and the exact answer the graph's candidates are rescored with. [docs/vector-search.md](docs/vector-search.md) has the scheme, the tables and what was rejected. The graph is also built on one thread, at 2,800 to 6,200 vectors a second depending on the dimension, so a freshly sealed segment answers `knn` by scanning until it lands.
-No suggesters or "did you mean". Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
+No phrase or completion suggester. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
 index names the indices there are and refuses. No named time zone on a histogram, only a fixed offset, and

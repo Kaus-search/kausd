@@ -206,6 +206,44 @@ impl Limits {
         Ok(())
     }
 
+    /// Each word of a suggestion walks part of the term dictionary, so what is
+    /// limited is how much text there is and how many times it is asked about.
+    pub fn check_suggest(
+        &self,
+        specs: &std::collections::BTreeMap<String, crate::suggest::TermSuggest>,
+    ) -> Result<()> {
+        if specs.len() > self.max_sort_keys {
+            return Err(KausError::BadRequest(format!(
+                "{} suggesters in one request is over the limit of {}",
+                specs.len(),
+                self.max_sort_keys
+            )));
+        }
+        for (name, spec) in specs {
+            let bad = |why: String| KausError::BadRequest(format!("suggester `{name}`: {why}"));
+            let length = spec.text.chars().count();
+            if length > self.max_pattern_len {
+                return Err(bad(format!(
+                    "a text of {length} characters is over the limit of {}",
+                    self.max_pattern_len
+                )));
+            }
+            if spec.size > self.max_size {
+                return Err(bad(format!(
+                    "size {} is over the limit of {}",
+                    spec.size, self.max_size
+                )));
+            }
+            if !(1..=2).contains(&spec.max_edits) {
+                return Err(bad(format!(
+                    "max_edits must be 1 or 2, got {}",
+                    spec.max_edits
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_aggs(&self, aggs: &std::collections::BTreeMap<String, Aggregation>) -> Result<()> {
         let total = self.count_buckets(aggs, 1)?;
         if total > self.max_agg_buckets {

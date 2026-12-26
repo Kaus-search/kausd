@@ -35,6 +35,14 @@ single-word synonyms are built now. Any other says what stopped it.
 
 `_analyze` refused an index's own analyzers as unknown. It runs them.
 
+### "Did you mean"
+
+`POST /v1/indices/{index}/_suggest`, and `suggest` with a `term` suggester in an
+Elasticsearch search body, return the terms an index holds within one or two
+edits of each word of a text. On an index spread across nodes the frequencies
+are added up first. `phrase` and `completion` suggesters are refused by name;
+`suggest` used to be ignored with a note.
+
 ### Templates made of parts, and a shard count that was ignored
 
 `/_component_template` registers a piece of an index template, and
