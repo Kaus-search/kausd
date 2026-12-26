@@ -1283,34 +1283,9 @@ impl TantivyEngine {
             .map(|p| p.streams[stream].writer.clone())
             .collect();
         let Some(shared) = here.first().map(|p| p.streams[stream].shared.clone()) else {
-            // This node holds copies of these shards but leads none of
-            // them, so there is no log here to append to. Leaving the
-            // slots empty made the caller report "write was never routed",
-            // which is true and tells an operator nothing. Say where the
-            // write belongs instead.
-            //
-            // Reachable whenever a node is a pure replica: always in the
-            // object-storage mode, where a follower leads nothing by
-            // definition, and in the peer mode on any node that holds only
-            // copies.
-            for (slot, ctx, _) in run {
-                let leader = shards
-                    .parts
-                    .iter()
-                    .position(|p| p.as_ref().is_some_and(|p| p.name == ctx.name))
-                    .and_then(|i| shards.owners.get(i))
-                    .and_then(|copies| copies.first())
-                    .cloned()
-                    .unwrap_or_else(|| "another node".to_string());
-                out[slot] = Some(Err(KausError::BadRequest(format!(
-                    "this node holds a copy of shard `{}` but does not lead it, so \
-                     it has no log to write to. Writes to it go to `{leader}`. A \
-                     `_bulk` request sent here is forwarded for you; a \
-                     single-document write is not, so send that to the leader or \
-                     use `_bulk`.",
-                    ctx.name
-                ))));
-            }
+            // Nothing here to append to. `apply_batch` has already refused
+            // every write to a shard this node only follows, so a run that
+            // gets here has a shard it leads.
             return;
         };
 
