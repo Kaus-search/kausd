@@ -1,12 +1,13 @@
 //! Writes. Every one of them becomes a `WriteOp` on the log, applied by the
 //! single writer, so none of these handlers has a retry path.
 
-use super::{blocking, parse_json, settle, write_response, AppState, Refresh, WriteParams};
+use super::{blocking, parse_json, relay, settle, write_response, AppState, Refresh, WriteParams};
 use crate::engine::{Engine, WriteAck};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::obs;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
+use axum::http::{HeaderMap, Method};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kaus_core::KausError;
@@ -39,11 +40,44 @@ fn op_id(op: &WriteOp) -> Option<DocId> {
     }
 }
 
-async fn apply(state: &AppState, index: &str, op: WriteOp) -> ApiResult<WriteAck> {
+/// A single-document write as it arrived, for repeating at another node.
+struct Arrived<'a> {
+    headers: &'a HeaderMap,
+    query: Option<&'a str>,
+    method: Method,
+    /// The path below `/v1/indices/{index}`.
+    path: &'a [&'a str],
+    body: Bytes,
+}
+
+/// Apply a write here, or have the node that leads its shard apply it.
+///
+/// Answers with the whole response, because in the second case the response is
+/// that node's.
+async fn apply(
+    state: &AppState,
+    index: &str,
+    op: WriteOp,
+    refresh: Refresh,
+    results: (&'static str, &'static str),
+    arrived: Arrived<'_>,
+) -> ApiResult<Response> {
+    let request = relay::Request {
+        method: arrived.method,
+        path: relay::path(&[&["v1", "indices", index], arrived.path].concat()),
+        query: arrived.query,
+        body: arrived.body,
+    };
+    if let Some(theirs) = relay::write(state, arrived.headers, index, &op, request).await? {
+        return Ok(theirs);
+    }
     obs::record_write(index, op_name(&op));
+    let id = op_id(&op);
     let engine = state.engine.clone();
     let idx = index.to_string();
-    blocking(move || engine.apply(&idx, op)).await
+    let ack: WriteAck = blocking(move || engine.apply(&idx, op)).await?;
+    settle(state, index, ack.offset, refresh).await?;
+    Ok(write_response(index, id, ack, results.0, results.1))
 }
 
 /// `POST /v1/indices/{index}/_doc` — index a document, replacing any with the
@@ -57,6 +91,8 @@ pub async fn index_doc(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Query(params): Query<WriteParams>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
@@ -70,18 +106,24 @@ pub async fn index_doc(
     // record twice -- so the version reported would be one behind the version
     // stored -- and a crash between the two appends would replay a document
     // store with no matching index entry.
-    let id = doc.id.clone();
-    let ack = apply(
+    apply(
         &state,
         &index,
         WriteOp::Index {
             doc,
             if_version: params.if_version,
         },
+        refresh,
+        ("created", "updated"),
+        Arrived {
+            headers: &headers,
+            query: query.as_deref(),
+            method: Method::POST,
+            path: &["_doc"],
+            body,
+        },
     )
-    .await?;
-    settle(&state, &index, ack.offset, refresh).await?;
-    Ok(write_response(&index, Some(id), ack, "created", "updated"))
+    .await
 }
 
 /// The index's id field, when the schema calls it something other than `id`.
@@ -179,6 +221,8 @@ pub async fn update(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Query(params): Query<WriteParams>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
@@ -190,11 +234,11 @@ pub async fn update(
     if ops.is_empty() && upsert.is_none() {
         return Err(ApiError::bad_request("update needs at least one op"));
     }
-    let ack = apply(
+    apply(
         &state,
         &index,
         WriteOp::Update {
-            id: id.clone(),
+            id,
             ops,
             upsert,
             // `WriteParams` has carried this all along and only `_doc`
@@ -203,10 +247,17 @@ pub async fn update(
             // unguarded one, reported as success.
             if_version: params.if_version,
         },
+        refresh,
+        ("created", "updated"),
+        Arrived {
+            headers: &headers,
+            query: query.as_deref(),
+            method: Method::POST,
+            path: &["_update"],
+            body,
+        },
     )
-    .await?;
-    settle(&state, &index, ack.offset, refresh).await?;
-    Ok(write_response(&index, Some(id), ack, "created", "updated"))
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -227,6 +278,8 @@ pub async fn counters(
     State(state): State<AppState>,
     Path(index): Path<String>,
     Query(params): Query<WriteParams>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
@@ -234,17 +287,21 @@ pub async fn counters(
     if ops.is_empty() {
         return Err(ApiError::bad_request("counters needs at least one op"));
     }
-    let ack = apply(
+    apply(
         &state,
         &index,
-        WriteOp::Counters {
-            id: id.clone(),
-            ops,
+        WriteOp::Counters { id, ops },
+        refresh,
+        ("created", "updated"),
+        Arrived {
+            headers: &headers,
+            query: query.as_deref(),
+            method: Method::POST,
+            path: &["_counters"],
+            body,
         },
     )
-    .await?;
-    settle(&state, &index, ack.offset, refresh).await?;
-    Ok(write_response(&index, Some(id), ack, "created", "updated"))
+    .await
 }
 
 /// `DELETE /v1/indices/{index}/_doc/{id}`.
@@ -252,19 +309,28 @@ pub async fn delete_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
     Query(params): Query<WriteParams>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
-    let ack = apply(
+    apply(
         &state,
         &index,
         WriteOp::Delete {
             id: id.clone(),
             if_version: params.if_version,
         },
+        refresh,
+        ("deleted", "deleted"),
+        Arrived {
+            headers: &headers,
+            query: query.as_deref(),
+            method: Method::DELETE,
+            path: &["_doc", &id],
+            body: Bytes::new(),
+        },
     )
-    .await?;
-    settle(&state, &index, ack.offset, refresh).await?;
-    Ok(write_response(&index, Some(id), ack, "deleted", "deleted"))
+    .await
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -446,6 +512,9 @@ pub async fn bulk(
 pub struct Refreshed {
     pub index: String,
     pub refreshed: bool,
+    /// Nodes holding shards of this index that could not be refreshed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_nodes: Vec<String>,
 }
 
 /// `POST /v1/indices/{index}/_refresh` — commit now. Not in SPEC.md's list;
@@ -454,11 +523,14 @@ pub struct Refreshed {
 pub async fn refresh(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<Refreshed>> {
     settle(&state, &index, 0, Refresh::Now).await?;
+    let failed_nodes = relay::refresh_peers(&state, &headers, &index).await?;
     Ok(Json(Refreshed {
         index,
-        refreshed: true,
+        refreshed: failed_nodes.is_empty(),
+        failed_nodes,
     }))
 }
 

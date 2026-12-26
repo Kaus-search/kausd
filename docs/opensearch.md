@@ -181,6 +181,10 @@ delete; `?refresh=true`), `PUT|POST|GET|DELETE /{index}/_doc/{id}`,
 `POST /{index}/_update/{id}`, `PUT|POST /{index}/_create/{id}`,
 `POST /{index}/_refresh`, `POST /{index}/_delete_by_query`.
 
+**Several documents by id** — `GET|POST /_mget` and `/{index}/_mget`, with `ids`
+or with `docs` naming `_index`, `_id` and `_source`. Anything else on a document
+is refused, `routing` included.
+
 An `update` merges: the fields under `doc` are written and the rest of the
 document is left alone, including fields that are `stored: false` and so
 cannot be read back. An update of a document that is not there is a 404
@@ -503,8 +507,14 @@ letter from searching the whole index, and without the note it looks exactly
 like a search that worked.
 
 The keys Kaus reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
-(or `aggregations`), `timeout`, `highlight` and `track_total_hits`. Anything
-else is listed in the note.
+(or `aggregations`), `timeout`, `highlight`, `track_total_hits`,
+`search_after`, `min_score` and `post_filter`. Anything else is listed in the
+note.
+
+`post_filter` with aggregations is two searches, one narrowed and one not, run
+at the same time. A commit that lands between them can show in one and not the
+other. `search_after` holds no point in time either, as in Elasticsearch: end
+the `sort` with `_id` so that no two documents share a position.
 
 The same note covers a key inside an aggregation, named by its path:
 
@@ -538,6 +548,27 @@ does not act on but which a real client does send; neither changes which
 documents match. `sort` reads `order` and nothing else — `missing` and `mode`
 would change which documents come first, so they are refused rather than
 accepted and ignored.
+
+## Which client to use
+
+Any **OpenSearch** client, unmodified. CI drives `opensearch-py` through
+[`scripts/check-clients.py`](../scripts/check-clients.py): create, index, bulk,
+search, page, scan, update and delete.
+
+Of the **Elasticsearch** clients, `elasticsearch-py` 7.17 passes the same
+script. `elasticsearch-py` 8 does not start: it looks for a response header
+that says the server is Elastic's product and raises `UnsupportedProductError`
+without it. Kaus does not send that header, because it is not. Moving is usually
+the import line, since the OpenSearch clients are forks of the 7.x ones:
+
+```python
+from opensearchpy import OpenSearch   # was: from elasticsearch import Elasticsearch
+client = OpenSearch(["http://localhost:8080"])
+```
+
+A document sent without an id is given one, on `POST /{index}/_doc` and in
+`_bulk`, and the answer carries it. `sort: ["_doc"]`, which every client's
+`scan` helper sends, is answered in id order.
 
 ## Two answers at the root
 

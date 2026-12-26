@@ -1588,14 +1588,14 @@ async fn documents_without_ids_are_named_and_then_placed() {
         .iter()
         .map(|i| i["index"]["_id"].as_str().unwrap().to_string())
         .collect();
-    for base in [&c.a_url, &c.b_url].repeat(4) {
+    for base in [&c.a_url, &c.b_url].repeat(12) {
         let (status, body) = post(base, "/logs/_doc?refresh=true", json!({"title": "no id"})).await;
         assert!((200..300).contains(&status), "{body}");
         ids.push(body["_id"].as_str().unwrap().to_string());
     }
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 48, "every document has an id of its own");
+    assert_eq!(ids.len(), 64, "every document has an id of its own");
     for base in [&c.a_url, &c.b_url] {
         let all = json!({"size": 100, "sort": [{"_id": "asc"}]});
         let (_, body) = post(base, "/logs/_search", all).await;
@@ -1630,4 +1630,212 @@ async fn documents_without_ids_are_named_and_then_placed() {
         );
     }
     c.stop().await;
+}
+
+async fn call(method: &str, base: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+    let mut request = reqwest::Client::new().request(method, format!("{base}{path}"));
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let res = request.send().await.unwrap();
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// A request about one document works on any node.
+///
+/// Only bulks and searches were forwarded, so a client talking to one node of
+/// two had about half its single-document requests refused, by the id.
+#[tokio::test]
+async fn one_document_is_written_and_read_through_any_node() {
+    let c = Cluster::start(["a", "a", "b", "b"]).await;
+    let mut by_id = schema(["a", "a", "b", "b"]);
+    by_id.as_object_mut().unwrap().remove("routing_field");
+    let (status, body) = put(&c.a_url, "/v1/indices/logs", by_id).await;
+    assert_eq!(status, 201, "{body}");
+    let (a, b) = (c.a_url.as_str(), c.b_url.as_str());
+
+    // Enough ids that every shard gets some, and characters a path has to
+    // escape, because the id travels in one.
+    let ids: Vec<String> = (0..24).map(|i| format!("k {i}/é?%")).collect();
+    let escape = |id: &str| {
+        let mut url = reqwest::Url::parse("http://x/").unwrap();
+        url.path_segments_mut().unwrap().clear().push(id);
+        url.path()[1..].to_string()
+    };
+    for (n, id) in ids.iter().enumerate() {
+        let (one, two) = if n % 2 == 0 { (a, b) } else { (b, a) };
+        let e = escape(id);
+
+        // Elasticsearch's routes.
+        let doc = Some(json!({"title": "first", "tenant": "t"}));
+        let (status, made) = call("PUT", one, &format!("/logs/_create/{e}"), doc.clone()).await;
+        assert_eq!((status, &made["_id"]), (201, &json!(id)), "{made}");
+        let (status, again) = call("PUT", two, &format!("/logs/_create/{e}"), doc).await;
+        assert_eq!(status, 409, "{again}");
+        assert_eq!(again["error"]["type"], "version_conflict_engine_exception");
+        let path = format!("/logs/_update/{e}");
+        let change = Some(json!({"doc": {"title": "second"}}));
+        let (status, body) = call("POST", two, &path, change).await;
+        assert_eq!(status, 200, "{body}");
+        for base in [a, b] {
+            let path = format!("/logs/_doc/{e}?_source=title,tenant");
+            let (status, got) = call("GET", base, &path, None).await;
+            assert_eq!(status, 200, "{got}");
+            assert_eq!(got["_source"], json!({"title": "second", "tenant": "t"}));
+        }
+        // The guard travels with the write.
+        let stale = made["_seq_no"].as_u64().unwrap();
+        for base in [a, b] {
+            let path = format!("/logs/_doc/{e}?if_seq_no={stale}&if_primary_term=1");
+            let (status, body) = call("PUT", base, &path, Some(json!({"title": "x"}))).await;
+            assert_eq!(status, 409, "{body}");
+        }
+
+        // The native ones.
+        for base in [a, b] {
+            let doc = Some(json!({"id": id, "title": "third"}));
+            let (status, body) = call("POST", base, "/v1/indices/logs/_doc", doc).await;
+            assert!((200..300).contains(&status), "{body}");
+            let set = json!({"id": id, "ops": [{"kind": "set", "field": "tenant", "value": "u"}]});
+            let (status, body) = call("POST", base, "/v1/indices/logs/_update", Some(set)).await;
+            assert_eq!(status, 200, "{body}");
+            let (status, got) =
+                call("GET", base, &format!("/v1/indices/logs/_doc/{e}"), None).await;
+            assert_eq!(status, 200, "{got}");
+            assert_eq!(got["source"]["tenant"], "u", "{got}");
+        }
+    }
+
+    // A page of ids comes back in the order asked for, with what is missing
+    // reported as missing, whichever nodes the documents are on.
+    let mut wanted = ids.clone();
+    wanted.insert(5, "nobody".into());
+    for base in [a, b] {
+        let ask = Some(json!({"ids": wanted}));
+        let (status, es) = call("POST", base, "/logs/_mget", ask.clone()).await;
+        assert_eq!(status, 200, "{es}");
+        let (status, native) = call("POST", base, "/v1/indices/logs/_mget", ask).await;
+        assert_eq!(status, 200, "{native}");
+        for (n, id) in wanted.iter().enumerate() {
+            let found = json!(id != "nobody");
+            assert_eq!(es["docs"][n]["_id"], json!(id));
+            assert_eq!(es["docs"][n]["found"], found);
+            assert_eq!(native["docs"][n]["id"], json!(id));
+            assert_eq!(native["docs"][n]["found"], found);
+        }
+    }
+
+    // One refresh, sent to one node, and a search finds every node's share.
+    for (path, count) in [("/logs/_refresh", 24), ("/v1/indices/logs/_refresh", 25)] {
+        if count == 25 {
+            for base in [a, b] {
+                let doc = Some(json!({"title": "late"}));
+                call("PUT", base, "/logs/_doc/late", doc).await;
+            }
+        }
+        let (status, body) = call("POST", a, path, None).await;
+        assert_eq!(status, 200, "{body}");
+        let (_, got) = call("GET", a, "/logs/_count", None).await;
+        assert_eq!(got["count"], count, "{path}: {got}");
+    }
+
+    for (n, id) in ids.iter().enumerate() {
+        let (one, two) = if n % 2 == 0 { (a, b) } else { (b, a) };
+        let path = format!("/logs/_doc/{}", escape(id));
+        let (status, body) = call("DELETE", one, &path, None).await;
+        assert_eq!(
+            (status, &body["result"]),
+            (200, &json!("deleted")),
+            "{body}"
+        );
+        let (status, body) = call("DELETE", two, &path, None).await;
+        assert_eq!((status, &body["result"]), (404, &json!("not_found")));
+        let (status, body) = call("GET", two, &path, None).await;
+        assert_eq!((status, &body["found"]), (404, &json!(false)), "{body}");
+    }
+    c.stop().await;
+}
+
+/// Bulk lines sent on keep what they said: that a write is conditional, and
+/// that an update is a merge.
+#[tokio::test]
+async fn a_forwarded_bulk_line_keeps_its_guard_and_its_update() {
+    let c = Cluster::start(["a", "a", "b", "b"]).await;
+    let mut by_id = schema(["a", "a", "b", "b"]);
+    by_id.as_object_mut().unwrap().remove("routing_field");
+    put(&c.a_url, "/v1/indices/logs", by_id).await;
+
+    let send = |body: String| {
+        let url = format!("{}/logs/_bulk", c.a_url);
+        async move {
+            let req = reqwest::Client::new().post(url).body(body);
+            let res = req.header("content-type", "application/x-ndjson").send();
+            res.await.unwrap().json::<Value>().await.unwrap()
+        }
+    };
+    let every = |line: &dyn Fn(usize) -> String| (0..16).map(line).collect::<String>();
+
+    let made = send(every(&|i| {
+        format!("{{\"index\":{{\"_id\":\"d{i}\"}}}}\n{{\"title\":\"one\",\"tenant\":\"t\"}}\n")
+    }))
+    .await;
+    assert_eq!(made["errors"], false, "{made}");
+    let merged = send(every(&|i| {
+        format!("{{\"update\":{{\"_id\":\"d{i}\"}}}}\n{{\"doc\":{{\"title\":\"two\"}}}}\n")
+    }))
+    .await;
+    assert_eq!(merged["errors"], false, "{merged}");
+    let stale = send(every(&|i| {
+        let seq = &made["items"][i]["index"]["_seq_no"];
+        format!(
+            "{{\"index\":{{\"_id\":\"d{i}\",\"if_seq_no\":{seq},\"if_primary_term\":1}}}}\n\
+             {{\"title\":\"three\"}}\n"
+        )
+    }))
+    .await;
+    for i in 0..16 {
+        assert_eq!(stale["items"][i]["index"]["status"], 409, "{stale}");
+        let (_, got) = call("GET", &c.a_url, &format!("/logs/_doc/d{i}"), None).await;
+        assert_eq!(got["_source"]["title"], "two", "{got}");
+        assert_eq!(got["_source"]["tenant"], "t", "{got}");
+    }
+    c.stop().await;
+}
+
+/// The same promise `a_replica_does_not_apply_a_write_of_its_own` checks for
+/// the native bulk, for every other way in.
+#[tokio::test]
+async fn a_write_through_a_replica_reaches_the_primary_on_every_route() {
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    let mut lines = String::new();
+    for t in all_tenants() {
+        let doc = json!({"id": format!("n-{t}"), "tenant": t, "title": "x"});
+        let (status, body) = post(&b_url, "/v1/indices/posts/_doc", doc).await;
+        assert_eq!(status, 201, "{body}");
+        let doc = Some(json!({"tenant": t, "title": "x"}));
+        let (status, body) = call("PUT", &b_url, &format!("/posts/_doc/e-{t}"), doc).await;
+        assert!((200..300).contains(&status), "{body}");
+        lines.push_str(&format!(
+            "{{\"index\":{{\"_id\":\"b-{t}\"}}}}\n{{\"tenant\":\"{t}\",\"title\":\"x\"}}\n"
+        ));
+    }
+    let res = reqwest::Client::new()
+        .post(format!("{b_url}/posts/_bulk?refresh=true"))
+        .header("content-type", "application/x-ndjson")
+        .body(lines)
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["errors"], false, "{body}");
+
+    let _ = b.shutdown().await;
+    let (_, body) = call("POST", &a_url, "/posts/_refresh", None).await;
+    assert_eq!(body["_shards"]["failed"], 1, "b is down: {body}");
+    let (status, body) = call("GET", &a_url, "/posts/_count", None).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["count"], 3 * all_tenants().len(), "{body}");
+    let _ = a.shutdown().await;
 }

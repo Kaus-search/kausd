@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 
 use super::es_rollover::{self, Conditions, Measured};
 use super::es_templates;
-use super::{blocking, AppState};
+use super::{blocking, relay, AppState};
 use crate::error::{ApiError, ApiResult};
 use crate::es_aliases::{self, AliasAction};
 
@@ -820,14 +820,18 @@ impl RefreshParams {
 /// `POST /{index}/_refresh`
 pub async fn refresh(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path(name): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    let mut failed = 0;
     for index in state.aliases.resolve(&name) {
         let engine = state.engine.clone();
-        blocking(move || engine.refresh(&index)).await?;
+        let target = index.clone();
+        blocking(move || engine.refresh(&target)).await?;
+        failed += relay::refresh_peers(&state, &headers, &index).await?.len();
     }
     Ok(Json(json!({
-        "_shards": {"total": 1, "successful": 1, "failed": 0}
+        "_shards": {"total": 1 + failed, "successful": 1, "failed": failed}
     })))
 }
 
@@ -907,11 +911,21 @@ async fn search_one(
             "`search_after` needs a `sort`: its values are the last hit's sort values",
         ));
     }
-    // `_id` is the tie-break nearly every `search_after` walk ends its sort
-    // with. Here it is a declared field, under whatever name the index gave it.
-    if req.sort.iter().any(|k| k.field == "_id") {
-        let id_field = state.engine.schema_of(&index)?.id_field;
-        for key in req.sort.iter_mut().filter(|k| k.field == "_id") {
+    // Sort keys that name the document rather than a field of it. `_id` is a
+    // declared field here, under whatever name the index gave it. `_doc` asks
+    // for whatever order is cheapest, and `_shard_doc` for a tie-break; the id
+    // is a stable answer to both. The `scan` helper of every client sends
+    // `_doc`, so refusing it refused every export written with one.
+    let by_document = |k: &kaus_core::SortKey| ["_id", "_doc", "_shard_doc"].contains(&&*k.field);
+    if req.sort.iter().any(by_document) {
+        let schema = state.engine.schema_of(&index)?;
+        let id_field = schema.id_field.clone();
+        // An id that cannot be sorted on is an error when it was asked for by
+        // name, and no reason to refuse a caller who did not mind the order.
+        if !schema.field(&id_field).is_some_and(|f| f.fast) {
+            req.sort.retain(|k| k.field == "_id" || !by_document(k));
+        }
+        for key in req.sort.iter_mut().filter(|k| by_document(k)) {
             key.field.clone_from(&id_field);
         }
     }
@@ -1800,24 +1814,46 @@ fn authorize_index(
         .map_err(|e| ApiError(KausError::Forbidden(e.to_string())))
 }
 
-/// The routing key a bulk line would be placed by.
+/// The write a bulk line amounts to, with only the parts that place it.
 ///
-/// The same rule the engine uses: the index's routing field if the document
-/// carries one, and the document's id otherwise.
-fn routing_key_of(
-    schema: Option<&kaus_core::schema::IndexSchema>,
+/// Placed by the engine's own rule rather than a second copy of it here. The
+/// copy asked for a node to *read* from, so a line sent to a node holding a
+/// replica of its shard was applied there and never reached the primary; and
+/// it placed a delete by its id on an index routed by a field, where the id
+/// says nothing.
+fn placement_of(
+    schema: &kaus_core::schema::IndexSchema,
     op: &kaus_es::bulk::BulkOp,
-) -> Option<String> {
-    let field = schema?.routing_key_field().to_string();
-    op.doc
-        .as_ref()
-        .and_then(|d| d.get(&field))
-        .and_then(|v| match v {
-            Value::String(t) => Some(t.clone()),
-            Value::Null => None,
-            other => Some(other.to_string()),
-        })
-        .or_else(|| op.id.clone())
+) -> Option<WriteOp> {
+    use kaus_es::bulk::Action;
+    let id = DocId::from(given_id(op, &schema.id_field)?);
+    let document = || {
+        let mut fields = std::collections::BTreeMap::new();
+        if let Some(field) = &schema.routing_field {
+            if let Some(v) = op.doc.as_ref().and_then(|d| d.get(field)) {
+                let value = kaus_es::coerce::value_for(schema, field, v).ok()?;
+                fields.insert(field.clone(), value);
+            }
+        }
+        let id = id.clone();
+        Some(kaus_core::doc::Document { id, fields })
+    };
+    Some(match op.action {
+        Action::Delete => WriteOp::Delete {
+            id,
+            if_version: None,
+        },
+        Action::Index | Action::Create => WriteOp::Index {
+            doc: document()?,
+            if_version: None,
+        },
+        Action::Update => WriteOp::Update {
+            upsert: op.doc_as_upsert.then(document).flatten(),
+            id,
+            ops: Vec::new(),
+            if_version: None,
+        },
+    })
 }
 
 /// Re-encode chosen lines of a batch as Elasticsearch ndjson.
@@ -1833,10 +1869,20 @@ fn reencode(ops: &[kaus_es::bulk::BulkOp], which: &[usize], index: &str) -> Stri
         if let Some(id) = &op.id {
             action.insert("_id".into(), json!(id));
         }
+        // Dropping these would turn a write the caller guarded into one that
+        // always wins.
+        if let (Some(seq), Some(term)) = (op.if_seq_no, op.if_primary_term) {
+            action.insert("if_seq_no".into(), json!(seq));
+            action.insert("if_primary_term".into(), json!(term));
+        }
         out.push_str(&json!({op.action.as_str(): Value::Object(action)}).to_string());
         out.push('\n');
         if op.action != kaus_es::bulk::Action::Delete {
-            let doc = op.doc.clone().unwrap_or(Value::Object(Default::default()));
+            let mut doc = op.doc.clone().unwrap_or(Value::Object(Default::default()));
+            // Parsing unwrapped it, and the node this goes to parses it again.
+            if op.action == kaus_es::bulk::Action::Update {
+                doc = json!({"doc": doc, "doc_as_upsert": op.doc_as_upsert});
+            }
             out.push_str(&doc.to_string());
             out.push('\n');
         }
@@ -1915,15 +1961,19 @@ async fn bulk_inner(
                     blocking(move || engine.schema_of(&t)).await.ok(),
                 );
             }
+            let Some(schema) = &schemas[&target] else {
+                continue;
+            };
             // Named before it is placed: the id is what places it, on an index
             // with no routing field of its own.
-            if let Some(schema) = &schemas[&target] {
-                if op.id.is_none() {
-                    op.id = generated_id(schema, op);
-                }
+            if op.id.is_none() {
+                op.id = generated_id(schema, op);
             }
-            let key = routing_key_of(schemas[&target].as_ref(), op);
-            if let Ok(Some(url)) = state.engine.route_to_peer(&target, key.as_deref()) {
+            // A line that cannot be placed stays here, where applying it says
+            // why.
+            let placed = placement_of(schema, op)
+                .and_then(|write| state.engine.route_op_to_peer(&target, &write).ok()?);
+            if let Some(url) = placed {
                 remote.entry((url, target)).or_default().push(i);
             }
         }
@@ -2193,6 +2243,60 @@ async fn apply_one(
     index: &str,
     op: &kaus_es::bulk::BulkOp,
 ) -> ApiResult<(String, crate::engine::WriteAck)> {
+    let (id, write) = as_write(state, headers, index, op).await?;
+    let engine = state.engine.clone();
+    let target = index.to_string();
+    let ack = blocking(move || engine.apply(&target, write)).await?;
+    Ok((id, ack))
+}
+
+/// What became of a write naming one document.
+enum Written {
+    Here(String, crate::engine::WriteAck),
+    /// Another node leads the document's shard. This is its answer.
+    There(Response),
+}
+
+/// Apply one single-document request on whichever node leads its shard.
+///
+/// `verb` is the path segment the request came in on, and the request sent on
+/// always names the id: a document this node has just named is placed by that
+/// name, and has to arrive with it.
+async fn write_one(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    index: &str,
+    op: &kaus_es::bulk::BulkOp,
+    verb: &str,
+    query: Option<&str>,
+    body: Bytes,
+) -> ApiResult<Written> {
+    let (id, write) = as_write(state, headers, index, op).await?;
+    let request = relay::Request {
+        method: match op.action {
+            kaus_es::bulk::Action::Delete => axum::http::Method::DELETE,
+            _ => axum::http::Method::POST,
+        },
+        path: relay::path(&[index, verb, &id]),
+        query,
+        body,
+    };
+    if let Some(theirs) = relay::write(state, headers, index, &write, request).await? {
+        return Ok(Written::There(theirs));
+    }
+    let engine = state.engine.clone();
+    let target = index.to_string();
+    let ack = blocking(move || engine.apply(&target, write)).await?;
+    Ok(Written::Here(id, ack))
+}
+
+/// The engine's write for one Elasticsearch operation, and the id it names.
+async fn as_write(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    index: &str,
+    op: &kaus_es::bulk::BulkOp,
+) -> ApiResult<(String, WriteOp)> {
     use kaus_es::bulk::Action;
 
     let mut schema = {
@@ -2251,20 +2355,11 @@ async fn apply_one(
                 .id
                 .clone()
                 .ok_or_else(|| bad("a bulk delete needs an `_id`"))?;
-            let engine = state.engine.clone();
-            let target = index.to_string();
-            let did = DocId::from(id.clone());
-            let ack = blocking(move || {
-                engine.apply(
-                    &target,
-                    WriteOp::Delete {
-                        id: did,
-                        if_version,
-                    },
-                )
-            })
-            .await?;
-            Ok((id, ack))
+            let write = WriteOp::Delete {
+                id: DocId::from(id.clone()),
+                if_version,
+            };
+            Ok((id, write))
         }
 
         Action::Index | Action::Create | Action::Update => {
@@ -2331,8 +2426,6 @@ async fn apply_one(
                 id: DocId::from(id.clone()),
                 fields,
             };
-            let engine = state.engine.clone();
-            let target = index.to_string();
 
             // An Elasticsearch `update` merges `doc` into the document that is
             // there. This arm used to fall through to `WriteOp::Index` with the
@@ -2393,8 +2486,7 @@ async fn apply_one(
                 }
             };
 
-            let ack = blocking(move || engine.apply(&target, write)).await?;
-            Ok((id, ack))
+            Ok((id, write))
         }
     }
 }
@@ -2475,36 +2567,232 @@ fn filter_source(source: &mut Value, includes: &[String], excludes: &[String]) {
     map.retain(|k, _| !excludes.iter().any(|f| f == k));
 }
 
+/// Which part of a document's source a read asked for.
+#[derive(Clone)]
+struct SourceWanted {
+    any: bool,
+    includes: Vec<String>,
+    excludes: Vec<String>,
+}
+
+impl SourceWanted {
+    /// From `_source`, `_source_includes` and `_source_excludes` in a URL.
+    fn from_params(params: &std::collections::HashMap<String, String>) -> Self {
+        let mut includes = source_param(params, "_source_includes");
+        // `?_source=` is the short spelling of the same thing, and it was the
+        // one that did nothing: `?_source=title` handed back every field and
+        // `?_source=false` handed back the body a caller had just asked not to
+        // be sent. `_source_includes` beside it worked, so the two spellings of
+        // one instruction disagreed.
+        let any = params.get("_source").map(String::as_str) != Some("false");
+        if any && params.get("_source").map(String::as_str) != Some("true") {
+            includes.extend(source_param(params, "_source"));
+        }
+        SourceWanted {
+            any,
+            includes,
+            excludes: source_param(params, "_source_excludes"),
+        }
+    }
+
+    /// From the `_source` of one document in a multi-get body.
+    fn from_body(v: &Value) -> ApiResult<Self> {
+        let names = |v: Option<&Value>| -> ApiResult<Vec<String>> {
+            match v {
+                None => Ok(Vec::new()),
+                Some(Value::String(one)) => Ok(vec![one.clone()]),
+                Some(Value::Array(many)) if many.iter().all(Value::is_string) => Ok(many
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()),
+                Some(_) => Err(bad("`_source` names fields as a string or a list of them")),
+            }
+        };
+        let (any, includes, excludes) = match v {
+            Value::Bool(any) => (*any, Vec::new(), Vec::new()),
+            Value::Object(o) => (
+                true,
+                names(o.get("includes").or_else(|| o.get("include")))?,
+                names(o.get("excludes").or_else(|| o.get("exclude")))?,
+            ),
+            other => (true, names(Some(other))?, Vec::new()),
+        };
+        Ok(SourceWanted {
+            any,
+            includes,
+            excludes,
+        })
+    }
+
+    fn of(&self, source: Value) -> Option<Value> {
+        self.any.then(|| {
+            let mut source = source;
+            filter_source(&mut source, &self.includes, &self.excludes);
+            source
+        })
+    }
+}
+
+/// `GET|POST /_mget` -- documents by id, each naming its own index.
+pub async fn mget(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    mget_inner(state, headers, caller.map(|c| c.0), None, params, body).await
+}
+
+/// `GET|POST /{index}/_mget` -- a document may leave its index to the path.
+pub async fn mget_for_index(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(index): Path<String>,
+    caller: Option<axum::Extension<crate::guard::Caller>>,
+    UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    let caller = caller.map(|c| c.0);
+    mget_inner(state, headers, caller, Some(index), params, body).await
+}
+
+async fn mget_inner(
+    state: AppState,
+    headers: axum::http::HeaderMap,
+    caller: Option<crate::guard::Caller>,
+    path_index: Option<String>,
+    params: std::collections::HashMap<String, String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
+    struct Asked {
+        index: String,
+        id: String,
+        source: SourceWanted,
+    }
+    let raw: Value = serde_json::from_slice(&body)?;
+    let default = SourceWanted::from_params(&params);
+    let id_of = |v: &Value| value_as_id(v).ok_or_else(|| bad("an `_id` is a string or a number"));
+
+    let mut asked: Vec<Asked> = Vec::new();
+    match (raw.get("docs"), raw.get("ids")) {
+        (Some(Value::Array(docs)), None) => {
+            for doc in docs {
+                // Refused rather than ignored, `routing` above all: the
+                // document would be reported missing when it is only elsewhere.
+                let known = ["_index", "_id", "_source"];
+                let keys = doc.as_object().into_iter().flat_map(|o| o.keys());
+                if let Some(other) = keys.into_iter().find(|k| !known.contains(&k.as_str())) {
+                    return Err(bad(format!(
+                        "`{other}` is not supported on a document in `_mget`"
+                    )));
+                }
+                let index = match doc.get("_index") {
+                    None => path_index.clone(),
+                    Some(v) => v.as_str().map(str::to_string),
+                };
+                let index = index.ok_or_else(|| {
+                    bad("a document in `_mget` names no index, and neither did the path")
+                })?;
+                asked.push(Asked {
+                    index,
+                    id: id_of(doc.get("_id").unwrap_or(&Value::Null))?,
+                    source: match doc.get("_source") {
+                        Some(v) => SourceWanted::from_body(v)?,
+                        None => default.clone(),
+                    },
+                });
+            }
+        }
+        (None, Some(Value::Array(ids))) => {
+            let index = path_index
+                .ok_or_else(|| bad("`ids` needs an index in the path: `/{index}/_mget`"))?;
+            for id in ids {
+                asked.push(Asked {
+                    index: index.clone(),
+                    id: id_of(id)?,
+                    source: default.clone(),
+                });
+            }
+        }
+        _ => return Err(bad("`_mget` takes a list, either `docs` or `ids`")),
+    }
+    if asked.is_empty() {
+        return Err(bad("`_mget` was given no documents to get"));
+    }
+
+    // One read per index, so a page of ids costs one pass over the store and
+    // not one per document.
+    let mut by_index: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+    for (slot, a) in asked.iter().enumerate() {
+        by_index.entry(&a.index).or_default().push(slot);
+    }
+    let mut docs: Vec<Value> = vec![Value::Null; asked.len()];
+    for (name, slots) in by_index {
+        // An index that cannot be read fails its own documents, which is how
+        // Elasticsearch answers a page that names several.
+        let read = async {
+            let target = state.aliases.resolve_one(name)?;
+            // The guard saw only the path. See `authorize_index`.
+            authorize_index(
+                &state,
+                caller.as_ref(),
+                kaus_auth::Action::Read(target.clone()),
+            )?;
+            let ids = slots.iter().map(|&s| DocId::from(asked[s].id.clone()));
+            super::read::docs_by_id(&state, &headers, &target, ids.collect()).await
+        };
+        match read.await {
+            Ok(items) => {
+                for (&slot, item) in slots.iter().zip(items) {
+                    let mut doc = json!({"_index": name, "_id": item.id, "found": item.found});
+                    if let Some(version) = item.version {
+                        doc["_version"] = json!(version);
+                        doc["_seq_no"] = json!(version);
+                        doc["_primary_term"] = json!(PRIMARY_TERM);
+                    }
+                    if let Some(source) = item.source.and_then(|s| asked[slot].source.of(s)) {
+                        doc["_source"] = source;
+                    }
+                    docs[slot] = doc;
+                }
+            }
+            Err(e) => {
+                let kind = es_error_type(crate::error::error_type(&e.0));
+                for slot in slots {
+                    docs[slot] = json!({
+                        "_index": name, "_id": asked[slot].id,
+                        "error": {"type": kind, "reason": e.0.to_string()}
+                    });
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "docs": docs })))
+}
+
 pub async fn get_doc(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
+    let request = relay::Request {
+        method: axum::http::Method::GET,
+        path: relay::path(&[&index, "_doc", &id]),
+        query: query.as_deref(),
+        body: Bytes::new(),
+    };
+    if let Some(theirs) = relay::read(&state, &headers, &index, &id, request).await? {
+        return Ok(theirs);
+    }
     let engine = state.engine.clone();
     let target = index.clone();
     let did = DocId::from(id.clone());
     let found = blocking(move || engine.doc_get(&target, &did)).await?;
-    let mut includes = source_param(&params, "_source_includes");
-    let excludes = source_param(&params, "_source_excludes");
-    // `?_source=` is the short spelling of the same thing, and it was the
-    // one that did nothing: `?_source=title` handed back every field and
-    // `?_source=false` handed back the body a caller had just asked not to
-    // be sent. `_source_includes` beside it worked, so the two spellings of
-    // one instruction disagreed.
-    let want_source = match params.get("_source").map(String::as_str) {
-        None | Some("true") => true,
-        Some("false") => false,
-        Some(list) => {
-            includes.extend(
-                list.split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
-            );
-            true
-        }
-    };
+    let wanted = SourceWanted::from_params(&params);
     Ok(match found {
         Some(doc) => {
             let mut body = json!({
@@ -2516,9 +2804,7 @@ pub async fn get_doc(
                 "_seq_no": doc.version, "_primary_term": PRIMARY_TERM,
                 "found": true
             });
-            if want_source {
-                let mut source = serde_json::to_value(&doc.source).unwrap_or(Value::Null);
-                filter_source(&mut source, &includes, &excludes);
+            if let Some(source) = wanted.of(doc.source) {
                 body["_source"] = source;
             }
             (StatusCode::OK, Json(body)).into_response()
@@ -2538,8 +2824,9 @@ pub async fn put_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     body: Bytes,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
@@ -2556,14 +2843,19 @@ pub async fn put_doc(
         if_seq_no,
         if_primary_term,
     };
-    let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
+    let raw = query.as_deref();
+    let ack = match write_one(&state, &headers, &index, &op, "_doc", raw, body).await? {
+        Written::Here(_, ack) => ack,
+        Written::There(theirs) => return Ok(theirs),
+    };
     super::settle(&state, &index, ack.offset, refresh).await?;
     Ok(Json(doc_write_response(
         &name,
         &id,
         &ack,
         if ack.created { "created" } else { "updated" },
-    )))
+    ))
+    .into_response())
 }
 
 /// The body every single-document write answers with.
@@ -2597,38 +2889,38 @@ fn doc_write_response(index: &str, id: &str, ack: &crate::engine::WriteAck, resu
 /// `DELETE /{index}/_doc/{id}`
 pub async fn delete_doc(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
-    let if_version = params.precondition(&id)?;
-    let engine = state.engine.clone();
-    let did = DocId::from(id.clone());
-    let target = index.clone();
+    let guarded = params.precondition(&id)?.is_some();
+    let op = kaus_es::bulk::BulkOp {
+        action: kaus_es::bulk::Action::Delete,
+        index: Some(index.clone()),
+        id: Some(id.clone()),
+        doc: None,
+        doc_as_upsert: false,
+        if_seq_no: params.if_seq_no,
+        if_primary_term: params.if_primary_term,
+    };
 
     // Elasticsearch answers a delete of a document that is not there with a
     // 404 whose body is `result: "not_found"` -- a result, not an error
     // envelope. This raised `document_missing_exception`, so a client doing
     // idempotent cleanup could not tell "already gone", which is fine, from a
     // request it got wrong.
-    let ack = match blocking(move || {
-        engine.apply(
-            &target,
-            WriteOp::Delete {
-                id: did,
-                if_version,
-            },
-        )
-    })
-    .await
-    {
-        Ok(ack) => Some(ack),
+    let raw = query.as_deref();
+    let ack = match write_one(&state, &headers, &index, &op, "_doc", raw, Bytes::new()).await {
+        Ok(Written::Here(_, ack)) => Some(ack),
+        Ok(Written::There(theirs)) => return Ok(theirs),
         // A delete asked to hold a precondition and refused by it is a real
         // failure, not "already gone": the document is there, at a version
         // the caller did not expect. Letting it fall into the arm below
         // would answer `not_found` for a document that plainly exists.
-        Err(e) if crate::error::error_type(&e.0) == "doc_not_found" && if_version.is_none() => None,
+        Err(e) if crate::error::error_type(&e.0) == "doc_not_found" && !guarded => None,
         Err(e) => return Err(e),
     };
     let deleted = ack.is_some();
@@ -2839,8 +3131,9 @@ pub async fn update_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     body: Bytes,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let whole: Value = serde_json::from_slice(&body)?;
     if whole.get("script").is_some() {
         return Err(bad(
@@ -2870,14 +3163,19 @@ pub async fn update_doc(
         if_seq_no,
         if_primary_term,
     };
-    let (_, ack) = apply_one(&state, &headers, &index, &op).await?;
+    let raw = query.as_deref();
+    let ack = match write_one(&state, &headers, &index, &op, "_update", raw, body).await? {
+        Written::Here(_, ack) => ack,
+        Written::There(theirs) => return Ok(theirs),
+    };
     super::settle(&state, &index, ack.offset, refresh).await?;
     Ok(Json(doc_write_response(
         &name,
         &id,
         &ack,
         if ack.created { "created" } else { "updated" },
-    )))
+    ))
+    .into_response())
 }
 
 /// `PUT|POST /{index}/_create/{id}` -- index only if the id is free.
@@ -2890,6 +3188,7 @@ pub async fn create_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
@@ -2908,8 +3207,10 @@ pub async fn create_doc(
         if_primary_term: params.if_primary_term,
     };
 
-    let ack = match apply_one(&state, &headers, &index, &op).await {
-        Ok((_, ack)) => ack,
+    let raw = query.as_deref();
+    let ack = match write_one(&state, &headers, &index, &op, "_create", raw, body).await {
+        Ok(Written::Here(_, ack)) => ack,
+        Ok(Written::There(theirs)) => return Ok(theirs),
         // Reported here rather than left to the generic envelope, which would
         // call a document that already exists an existing *index*.
         Err(e) => {
@@ -2941,8 +3242,9 @@ pub async fn post_doc(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     params: UrlQuery<RefreshParams>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     body: Bytes,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
@@ -2968,14 +3270,19 @@ pub async fn post_doc(
     };
     // The id comes back in the answer, which is what makes the document one
     // the caller can ask for again.
-    let (id, ack) = apply_one(&state, &headers, &index, &op).await?;
+    let raw = query.as_deref();
+    let (id, ack) = match write_one(&state, &headers, &index, &op, "_doc", raw, body).await? {
+        Written::Here(id, ack) => (id, ack),
+        Written::There(theirs) => return Ok(theirs),
+    };
     super::settle(&state, &index, ack.offset, refresh).await?;
     Ok(Json(doc_write_response(
         &name,
         &id,
         &ack,
         if ack.created { "created" } else { "updated" },
-    )))
+    ))
+    .into_response())
 }
 
 /// Rewrite error bodies on the Elasticsearch surface into Elasticsearch's shape.

@@ -85,6 +85,21 @@ jobs:
           done
           DEMO_FAST=1 python3 scripts/demo.py
           kill %1
+      # The compatibility layer is compared with OpenSearch over raw HTTP. A
+      # client probes, retries and adds parameters of its own, and its `scan`
+      # helper was refused outright until something ran it.
+      - name: an official client, unmodified
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/clients
+          /tmp/clients/bin/pip install --quiet 'opensearch-py>=3,<4'
+          ./target/release/kausd --data-dir "$(mktemp -d)" --addr 127.0.0.1:8082 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8082/readyz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          /tmp/clients/bin/python scripts/check-clients.py http://127.0.0.1:8082
+          kill %1
       # The dashboard has no build step and so nothing that would notice it
       # breaking. Ten bugs were reported against it at once, all of them pages
       # that rendered cleanly and said something untrue.

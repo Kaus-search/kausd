@@ -69,9 +69,9 @@
 docker compose up
 
 <span class="c"># it answers the API you already use</span>
-curl -XPOST localhost:8080/posts/_search \
+curl -XPOST localhost:8080/products/_search \
   -H 'content-type: application/json' \
-  -d '{"query":{"match":{"body":"ledger"}}}'</code></pre>
+  -d '{"query":{"match":{"title":"aurora"}}}'</code></pre>
     </div>
   </div>
 </section>
@@ -81,7 +81,7 @@ curl -XPOST localhost:8080/posts/_search \
     <p class="eyebrow">Benchmarks</p>
     <h2>Measured, not claimed</h2>
     <p class="sub">
-      Same corpus, same machine (Apple M5, 10 cores, 4 shards), Kaus against a
+      Same corpus, same machine (Apple M5, 10 cores, 16 shards), Kaus against a
       real OpenSearch. The suite that produces these runs in CI and compares 60
       query shapes for agreement, not just speed.
     </p>

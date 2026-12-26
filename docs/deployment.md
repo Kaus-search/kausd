@@ -32,13 +32,13 @@ with one call, and the API can require credentials and serve HTTPS itself.
   nodes both believing they lead one shard is not.
 - **Rebalancing.** Placement is in the index's schema. Moving a shard to
   another node is an operator changing it, and nothing moves data on its own.
-- **Schema propagation.** Index creation is not an event on the log and
-  `PUT /v1/indices/{index}` is not forwarded to peers, so an index has to be
-  created on every node that will hold part of it, or restored from a backup
-  that already holds it, before writes to it arrive.
-- **Aggregations and sorting across nodes.** A search that scatters returns
-  hits; aggregations, collapse, an explicit sort and cursors still need a
-  routing key. See [sharding.md](sharding.md).
+- **Catching a node up on a schema it missed.** Creating an index tells every
+  node its placement names, and fails if one of them cannot be reached. That
+  happens once. A node restored from a backup older than the index does not
+  learn about it on its own.
+- **Collapse and cursors across nodes.** A search that scatters returns hits,
+  sorted pages and aggregations; these two still need a routing key. See
+  [sharding.md](sharding.md).
 - **Snapshot retention/pruning by the operator**, and in a repository.
   `spec.snapshot.retain` is recorded, not enforced. A repository's `retain` is
   refused outright, for the reasons under
@@ -117,9 +117,14 @@ built yourself.
 docker compose up
 ```
 
-That builds the image, starts one kausd on `http://localhost:8080` with a named
+That pulls the published image, starts one kausd on `http://localhost:8080` with a named
 volume, and loads the demo corpus in `deploy/seed/demo.json` via `--seed`, so
-you get a working engine rather than an empty one.
+you get a working engine rather than an empty one. To run your own checkout
+instead, add the file that builds it:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
+```
 
 ```sh
 curl -s localhost:8080/healthz

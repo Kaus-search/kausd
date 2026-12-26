@@ -404,21 +404,28 @@ answer is a partial answer that looks complete.
 
 ### What refuses on a scattered search
 
-Aggregations, collapse, an explicit sort and cursors need a routing key. All
-four refuse for one reason: none can be merged correctly from each shard's
-*finished* results. An average has lost its count, terms buckets have lost the
-tail each shard trimmed, a collapse can return one group twice, and a cursor
-describes a position in one reader. Each could be made to return a plausible
-number instead, which is the worst outcome available, because nothing
+Collapse and cursors need a routing key. A collapse can return one group twice,
+and a cursor describes a position in one reader; either could be made to return
+something plausible, which is the worst outcome available, because nothing
 downstream can tell it is wrong.
 
-Exact `cardinality` is the guarantee that makes this sharpest, and
-[ADR 0002](adr/0002-sharding-feasibility.md) names it: distinct counts from
-separate shards cannot be added, so merging means either shipping the distinct
-values between shards — exact, at memory proportional to cardinality — or
-switching to the approximate sketch a distributed engine normally uses, which
-gives up the guarantee the README sells.
+### What an aggregation sends between nodes
 
+Aggregations refused as well, until they stopped being merged from finished
+results. A node sends its *fruits*: every `terms` bucket before the cut to
+`size`, a sum and a count rather than an average, the distinct values of a
+`cardinality` rather than how many there were. Merging those is exact.
+
+[ADR 0002](adr/0002-sharding-feasibility.md) names the choice this makes for
+`cardinality`: ship the distinct values, at a cost proportional to how many
+there are, or switch to the approximate sketch a distributed engine normally
+uses. **Rejected: the sketch**, because it gives up the guarantee the README
+sells for a cost only a very high-cardinality field pays. Percentiles are a
+sketch already, on one shard as on many, and sketches merge without loss.
+
+A node running a version that sends no fruits makes the search fail rather than
+answer without its documents. During a rolling upgrade of an index spread
+across nodes, aggregations refuse until every node has the new version.
 ---
 
 ## Replication

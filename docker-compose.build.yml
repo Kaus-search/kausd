@@ -1,0 +1,12 @@
+# Build the image from this checkout instead of pulling the published one:
+#
+#     docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
+
+services:
+  kausd:
+    build:
+      context: .
+      # Mid-refactor, when Cargo.lock has not caught up with the crate
+      # manifests, add:  args: { CARGO_LOCKED: "" }
+      dockerfile: Dockerfile
+    image: kaus:dev
