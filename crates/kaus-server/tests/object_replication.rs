@@ -216,7 +216,7 @@ async fn a_follower_reads_what_the_leader_published_to_the_bucket() {
 }
 
 #[tokio::test]
-async fn a_follower_in_this_mode_refuses_writes() {
+async fn a_follower_in_this_mode_applies_no_writes_itself() {
     // It has no way to publish them -- the bucket prefix belongs to the
     // leader -- so a write taken here would exist on one node, be invisible
     // to every other, and be overwritten by the next generation fetched.
@@ -240,26 +240,26 @@ async fn a_follower_in_this_mode_refuses_writes() {
     let (status, body) = put(&a_url, "/v1/indices/posts", schema()).await;
     assert_eq!(status, 201, "{body}");
 
-    // A single-document write to b, which leads nothing. It is refused,
-    // and the refusal says where the write belongs and how to have it sent
-    // there -- which is the part that matters, because the alternative was
-    // an internal error reading "write was never routed".
-    let (status, body) = post(
-        &b_url,
-        "/v1/indices/posts/_doc",
-        json!({"id": "d1", "tenant": "t1", "title": "sent to a follower"}),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
+    // One that claims to have been forwarded already has nowhere further to
+    // go. It is refused, and the refusal names the node that applies it.
+    let doc = json!({"id": "d1", "tenant": "t1", "title": "sent to a follower"});
+    let res = reqwest::Client::new()
+        .post(format!("{b_url}/v1/indices/posts/_doc"))
+        .header("x-kaus-forwarded-by", "c")
+        .json(&doc)
+        .send()
+        .await
+        .unwrap();
+    assert!(!res.status().is_success(), "{}", res.status());
+    let body: Value = res.json().await.unwrap();
     let message = body["error"]["message"].as_str().unwrap_or_default();
-    assert!(
-        message.contains("does not lead it") && message.contains("`a`"),
-        "the refusal should name the leader: {body}"
-    );
-    assert!(
-        message.contains("_bulk"),
-        "and should say what does get forwarded: {body}"
-    );
+    assert!(message.contains("`a`"), "it should name the leader: {body}");
+
+    // Sent by a client, it goes to the leader, and is there afterwards.
+    let (status, body) = post(&b_url, "/v1/indices/posts/_doc", doc).await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = post(&a_url, "/v1/indices/posts/_mget", json!({"ids": ["d1"]})).await;
+    assert_eq!((status, &body["docs"][0]["found"]), (200, &json!(true)));
 
     // `_bulk` to the same node is forwarded, so a client that does not know
     // which node leads what still works.
