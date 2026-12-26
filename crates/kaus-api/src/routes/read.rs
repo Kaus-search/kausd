@@ -13,6 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kaus_core::query::Query as KQuery;
 use kaus_core::search::{SearchRequest, SearchResponse};
+use kaus_core::suggest::{Suggested, TermSuggest};
 use kaus_core::{DocId, KausError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -389,6 +390,62 @@ pub async fn analyze(
     let engine = state.engine.clone();
     let out = blocking(move || engine.analyze(&index, &req)).await?;
     Ok(Json(out))
+}
+
+/// `POST /v1/indices/{index}/_suggest`: terms the index holds that are close to
+/// the words of a text. The body is suggesters by name, and so is the answer.
+pub async fn suggest(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> ApiResult<Json<BTreeMap<String, Vec<Suggested>>>> {
+    let specs: BTreeMap<String, TermSuggest> = parse_json(&body)?;
+    Ok(Json(run_suggest(&state, &index, &specs, &headers).await?))
+}
+
+pub(crate) async fn run_suggest(
+    state: &AppState,
+    index: &str,
+    specs: &BTreeMap<String, TermSuggest>,
+    headers: &axum::http::HeaderMap,
+) -> ApiResult<BTreeMap<String, Vec<Suggested>>> {
+    state.limits.check_suggest(specs)?;
+    let local = |shards: Option<Vec<usize>>| {
+        let (engine, index, specs) = (state.engine.clone(), index.to_string(), specs.clone());
+        blocking(move || engine.suggest_local(&index, &specs, shards.as_deref()))
+    };
+    let parts = if crate::forward::Peers::already_forwarded(headers).is_none()
+        && state.engine.must_scatter(index, None)
+    {
+        let readers = state.engine.shard_readers(index)?;
+        let auth = crate::forward::Peers::authorization(headers);
+        let (mut parts, theirs, _) = gather(
+            state,
+            &readers,
+            &format!("/_internal/{index}/_suggest"),
+            &serde_json::json!({ "specs": specs }),
+            auth.as_deref(),
+            // A node left out would turn the words only it holds into
+            // mistakes, so there is no partial answer to offer.
+            false,
+            |shards| local(Some(shards)),
+        )
+        .await?;
+        for bytes in &theirs {
+            parts.push(decode("a peer", bytes)?);
+        }
+        parts
+    } else {
+        vec![local(None).await?]
+    };
+    Ok(specs
+        .iter()
+        .map(|(name, spec)| {
+            let found = parts.iter().filter_map(|p| p.get(name).cloned()).collect();
+            (name.clone(), kaus_core::suggest::choose(spec, found))
+        })
+        .collect())
 }
 
 /// `POST /v1/indices/{index}/_explain` — why this document scored what it did.

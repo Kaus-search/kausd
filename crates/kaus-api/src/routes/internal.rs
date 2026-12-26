@@ -14,7 +14,9 @@ use axum::extract::{Path, State};
 use axum::Json;
 use kaus_core::search::SearchRequest;
 use kaus_core::stats::ClusterStats;
+use kaus_core::suggest::{Candidates, TermSuggest};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 /// The body of a shard search: the request, and the statistics to score it
@@ -75,6 +77,29 @@ pub async fn term_stats(
     })
     .await?;
     Ok(Json(stats))
+}
+
+/// The body of a request for the terms near some words.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuggestLocal {
+    pub specs: BTreeMap<String, TermSuggest>,
+    /// As in [`ShardSearch`].
+    #[serde(default)]
+    pub shards: Option<Vec<usize>>,
+}
+
+/// `POST /_internal/{index}/_suggest`: what this node's shards hold near each
+/// word, for the coordinator to add up and choose from.
+pub async fn suggest(
+    State(state): State<AppState>,
+    Path(index): Path<String>,
+    Json(body): Json<SuggestLocal>,
+) -> ApiResult<Json<BTreeMap<String, Vec<Candidates>>>> {
+    state.limits.check_suggest(&body.specs)?;
+    let engine = state.engine.clone();
+    let found =
+        blocking(move || engine.suggest_local(&index, &body.specs, body.shards.as_deref())).await?;
+    Ok(Json(found))
 }
 
 /// `POST /_internal/{index}/_shard_search`: the best `from + size` hits from

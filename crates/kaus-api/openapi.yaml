@@ -564,6 +564,35 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
 
+  /v1/indices/{index}/_suggest:
+    parameters:
+      - $ref: "#/components/parameters/Index"
+    post:
+      tags: [read]
+      summary: Terms the index holds that are close to the words of a text.
+      operationId: suggest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Suggesters by name. The answer uses the same names.
+              additionalProperties: { $ref: "#/components/schemas/TermSuggest" }
+            example: { fix: { field: "title", text: "serach engines" } }
+      responses:
+        "200":
+          description: Each word of each text, with what it might have been.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: array
+                  items: { $ref: "#/components/schemas/Suggested" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+
   /v1/indices/{index}/_explain:
     parameters:
       - $ref: "#/components/parameters/Index"
@@ -1101,6 +1130,46 @@ components:
         post_filter:
           allOf: [{ $ref: '#/components/schemas/Query' }]
           description: Narrows the hits and `total`, and not `aggs`.
+
+    TermSuggest:
+      type: object
+      required: [field, text]
+      properties:
+        field: { type: string, description: A text or keyword field. }
+        text: { type: string }
+        size: { type: integer, default: 5, description: Suggestions per word. }
+        mode:
+          type: string
+          enum: [missing, popular, always]
+          default: missing
+          description: >
+            Correct a word only when no document holds it, only by terms more
+            documents hold, or by anything close enough.
+        sort: { type: string, enum: [score, frequency], default: score }
+        max_edits: { type: integer, enum: [1, 2], default: 2 }
+        prefix_length:
+          type: integer
+          default: 1
+          description: Leading characters that must match exactly.
+        min_word_length: { type: integer, default: 4 }
+        accuracy: { type: number, default: 0.5, description: The lowest score kept. }
+
+    Suggested:
+      type: object
+      required: [text, start_offset, end_offset, options]
+      properties:
+        text: { type: string }
+        start_offset: { type: integer, description: In bytes. }
+        end_offset: { type: integer, description: In bytes. }
+        options:
+          type: array
+          items:
+            type: object
+            required: [text, score, freq]
+            properties:
+              text: { type: string }
+              score: { type: number }
+              freq: { type: integer, description: Documents holding it. }
 
     Hit:
       type: object

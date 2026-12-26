@@ -25,6 +25,7 @@ pub mod functions;
 pub mod query;
 pub mod response;
 pub mod search;
+pub mod suggest;
 
 #[cfg(test)]
 mod query_tests;

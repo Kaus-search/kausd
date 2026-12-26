@@ -26,6 +26,10 @@ kaus-es        = { path = "crates/kaus-es" }
 kaus-auth      = { path = "crates/kaus-auth" }
 
 tantivy    = "0.26"
+# Both are Tantivy's own. Its fuzzy query keeps the distance it measured to
+# itself, and a suggestion is ranked by it.
+tantivy-fst = "0.5"
+levenshtein_automata = "0.2"
 serde      = { version = "1", features = ["derive"] }
 # `float_roundtrip`: a sort value a client echoes back in `search_after`, or one
 # node sends another, has to parse to the float it was printed from. The default

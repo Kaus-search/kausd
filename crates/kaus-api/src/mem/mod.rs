@@ -26,6 +26,7 @@ use kaus_core::event::{Checkpoint, UpdateOp};
 use kaus_core::query::Query;
 use kaus_core::search::{Hit, SearchRequest, SearchResponse};
 use kaus_core::store::{CounterStore, DocStore};
+use kaus_core::suggest::{Candidates, Near, TermSuggest};
 use kaus_core::{
     DocId, Document, IndexSchema, KausError, LogOffset, Result, Value, Version, WriteEvent, WriteOp,
 };
@@ -826,6 +827,69 @@ impl Engine for MemEngine {
                 .collect()
         };
         Ok(AnalyzeResponse { analyzer, tokens })
+    }
+
+    fn suggest_local(
+        &self,
+        index: &str,
+        specs: &BTreeMap<String, TermSuggest>,
+        _only: Option<&[usize]>,
+    ) -> Result<BTreeMap<String, Vec<Candidates>>> {
+        let st = self.state(index)?;
+        let docs = st.reader();
+        let mut out = BTreeMap::new();
+        for (name, spec) in specs {
+            let keyword = {
+                let schema = st.schema.read().expect("schema lock");
+                let def = schema
+                    .field(&spec.field)
+                    .ok_or_else(|| KausError::Query(format!("no such field: {}", spec.field)))?;
+                match &def.ftype {
+                    kaus_core::FieldType::Text { .. } => false,
+                    kaus_core::FieldType::Keyword { .. } => true,
+                    other => {
+                        return Err(KausError::Query(format!(
+                            "field {} is {other:?}; suggestions need a text or keyword field",
+                            spec.field
+                        )))
+                    }
+                }
+            };
+            let mut held: BTreeMap<String, u64> = BTreeMap::new();
+            for doc in docs.values() {
+                for term in search::distinct_terms(doc, &spec.field, keyword) {
+                    *held.entry(term).or_default() += 1;
+                }
+            }
+            let words = if keyword {
+                vec![(spec.text.clone(), 0, spec.text.len())]
+            } else {
+                search::tokenize(&spec.text)
+            };
+            let found = words.into_iter().map(|(term, start, end)| {
+                let prefix: String = term.chars().take(spec.prefix_length).collect();
+                let long_enough = term.chars().count() >= spec.min_word_length;
+                let mut word = Candidates {
+                    freq: held.get(&term).copied().unwrap_or(0),
+                    near: held
+                        .iter()
+                        .filter(|(t, _)| long_enough && **t != term && t.starts_with(&prefix))
+                        .filter_map(|(t, freq)| {
+                            let edits = u8::try_from(kaus_core::suggest::edits(&term, t)).ok()?;
+                            (edits <= spec.max_edits)
+                                .then(|| (t.clone(), Near { edits, freq: *freq }))
+                        })
+                        .collect(),
+                    term,
+                    start,
+                    end,
+                };
+                word.trim();
+                word
+            });
+            out.insert(name.clone(), found.collect());
+        }
+        Ok(out)
     }
 
     fn explain(&self, index: &str, req: &ExplainRequest) -> Result<ExplainResponse> {

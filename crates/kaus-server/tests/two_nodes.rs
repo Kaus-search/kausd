@@ -1839,3 +1839,38 @@ async fn a_write_through_a_replica_reaches_the_primary_on_every_route() {
     assert_eq!(body["count"], 3 * all_tenants().len(), "{body}");
     let _ = a.shutdown().await;
 }
+
+/// A word one node holds and the other does not is spelled correctly, and a
+/// suggestion is as common as every node together says it is.
+#[tokio::test]
+async fn suggestions_are_chosen_over_every_node() {
+    let (a_url, b_url, _a, _b, _da, _db) = start_pair(split()).await;
+    let mut lines: Vec<Value> = (0..40)
+        .map(|n| {
+            json!({"op": "index", "doc": {
+                "id": format!("p{n:03}"),
+                "tenant": format!("t{}", n % 8),
+                "title": "search engines",
+            }})
+        })
+        .collect();
+    // One document, so one shard, so one node.
+    lines.push(json!({"op": "index", "doc":
+        {"id": "only", "tenant": "t1", "title": "seance"}}));
+    let (_, body) = bulk(&a_url, "posts", &lines).await;
+    assert_eq!(body["errors"], false, "{body}");
+    let _ = post(&b_url, "/v1/indices/posts/_refresh", json!({})).await;
+
+    for base in [&a_url, &b_url] {
+        let (status, body) = post(
+            base,
+            "/v1/indices/posts/_suggest",
+            json!({"s": {"field": "title", "text": "serach seance"}}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["s"][0]["options"][0]["text"], "search", "{body}");
+        assert_eq!(body["s"][0]["options"][0]["freq"], 40, "{body}");
+        assert_eq!(body["s"][1]["options"], json!([]), "{body}");
+    }
+}

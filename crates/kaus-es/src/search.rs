@@ -59,7 +59,8 @@ pub fn unknown_search_keys(body: &Value) -> Vec<String> {
         return Vec::new();
     };
     obj.keys()
-        .filter(|k| !SEARCH_BODY_KEYS.contains(&k.as_str()))
+        // `suggest` is read, by `crate::suggest`: it is not part of the search.
+        .filter(|k| !SEARCH_BODY_KEYS.contains(&k.as_str()) && *k != "suggest")
         .cloned()
         .collect()
 }
@@ -1412,12 +1413,13 @@ mod search_tests {
             "min_score": 1.0,
             "post_filter": {},
             "search_after": [1],
+            "suggest": {},
             "collapse": {},
-            "suggest": {}
+            "rescore": {}
         });
         let mut got = unknown_search_keys(&body);
         got.sort();
-        assert_eq!(got, vec!["collapse".to_string(), "suggest".to_string()]);
+        assert_eq!(got, vec!["collapse".to_string(), "rescore".to_string()]);
     }
 
     #[test]
