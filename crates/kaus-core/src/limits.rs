@@ -244,7 +244,8 @@ impl Limits {
                 | Aggregation::Stats { .. }
                 // Bounded by `sketch::MAX_BUCKETS` whatever the data does,
                 // which is why it is not counted against the bucket limit.
-                | Aggregation::Percentiles { .. } => 1,
+                | Aggregation::Percentiles { .. }
+                | Aggregation::PercentileRanks { .. } => 1,
                 // A histogram's buckets come from the data, not the request,
                 // so the request cannot be read to find how many there will
                 // be. What it can be read for is the shape that makes the

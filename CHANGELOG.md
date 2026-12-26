@@ -7,6 +7,20 @@ you.
 
 ## Unreleased
 
+### Buckets of a month, and which percentile a value is
+
+`date_histogram` takes `calendar_interval`: a minute, hour, day, week, month,
+quarter or year. It was refused because a month has no fixed width and Kaus was
+said to have no calendar, which it did, for date math. `time_zone` takes `UTC`
+or a fixed offset. A named zone is still refused, because most have two offsets
+a year.
+
+`percentile_ranks` answers which percentage of values is at or below each of
+those given. The migration guide already listed it.
+
+`percentiles` wrote its keys to one decimal place, so asking for 99.99 and 100
+returned one answer under `100.0`. Keys are the number in full now.
+
 ### `/readyz` said recovery was covered when it was not
 
 `checkpoint` in `GET /readyz` was the writer's live offset and the current

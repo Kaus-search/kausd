@@ -495,8 +495,8 @@ pub fn translate_aggs(v: &Value, ctx: &Ctx) -> Result<BTreeMap<String, Aggregati
 /// this file, so a type added there without a list here fails the build's
 /// tests rather than reporting every one of its keys as unknown.
 ///
-/// Some of these keys are read only to refuse them -- `calendar_interval`,
-/// `time_zone`, `hdr`, `tdigest`, `other_bucket` -- and that is the point:
+/// Some of these keys are read only to refuse them -- `hdr`, `tdigest`,
+/// `other_bucket` -- and that is the point:
 /// they get a considered error, not a note saying nothing happened.
 ///
 /// `filter` is absent on purpose. Its body is a query clause, and
@@ -512,6 +512,7 @@ pub const AGG_KEYS: &[(&str, &[&str])] = &[
     ("avg", &["field"]),
     ("sum", &["field"]),
     ("percentiles", &["field", "percents", "hdr", "tdigest"]),
+    ("percentile_ranks", &["field", "values", "hdr", "tdigest"]),
     // `sort`, `from`, `_source` and the rest of Elasticsearch's `top_hits`
     // body are deliberately absent, so `unknown_agg_keys` notes them. They
     // are not merely unread: `sort` in particular would change which
@@ -707,26 +708,16 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         "min" | "max" | "avg" | "sum" => Ok(Aggregation::Stats {
             field: field(body)?,
         }),
-        "percentiles" => {
-            no_sub("percentiles")?;
-            let percents = match body.get("percents") {
-                Some(v) => {
-                    let arr = v
-                        .as_array()
-                        .ok_or_else(|| bad("`percents` must be an array of numbers"))?;
-                    let mut out = Vec::with_capacity(arr.len());
-                    for p in arr {
-                        let p = p
-                            .as_f64()
-                            .ok_or_else(|| bad("`percents` must be an array of numbers"))?;
-                        if !(0.0..=100.0).contains(&p) {
-                            return Err(bad(format!("percentile {p} is outside 0 to 100")));
-                        }
-                        out.push(p);
-                    }
-                    out
-                }
-                None => vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0],
+        "percentiles" | "percentile_ranks" => {
+            no_sub(kind.as_str())?;
+            let numbers = |key: &str| -> Result<Option<Vec<f64>>> {
+                let Some(v) = body.get(key) else {
+                    return Ok(None);
+                };
+                v.as_array()
+                    .and_then(|list| list.iter().map(Value::as_f64).collect())
+                    .map(Some)
+                    .ok_or_else(|| bad(format!("`{key}` must be an array of numbers")))
             };
             if body.get("hdr").is_some() || body.get("tdigest").is_some() {
                 return Err(bad(
@@ -736,36 +727,47 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                         .to_string(),
                 ));
             }
-            Ok(Aggregation::Percentiles {
-                field: field(body)?,
-                percents,
-            })
+            let field = field(body)?;
+            if kind == "percentile_ranks" {
+                let values = numbers("values")?
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| bad(format!("aggregation `{name}` needs `values` to rank")))?;
+                return Ok(Aggregation::PercentileRanks { field, values });
+            }
+            let percents = numbers("percents")?
+                .unwrap_or_else(|| vec![1.0, 5.0, 25.0, 50.0, 75.0, 95.0, 99.0]);
+            if let Some(p) = percents.iter().find(|p| !(0.0..=100.0).contains(*p)) {
+                return Err(bad(format!("percentile {p} is outside 0 to 100")));
+            }
+            Ok(Aggregation::Percentiles { field, percents })
         }
-        "percentile_ranks" => Err(bad(
-            "`percentile_ranks` asks the inverse question -- which percentile a given \
-             value sits at -- and is not implemented. `percentiles` is"
-                .to_string(),
-        )),
         "date_histogram" | "histogram" => {
             no_sub(kind.as_str())?;
-            if body.get("calendar_interval").is_some() {
-                return Err(bad(
-                    "`calendar_interval` is not supported: a calendar month is 28 to 31 \
-                     days and a calendar year is 365 or 366, so honouring it needs a \
-                     civil calendar and a time zone that Kaus does not carry. Use \
-                     `fixed_interval` with an explicit width"
-                        .to_string(),
-                ));
-            }
-            if let Some(tz) = body.get("time_zone").and_then(Value::as_str) {
+            let calendar = body
+                .get("calendar_interval")
+                .map(|v| calendar_unit(name, v))
+                .transpose()?;
+            let offset_ms = match body.get("time_zone").and_then(Value::as_str) {
+                Some(tz) => fixed_offset(tz)?,
+                None => 0,
+            };
+            if kind == "histogram" && (calendar.is_some() || offset_ms != 0) {
                 return Err(bad(format!(
-                    "`time_zone` ({tz}) is not supported: buckets are cut on UTC \
-                     boundaries. Shift the keys in the client, where the offset for \
-                     each bucket's own instant is known"
+                    "aggregation `{name}` is a `histogram`, which is over numbers and has \
+                     no calendar or time zone. Use `date_histogram`"
+                )));
+            }
+            if calendar.is_some()
+                && (body.get("fixed_interval").is_some() || body.get("interval").is_some())
+            {
+                return Err(bad(format!(
+                    "aggregation `{name}` gives a `calendar_interval` and another interval; \
+                     it takes one"
                 )));
             }
             let interval_ms = match body.get("fixed_interval").and_then(Value::as_str) {
                 Some(spec) => parse_fixed_interval(spec)?,
+                None if calendar.is_some() => 0,
                 None => match body.get("interval") {
                     // `histogram` over a plain number takes a bare numeric
                     // interval; `date_histogram`'s deprecated `interval` took
@@ -783,7 +785,7 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                     None => {
                         return Err(bad(format!(
                             "aggregation `{name}` needs a `fixed_interval`, such as \
-                             \"1h\" or \"7d\""
+                             \"1h\" or \"7d\", or a `calendar_interval`, such as \"month\""
                         )))
                     }
                 },
@@ -791,6 +793,8 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             Ok(Aggregation::DateHistogram {
                 field: field(body)?,
                 interval_ms,
+                calendar,
+                offset_ms,
                 min_doc_count: body
                     .get("min_doc_count")
                     .and_then(Value::as_u64)
@@ -995,6 +999,60 @@ pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
             .get("min_score")
             .and_then(Value::as_f64)
             .map(|f| f as f32),
+    })
+}
+
+/// A `calendar_interval`: one of a unit, by its name or as `1M`.
+fn calendar_unit(name: &str, v: &Value) -> Result<kaus_core::date::CalendarUnit> {
+    use kaus_core::date::CalendarUnit::*;
+    Ok(match v.as_str().unwrap_or_default() {
+        "minute" | "1m" => Minute,
+        "hour" | "1h" => Hour,
+        "day" | "1d" => Day,
+        "week" | "1w" => Week,
+        "month" | "1M" => Month,
+        "quarter" | "1q" => Quarter,
+        "year" | "1y" => Year,
+        _ => {
+            return Err(bad(format!(
+                "aggregation `{name}` has the `calendar_interval` {v}; it is one minute, hour, \
+                 day, week, month, quarter or year. For several of a unit use `fixed_interval`"
+            )))
+        }
+    })
+}
+
+/// A `time_zone` that is one offset all year round, in milliseconds.
+///
+/// A named zone is refused and not looked up: most have two offsets, and
+/// using either for the whole range would shift half of the buckets.
+fn fixed_offset(tz: &str) -> Result<i64> {
+    if matches!(tz, "UTC" | "Z" | "GMT" | "Etc/UTC") {
+        return Ok(0);
+    }
+    let parse = || -> Option<i64> {
+        let (sign, rest) = match tz.split_at_checked(1)? {
+            ("+", rest) => (1, rest),
+            ("-", rest) => (-1, rest),
+            _ => return None,
+        };
+        let (h, m) = match rest.split_once(':') {
+            Some(parts) => parts,
+            None if rest.len() == 4 => rest.split_at_checked(2)?,
+            None => (rest, "00"),
+        };
+        let two = |s: &str| {
+            let digits = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+            digits.then(|| s.parse::<i64>().ok()).flatten()
+        };
+        let (h, m) = (two(h)?, two(m)?);
+        (h <= 18 && m < 60).then_some(sign * (h * 60 + m) * 60_000)
+    };
+    parse().ok_or_else(|| {
+        bad(format!(
+            "`time_zone` {tz:?} is not supported: Kaus takes `UTC` or a fixed offset such \
+             as \"+05:30\", and carries no table of when a named zone changes its clocks"
+        ))
     })
 }
 
@@ -1425,9 +1483,8 @@ mod search_tests {
         handled.dedup();
         assert!(!handled.is_empty(), "the scan found no arms; it has broken");
 
-        // `filter` carries a query rather than a key set, and
-        // `percentile_ranks` is a refusal with no keys to read.
-        let exempt = ["filter", "percentile_ranks"];
+        // `filter` carries a query rather than a key set.
+        let exempt = ["filter"];
         let listed: Vec<&str> = AGG_KEYS.iter().map(|(k, _)| *k).collect();
 
         for kind in &handled {
@@ -1513,12 +1570,11 @@ mod search_tests {
 
     #[test]
     fn keys_a_type_reads_only_to_refuse_are_not_called_unknown() {
-        // `hdr`, `calendar_interval` and `other_bucket` each get a considered
+        // `hdr` and `other_bucket` each get a considered
         // error from the translator. Reporting them as "had no effect" would
         // be the opposite of true.
         for aggs in [
             serde_json::json!({"p": {"percentiles": {"field": "n", "hdr": {}}}}),
-            serde_json::json!({"h": {"date_histogram": {"field": "t", "calendar_interval": "1M"}}}),
             serde_json::json!({"f": {"filters": {"filters": {}, "other_bucket": true}}}),
         ] {
             assert!(
