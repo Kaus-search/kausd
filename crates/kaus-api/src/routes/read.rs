@@ -66,6 +66,7 @@ pub(crate) async fn run_search_from(
     authorization: Option<String>,
     opts: Scatter,
 ) -> ApiResult<Json<SearchResponse>> {
+    let started = Instant::now();
     if let Some(url) = state
         .engine
         .route_to_peer(&req.index, req.routing.as_deref())?
@@ -105,7 +106,7 @@ pub(crate) async fn run_search_from(
                  search response: {e}"
             )))
         })?;
-        obs::record_search(&req.index, response.took_ms, response.timed_out);
+        obs::record_search(&req.index, started.elapsed(), response.timed_out);
         return Ok(Json(response));
     }
 
@@ -128,7 +129,7 @@ pub(crate) async fn run_search_from(
             .must_scatter(&req.index, req.routing.as_deref())
     {
         let response = scatter(state, &req, authorization.as_deref(), opts).await?;
-        obs::record_search(&req.index, response.took_ms, response.timed_out);
+        obs::record_search(&req.index, started.elapsed(), response.timed_out);
         return Ok(Json(response));
     }
 
@@ -149,7 +150,7 @@ pub(crate) async fn run_search_from(
             cursor: None,
         },
     };
-    obs::record_search(&index, response.took_ms, response.timed_out);
+    obs::record_search(&index, started.elapsed(), response.timed_out);
     Ok(Json(response))
 }
 

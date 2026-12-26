@@ -8,6 +8,7 @@ import {
   truncate, maybeDate, pretty,
 } from '../dom.js';
 import { api } from '../api.js';
+import { perIndex } from '../session.js';
 import { Editor, editorFoot } from '../editor.js';
 import { buildExamples, sampleValues } from '../examples.js';
 
@@ -17,7 +18,7 @@ const STARTING_QUERY = {
   track_total_hits: true,
 };
 
-let lastQuery = null;   // survives a view switch within the session
+const sessions = perIndex();   // {query}
 
 export default {
   id: 'search',
@@ -30,14 +31,15 @@ export default {
       return;
     }
 
+    const session = sessions(index);
     const results = el('div');
     const library = el('div');
     const editor = new Editor({
       language: 'json',
       rows: 18,
-      value: lastQuery || pretty(STARTING_QUERY),
+      value: session.query || pretty(STARTING_QUERY),
       onRun: () => run(),
-      onChange: (src) => { lastQuery = src; },
+      onChange: (src) => { session.query = src; },
     });
 
     const runButton = el('button', { class: 'primary', text: 'Run search', onclick: () => run() });

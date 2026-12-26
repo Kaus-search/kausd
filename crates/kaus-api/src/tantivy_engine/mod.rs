@@ -41,7 +41,7 @@ mod sink;
 
 use crate::engine::{
     AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
-    ExplainResponse, IndexInfo, IndexStats, StoredDoc, WriteAck,
+    ExplainResponse, IndexInfo, IndexStats, SnapshotCoverage, StoredDoc, WriteAck,
 };
 use crate::object_replication::Following;
 use kaus_collect::{CursorKey, SearchCtx};
@@ -4895,6 +4895,18 @@ impl Engine for TantivyEngine {
             offsets,
             taken_at: now_ms(),
         }
+    }
+
+    fn last_snapshot(&self) -> SnapshotCoverage {
+        let mut coverage = SnapshotCoverage::default();
+        for ctx in self.all() {
+            // The snapshot before the live position: a write landing between
+            // the two reads makes the replay count high by one, never negative.
+            let snapshot = ctx.snapshotter.last_checkpoint();
+            let next = ctx.streams.iter().map(|s| s.writer.next_offset()).sum();
+            coverage.add(&ctx.name, snapshot.as_ref(), next);
+        }
+        coverage
     }
 }
 

@@ -85,6 +85,24 @@ jobs:
           done
           DEMO_FAST=1 python3 scripts/demo.py
           kill %1
+      # The dashboard has no build step and so nothing that would notice it
+      # breaking. Ten bugs were reported against it at once, all of them pages
+      # that rendered cleanly and said something untrue.
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: the dashboard, in a browser
+        run: |
+          set -euo pipefail
+          npm install --no-save --prefix /tmp/pw playwright
+          export NODE_PATH=/tmp/pw/node_modules
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+          ./target/release/kausd --data-dir "$(mktemp -d)" --addr 127.0.0.1:8081 &
+          for _ in $(seq 1 60); do
+            curl -fsS http://127.0.0.1:8081/readyz >/dev/null 2>&1 && break
+            sleep 1
+          done
+          node scripts/dashboard-check.mjs http://127.0.0.1:8081
+          kill %1
       - name: upload the server log on failure
         if: failure()
         uses: actions/upload-artifact@v4

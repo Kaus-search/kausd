@@ -164,6 +164,11 @@ pub struct LocalSnapshotter {
     /// snapshots cannot claim the same sequence number.
     taking: Mutex<()>,
     taken: AtomicUsize,
+    /// The checkpoint of the newest snapshot this instance has published or
+    /// restored. Kept in memory because readiness probes ask for it every few
+    /// seconds, and answering from the backend would list a directory -- or a
+    /// bucket -- each time.
+    last: Mutex<Option<Checkpoint>>,
 }
 
 impl LocalSnapshotter {
@@ -192,6 +197,7 @@ impl LocalSnapshotter {
             stores: None,
             taking: Mutex::new(()),
             taken: AtomicUsize::new(0),
+            last: Mutex::new(None),
         }
     }
 
@@ -208,6 +214,16 @@ impl LocalSnapshotter {
     /// How many snapshots this instance has taken. For metrics and tests.
     pub fn taken(&self) -> usize {
         self.taken.load(Ordering::Relaxed)
+    }
+
+    /// Where a restart would resume from: the checkpoint of the newest snapshot
+    /// published or restored here, or `None` if there is none.
+    ///
+    /// Not the apply gate's durable point, which cannot tell "nothing has been
+    /// snapshotted" from "a snapshot was taken at offset zero" and does not
+    /// know when.
+    pub fn last_checkpoint(&self) -> Option<Checkpoint> {
+        self.last.lock().clone()
     }
 
     /// Take a snapshot now, with the checkpoint read from the apply gate.
@@ -401,6 +417,7 @@ impl Snapshotter for LocalSnapshotter {
                 gate.set_durable(*offset);
             }
         }
+        *self.last.lock() = Some(cp.clone());
 
         self.taken.fetch_add(1, Ordering::Relaxed);
         tracing::info!(
@@ -464,6 +481,7 @@ impl Snapshotter for LocalSnapshotter {
         if let Some(p) = scratch {
             let _ = std::fs::remove_dir_all(p);
         }
+        *self.last.lock() = Some(checkpoint.clone());
         tracing::info!(id = %id, offsets = ?checkpoint.offsets, "snapshot restored");
         Ok(Some(checkpoint))
     }

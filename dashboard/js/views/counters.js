@@ -8,6 +8,7 @@ import {
   el, panel, table, clear, fmtInt, fmtNum, fmtMs, errorBox, okBox, empty, jsonBlock,
 } from '../dom.js';
 import { api } from '../api.js';
+import { perIndex } from '../session.js';
 import { roles } from '../examples.js';
 
 const KINDS = {
@@ -18,7 +19,7 @@ const KINDS = {
   trim_set: { fields: ['max'], note: 'Cap the set\'s size, so a hot document cannot grow without bound.' },
 };
 
-let lastId = '';
+const sessions = perIndex();   // {id}
 
 export default {
   id: 'counters',
@@ -32,13 +33,14 @@ export default {
     try { info = await ctx.schema(); } catch (err) { root.append(errorBox(err)); return; }
     const schema = info.schema;
     const counters = schema.counters || [];
+    const session = sessions(index);
 
-    const idInput = el('input', { type: 'text', value: lastId, placeholder: 'document id', 'aria-label': 'document id' });
+    const idInput = el('input', { type: 'text', value: session.id || '', placeholder: 'document id', 'aria-label': 'document id' });
     const current = el('div');
     const opsBox = el('div');
     const proof = el('div');
 
-    idInput.addEventListener('change', () => { lastId = idInput.value.trim(); });
+    idInput.addEventListener('change', () => { session.id = idInput.value.trim(); });
 
     root.append(el('div', { class: 'stack' }, [
       panel('Document', [
@@ -71,14 +73,14 @@ export default {
         const { data } = await api.search(index, { query: { type: 'match_all' }, size: 1, source: [schema.id_field || 'id'] });
         if (!data.hits.length) { current.append(empty('The index is empty.')); return; }
         idInput.value = data.hits[0].id;
-        lastId = idInput.value;
+        session.id = idInput.value;
         await loadCounters();
       } catch (err) { current.append(errorBox(err)); }
     }
 
     async function loadCounters() {
       const id = idInput.value.trim();
-      lastId = id;
+      session.id = id;
       clear(current);
       if (!id) { current.append(empty('Give a document id.')); return; }
       try {
@@ -131,6 +133,7 @@ export async function readCounters(index, schema, id) {
 }
 
 function drawOps(node, index, counters, afterApply) {
+  const session = sessions(index);
   const result = el('div');
   const list = [];
   const listNode = el('div', { class: 'stack' });
@@ -141,7 +144,7 @@ function drawOps(node, index, counters, afterApply) {
     counters.map((c) => el('option', { value: c.name, text: `${c.name} (${c.type})` })));
   const valueInput = el('input', { type: 'text', value: '1', style: 'width:110px', 'aria-label': 'value' });
   const hint = el('span', { class: 'tiny muted' });
-  const idInput = el('input', { type: 'text', value: lastId, placeholder: 'document id', 'aria-label': 'document id for the ops' });
+  const idInput = el('input', { type: 'text', value: session.id || '', placeholder: 'document id', 'aria-label': 'document id for the ops' });
 
   function refreshHint() {
     const kind = kindSelect.value;
@@ -178,13 +181,13 @@ function drawOps(node, index, counters, afterApply) {
 
   async function apply() {
     clear(result);
-    const id = idInput.value.trim() || lastId;
+    const id = idInput.value.trim() || session.id;
     if (!id) { result.append(errorBox({ name: 'bad_request', message: 'give a document id' })); return; }
     if (!list.length) { result.append(errorBox({ name: 'bad_request', message: 'counters needs at least one op' })); return; }
     try {
       const { data, ms } = await api.counters(index, { id, ops: list });
       result.append(okBox(`${data.result} at log offset ${data.offset} in ${fmtMs(ms)} — no commit, no reindex`));
-      lastId = id;
+      session.id = id;
       list.length = 0;
       renderList();
       await afterApply();
@@ -211,6 +214,7 @@ function drawOps(node, index, counters, afterApply) {
  * again with the same query, and show what moved and what did not.
  */
 function drawProof(node, index, schema, idInput) {
+  const session = sessions(index);
   const r = roles(schema);
   const counter = (r.counter || { name: 'likes' }).name;
   const byInput = el('input', { type: 'number', value: '100', style: 'width:80px', 'aria-label': 'increment' });
@@ -220,7 +224,7 @@ function drawProof(node, index, schema, idInput) {
   const out = el('div');
 
   async function demonstrate() {
-    const id = idInput.value.trim() || lastId;
+    const id = idInput.value.trim() || session.id;
     clear(out);
     if (!id) { out.append(errorBox({ name: 'bad_request', message: 'load a document first' })); return; }
     const name = counterSelect.value;

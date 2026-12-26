@@ -581,7 +581,7 @@ async fn healthz() -> impl IntoResponse {
 struct Ready {
     ready: bool,
     indices: usize,
-    checkpoint: kaus_core::event::Checkpoint,
+    checkpoint: crate::engine::SnapshotCoverage,
 }
 
 /// Readiness: false until the snapshot is restored and the WAL tail replayed.
@@ -592,7 +592,10 @@ async fn readyz(State(state): State<AppState>) -> Response {
     let body = Ready {
         ready,
         indices,
-        checkpoint: state.engine.checkpoint(),
+        // The last snapshot, not the live position: reporting where the writer
+        // is now under this name told an operator recovery was covered up to
+        // the present whether or not a snapshot had ever been taken.
+        checkpoint: state.engine.last_snapshot(),
     };
     let status = if ready {
         StatusCode::OK

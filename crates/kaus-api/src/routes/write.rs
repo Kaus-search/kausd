@@ -2,7 +2,7 @@
 //! single writer, so none of these handlers has a retry path.
 
 use super::{blocking, parse_json, settle, write_response, AppState, Refresh, WriteParams};
-use crate::engine::WriteAck;
+use crate::engine::{Engine, WriteAck};
 use crate::error::{ApiError, ApiResult, ErrorBody};
 use crate::obs;
 use axum::body::Bytes;
@@ -60,7 +60,7 @@ pub async fn index_doc(
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
-    let doc: Document = parse_json(&body)?;
+    let doc: Document = parse_naming_id(&body, || renamed_id(&*state.engine, &index), |v| vec![v])?;
     if doc.id.is_empty() {
         return Err(ApiError::bad_request("document needs a non-empty id"));
     }
@@ -84,6 +84,85 @@ pub async fn index_doc(
     Ok(write_response(&index, Some(id), ack, "created", "updated"))
 }
 
+/// The index's id field, when the schema calls it something other than `id`.
+fn renamed_id(engine: &dyn Engine, index: &str) -> Option<String> {
+    let field = engine.schema_of(index).ok()?.id_field;
+    (field != "id").then_some(field)
+}
+
+/// Parse a body holding documents, accepting each document's id under the
+/// field the schema names for it.
+///
+/// [`Document`] is the log's format and always carries `id`, and the native
+/// routes parsed straight into it. So an index declaring `id_field: "sku"`
+/// refused `{"sku": "s1"}` with "missing field `id`", which contradicts its own
+/// schema. `id` is still accepted, because that is what every existing client
+/// had to send.
+///
+/// The strict parse runs first and the lenient one only if it fails, so a body
+/// that carries `id` costs no schema lookup and no second pass.
+fn parse_renamed<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    id_field: impl FnOnce() -> Option<String>,
+    documents: impl FnOnce(&mut serde_json::Value) -> Vec<&mut serde_json::Value>,
+) -> Result<T, String> {
+    let strict = match serde_json::from_slice::<T>(body) {
+        Ok(parsed) => return Ok(parsed),
+        Err(e) => e.to_string(),
+    };
+    let Some(id_field) = id_field() else {
+        return Err(strict);
+    };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Err(strict);
+    };
+    for doc in documents(&mut value) {
+        let Some(doc) = doc.as_object_mut() else {
+            continue;
+        };
+        if doc.contains_key("id") {
+            continue;
+        }
+        match doc.get(&id_field) {
+            Some(serde_json::Value::String(id)) => {
+                let id = id.clone();
+                doc.insert("id".into(), id.into());
+            }
+            Some(_) => return Err(format!("the id field `{id_field}` must be a string")),
+            None => return Err(format!("missing field `{id_field}`, this index's id field")),
+        }
+    }
+    serde_json::from_value(value).map_err(|_| strict)
+}
+
+fn parse_naming_id<T: serde::de::DeserializeOwned>(
+    body: &[u8],
+    id_field: impl FnOnce() -> Option<String>,
+    documents: impl FnOnce(&mut serde_json::Value) -> Vec<&mut serde_json::Value>,
+) -> ApiResult<T> {
+    if body.is_empty() {
+        return parse_json(body);
+    }
+    parse_renamed(body, id_field, documents)
+        .map_err(|e| ApiError::bad_request(format!("json: {e}")))
+}
+
+/// One line of a native bulk body.
+fn parse_bulk_line(line: &str, engine: &dyn Engine, index: &str) -> Result<WriteOp, String> {
+    parse_renamed(
+        line.as_bytes(),
+        || renamed_id(engine, index),
+        |v| {
+            v.as_object_mut()
+                .into_iter()
+                .flatten()
+                .filter(|(key, value)| (*key == "doc" || *key == "upsert") && value.is_object())
+                .map(|(_, value)| value)
+                .collect()
+        },
+    )
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateBody {
     pub id: DocId,
@@ -103,7 +182,11 @@ pub async fn update(
     body: Bytes,
 ) -> ApiResult<Response> {
     let refresh = params.refresh()?;
-    let UpdateBody { id, ops, upsert } = parse_json(&body)?;
+    let UpdateBody { id, ops, upsert } = parse_naming_id(
+        &body,
+        || renamed_id(&*state.engine, &index),
+        |v| v.get_mut("upsert").into_iter().collect(),
+    )?;
     if ops.is_empty() && upsert.is_none() {
         return Err(ApiError::bad_request("update needs at least one op"));
     }
@@ -263,7 +346,7 @@ pub async fn bulk(
             if line.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<WriteOp>(line) {
+            match parse_bulk_line(line, &*engine, &idx) {
                 Ok(op) => {
                     obs::record_write(&idx, op_name(&op));
                     slots.push(Slot::Parsed {
@@ -423,7 +506,7 @@ async fn bulk_across_nodes(
         if line.is_empty() {
             continue;
         }
-        match serde_json::from_str::<WriteOp>(line) {
+        match parse_bulk_line(line, &*state.engine, index) {
             Ok(op) => {
                 obs::record_write(index, op_name(&op));
                 entries.push(Entry::Op {

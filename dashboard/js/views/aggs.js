@@ -1,17 +1,17 @@
 // Aggregations: build them, run them, and read them as tables and bars.
 //
-// `cardinality` is labelled exact everywhere it appears, because it is: the
-// whole dataset is local, so there is no reason to estimate.
+// `cardinality` is labelled exact everywhere it appears, because it is:
+// every distinct value is counted, never estimated.
 
 import {
   el, panel, table, clear, fmtInt, fmtNum, errorBox, empty, jsonBlock, pretty, svgBars, maybeDate,
 } from '../dom.js';
 import { api } from '../api.js';
+import { perIndex } from '../session.js';
 import { Editor, editorFoot } from '../editor.js';
 import { buildAggExamples } from '../examples.js';
 
-let lastAggs = null;
-let lastQuery = null;
+const sessions = perIndex();   // {aggs, query}
 
 export default {
   id: 'aggs',
@@ -24,19 +24,20 @@ export default {
     let info;
     try { info = await ctx.schema(); } catch (err) { root.append(errorBox(err)); return; }
 
+    const session = sessions(index);
     const presets = buildAggExamples(info.schema);
     const out = el('div');
     const aggEditor = new Editor({
       language: 'json', rows: 14,
-      value: lastAggs || pretty(presets[0].body),
+      value: session.aggs || pretty(presets[0].body),
       onRun: () => run(),
-      onChange: (v) => { lastAggs = v; },
+      onChange: (v) => { session.aggs = v; },
     });
     const queryEditor = new Editor({
       language: 'json', rows: 4,
-      value: lastQuery || pretty({ type: 'match_all' }),
+      value: session.query || pretty({ type: 'match_all' }),
       onRun: () => run(),
-      onChange: (v) => { lastQuery = v; },
+      onChange: (v) => { session.query = v; },
     });
 
     const runButton = el('button', { class: 'primary', text: 'Run aggregations', onclick: () => run() });
@@ -134,7 +135,7 @@ function renderAgg(name, result, spec) {
         el('div', { class: 'stat' }, [
           el('span', { class: 'k', text: 'distinct values (exact)' }),
           el('div', { class: 'v', text: fmtInt(result.value) }),
-          el('div', { class: 'sub', text: 'counted, not estimated — the whole dataset is local' }),
+          el('div', { class: 'sub', text: 'counted, not estimated' }),
         ]),
       ]),
     );

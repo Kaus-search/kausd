@@ -1141,8 +1141,24 @@ components:
         indices: { type: integer }
         checkpoint:
           type: object
+          description: |
+            What the last published snapshot covers, by physical shard -- not
+            the live log position. A shard in `replay` and missing from
+            `offsets` has never been snapshotted.
+          required: [offsets, taken_at, replay]
           properties:
             offsets:
+              description: The log offset each shard's newest snapshot was taken at.
               type: object
               additionalProperties: { type: integer, format: int64 }
-            taken_at: { type: integer, format: int64 }
+            taken_at:
+              description: |
+                When the oldest of those snapshots was taken, in epoch
+                milliseconds. Null when nothing has been snapshotted.
+              type: integer
+              format: int64
+              nullable: true
+            replay:
+              description: Events a restart would replay from the log, for every shard.
+              type: object
+              additionalProperties: { type: integer, format: int64 }

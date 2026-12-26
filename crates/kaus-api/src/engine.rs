@@ -628,8 +628,45 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
-    /// Offsets applied so far, for the next snapshot and for `/readyz` reporting.
+    /// Offsets applied so far, for the next snapshot. This is the live log
+    /// position; what a restart would resume from is [`Self::last_snapshot`].
     fn checkpoint(&self) -> Checkpoint;
+
+    /// What the last published snapshot covers, for `/readyz` reporting.
+    fn last_snapshot(&self) -> SnapshotCoverage;
+}
+
+/// How well recovery is covered: what the snapshots hold and what is left for
+/// the log.
+///
+/// Keyed by physical shard, because each shard is snapshotted on its own. A
+/// shard in `replay` and not in `offsets` has never been snapshotted, which is
+/// a different fact from one snapshotted at offset zero.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotCoverage {
+    /// The offset each shard's newest snapshot was taken at.
+    pub offsets: BTreeMap<String, LogOffset>,
+    /// When the *oldest* of those snapshots was taken, in epoch milliseconds.
+    /// The oldest, because the question an operator is asking is how stale
+    /// recovery could be. `null` when nothing has been snapshotted.
+    pub taken_at: Option<i64>,
+    /// Events a restart would replay from the log, for every shard here.
+    pub replay: BTreeMap<String, u64>,
+}
+
+impl SnapshotCoverage {
+    /// Add one shard: its newest snapshot, if any, and where its log is now.
+    pub fn add(&mut self, shard: &str, snapshot: Option<&Checkpoint>, next: LogOffset) {
+        // Summed over write streams, as `IndexStats::last_offset` is, so the
+        // two can be read side by side.
+        let covered = snapshot.map_or(0, |cp| cp.offsets.values().sum());
+        self.replay
+            .insert(shard.to_string(), next.saturating_sub(covered));
+        if let Some(cp) = snapshot {
+            self.offsets.insert(shard.to_string(), covered);
+            self.taken_at = Some(self.taken_at.map_or(cp.taken_at, |t| t.min(cp.taken_at)));
+        }
+    }
 }
 
 /// The ordered write log. Appending assigns the offset; the writer then applies

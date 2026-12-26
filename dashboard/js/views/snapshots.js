@@ -68,7 +68,9 @@ async function drawCheckpoint(node) {
 
   const checkpoint = ready.checkpoint || {};
   const offsets = checkpoint.offsets || {};
-  const names = Object.keys(offsets);
+  // Every shard is in `replay`; one missing from `offsets` has no snapshot.
+  const replay = checkpoint.replay || {};
+  const names = Object.keys(replay);
 
   node.append(el('div', { class: 'row tight', style: 'margin-bottom:8px' }, [
     ready.ready
@@ -77,27 +79,21 @@ async function drawCheckpoint(node) {
     el('span', { class: 'pill', html: `<span class="dot"></span>taken_at ${checkpoint.taken_at ? (maybeDate(checkpoint.taken_at) || checkpoint.taken_at) : '—'}` }),
   ]));
 
-  if (!names.length) {
-    node.append(empty('No offsets recorded yet: nothing has been snapshotted, so a restart would replay the whole log.'));
+  if (!Object.keys(offsets).length) {
+    node.append(empty('Nothing has been snapshotted yet, so a restart would replay the whole log.'));
     return;
   }
 
-  const rows = [];
-  for (const name of names) {
-    let stats = null;
-    try { stats = (await api.getIndex(name)).data.stats; } catch { /* the index may have gone */ }
-    const behind = stats ? stats.last_offset - offsets[name] : null;
-    rows.push(el('tr', {}, [
-      el('td', { class: 'mono', text: name }),
-      el('td', { class: 'num mono', text: fmtInt(offsets[name]) }),
-      el('td', { class: 'num mono', text: stats ? fmtInt(stats.last_offset) : '—' }),
-      el('td', { class: 'num mono', text: behind === null ? '—' : fmtInt(behind) }),
-    ]));
-  }
-
   node.append(
-    el('p', { class: 'panel-note tiny', text: 'Events after the checkpoint are what a restart would replay. The log before it can be retired.' }),
-    table(['index', { label: 'checkpoint offset', num: true }, { label: 'last offset', num: true }, { label: 'would replay', num: true }], rows),
+    el('p', { class: 'panel-note tiny', text: 'Events after the checkpoint are what a restart would replay. With several shards, taken_at is the oldest of their last snapshots.' }),
+    table(
+      ['shard', { label: 'checkpoint offset', num: true }, { label: 'would replay', num: true }],
+      names.map((name) => el('tr', {}, [
+        el('td', { class: 'mono', text: name }),
+        el('td', { class: 'num mono', text: name in offsets ? fmtInt(offsets[name]) : 'no snapshot' }),
+        el('td', { class: 'num mono', text: fmtInt(replay[name]) }),
+      ])),
+    ),
   );
 }
 
