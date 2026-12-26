@@ -158,7 +158,7 @@ impl Peers {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send(
+    pub(crate) async fn send(
         &self,
         method: axum::http::Method,
         base_url: &str,

@@ -6,7 +6,6 @@
     "query": {
       "type": "script_score",
       "mode": "replace",
-      "min_score": 1e-06,
       "query": {
         "type": "bool",
         "filter": [{ "type": "term", "field": "published", "value": true }]

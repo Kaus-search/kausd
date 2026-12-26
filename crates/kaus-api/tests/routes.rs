@@ -980,6 +980,57 @@ async fn a_repository_retention_is_refused_by_name() {
     assert!(!message.contains("retain"), "{message}");
 }
 
+// ------------------------------------------------------------------ _mget ---
+
+/// Elasticsearch's multi-get: a list of ids, or a list of documents that each
+/// say where they are and which fields are wanted.
+#[tokio::test]
+async fn elasticsearch_mget_answers_each_document_on_its_own() {
+    let app = with_index().await;
+    for id in ["m1", "m2"] {
+        let doc = json!({"title": format!("title {id}"), "lang": "en"});
+        call(&app, "PUT", &format!("/posts/_doc/{id}"), Some(doc)).await;
+    }
+
+    let ids = json!({"ids": ["m2", "gone", "m1"]});
+    let (status, body) = call(&app, "POST", "/posts/_mget?_source=title", Some(ids)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let docs = body["docs"].as_array().unwrap();
+    assert_eq!(docs[0]["_id"], "m2");
+    assert_eq!(docs[0]["_source"], json!({"title": "title m2"}));
+    assert_eq!(docs[0]["_seq_no"], docs[0]["_version"]);
+    assert_eq!(
+        docs[1],
+        json!({"_index": "posts", "_id": "gone", "found": false})
+    );
+    assert_eq!(docs[2]["_id"], "m1");
+
+    let several = json!({"docs": [
+        {"_index": "posts", "_id": "m1", "_source": false},
+        {"_index": "posts", "_id": "m1", "_source": {"excludes": ["title", "id"]}},
+        {"_index": "nowhere", "_id": "m1"},
+    ]});
+    let (status, body) = call(&app, "POST", "/_mget", Some(several)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["docs"][0]["found"], true);
+    assert!(body["docs"][0].get("_source").is_none(), "{body}");
+    assert_eq!(body["docs"][1]["_source"], json!({"lang": "en"}));
+    assert_eq!(
+        body["docs"][2]["error"]["type"],
+        "index_not_found_exception"
+    );
+
+    for wrong in [
+        json!({}),
+        json!({"ids": []}),
+        json!({"docs": [{"_id": "m1"}]}),
+        json!({"docs": [{"_index": "posts", "_id": "m1", "routing": "x"}]}),
+    ] {
+        let (status, body) = call(&app, "POST", "/_mget", Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 // --------------------------------------------------------------- _msearch ---
 
 /// Several searches in one request body. The property that matters is that

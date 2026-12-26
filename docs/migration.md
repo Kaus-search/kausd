@@ -170,7 +170,7 @@ in Kaus is `shard_nodes` or a shared log, not a number.
 ### Other differences that will bite
 
 - **`/_search` with no index is refused.** It returns a 400 listing the indices
-  that exist. There is no `_msearch` and no wildcard index pattern.
+  that exist. There is no wildcard index pattern.
 - **`PUT /{index}/_settings` accepts three settings as no-ops** —
   `number_of_replicas`, `refresh_interval`, `max_result_window` — so a copied
   settings block does not fail, and refuses anything else by name.
@@ -187,7 +187,7 @@ in Kaus is `shard_nodes` or a shared log, not a number.
   Elasticsearch. A search that cannot reach a shard fails rather than returning
   a quietly incomplete 200.
 - **Deep paging** is capped by `--max-search-size` (10,000, the same default as
-  Elasticsearch's `max_result_window`). Use `search_after` cursors or `scroll`.
+  Elasticsearch's `max_result_window`). Use `search_after` or `scroll`.
 
 ---
 

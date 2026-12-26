@@ -887,6 +887,30 @@ mod body_named_index {
         assert_eq!(body["responses"][1]["status"], 403, "{body}");
         assert_eq!(body["responses"][1]["error"]["type"], "security_exception");
     }
+
+    /// And so has `_mget`, which names an index per document.
+    #[tokio::test]
+    async fn an_mget_document_may_not_come_from_an_index_the_caller_cannot_read() {
+        let (app, _) = two_indices().await;
+        let admin = basic("admin", "admin-pw");
+        for index in ["posts", "secrets"] {
+            let doc = json!({"title": index});
+            let path = format!("/{index}/_doc/1");
+            call(&app, "PUT", &path, Some(&admin), Some(doc)).await;
+        }
+        let (status, body, _) = call(
+            &app,
+            "POST",
+            "/posts/_mget",
+            Some(&basic("reader", "reader-pw")),
+            Some(json!({"docs": [{"_id": "1"}, {"_index": "secrets", "_id": "1"}]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["docs"][0]["found"], true, "{body}");
+        assert_eq!(body["docs"][1]["error"]["type"], "security_exception");
+        assert!(body["docs"][1].get("_source").is_none(), "{body}");
+    }
 }
 
 /// Dynamic mapping runs over the whole batch before any line is applied.

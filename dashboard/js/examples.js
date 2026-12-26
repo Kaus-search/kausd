@@ -395,7 +395,6 @@ export function homeFeedRequest(schema) {
     query: {
       type: 'script_score',
       mode: 'replace',
-      min_score: 0.000001,
       query: { type: 'bool', filter, should: [] },
       expr,
     },

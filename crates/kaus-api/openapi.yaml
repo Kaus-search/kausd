@@ -1090,6 +1090,17 @@ components:
         timeout_ms: { type: integer, format: int64 }
         track_total_hits: { type: boolean }
         cursor: { type: string }
+        search_after:
+          type: array
+          items: {}
+          description: |
+            Resume after these values, one per `sort` key: the last hit's
+            `sort_values`. Documents that tie on every key are skipped, so end
+            `sort` with a key unique to each document. Not with `cursor`,
+            `rerank` or a non-zero `from`.
+        post_filter:
+          allOf: [{ $ref: '#/components/schemas/Query' }]
+          description: Narrows the hits and `total`, and not `aggs`.
 
     Hit:
       type: object

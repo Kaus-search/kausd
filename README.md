@@ -26,8 +26,8 @@ OpenSearch, but there are no suggesters, no cross-index
 [FEATURES.md](FEATURES.md#not-implemented) is the specific list, with the
 code cited for each.
 
-> **Young.** Version 1.0.0, one author, **no production users**. The version
-> number says the API and the on-disk format are settled enough to build
+> **Young.** One author, **no production users**. The version
+> number, past 1.0, says the API and the on-disk format are settled enough to build
 > against; it does not say a large installed base has shaken the bugs out.
 > Authentication, authorization, TLS and request limits all exist and are
 > **off unless configured** — an unconfigured `kausd` permits everything to
@@ -68,7 +68,7 @@ tar xzf kaus-*.tar.gz && ./kaus-*/kausd --data-dir ./data
 cargo build --release --bin kausd --bin kausctl
 ```
 
-Kubernetes, Helm, the operator, replication and all 45 flags:
+Kubernetes, Helm, the operator, replication and every flag:
 [docs/deployment.md](docs/deployment.md).
 
 ---
@@ -120,7 +120,7 @@ own:
 | **You need a cluster that rebalances itself** | Shards can be moved between nodes ([docs/sharding.md](docs/sharding.md)), and a drained node gives its shards up cleanly. But a move is cold — writes to that shard are refused for its duration — placement is still written by hand, and nothing decides on its own that a shard should go somewhere else. |
 | **You need automatic failover outside Kubernetes** | The Kubernetes operator does promote a copy when a leader's pod goes, borrowing etcd's agreement to decide safely. Without it, promotion is an operator calling an API. |
 | **You need fine-grained security** | Users, API keys, roles, TLS, mTLS and an audit log all exist and are off until configured. Granularity stops at the index: no document- or field-level security, no OIDC, and mTLS authenticates the transport without mapping a certificate to a user ([SECURITY.md](SECURITY.md)). |
-| **You need approximate vector search at scale** | `knn` is exact and linear: right, and not yet fast on millions of vectors. [FEATURES.md](FEATURES.md#not-implemented), and the [retrieval milestone](https://github.com/Kaus-search/kausd/milestone/1) for what is planned. |
+| **You need vector search over many millions of vectors** | `knn` searches an HNSW graph per segment, but the graph is built on one thread and the vectors stay `f32`, so a 768-dimension corpus costs 3 KB a document. A freshly written segment is scanned until its graph lands. [docs/vector-search.md](docs/vector-search.md) has the recall and the timings. |
 | **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python, Ruby, Go, Rust and Java ([Kaus-search/kaus-clients](https://github.com/Kaus-search/kaus-clients)) and nothing else. The source is the documentation. |
 | **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
@@ -221,7 +221,7 @@ safe: [docs/migration.md](docs/migration.md).
 | [docs/streaming.md](docs/streaming.md) | Streaming indexes, and the measurement that says not to use one |
 | [docs/sharding.md](docs/sharding.md) | What sharding costs, what routing buys, and why they are not the same question |
 | [docs/replication.md](docs/replication.md) | What a copy promises, and what it does not |
-| [docs/deployment.md](docs/deployment.md) | Docker, Helm, the operator, replication, and all 42 flags |
+| [docs/deployment.md](docs/deployment.md) | Docker, Helm, the operator, replication, and every flag |
 | [docs/socket-protocol.md](docs/socket-protocol.md) | The optional socket transport: the frame format, and when it is worth a second port |
 | [docs/migration.md](docs/migration.md) | Moving an index off OpenSearch |
 | [docs/opensearch.md](docs/opensearch.md) | The compatibility layer, feature by feature |

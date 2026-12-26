@@ -297,7 +297,7 @@ once per node.
 What still refuses is the work that needs every shard and cannot be put back
 together from each shard's finished results. Answering those from the shards
 that happen to be local would be a partial answer reported as a whole one: a
-count short by the other nodes' documents, a get reporting a document absent
+size short by the other nodes' documents, a get reporting a document absent
 when it is only elsewhere.
 
 | | on an index spread across nodes |
@@ -305,20 +305,28 @@ when it is only elsewhere.
 | routed search | answered, here or by the node that holds the shard |
 | **unrouted search** | **answered: scattered to every node and merged, with global IDF by default** |
 | routed write, bulk | answered; a bulk is split by node and each share sent once |
-| aggregations, collapse, an explicit sort, cursors | refused unless routed, scattered or not |
-| count, index statistics | refused: a smaller number is not a partial number |
+| write, get, multi-get, update or delete by id, with no routing field | answered by the node the id names |
+| refresh | reaches every node, and says how many did not answer |
+| aggregations, an explicit sort, `search_after`, count | answered, exactly: merged from every shard |
+| collapse, cursors, scroll | refused unless routed |
+| index statistics | refused: a smaller number is not a partial number |
 | get by id, with a routing field | refused: "not found" and "not here" are different answers |
-| delete by query, id-only writes | refused: no single node can apply them |
+| delete by query, and update or delete by id with a routing field | refused: no single node can apply them |
 | an index naming no nodes | unchanged, in every respect |
 
-The four on the aggregations row refuse for one reason, and it is not that
-nobody got to them. None can be merged correctly from what each shard returns:
-an average has lost its count, terms buckets have lost the tail each shard
-trimmed, a collapse can return one group twice, a cursor describes a position
-in one reader. Each could be made to return a plausible number instead, and a
-plausible wrong number is the worst outcome available here, because nothing
-downstream can tell it is wrong. All four work on a routed search, and the
-error says so.
+Aggregations used to be on the refusing row, for a reason that was half right.
+They cannot be merged from what each shard *finishes* with: an average has lost
+its count, and `terms` buckets have lost the tail each shard trimmed. They can
+be merged from what each shard has before it finishes, so that is what a node
+sends: every bucket, untrimmed, and the parts of an average rather than the
+average. The coordinator merges those and renders once, and the answer is the
+one a single shard would have given. The price is size. A `terms` or a
+`cardinality` over a field with a million values sends a million values from
+each node, where Elasticsearch would send a few and be approximately right.
+
+Collapse can still return one group twice, and a cursor describes a position in
+one reader, so those two refuse and the error says to pass `routing`. For deep
+paging without one, use `search_after`.
 
 Both surfaces scatter. `POST /v1/indices/{index}/_search` and the
 Elasticsearch-compatible `GET|POST /{index}/_search` take the same path and

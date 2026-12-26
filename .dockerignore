@@ -32,6 +32,7 @@
 /operator
 /docs
 /docker-compose.yml
+/docker-compose.build.yml
 /.dockerignore
 /Dockerfile
 

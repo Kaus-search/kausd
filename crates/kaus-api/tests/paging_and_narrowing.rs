@@ -42,13 +42,13 @@ const DOCS: usize = 240;
 fn doc(n: usize) -> Value {
     let bits = (n as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     let colour = ["red", "blue", "green"][n % 3];
-    let title = if n % 5 == 0 {
+    let title = if n.is_multiple_of(5) {
         "shoe shoe shoe"
     } else {
         "a plain brown shoe in a box"
     };
     let mut doc = json!({ "id": format!("d{n:03}"), "colour": colour, "title": title });
-    if n % 8 != 0 {
+    if !n.is_multiple_of(8) {
         doc["price"] = json!((bits >> 11) as f64 / (1u64 << 53) as f64 * 1000.0);
     }
     doc

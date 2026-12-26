@@ -13,6 +13,8 @@ mod indices;
 mod internal;
 mod queries;
 pub(crate) mod read;
+/// Requests about one document, sent to the node that holds it.
+mod relay;
 /// Changing a placement by moving the data, rather than only recording it.
 mod relocation;
 mod repositories;
@@ -229,6 +231,7 @@ pub fn router(state: AppState) -> Router {
         .route("/_bulk", post(es::bulk))
         .route("/_search", post(es::search_all).get(es::search_all))
         .route("/_msearch", post(es::msearch).get(es::msearch))
+        .route("/_mget", post(es::mget).get(es::mget))
         .route("/_reindex", post(es::reindex))
         // Scrolls. Registered before `/{index}/_search` so `_search` is not
         // read as an index name.
@@ -263,6 +266,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/{index}/_msearch",
             post(es::msearch_for_index).get(es::msearch_for_index),
+        )
+        .route(
+            "/{index}/_mget",
+            post(es::mget_for_index).get(es::mget_for_index),
         )
         .route("/{index}/_count", post(es::count).get(es::count))
         .route("/{index}/_bulk", post(es::bulk_for_index))

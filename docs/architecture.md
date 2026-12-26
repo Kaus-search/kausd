@@ -145,13 +145,11 @@ Without that, scores from different shards are computed on different scales and
 merging them orders the results wrongly; with it, sharded scores match unsharded
 ones to 1e-4 (`crates/kaus-index/tests/global_idf.rs`).
 
-Aggregations, collapse, an explicit sort and cursors refuse on a scattered
-search and work on a routed one. None can be merged correctly from each shard's
-*finished* results: an average has lost its count, terms buckets have lost the
-tail each shard trimmed, a collapse can return one group twice, and a cursor
-describes a position in one reader. Each could return a plausible number
-instead, which is the worst outcome available, because nothing downstream can
-tell it is wrong.
+Aggregations and sorted pages come from every shard too. Each shard hands back
+its aggregations before they are cut to `size`, so merging them is exact, and
+its hits with the values they were sorted on. Collapse and cursors refuse on a
+scattered search and work on a routed one: a collapse can return one group
+twice, and a cursor describes a position in one reader.
 
 A get by id asks every shard, because with a routing field the id alone does not
 say where the document is. Explain does the same, for the same reason.

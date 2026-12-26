@@ -1,6 +1,6 @@
 //! Reads: search, count, analyze, explain and the document-store endpoints.
 
-use super::{blocking, parse_json, search_deadline, AppState};
+use super::{blocking, parse_json, relay, search_deadline, AppState};
 use crate::engine::{
     AnalyzeRequest, AnalyzeResponse, ExplainRequest, ExplainResponse, LocalSearch, StoredDoc,
 };
@@ -8,6 +8,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::obs;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, Method};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kaus_core::query::Query as KQuery;
 use kaus_core::search::{SearchRequest, SearchResponse};
@@ -415,7 +417,17 @@ pub struct GetDocResponse {
 pub async fn get_doc(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
-) -> ApiResult<Json<GetDocResponse>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let request = relay::Request {
+        method: Method::GET,
+        path: relay::path(&["v1", "indices", &index, "_doc", &id]),
+        query: None,
+        body: Bytes::new(),
+    };
+    if let Some(theirs) = relay::read(&state, &headers, &index, &id, request).await? {
+        return Ok(theirs);
+    }
     let engine = state.engine.clone();
     let idx = index.clone();
     let key = id.clone();
@@ -429,7 +441,8 @@ pub async fn get_doc(
             found: true,
             version,
             source,
-        })),
+        })
+        .into_response()),
         None => Err(ApiError(KausError::DocNotFound(id))),
     }
 }
@@ -462,7 +475,17 @@ pub struct GetCountersResponse {
 pub async fn get_counters(
     State(state): State<AppState>,
     Path((index, id)): Path<(String, String)>,
-) -> ApiResult<Json<GetCountersResponse>> {
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let request = relay::Request {
+        method: Method::GET,
+        path: relay::path(&["v1", "indices", &index, "_counters", &id]),
+        query: None,
+        body: Bytes::new(),
+    };
+    if let Some(theirs) = relay::read(&state, &headers, &index, &id, request).await? {
+        return Ok(theirs);
+    }
     let engine = state.engine.clone();
     let idx = index.clone();
     let key = id.clone();
@@ -472,7 +495,8 @@ pub async fn get_counters(
         id,
         found: read.found,
         counters: read.counters,
-    }))
+    })
+    .into_response())
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -480,7 +504,7 @@ pub struct MgetBody {
     pub ids: Vec<DocId>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MgetItem {
     pub id: DocId,
     pub found: bool,
@@ -490,7 +514,7 @@ pub struct MgetItem {
     pub source: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct MgetResponse {
     pub docs: Vec<MgetItem>,
 }
@@ -500,35 +524,90 @@ pub struct MgetResponse {
 pub async fn mget(
     State(state): State<AppState>,
     Path(index): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<MgetResponse>> {
     let MgetBody { ids } = parse_json(&body)?;
     if ids.is_empty() {
         return Err(ApiError::bad_request("mget needs at least one id"));
     }
-    let engine = state.engine.clone();
-    let wanted = ids.clone();
-    let found = blocking(move || engine.doc_mget(&index, &wanted)).await?;
-    Ok(Json(MgetResponse {
-        docs: ids
-            .into_iter()
-            .zip(found)
-            .map(|(id, rec)| match rec {
-                Some(d) => MgetItem {
-                    id,
-                    found: true,
-                    version: Some(d.version),
-                    source: Some(d.source),
-                },
-                None => MgetItem {
-                    id,
-                    found: false,
-                    version: None,
-                    source: None,
-                },
+    let docs = docs_by_id(&state, &headers, &index, ids).await?;
+    Ok(Json(MgetResponse { docs }))
+}
+
+/// The documents with these ids, in the order asked for, from whichever nodes
+/// hold them.
+///
+/// One request per node and all of them at once. A node that does not answer
+/// fails the whole read: an id reported as missing because its node was down
+/// is an answer the caller would act on.
+pub(crate) async fn docs_by_id(
+    state: &AppState,
+    headers: &HeaderMap,
+    index: &str,
+    ids: Vec<DocId>,
+) -> ApiResult<Vec<MgetItem>> {
+    let mut here: Vec<usize> = Vec::new();
+    let mut away: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (slot, id) in ids.iter().enumerate() {
+        match relay::holder(state, headers, index, id)? {
+            Some(url) => away.entry(url).or_default().push(slot),
+            None => here.push(slot),
+        }
+    }
+
+    let mut found: Vec<Option<MgetItem>> = ids.iter().map(|_| None).collect();
+    if !here.is_empty() {
+        let engine = state.engine.clone();
+        let wanted: Vec<DocId> = here.iter().map(|&slot| ids[slot].clone()).collect();
+        let idx = index.to_string();
+        let records = blocking(move || engine.doc_mget(&idx, &wanted)).await?;
+        for (slot, record) in here.into_iter().zip(records) {
+            let (version, source) = record.map(|d| (d.version, d.source)).unzip();
+            found[slot] = Some(MgetItem {
+                id: ids[slot].clone(),
+                found: version.is_some(),
+                version,
+                source,
+            });
+        }
+    }
+
+    let path = relay::path(&["v1", "indices", index, "_mget"]);
+    let authorization = crate::forward::Peers::authorization(headers);
+    let sends = away.iter().map(|(url, slots)| {
+        let wanted: Vec<&DocId> = slots.iter().map(|&slot| &ids[slot]).collect();
+        let body = serde_json::json!({ "ids": wanted }).to_string();
+        state.peers.forward(
+            url,
+            &path,
+            None,
+            body.into(),
+            "application/json",
+            authorization.as_deref(),
+        )
+    });
+    let answers = futures::future::join_all(sends).await;
+    for ((url, slots), answer) in away.iter().zip(answers) {
+        let (status, bytes) = answer.map_err(KausError::Internal)?;
+        if !status.is_success() {
+            return Err(ApiError::from_peer(status, &bytes));
+        }
+        let theirs: MgetResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            KausError::Internal(format!("the node at {url} did not answer a multi-get: {e}"))
+        })?;
+        for (&slot, item) in slots.iter().zip(theirs.docs) {
+            found[slot] = Some(item);
+        }
+    }
+    found
+        .into_iter()
+        .map(|item| {
+            item.ok_or_else(|| {
+                KausError::Internal("a node answered for fewer ids than it was asked".into()).into()
             })
-            .collect(),
-    }))
+        })
+        .collect()
 }
 
 // ----------------------------------------------------------- scatter ---

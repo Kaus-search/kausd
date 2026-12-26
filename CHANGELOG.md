@@ -42,6 +42,82 @@ now gives the selected index's placement.
 The dashboard had no test of any kind. `scripts/dashboard-check.mjs` drives it
 in a browser in CI, and every check in it fails against the previous dashboard.
 
+### An aggregation across nodes came back empty
+
+A search over an index split between nodes merged the hits of every node and
+nothing else, so its aggregations were missing from a 200. An explicit sort and
+`_count` were refused, with an error saying they could not be merged correctly.
+
+All three are answered now, and exactly: `terms` over four shards on two
+machines gives byte for byte what one shard gives. Each node sends its
+aggregations before they are cut to `size`, which costs bandwidth in proportion
+to the field's distinct values. **While a cluster is being upgraded**, such an
+aggregation is an error until every node runs this version. Collapse, cursors
+and scroll still need a routing key.
+
+Found on the way: `top_hits` inside an aggregation reported as its total however
+many documents a buffer held, had no `_source` on a sharded index, and ranked by
+nothing when the search was sorted by a field. A node that refused a request as
+malformed was treated as a node that was down. Named queries on a cluster with
+credentials did not pass them on.
+
+### A request about one document worked on one node
+
+Bulks and searches were sent to the nodes holding the shards. A write, read,
+update or delete of a single document was not, on either surface: on an index
+split between two nodes about half of them were refused, by the id. They go to
+the right node now and its answer comes back unchanged.
+
+Four more things were behind it, all on an index spread between nodes:
+
+- **A single write sent to a node holding a replica was tried on the replica**
+  and came back as a 500 about a gap in the write log. It goes to the primary
+  now, as do the lines of an Elasticsearch `_bulk`, and a replica refuses a
+  write that reaches it anyway, naming the node to ask.
+- **A forwarded `_bulk` line lost its `if_seq_no`**, so a write meant to be
+  refused if the document had moved was not. A forwarded `update` line lost the
+  wrapper round its document and was refused.
+- `_refresh` refreshed the node it was sent to and no other.
+- The native `_mget` panicked on a node holding some of the shards.
+
+An index with a `routing_field` still refuses a read, update or delete by id
+alone, because the id does not say where the document is.
+
+`GET|POST /_mget` and `/{index}/_mget` are on the Elasticsearch surface, where
+the site already said they were.
+
+### The sample feed emptied itself after a month
+
+`examples/home-feed-query.json` decayed scores by age and dropped anything under
+`min_score: 1e-06`, and the demo corpus has fixed dates. In late
+December 2026 its oldest posts began to fall under that floor, and in time all of them would
+have: the first query a newcomer runs would have answered with nothing. The
+floor is gone from both feed examples, since the sort already puts old posts
+last.
+
+### Three search keys that did nothing
+
+`search_after`, `min_score` and `post_filter` were read by nothing and
+mentioned in `kaus_notes`. A walk with `search_after` got the first page for
+ever; the other two got documents they had excluded. They work, on both
+surfaces, on one shard and across nodes.
+
+`min_score` on a native `script_score` had the same fault in a smaller place: a
+search sorted by a field does not compute scores, so the floor was compared with
+a number that was not the document's score, and let everything through.
+
+### Clients work as they come
+
+`POST /{index}/_doc` and `_bulk` give a document an id when it has none, as
+OpenSearch does; they were a 400. `sort: ["_doc"]`, which the `scan` helper of
+every client sends, was a 400 too, so nothing that exported an index with one
+ran. `scripts/check-clients.py` drives `opensearch-py` through the calls an
+application makes first, in CI. [docs/opensearch.md](docs/opensearch.md) says
+which clients to use, and why Elastic's 8.x Python client refuses.
+
+`docker compose up` pulls the published image, as the README always said. It
+used to compile the engine. `docker-compose.build.yml` still does.
+
 ### The Helm chart installed a kausd seven releases old
 
 `helm install kaus deploy/helm/kaus`, the command `docs/deployment.md`
@@ -1734,15 +1810,12 @@ Elasticsearch-compatible API. Measured against OpenSearch throughout — see
 
 ## Planned
 
-**1.0 — a cluster that does not need an operator to survive a node.** Most of
-what this said — placement across machines, a query path that answers when a
-copy is unreachable, a second copy of every shard — has landed since and is in
-[Unreleased](#unreleased--across-machines-and-a-door-on-the-front). What is
-left is the part that needs agreement among a majority of nodes, and the parts
-built on it: automatic promotion when a leader goes, rebalancing a shard onto
-another node, and propagating a schema so an index does not have to be created
-on every node by hand. Aggregations and sorting across nodes are the remaining
-query-path gap.
+**A cluster that does not need an operator to survive a node.** Placement
+across machines, a query path that answers when a copy is unreachable, a second
+copy of every shard, schemas that reach every node, and sorting and aggregating
+across nodes have all landed. What is left is the part that needs agreement
+among a majority of nodes, and what is built on it: automatic promotion when a
+leader goes, and rebalancing a shard onto another node.
 
 The measurements in [docs/sharding.md](docs/sharding.md) are still the reason
 this is a version rather than a flag — distribution costs what it costs, and

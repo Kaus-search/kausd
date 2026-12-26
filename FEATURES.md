@@ -815,23 +815,19 @@ Caveats:
   segment's dictionary while it runs, so there is nothing to ask for in the
   first round trip and those terms fall back to each node's own statistics —
   which is what Elasticsearch does for every term.
-- **Scatter-gather is on the native route only.** The Elasticsearch-compatible
-  `GET|POST /{index}/_search` goes straight to the engine, so an unrouted
-  search there still refuses on an index whose shards are not all on the node
-  asked. `search_type` and `allow_partial_search_results` are not read on that
-  route either.
-- **Aggregations, collapse, an explicit sort and cursors still need one
-  shard**, whether the shards are on one machine or several, and refuse with an
-  error saying to pass `routing`. None can be merged correctly from each
-  shard's finished results: an average has lost its count, terms buckets have
-  lost the tail each shard trimmed, a collapse can return one group twice, a
-  cursor describes a position in one reader. Each could return a plausible
-  number instead, and a plausible wrong number is the worst outcome available
-  here, because nothing downstream can tell it is wrong.
-- **`_count`, index statistics, `delete_by_query` and a get by id under a
-  routing field still need every shard on the node asked**, and refuse
-  otherwise naming the node to ask. A smaller count is not a partial count, and
-  "not found" and "not here" are different answers.
+- **Both routes scatter.** The Elasticsearch-compatible `_search` takes the same
+  path as the native one and reads the same two parameters.
+- **Aggregations, a sorted page and `_count` are merged exactly.** Each node
+  sends its aggregations before they are cut to `size`, so the merge has every
+  bucket. That is more on the wire than an approximate answer would be:
+  proportional to the distinct values of the field, per node.
+- **Collapse, cursors and scroll still need one shard**, whether the shards are
+  on one machine or several, and refuse with an error saying to pass `routing`.
+  A collapse can return one group twice, and a cursor describes a position in
+  one reader. `search_after` pages deeply across shards.
+- **Index statistics, `delete_by_query` and a get by id under a routing field
+  still need every shard on the node asked**, and refuse otherwise naming the
+  node to ask. "Not found" and "not here" are different answers.
 
 ### Replication
 
@@ -1278,7 +1274,7 @@ copies. The index is in the path so that the ordinary authorization check
 applies to them too.
 
 There is also an Elasticsearch-compatible surface at the root —
-`/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`,
+`/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`, `/{index}/_mget`,
 `/{index}/_mapping`, `/{index}/_delete_by_query`, `/_aliases`,
 `/_index_template/{name}`, `/{index}/_rollover`, `/_cluster/health`,
 `/_msearch`, `/_reindex`, `/_search/scroll` and their kin. It is a translation layer over the same engine,

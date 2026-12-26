@@ -703,8 +703,8 @@ impl Shards {
         match self.parts.get(shard) {
             Some(Some(ctx)) => Ok(ctx),
             Some(None) => Err(KausError::BadRequest(format!(
-                "{}. Send this request to that node; forwarding between nodes is not \
-                 built yet",
+                "{}. Send this request to that node: it was not one this node \
+                 could forward",
                 self.owner(shard)
             ))),
             None => Err(KausError::Internal(format!(
@@ -3785,6 +3785,15 @@ impl Engine for TantivyEngine {
         for (slot, op) in ops.into_iter().enumerate() {
             match shards.route_write(&op) {
                 Ok(ShardsFor::One(shard)) => match shards.at(shard) {
+                    // A copy that takes a write its leader never saw has it
+                    // overwritten by the next one the leader sends.
+                    Ok(ctx) if ctx.follows_anyone() => {
+                        results[slot] = Some(Err(KausError::NotLeader(format!(
+                            "this node holds a replica of shard {shard} of index `{index}`; \
+                             node `{}` applies its writes",
+                            shards.owner(shard).node
+                        ))));
+                    }
                     Ok(ctx) => match ctx.stream_for(&op) {
                         Some(stream) => groups[stream].push((slot, ctx.clone(), op)),
                         // Touches every stream: rare, and done on its own
@@ -4827,7 +4836,11 @@ impl Engine for TantivyEngine {
         // caller's order. Routing on a named field makes that grouping
         // impossible -- an id says nothing about where its document went --
         // and every shard sees every id.
-        let n = shards.all().len();
+        //
+        // One bucket per shard of the index, and not per shard held here: a
+        // shard's number is the index's, and counting only the local ones put
+        // it past the end of the list on any node holding part of an index.
+        let n = shards.parts.len();
         let mut buckets: Vec<Vec<(usize, DocId)>> = vec![Vec::new(); n];
         for (slot, id) in ids.iter().enumerate() {
             for ctx_i in shards.shard_indices_for_id(id) {

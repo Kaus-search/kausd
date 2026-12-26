@@ -139,9 +139,10 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // caller may hold no grant over.
         ["_index_template"] | ["_index_template", _] => act(Action::Administer),
         ["_bulk"] => act(Action::WriteAny),
+        // `_mget` is the same shape, a document at a time.
         // `_msearch` is `_search` in bulk: its header lines each name their
         // own index, so the path cannot say which indices it reads.
-        ["_msearch"] => act(Action::ReadAny),
+        ["_msearch"] | ["_mget"] => act(Action::ReadAny),
         // Both indices are in the body. This gate is the broad one; the
         // handler then checks Read on the source and Write on the
         // destination, because a caller who may write anywhere but not read
@@ -186,7 +187,7 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // another. This grant covers the path, and the handler checks every
         // index a line actually names -- see `authorize_index` in
         // kaus-api's es routes. The same is true of `[i, "_bulk"]` above.
-        [i, "_msearch"] => act(Action::Read(i.to_string())),
+        [i, "_msearch"] | [i, "_mget"] => act(Action::Read(i.to_string())),
         // A rollover creates an index and moves an alias onto it, which is
         // more than writing to the index named in the path: the caller who
         // may ship documents through an alias must not thereby be able to
