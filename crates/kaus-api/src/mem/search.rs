@@ -915,7 +915,7 @@ pub fn aggregate(
                     .then(|| vals.iter().cloned().fold(f64::INFINITY, f64::min)),
                 "max": vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max).is_finite()
                     .then(|| vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max)),
-                "avg": (count > 0).then(|| sum / count as f64),
+                "avg": (count > 0).then_some(sum / count as f64),
             })
         }
         Aggregation::Filter { query, aggs } => {
