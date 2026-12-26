@@ -147,6 +147,8 @@ fn query_one_slice(engine: &TantivyEngine, owner: &str, rounds: usize) -> f64 {
         routing: None,
         cursor: None,
         highlight: None,
+        search_after: Vec::new(),
+        post_filter: None,
     };
     // Warm, then measure.
     engine.search(&req, None).expect("search");

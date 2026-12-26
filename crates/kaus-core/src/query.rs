@@ -387,6 +387,35 @@ impl Fuzziness {
 }
 
 impl Query {
+    /// Whether a score decides if a document matches, somewhere in this query.
+    ///
+    /// Scoring is otherwise skipped when nothing sorts on it. Such a query
+    /// needs it regardless, and needs it from the same statistics every other
+    /// shard uses, or the documents on two shards are held to different bars.
+    pub fn matches_by_score(&self) -> bool {
+        match self {
+            Query::ScriptScore {
+                min_score: Some(_), ..
+            } => true,
+            Query::ScriptScore { query, .. }
+            | Query::ScriptFilter { query, .. }
+            | Query::ConstScore { query, .. }
+            | Query::Boost { query, .. } => query.matches_by_score(),
+            Query::Bool {
+                must,
+                should,
+                filter,
+                must_not,
+                ..
+            } => [must, should, filter, must_not]
+                .into_iter()
+                .flatten()
+                .any(Query::matches_by_score),
+            Query::DisMax { queries, .. } => queries.iter().any(Query::matches_by_score),
+            _ => false,
+        }
+    }
+
     /// The text this query looks for in `field`, for highlighting.
     ///
     /// Highlighting marks what the user searched for, so this gathers the

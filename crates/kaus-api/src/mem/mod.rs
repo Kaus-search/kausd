@@ -64,6 +64,14 @@ pub struct IndexState {
 }
 
 impl IndexState {
+    /// The document as a query sees it: with its id under the name the schema
+    /// gives it, which is where a sort, a `term` or an aggregation looks.
+    fn with_id(&self, mut doc: Document) -> Document {
+        let name = self.schema.read().expect("schema lock").id_field.clone();
+        doc.fields.insert(name, Value::Str(doc.id.to_string()));
+        doc
+    }
+
     fn new(schema: IndexSchema) -> Self {
         let counter_defaults = schema
             .counters
@@ -211,7 +219,7 @@ impl MemEngine {
                 let version = st.docs.put(&doc.id, source_json(doc), *if_version)?;
                 let mut live = st.live.write().expect("live lock");
                 let created = !live.contains_key(&doc.id);
-                live.insert(doc.id.clone(), doc.clone());
+                live.insert(doc.id.clone(), st.with_id(doc.clone()));
                 Ok((Some(version), created))
             }
             WriteOp::Update {
@@ -244,7 +252,7 @@ impl MemEngine {
                 // is no second order for this one to deadlock against.
 
                 let version = st.docs.put(id, source_json(&doc), *if_version)?;
-                live.insert(id.clone(), doc.clone());
+                live.insert(id.clone(), st.with_id(doc));
                 Ok((Some(version), created))
             }
             WriteOp::Delete { id, if_version } => {
@@ -647,7 +655,9 @@ impl Engine for MemEngine {
 
     fn search(&self, req: &SearchRequest, deadline: Option<Instant>) -> Result<SearchResponse> {
         let started = Instant::now();
+        crate::engine::refuse_unresolved_post_filter(req)?;
         let st = self.state(&req.index)?;
+        req.check_search_after(&st.schema.read().expect("schema lock"))?;
         let docs = st.reader();
         let counters = st.counters.snapshot_view();
         let matcher = search::Matcher {
@@ -701,6 +711,9 @@ impl Engine for MemEngine {
         }
 
         let total = hits.len();
+        if !req.search_after.is_empty() {
+            hits.retain(|h| search::is_after(h, &req.search_after, &req.sort));
+        }
         let from = match &req.cursor {
             Some(c) => parse_cursor(c)?,
             None => req.from,

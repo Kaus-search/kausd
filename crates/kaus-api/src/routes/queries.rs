@@ -66,6 +66,7 @@ pub async fn run(
     State(state): State<AppState>,
     Path(name): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
+    headers: axum::http::HeaderMap,
 ) -> ApiResult<Json<SearchResponse>> {
     let template = state.queries.get(&name).map_err(ApiError::from)?;
 
@@ -95,7 +96,7 @@ pub async fn run(
         req.cursor = Some(v.clone());
     }
 
-    run_search(&state, req).await
+    run_search(&state, req, &headers).await
 }
 
 #[derive(Debug, Serialize)]

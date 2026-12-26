@@ -41,7 +41,7 @@ mod sink;
 
 use crate::engine::{
     AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
-    ExplainResponse, IndexInfo, IndexStats, SnapshotCoverage, StoredDoc, WriteAck,
+    ExplainResponse, IndexInfo, IndexStats, LocalSearch, SnapshotCoverage, StoredDoc, WriteAck,
 };
 use crate::object_replication::Following;
 use kaus_collect::{CursorKey, SearchCtx};
@@ -2700,7 +2700,14 @@ impl TantivyEngine {
         deadline: Option<Instant>,
     ) -> Result<SearchResponse> {
         shards.require_whole_index("a search without a routing key")?;
-        let mut out = self.search_local_partial(shards, req, None, None, deadline)?;
+        let LocalSearch {
+            response: mut out,
+            agg_fruits,
+        } = self.search_local_partial(shards, req, None, None, deadline)?;
+        if let Some(fruits) = agg_fruits {
+            out.aggs = kaus_collect::AggsPlan::for_merge(&req.aggs, &shards.schema)?
+                .merge(vec![fruits])?;
+        }
         // Every shard is here, so the partial answer is the whole answer and
         // the paging can be applied now.
         out.hits = out.hits.into_iter().skip(req.from).take(req.size).collect();
@@ -2727,7 +2734,7 @@ impl TantivyEngine {
         stats: Option<&ClusterStats>,
         only: Option<&[usize]>,
         deadline: Option<Instant>,
-    ) -> Result<SearchResponse> {
+    ) -> Result<LocalSearch> {
         let unsupported = |what: &str| -> KausError {
             KausError::BadRequest(format!(
                 "{what} needs a single shard: pass `routing` so index `{}` can answer from \
@@ -2743,9 +2750,7 @@ impl TantivyEngine {
         if req.cursor.is_some() {
             return Err(unsupported("a cursor"));
         }
-        if !req.sort.is_empty() {
-            return Err(unsupported("an explicit sort"));
-        }
+        req.check_search_after(&shards.schema)?;
 
         let started = Instant::now();
         let chosen = shards.chosen(only)?;
@@ -2779,6 +2784,8 @@ impl TantivyEngine {
         // does not trade accuracy for the fan-out here.
         let want_aggs = !per_shard.aggs.is_empty();
         let mut plan: Option<Arc<kaus_collect::AggsPlan>> = None;
+        // The same on every node that is asked, so a merge across nodes is a
+        // merge across more shards and nothing else.
         let mut fruits: Vec<kaus_collect::AggFruits> = Vec::new();
         for (ctx, reader) in chosen.iter().zip(&readers) {
             let got = self.search_on_outcome(
@@ -2793,14 +2800,16 @@ impl TantivyEngine {
             timed_out |= got.response.timed_out;
             hits.extend(got.response.hits);
             if let Some((p, f)) = got.agg_parts {
+                let mut shard = p.combine(f);
+                self.fill_fruit_sources(ctx, &mut shard, req)?;
+                fruits.push(shard);
                 plan.get_or_insert(p);
-                fruits.extend(f);
             }
         }
 
-        let aggs = match (want_aggs, plan) {
-            (false, _) => BTreeMap::new(),
-            (true, Some(plan)) => plan.merge(fruits)?,
+        let agg_fruits = match (want_aggs, plan) {
+            (false, _) => None,
+            (true, Some(plan)) => Some(plan.combine(fruits)),
             // Every shard took a path that does not collect fruits -- today
             // that is a streaming index, which aggregates over the documents
             // it reads rather than over fast fields.
@@ -2810,22 +2819,41 @@ impl TantivyEngine {
         // Scores are comparable because every shard used the same statistics.
         // The id breaks ties so that two runs over the same data agree, which
         // a float comparison alone would not guarantee across shards.
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        let order = crate::engine::merge_order(req);
+        hits.sort_by(|a, b| crate::mem::search::compare_hits(a, b, order));
         hits.truncate(want);
 
-        Ok(SearchResponse {
-            took_ms: started.elapsed().as_millis() as u64,
-            total,
-            timed_out,
-            hits,
-            aggs,
-            cursor: None,
+        Ok(LocalSearch {
+            response: SearchResponse {
+                took_ms: started.elapsed().as_millis() as u64,
+                total,
+                timed_out,
+                hits,
+                aggs: BTreeMap::new(),
+                cursor: None,
+            },
+            agg_fruits,
         })
+    }
+
+    /// Give every `top_hits` document its body while its shard is known.
+    fn fill_fruit_sources(
+        &self,
+        ctx: &IndexCtx,
+        fruits: &mut kaus_collect::AggFruits,
+        req: &SearchRequest,
+    ) -> Result<()> {
+        let mut hits = fruits.top_hits_mut();
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<DocId> = hits.iter().map(|h| DocId::from(h.id.clone())).collect();
+        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
+            hit.source = record.and_then(|(_, json)| {
+                serde_json::to_value(project(json, &req.source, &req.source_exclude)).ok()
+            });
+        }
+        Ok(())
     }
 
     /// The collection statistics of this node's shards, for the terms this
@@ -2938,6 +2966,8 @@ impl TantivyEngine {
         stats: Option<Arc<dyn tantivy::query::Bm25StatisticsProvider + Send + Sync>>,
         defer_aggs: bool,
     ) -> Result<kaus_collect::SearchOutcome> {
+        crate::engine::refuse_unresolved_post_filter(req)?;
+
         // Before the query is compiled, not after: on a streaming index
         // most fields have no postings, and compiling a clause against one
         // fails with "field is not indexed" -- which is true, and is the
@@ -3129,6 +3159,10 @@ impl TantivyEngine {
         hits.sort_by(|a, b| crate::mem::search::compare_hits(a, b, &req.sort));
 
         let total = hits.len();
+        if !req.search_after.is_empty() {
+            req.check_search_after(schema)?;
+            hits.retain(|h| crate::mem::search::is_after(h, &req.search_after, &req.sort));
+        }
         let page: Vec<Hit> = hits.into_iter().skip(req.from).take(req.size).collect();
 
         let mut aggs = BTreeMap::new();
@@ -4007,9 +4041,18 @@ impl Engine for TantivyEngine {
         stats: Option<&ClusterStats>,
         only: Option<&[usize]>,
         deadline: Option<Instant>,
-    ) -> Result<SearchResponse> {
+    ) -> Result<LocalSearch> {
         let shards = self.shards(&req.index)?;
         self.search_local_partial(&shards, req, stats, only, deadline)
+    }
+
+    fn merge_aggs(
+        &self,
+        req: &SearchRequest,
+        parts: Vec<kaus_collect::AggFruits>,
+    ) -> Result<BTreeMap<String, serde_json::Value>> {
+        let shards = self.shards(&req.index)?;
+        kaus_collect::AggsPlan::for_merge(&req.aggs, &shards.schema)?.merge(parts)
     }
 
     fn shard_readers(&self, index: &str) -> Result<Vec<Vec<Option<String>>>> {
@@ -4618,6 +4661,16 @@ impl Engine for TantivyEngine {
     fn count(&self, index: &str, query: &Query) -> Result<usize> {
         let shards = self.shards(index)?;
         shards.require_whole_index("counting an index")?;
+        if shards.is_sharded() && query.matches_by_score() {
+            // The one count that is not a sum of independent ones: whether a
+            // document matches depends on every shard's statistics.
+            let req = SearchRequest {
+                size: 0,
+                track_total_hits: true,
+                ..SearchRequest::new(index, query.clone())
+            };
+            return Ok(self.search_scattered(&shards, &req, None)?.total);
+        }
         // Counting needs no scores, so shards are independent and the total is
         // the sum: no statistics have to be shared and nothing has to be
         // merged beyond addition.
@@ -5260,6 +5313,8 @@ mod fencing_tests {
             routing: None,
             cursor: None,
             highlight: None,
+            search_after: Vec::new(),
+            post_filter: None,
         }
     }
 

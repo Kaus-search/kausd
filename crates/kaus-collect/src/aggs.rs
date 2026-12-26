@@ -51,6 +51,7 @@ use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
 use crate::sort::CompiledSort;
 use kaus_core::search::{Aggregation, RangeBucket};
 use kaus_core::{KausError, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -59,11 +60,14 @@ use tantivy::query::Weight;
 use tantivy::{SegmentOrdinal, SegmentReader};
 
 /// Running min/max/sum/count over the values of one field.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct StatsAcc {
     pub count: u64,
+    #[serde(with = "fields::f64_bits")]
     pub min: f64,
+    #[serde(with = "fields::f64_bits")]
     pub max: f64,
+    #[serde(with = "fields::f64_bits")]
     pub sum: f64,
 }
 
@@ -224,6 +228,29 @@ enum AggSpec {
 pub type FilterCompiler<'a> =
     dyn Fn(&kaus_core::Query, &EvalEnv) -> Result<Arc<dyn PredicateFactory>> + 'a;
 
+/// How a plan finds what it reads, which is nothing when it only merges.
+struct Resolve<'a> {
+    schema: &'a kaus_core::IndexSchema,
+    slot: &'a dyn Fn(&str) -> Result<usize>,
+    dictionary: &'a dyn Fn(&str) -> Option<tantivy::schema::Field>,
+    filter: &'a dyn Fn(&kaus_core::Query) -> Result<Arc<dyn PredicateFactory>>,
+}
+
+/// The filter of a plan built by [`AggsPlan::for_merge`].
+struct MergeOnly;
+
+impl PredicateFactory for MergeOnly {
+    fn for_segment(
+        &self,
+        _: &SegmentReader,
+        _: &Arc<SegmentFastFields>,
+    ) -> Result<Box<dyn DocPredicate>> {
+        Err(KausError::Internal(
+            "a plan built to merge aggregations was asked to collect one".into(),
+        ))
+    }
+}
+
 /// A request's aggregations, compiled once and shared across segment threads.
 pub struct AggsPlan {
     specs: Vec<(String, AggSpec)>,
@@ -250,33 +277,66 @@ impl AggsPlan {
         env: &EvalEnv,
         make_filter: &FilterCompiler,
     ) -> Result<Self> {
+        Self::build(
+            aggs,
+            &Resolve {
+                schema: &env.schema,
+                slot: &|name| env.fast_slot(name),
+                dictionary: &|name| term_dictionary_field(env, name),
+                filter: &|q| make_filter(q, env),
+            },
+        )
+    }
+
+    /// The plan for merging and rendering fruits that were collected elsewhere.
+    ///
+    /// Rendering needs the shape of the request -- names, sizes, intervals --
+    /// and no column, so a node coordinating a search can do it for an index
+    /// none of whose shards it holds. Nothing can be collected with this plan:
+    /// it has no column slots, and its filters refuse to open.
+    pub fn for_merge(
+        aggs: &BTreeMap<String, Aggregation>,
+        schema: &kaus_core::IndexSchema,
+    ) -> Result<Self> {
+        Self::build(
+            aggs,
+            &Resolve {
+                schema,
+                slot: &|_| Ok(usize::MAX),
+                dictionary: &|_| None,
+                filter: &|_| Ok(Arc::new(MergeOnly) as Arc<dyn PredicateFactory>),
+            },
+        )
+    }
+
+    fn build(aggs: &BTreeMap<String, Aggregation>, with: &Resolve<'_>) -> Result<Self> {
         let mut specs = Vec::with_capacity(aggs.len());
         for (name, agg) in aggs {
             let spec = match agg {
                 Aggregation::Terms { field, size, aggs } if aggs.is_empty() => AggSpec::Terms {
-                    slot: env.fast_slot(field)?,
+                    slot: (with.slot)(field)?,
                     size: *size,
-                    dictionary: term_dictionary_field(env, field),
+                    dictionary: (with.dictionary)(field),
                 },
                 Aggregation::Terms { field, size, aggs } => {
-                    let children = AggsPlan::compile_with(aggs, env, make_filter)?;
+                    let children = AggsPlan::build(aggs, with)?;
                     children.refuse_under_terms(name)?;
                     AggSpec::TermsNested {
-                        slot: env.fast_slot(field)?,
+                        slot: (with.slot)(field)?,
                         size: *size,
                         children,
                     }
                 }
                 Aggregation::Range { field, ranges } => AggSpec::Range {
-                    slot: env.fast_slot(field)?,
+                    slot: (with.slot)(field)?,
                     ranges: ranges.clone(),
                 },
                 Aggregation::Cardinality { field } => AggSpec::Cardinality {
-                    slot: env.fast_slot(field)?,
-                    dictionary: term_dictionary_field(env, field),
+                    slot: (with.slot)(field)?,
+                    dictionary: (with.dictionary)(field),
                 },
                 Aggregation::ValueCount { field } => AggSpec::ValueCount {
-                    slot: env.fast_slot(field)?,
+                    slot: (with.slot)(field)?,
                 },
                 Aggregation::TopHits { size } => AggSpec::TopHits {
                     size: *size,
@@ -285,7 +345,7 @@ impl AggsPlan {
                     // ties. Sharing the function rather than hand-rolling a
                     // score comparator here means a bucket's documents and
                     // the response's own hits can never drift apart.
-                    sort: Arc::new(CompiledSort::compile(&[], &env.schema)?),
+                    sort: Arc::new(CompiledSort::compile(&[], with.schema)?),
                 },
                 Aggregation::DateHistogram {
                     field,
@@ -299,22 +359,22 @@ impl AggsPlan {
                         )));
                     }
                     AggSpec::DateHistogram {
-                        slot: env.fast_slot(field)?,
+                        slot: (with.slot)(field)?,
                         interval_ms: *interval_ms,
                         min_doc_count: *min_doc_count,
                         max_buckets: kaus_core::limits::Limits::default().max_agg_buckets,
                     }
                 }
                 Aggregation::Percentiles { field, percents } => AggSpec::Percentiles {
-                    slot: env.fast_slot(field)?,
+                    slot: (with.slot)(field)?,
                     percents: percents.clone(),
                 },
                 Aggregation::Stats { field } => AggSpec::Stats {
-                    slot: env.fast_slot(field)?,
+                    slot: (with.slot)(field)?,
                 },
                 Aggregation::Filter { query, aggs } => AggSpec::Filter {
-                    factory: make_filter(query, env)?,
-                    children: AggsPlan::compile_with(aggs, env, make_filter)?,
+                    factory: (with.filter)(query)?,
+                    children: AggsPlan::build(aggs, with)?,
                 },
                 Aggregation::Filters {
                     buckets,
@@ -323,9 +383,9 @@ impl AggsPlan {
                 } => AggSpec::Filters {
                     buckets: buckets
                         .iter()
-                        .map(|b| Ok((b.key.clone(), make_filter(&b.query, env)?)))
+                        .map(|b| Ok((b.key.clone(), (with.filter)(&b.query)?)))
                         .collect::<Result<Vec<_>>>()?,
-                    children: AggsPlan::compile_with(aggs, env, make_filter)?,
+                    children: AggsPlan::build(aggs, with)?,
                     anonymous: *anonymous,
                 },
             };
@@ -336,6 +396,18 @@ impl AggsPlan {
 
     pub fn is_empty(&self) -> bool {
         self.specs.is_empty()
+    }
+
+    /// Whether any aggregation here ranks documents, whatever the hits are
+    /// sorted by.
+    fn needs_score(&self) -> bool {
+        self.specs.iter().any(|(_, spec)| match spec {
+            AggSpec::TopHits { sort, .. } => sort.needs_score(),
+            AggSpec::Filter { children, .. }
+            | AggSpec::Filters { children, .. }
+            | AggSpec::TermsNested { children, .. } => children.needs_score(),
+            _ => false,
+        })
     }
 
     /// Refuse the sub-aggregations a `terms` bucket cannot hold.
@@ -387,7 +459,7 @@ impl AggsPlan {
                     }
                     AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
                     AggSpec::TopHits { size, sort } => {
-                        SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size))
+                        SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size), 0)
                     }
                     // Refused at compile time by `refuse_under_terms`.
                     AggSpec::Filter { .. } | AggSpec::Filters { .. } => SegAgg::ValueCount(0),
@@ -415,7 +487,7 @@ impl AggsPlan {
                 }
                 AggSpec::Stats { .. } => SegAgg::Stats(StatsAcc::default()),
                 AggSpec::TopHits { size, sort } => {
-                    SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size))
+                    SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size), 0)
                 }
                 AggSpec::Filter { factory, children } => SegAgg::Filter {
                     pred: factory.for_segment(reader, ff)?,
@@ -711,7 +783,8 @@ impl AggsPlan {
                         seen.insert(k);
                     });
                 }
-                (SegAgg::TopHits(top), AggSpec::TopHits { .. }) => {
+                (SegAgg::TopHits(top, seen), AggSpec::TopHits { .. }) => {
+                    *seen += 1;
                     // The sort key is the same empty list the plan compiled,
                     // so there is nothing to read off a column: the order is
                     // score descending with the document id breaking ties,
@@ -835,25 +908,61 @@ impl AggsPlan {
 
     /// Merge every segment's fruit into the `aggs` map of a `SearchResponse`.
     pub fn merge(&self, fruits: Vec<AggFruits>) -> Result<BTreeMap<String, serde_json::Value>> {
+        self.render(self.combine(fruits))
+    }
+
+    /// Merge fruits into one, without rendering it: what a node sends to the
+    /// one coordinating a search.
+    pub fn combine(&self, fruits: Vec<AggFruits>) -> AggFruits {
         let mut merged: Vec<Option<AggFruit>> = vec![None; self.specs.len()];
         for fruit in fruits {
-            for (i, value) in fruit.0.into_iter().enumerate() {
-                if i >= merged.len() {
-                    break;
-                }
-                match merged[i].take() {
-                    None => merged[i] = Some(value),
-                    Some(mut acc) => {
-                        acc.merge(value);
-                        merged[i] = Some(acc);
-                    }
+            for (slot, value) in merged.iter_mut().zip(fruit.0) {
+                match slot {
+                    None => *slot = Some(value),
+                    Some(acc) => acc.merge(value),
                 }
             }
         }
+        let mut out = AggFruits(
+            self.specs
+                .iter()
+                .zip(merged)
+                .map(|((_, spec), fruit)| fruit.unwrap_or_else(|| spec.empty_fruit()))
+                .collect(),
+        );
+        self.trim(&mut out);
+        out
+    }
 
+    /// Drop the `top_hits` documents past each aggregation's `size`. Merging
+    /// cannot: the size is on the plan and not in the fruit.
+    fn trim(&self, fruits: &mut AggFruits) {
+        for ((_, spec), fruit) in self.specs.iter().zip(&mut fruits.0) {
+            match (spec, fruit) {
+                (AggSpec::TopHits { size, .. }, AggFruit::TopHits { hits, .. }) => {
+                    hits.truncate(*size);
+                }
+                (AggSpec::Filter { children, .. }, AggFruit::Filter { children: f, .. }) => {
+                    children.trim(f);
+                }
+                (AggSpec::Filters { children, .. }, AggFruit::Filters(buckets)) => {
+                    for (_, f) in buckets {
+                        children.trim(f);
+                    }
+                }
+                (AggSpec::TermsNested { children, .. }, AggFruit::TermsNested { buckets, .. }) => {
+                    for (_, f) in buckets.values_mut() {
+                        children.trim(f);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn render(&self, fruits: AggFruits) -> Result<BTreeMap<String, serde_json::Value>> {
         let mut out = BTreeMap::new();
-        for ((name, spec), fruit) in self.specs.iter().zip(merged) {
-            let fruit = fruit.unwrap_or_else(|| spec.empty_fruit());
+        for ((name, spec), fruit) in self.specs.iter().zip(fruits.0) {
             out.insert(name.clone(), spec.render(fruit)?);
         }
         Ok(out)
@@ -939,25 +1048,27 @@ impl AggSpec {
 
     fn render(&self, fruit: AggFruit) -> Result<serde_json::Value> {
         Ok(match (self, fruit) {
-            (AggSpec::TopHits { size, .. }, AggFruit::TopHits { mut hits, total }) => {
-                // Truncated here rather than in `merge`, which has no spec
-                // and so no `size`.
-                hits.truncate(*size);
+            (AggSpec::TopHits { .. }, AggFruit::TopHits { hits, total }) => {
                 let max_score = hits.first().map(|h| h.score);
-                // `_source` is deliberately absent. This renderer has no
-                // document store -- by design, it runs where only columns
-                // are in scope -- so the engine fills bodies afterwards by
-                // walking for `hits.hits` nodes. A reader seeing `_id` and
-                // `_score` and no `_source` is looking at a renderer that
-                // did its job and an engine that did not.
+                // `_source` is there only when the fruit crossed a shard,
+                // because only the shard could have read it. This renderer
+                // has no document store -- by design, it runs where only
+                // columns are in scope -- so on a single shard the engine
+                // fills bodies afterwards by walking for `hits.hits` nodes. A
+                // reader seeing `_id` and `_score` and no `_source` is
+                // looking at a renderer that did its job and an engine that
+                // did not.
                 json!({
                     "hits": {
                         "total": {"value": total, "relation": "eq"},
                         "max_score": max_score,
-                        "hits": hits.iter().map(|h| json!({
-                            "_id": h.id,
-                            "_score": h.score,
-                        })).collect::<Vec<_>>(),
+                        "hits": hits.iter().map(|h| {
+                            let mut hit = json!({"_id": h.id, "_score": h.score});
+                            if let Some(source) = &h.source {
+                                hit["_source"] = source.clone();
+                            }
+                            hit
+                        }).collect::<Vec<_>>(),
                     }
                 })
             }
@@ -1157,10 +1268,27 @@ fn range_key(r: &RangeBucket) -> String {
     format!("{}-{}", side(r.from), side(r.to))
 }
 
+/// One document a `top_hits` aggregation kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopHit {
+    pub id: String,
+    pub score: f32,
+    /// Filled by the shard that holds the document, when the fruit is about to
+    /// leave it. An id is only unique within a shard on an index routed by
+    /// another field, so nothing past that point could look it up safely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<serde_json::Value>,
+}
+
 /// What one segment produces. `Send + 'static`, so it carries no column readers.
-#[derive(Debug, Clone)]
+///
+/// Serialisable because a search that spans nodes sends these rather than
+/// finished results, for the reason the shards of one node do: a finished
+/// `terms` has been cut to `size`, and a bucket below one node's cut can still
+/// belong in the answer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AggFruit {
-    Terms(HashMap<AggKey, u64>),
+    Terms(#[serde(with = "pairs")] HashMap<AggKey, u64>),
     /// Documents, with their ids already resolved.
     ///
     /// Resolution happens at harvest while the segment reader is still in
@@ -1168,7 +1296,7 @@ pub enum AggFruit {
     /// means nothing once it leaves. By the time a fruit crosses a shard
     /// boundary it carries real ids, so merging is just re-offering.
     TopHits {
-        hits: Vec<Candidate>,
+        hits: Vec<TopHit>,
         /// Matching documents in this bucket, which is not `hits.len()` once
         /// `size` cuts it.
         total: u64,
@@ -1185,14 +1313,64 @@ pub enum AggFruit {
     },
     Filters(Vec<(u64, AggFruits)>),
     TermsNested {
+        #[serde(with = "pairs")]
         buckets: HashMap<AggKey, (u64, AggFruits)>,
         overflow: bool,
     },
 }
 
+/// A map as a list of pairs, because a JSON object's keys are strings and an
+/// [`AggKey`] is not one.
+mod pairs {
+    use super::{AggKey, HashMap};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, V: Serialize>(
+        map: &HashMap<AggKey, V>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(map)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+        d: D,
+    ) -> Result<HashMap<AggKey, V>, D::Error> {
+        Ok(Vec::<(AggKey, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
 /// One segment's results for a whole aggregation level, in plan order.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AggFruits(pub Vec<AggFruit>);
+
+impl AggFruits {
+    /// Every `top_hits` document in the tree, for filling in the bodies.
+    pub fn top_hits_mut(&mut self) -> Vec<&mut TopHit> {
+        let mut out = Vec::new();
+        self.push_top_hits(&mut out);
+        out
+    }
+
+    fn push_top_hits<'a>(&'a mut self, out: &mut Vec<&'a mut TopHit>) {
+        for fruit in &mut self.0 {
+            match fruit {
+                AggFruit::TopHits { hits, .. } => out.extend(hits),
+                AggFruit::Filter { children, .. } => children.push_top_hits(out),
+                AggFruit::Filters(buckets) => {
+                    for (_, children) in buckets {
+                        children.push_top_hits(out);
+                    }
+                }
+                AggFruit::TermsNested { buckets, .. } => {
+                    for (_, children) in buckets.values_mut() {
+                        children.push_top_hits(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 impl AggFruit {
     fn merge(&mut self, other: AggFruit) {
@@ -1230,12 +1408,7 @@ impl AggFruit {
                 // counted.
                 *total += b_total;
                 hits.extend(b_hits);
-                hits.sort_by(|a, b| {
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.id.cmp(&b.id))
-                        .then_with(|| a.doc.cmp(&b.doc))
-                });
+                hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
             }
             (AggFruit::Stats(a), AggFruit::Stats(b)) => a.merge(&b),
             (
@@ -1301,7 +1474,7 @@ impl SegAgg {
             SegAgg::Cardinality(_) => "cardinality",
             SegAgg::ValueCount(_) => "value_count",
             SegAgg::Stats(_) => "stats",
-            SegAgg::TopHits(_) => "top_hits",
+            SegAgg::TopHits(..) => "top_hits",
             SegAgg::Filter { .. } => "filter",
             SegAgg::Filters(_) => "filters",
             SegAgg::TermsNested { .. } => "terms",
@@ -1406,7 +1579,9 @@ enum SegAgg {
     /// `BoundedTop` is what the main hit path uses, so the admission rule,
     /// the threshold check and the tie-break are the same code rather than a
     /// second implementation that agrees until it does not.
-    TopHits(BoundedTop),
+    /// The best documents, and how many were offered: the buffer prunes as it
+    /// fills, so its own length is neither.
+    TopHits(BoundedTop, u64),
     DateHistogram(HashMap<i64, u64>),
     Percentiles(crate::sketch::Percentiles),
     Range(Vec<u64>),
@@ -1482,17 +1657,26 @@ impl AggsPlan {
                         // is nothing to resolve.
                         AggFruit::DateHistogram(h)
                     }
-                    (SegAgg::TopHits(top), AggSpec::TopHits { .. }) => {
+                    (SegAgg::TopHits(top, total), AggSpec::TopHits { .. }) => {
                         // Ids are resolved here and nowhere later: `id_ord`
                         // is a term ordinal in *this* segment's dictionary
                         // and is meaningless once the reader goes out of
                         // scope. Batched through the same call the hit path
                         // uses, with the per-document fallback for a segment
                         // whose dictionary cannot answer in bulk.
-                        let total = top.len() as u64;
                         let mut hits = top.finish();
                         resolve_candidate_ids(&mut hits, eval);
-                        AggFruit::TopHits { hits, total }
+                        AggFruit::TopHits {
+                            hits: hits
+                                .into_iter()
+                                .map(|c| TopHit {
+                                    id: c.id,
+                                    score: c.score,
+                                    source: None,
+                                })
+                                .collect(),
+                            total,
+                        }
                     }
                     (SegAgg::Terms(counts), AggSpec::Terms { slot, .. }) => {
                         let mut out: HashMap<AggKey, u64> = HashMap::with_capacity(counts.len());
@@ -1605,6 +1789,11 @@ pub struct AggsCollector {
 }
 
 impl AggsCollector {
+    /// See [`AggsPlan::needs_score`].
+    pub(crate) fn needs_score(&self) -> bool {
+        self.plan.needs_score()
+    }
+
     pub fn new(plan: Arc<AggsPlan>, env: Arc<EvalEnv>, deadline: Arc<Deadline>) -> Self {
         AggsCollector {
             plan,

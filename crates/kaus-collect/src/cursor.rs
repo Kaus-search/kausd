@@ -99,15 +99,31 @@ struct Payload {
 #[derive(Debug, Clone)]
 pub struct AfterPoint {
     pub sort: Vec<SortValue>,
-    pub id: String,
+    /// The document the previous page ended on, which decides ties on `sort`.
+    /// `None` for `search_after`, which carries sort values and nothing else:
+    /// every document tying with them counts as already seen.
+    pub id: Option<String>,
 }
 
 impl AfterPoint {
+    /// The point a request's `search_after` names. The values were checked by
+    /// [`SearchRequest::check_search_after`](kaus_core::SearchRequest::check_search_after).
+    pub fn from_values(values: &[Value]) -> Self {
+        AfterPoint {
+            sort: values.iter().map(SortValue::from_value).collect(),
+            id: None,
+        }
+    }
+
     /// Whether a document sorts strictly after this point, and so belongs to the
     /// next page.
     #[inline]
-    pub fn accepts(&self, sort: &CompiledSort, values: &[SortValue], id: &str) -> Ordering {
-        sort.compare_full((values, id), (&self.sort, &self.id))
+    pub fn accepts(&self, sort: &CompiledSort, values: &[SortValue], id: &str) -> bool {
+        match sort.compare(values, &self.sort) {
+            Ordering::Less => false,
+            Ordering::Equal => self.id.as_deref().is_some_and(|last| id > last),
+            Ordering::Greater => true,
+        }
     }
 }
 
@@ -179,7 +195,7 @@ pub fn decode(
 
     Ok(AfterPoint {
         sort: payload.sort.iter().map(SortValue::from_value).collect(),
-        id: payload.id,
+        id: Some(payload.id),
     })
 }
 
@@ -204,7 +220,7 @@ mod tests {
         let key = CursorKey::new("secret");
         let token = encode(&key, 11, 1_000, DEFAULT_TTL_MS, &candidate());
         let after = decode(&key, &token, 11, 2_000, 2).unwrap();
-        assert_eq!(after.id, "doc-7");
+        assert_eq!(after.id.as_deref(), Some("doc-7"));
         assert_eq!(after.sort[0], SortValue::Num(42.5));
         assert_eq!(after.sort[1], SortValue::Str("tail".into()));
     }
@@ -268,30 +284,15 @@ mod tests {
         let sort = CompiledSort::from_specs(vec![SortKeySpec::field("n", true, false)]);
         let after = AfterPoint {
             sort: vec![SortValue::Num(5.0)],
-            id: "m".into(),
+            id: Some("m".into()),
         };
         // Descending: a bigger value came earlier, so it is not after the point.
-        assert_eq!(
-            after.accepts(&sort, &[SortValue::Num(9.0)], "a"),
-            Ordering::Less
-        );
-        assert_eq!(
-            after.accepts(&sort, &[SortValue::Num(1.0)], "a"),
-            Ordering::Greater
-        );
+        assert!(!after.accepts(&sort, &[SortValue::Num(9.0)], "a"));
+        assert!(after.accepts(&sort, &[SortValue::Num(1.0)], "a"));
         // Same value: the id breaks the tie.
-        assert_eq!(
-            after.accepts(&sort, &[SortValue::Num(5.0)], "z"),
-            Ordering::Greater
-        );
-        assert_eq!(
-            after.accepts(&sort, &[SortValue::Num(5.0)], "a"),
-            Ordering::Less
-        );
-        assert_eq!(
-            after.accepts(&sort, &[SortValue::Num(5.0)], "m"),
-            Ordering::Equal
-        );
+        assert!(after.accepts(&sort, &[SortValue::Num(5.0)], "z"));
+        assert!(!after.accepts(&sort, &[SortValue::Num(5.0)], "a"));
+        assert!(!after.accepts(&sort, &[SortValue::Num(5.0)], "m"));
     }
 
     #[test]

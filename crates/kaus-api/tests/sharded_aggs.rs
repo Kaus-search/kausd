@@ -127,6 +127,8 @@ impl Fixture {
             routing: None,
             cursor: None,
             highlight: None,
+            search_after: Vec::new(),
+            post_filter: None,
         };
         self.engine
             .search(&req, None)
@@ -234,4 +236,31 @@ fn several_aggregations_in_one_request_are_exact_across_shards() {
             ),
         ]),
     );
+}
+
+/// A bucket's documents carry their bodies and its total counts all of them.
+/// Across shards the bodies were missing; the total was however many documents
+/// the collector's buffer happened to hold, on one shard as well.
+#[test]
+fn top_hits_are_exact_across_shards_and_keep_their_bodies() {
+    let aggs = BTreeMap::from([(
+        "by_region".to_string(),
+        Aggregation::Terms {
+            field: "region".into(),
+            size: 4,
+            aggs: BTreeMap::from([("best".to_string(), Aggregation::TopHits { size: 3 })]),
+        },
+    )]);
+    agrees("top_hits under terms", aggs.clone());
+
+    let out = corpus(4).aggregate(aggs);
+    for bucket in out["by_region"]["buckets"].as_array().unwrap() {
+        assert_eq!(bucket["doc_count"], 150);
+        assert_eq!(bucket["best"]["hits"]["total"]["value"], 150, "{bucket}");
+        let hits = bucket["best"]["hits"]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 3);
+        for hit in hits {
+            assert_eq!(hit["_source"]["region"], bucket["key"], "{hit}");
+        }
+    }
 }

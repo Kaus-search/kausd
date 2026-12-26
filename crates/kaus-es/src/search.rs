@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use kaus_core::query::Query;
+use kaus_core::query::{Query, ScoreMode};
 use kaus_core::search::{Aggregation, SearchRequest, SortKey};
 use kaus_core::{KausError, Result};
 use serde_json::Value;
@@ -33,7 +33,10 @@ pub const SEARCH_BODY_KEYS: &[&str] = &[
     "aggs",
     "from",
     "highlight",
+    "min_score",
+    "post_filter",
     "query",
+    "search_after",
     "size",
     "sort",
     "timeout",
@@ -90,6 +93,41 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
     let query = match body.get("query") {
         Some(q) => translate_query_at(q, ctx)?,
         None => Query::MatchAll,
+    };
+
+    // `min_score` drops documents before anything else sees them, so it is
+    // part of the query: the hits, the total and the aggregations all narrow.
+    let query = match body.get("min_score") {
+        None | Some(Value::Null) => query,
+        Some(v) => Query::ScriptScore {
+            query: Box::new(query),
+            expr: "score()".to_string(),
+            mode: ScoreMode::Replace,
+            min_score: Some(
+                v.as_f64()
+                    .ok_or_else(|| bad(format!("`min_score` must be a number, found {v}")))?
+                    as f32,
+            ),
+        },
+    };
+
+    let post_filter = match body.get("post_filter") {
+        None | Some(Value::Null) => None,
+        Some(q) => Some(translate_query_at(q, ctx)?),
+    };
+
+    // Whether the values fit the sort is checked against the schema, further
+    // in; what can be said here is that they are values at all.
+    let search_after = match body.get("search_after") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(values)) if !values.is_empty() => {
+            values.iter().cloned().map(kaus_core::Value::from).collect()
+        }
+        Some(other) => {
+            return Err(bad(format!(
+                "`search_after` must be a list holding one value per sort key, found {other}"
+            )))
+        }
     };
 
     let from = uint_field(body, "from", 0)?;
@@ -177,6 +215,8 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
         // body, so it is attached by the route layer that can see it.
         routing: None,
         highlight,
+        search_after,
+        post_filter,
     })
 }
 
@@ -1258,6 +1298,41 @@ mod search_tests {
     }
 
     #[test]
+    fn the_keys_that_choose_documents_are_translated() {
+        let req = translate_search(
+            "books",
+            &serde_json::json!({
+                "min_score": 2,
+                "post_filter": {"term": {"colour": "red"}},
+                "sort": [{"price": "asc"}, {"id": "asc"}],
+                "search_after": [9.5, "b7"],
+            }),
+        )
+        .unwrap();
+        assert!(
+            matches!(&req.query, Query::ScriptScore { min_score: Some(m), .. } if *m == 2.0),
+            "{:?}",
+            req.query
+        );
+        assert!(req.post_filter.is_some());
+        assert_eq!(
+            req.search_after,
+            vec![
+                kaus_core::Value::F64(9.5),
+                kaus_core::Value::Str("b7".into())
+            ]
+        );
+        for body in [
+            serde_json::json!({"min_score": "high"}),
+            serde_json::json!({"search_after": []}),
+            serde_json::json!({"search_after": 3}),
+            serde_json::json!({"post_filter": {"no_such_query": {}}}),
+        ] {
+            assert!(translate_search("books", &body).is_err(), "{body}");
+        }
+    }
+
+    #[test]
     fn a_misspelt_top_level_key_is_reported_rather_than_ignored() {
         // `quary` is not `query`, and without a note this body is a match_all
         // over the whole index that looks like a successful search.
@@ -1276,15 +1351,15 @@ mod search_tests {
             "highlight": {},
             "track_total_hits": true,
             "aggregations": {},
+            "min_score": 1.0,
+            "post_filter": {},
+            "search_after": [1],
             "collapse": {},
-            "search_after": [1]
+            "suggest": {}
         });
         let mut got = unknown_search_keys(&body);
         got.sort();
-        assert_eq!(
-            got,
-            vec!["collapse".to_string(), "search_after".to_string()]
-        );
+        assert_eq!(got, vec!["collapse".to_string(), "suggest".to_string()]);
     }
 
     #[test]

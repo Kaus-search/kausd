@@ -46,7 +46,7 @@ const MAX_EXP: i32 = 62;
 pub const MAX_BUCKETS: usize = ((MAX_EXP - MIN_EXP) as usize + 1) << PRECISION_BITS;
 
 /// Counts of values, bucketed by magnitude.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Percentiles {
     /// Buckets for values above zero, and below zero by magnitude.
     pos: HashMap<u32, u64>,

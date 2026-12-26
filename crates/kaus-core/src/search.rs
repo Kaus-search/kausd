@@ -1,6 +1,8 @@
 //! Search request and response shapes.
 
+use crate::error::{KausError, Result};
 use crate::query::Query;
+use crate::schema::{FieldType, IndexSchema};
 use crate::value::Value;
 use crate::DocId;
 use serde::{Deserialize, Serialize};
@@ -55,9 +57,144 @@ pub struct SearchRequest {
     /// Open or continue a point-in-time cursor for deep iteration.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Resume after these sort values, one per sort key: Elasticsearch's
+    /// `search_after`, taken from the last hit's `sort_values`.
+    ///
+    /// The stateless alternative to `cursor`. It carries no point in time and
+    /// no document id, so it works across shards and nodes, and documents that
+    /// tie with these values on every key are skipped -- end `sort` with a key
+    /// that is unique per document when every document has to be seen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub search_after: Vec<Value>,
+    /// Narrow the hits, and `total`, without narrowing the aggregations: what a
+    /// faceted page needs to keep showing the counts of the facets not chosen.
+    ///
+    /// With aggregations this is two searches, so writes committed between
+    /// them can show in one and not the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_filter: Option<Query>,
     /// Return the matching fragment of a field, not just the hit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight: Option<Highlight>,
+}
+
+impl SearchRequest {
+    /// The first page of `query`, with everything else at its default.
+    pub fn new(index: impl Into<String>, query: Query) -> Self {
+        SearchRequest {
+            index: index.into(),
+            query,
+            from: 0,
+            size: default_size(),
+            sort: Vec::new(),
+            collapse: None,
+            aggs: BTreeMap::new(),
+            source: Vec::new(),
+            source_exclude: Vec::new(),
+            params: BTreeMap::new(),
+            rerank: None,
+            timeout_ms: None,
+            track_total_hits: false,
+            routing: None,
+            cursor: None,
+            search_after: Vec::new(),
+            post_filter: None,
+            highlight: None,
+        }
+    }
+
+    /// Refuse a `search_after` that does not describe a position in this
+    /// request's order.
+    ///
+    /// The values come from the caller rather than from a signed token. One
+    /// too few, or a number where the key holds text, still compares -- every
+    /// document lands on the same side of it, and the page comes back full of
+    /// the wrong documents or empty, either of which reads as an answer.
+    pub fn check_search_after(&self, schema: &IndexSchema) -> Result<()> {
+        if self.search_after.is_empty() {
+            return Ok(());
+        }
+        let refuse = |msg: String| Err(KausError::BadRequest(msg));
+        if self.cursor.is_some() || self.from > 0 {
+            return refuse(
+                "`search_after` is a position of its own: it cannot be combined with \
+                 `cursor` or a non-zero `from`"
+                    .into(),
+            );
+        }
+        if self.rerank.is_some() {
+            return refuse(
+                "`search_after` cannot be combined with `rerank`: the second phase \
+                 replaces the scores the position would be compared with"
+                    .into(),
+            );
+        }
+        // An empty sort is `_score`, which is one key.
+        let keys = self.sort.len().max(1);
+        if self.search_after.len() != keys {
+            return refuse(format!(
+                "`search_after` has {} values and this request sorts on {keys}; pass the \
+                 last hit's sort values, one per key",
+                self.search_after.len()
+            ));
+        }
+        for (i, value) in self.search_after.iter().enumerate() {
+            let name = self.sort.get(i).map_or("_score", |k| k.field.as_str());
+            let wants = match name {
+                "_id" => "text",
+                "_score" | "_expr" => "a number",
+                field => match schema.field(field).map(|f| &f.ftype) {
+                    Some(FieldType::Keyword { .. } | FieldType::Text { .. }) => "text",
+                    Some(FieldType::Bool) => "a boolean",
+                    _ => "a number",
+                },
+            };
+            let has = match value {
+                // How a hit reports a key its document has no value for.
+                Value::Null => continue,
+                Value::Str(_) => "text",
+                Value::Bool(_) => "a boolean",
+                Value::I64(_) | Value::U64(_) | Value::F64(_) | Value::Date(_) => "a number",
+                Value::Arr(_) | Value::Obj(_) => "a list or an object",
+            };
+            if has != wants {
+                return refuse(format!(
+                    "`search_after` value {} is {has}, and `{name}` sorts on {wants}",
+                    i + 1
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve `post_filter` into searches that do not have one: the search
+    /// for the hits, and, when there are aggregations, the search for those.
+    #[must_use]
+    pub fn split_post_filter(mut self) -> (SearchRequest, Option<SearchRequest>) {
+        let Some(filter) = self.post_filter.take() else {
+            return (self, None);
+        };
+        let aggs = (!self.aggs.is_empty()).then(|| SearchRequest {
+            aggs: std::mem::take(&mut self.aggs),
+            from: 0,
+            size: 0,
+            sort: Vec::new(),
+            search_after: Vec::new(),
+            collapse: None,
+            rerank: None,
+            cursor: None,
+            highlight: None,
+            ..self.clone()
+        });
+        self.query = Query::Bool {
+            must: vec![self.query],
+            should: Vec::new(),
+            filter: vec![filter],
+            must_not: Vec::new(),
+            minimum_should_match: None,
+        };
+        (self, aggs)
+    }
 }
 
 fn match_all() -> Query {

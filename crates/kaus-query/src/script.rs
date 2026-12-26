@@ -232,6 +232,22 @@ impl Query for ScriptQuery {
         // scoring is disabled (a `_count`, say) the inner score reaching the
         // expression is 0, so `score()` inside an expression is only meaningful
         // on the scoring path.
+        //
+        // Except under a `min_score`, where the score decides whether the
+        // document matches at all. Reading 0 there would make the same query
+        // match different documents depending on how its hits are sorted.
+        let enable_scoring = match (enable_scoring, self.role) {
+            (
+                EnableScoring::Disabled {
+                    searcher_opt: Some(searcher),
+                    ..
+                },
+                ScriptRole::Score {
+                    min_score: Some(_), ..
+                },
+            ) => EnableScoring::enabled_from_searcher(searcher),
+            (asked, _) => asked,
+        };
         let inner = self.inner.weight(enable_scoring)?;
         Ok(Box::new(ScriptWeight {
             inner,
