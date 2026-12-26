@@ -270,17 +270,28 @@ pub enum Aggregation {
         #[serde(default = "default_percents")]
         percents: Vec<f64>,
     },
-    /// Counts per fixed-width time bucket, keyed by the bucket's start in
-    /// epoch milliseconds.
-    ///
-    /// Only fixed widths. A calendar month is 28 to 31 days and a calendar
-    /// year is 365 or 366, so a `calendar_interval` needs a civil calendar and
-    /// a time zone to be correct; Kaus does not have one and refuses the
-    /// request by name rather than quietly rounding a month to 30 days.
+    /// The inverse of `percentiles`: the percentage of values at or below each
+    /// of these. From the same sketch, so a value is told apart from its
+    /// neighbours to the same published relative error.
+    PercentileRanks {
+        field: String,
+        values: Vec<f64>,
+    },
+    /// Counts per time bucket, keyed by the bucket's start in epoch
+    /// milliseconds. Buckets have one width, or are units of the calendar.
     DateHistogram {
         field: String,
-        /// Bucket width in milliseconds. Must be positive.
+        /// Bucket width in milliseconds, for buckets of one width.
+        #[serde(default)]
         interval_ms: i64,
+        /// Buckets that are calendar units instead, whose lengths differ.
+        #[serde(default)]
+        calendar: Option<crate::date::CalendarUnit>,
+        /// How far ahead of UTC to cut the boundaries, in milliseconds. A
+        /// fixed offset and not a time zone: one that observes daylight saving
+        /// has two of them, and Kaus carries no table of which applies when.
+        #[serde(default)]
+        offset_ms: i64,
         /// `0` fills the gaps between the first and last non-empty bucket, as
         /// Elasticsearch does, because a chart with a missing Tuesday draws a
         /// line from Monday to Wednesday and hides the outage. `1` returns

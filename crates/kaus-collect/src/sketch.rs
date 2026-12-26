@@ -154,6 +154,45 @@ impl Percentiles {
         last.map(|i| value_of(*i))
     }
 
+    /// The percentage of values at or below `v`, or `None` when nothing was
+    /// counted.
+    ///
+    /// Values sharing `v`'s bucket are counted as at or below it, since the
+    /// sketch cannot tell which side of it they are on.
+    pub fn rank(&self, v: f64) -> Option<f64> {
+        if self.total == 0 || v.is_nan() {
+            return None;
+        }
+        let count = |of: &HashMap<u32, u64>, keep: &dyn Fn(u32) -> bool| -> u64 {
+            of.iter().filter(|(i, _)| keep(**i)).map(|(_, n)| n).sum()
+        };
+        let below = if v < 0.0 {
+            let at = index_of(-v);
+            count(&self.neg, &|i| i >= at)
+        } else {
+            let negative = count(&self.neg, &|_| true) + self.zeros;
+            if v == 0.0 {
+                negative
+            } else {
+                let at = index_of(v);
+                negative + count(&self.pos, &|i| i <= at)
+            }
+        };
+        Some(below as f64 / self.total as f64 * 100.0)
+    }
+
+    /// A percentile answer, keyed as Elasticsearch keys one. A null means
+    /// nothing was counted, which is a different fact from a zero.
+    pub fn keyed(points: &[f64], of: impl Fn(f64) -> Option<f64>) -> serde_json::Value {
+        let values: serde_json::Map<String, serde_json::Value> = points
+            .iter()
+            // `50.0` rather than `50`, and `99.99` in full: one decimal place
+            // made 99.99 and 100 the same key, and one of them disappeared.
+            .map(|p| (format!("{p:?}"), serde_json::json!(of(*p))))
+            .collect();
+        serde_json::json!({ "values": values })
+    }
+
     /// Distinct buckets held. Bounded by [`MAX_BUCKETS`].
     pub fn buckets(&self) -> usize {
         self.pos.len() + self.neg.len()
@@ -225,6 +264,27 @@ mod tests {
             worst <= RELATIVE_ERROR,
             "worst relative error {worst:.6} at {at}, over the published \
              {RELATIVE_ERROR:.6}"
+        );
+    }
+
+    #[test]
+    fn a_rank_is_the_share_of_values_at_or_below() {
+        let s = of((-50..50).map(f64::from));
+        assert_eq!(s.rank(-51.0), Some(0.0));
+        assert_eq!(s.rank(-50.0), Some(1.0));
+        assert_eq!(s.rank(-1.0), Some(50.0));
+        assert_eq!(s.rank(0.0), Some(51.0));
+        assert_eq!(s.rank(24.0), Some(75.0));
+        assert_eq!(s.rank(1e300), Some(100.0));
+        assert_eq!(Percentiles::default().rank(1.0), None);
+    }
+
+    #[test]
+    fn close_percentiles_keep_keys_of_their_own() {
+        let v = Percentiles::keyed(&[50.0, 99.99, 100.0], Some);
+        assert_eq!(
+            v,
+            serde_json::json!({"values": {"50.0": 50.0, "99.99": 99.99, "100.0": 100.0}})
         );
     }
 

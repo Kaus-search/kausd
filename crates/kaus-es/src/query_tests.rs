@@ -601,10 +601,28 @@ mod date_histogram_translation {
     }
 
     #[test]
-    fn calendar_interval_is_refused_with_the_reason() {
-        let e = one(json!({"date_histogram": {"field": "at", "calendar_interval": "1M"}}))
-            .expect_err("a month is not a fixed width");
-        assert!(e.contains("28 to 31"), "{e}");
+    fn a_calendar_interval_is_one_unit_by_either_name() {
+        use kaus_core::date::CalendarUnit;
+        use kaus_core::search::Aggregation::DateHistogram;
+        for (spec, want) in [
+            ("1M", CalendarUnit::Month),
+            ("quarter", CalendarUnit::Quarter),
+        ] {
+            let body = json!({"date_histogram": {"field": "at", "calendar_interval": spec}});
+            match one(body).unwrap() {
+                DateHistogram { calendar, .. } => assert_eq!(calendar, Some(want)),
+                other => panic!("{other:?}"),
+            }
+        }
+        for wrong in [
+            json!({"date_histogram": {"field": "at", "calendar_interval": "2M"}}),
+            json!({"date_histogram": {"field": "at", "calendar_interval": 1}}),
+            json!({"date_histogram":
+                   {"field": "at", "calendar_interval": "1M", "fixed_interval": "1d"}}),
+            json!({"histogram": {"field": "n", "calendar_interval": "1M"}}),
+        ] {
+            one(wrong.clone()).expect_err(&wrong.to_string());
+        }
     }
 
     #[test]
@@ -619,14 +637,30 @@ mod date_histogram_translation {
     }
 
     #[test]
-    fn a_time_zone_is_refused_rather_than_ignored() {
-        // Ignoring it would shift every bucket boundary silently, which is
+    fn a_time_zone_is_a_fixed_offset_or_refused() {
+        use kaus_core::search::Aggregation::DateHistogram;
+        let zoned = |tz: &str| {
+            one(json!({
+                "date_histogram": {"field": "at", "fixed_interval": "1d", "time_zone": tz}
+            }))
+        };
+        for (tz, want) in [
+            ("UTC", 0),
+            ("+05:30", 19_800_000),
+            ("-0800", -28_800_000),
+            ("+01", 3_600_000),
+        ] {
+            match zoned(tz).unwrap() {
+                DateHistogram { offset_ms, .. } => assert_eq!(offset_ms, want, "{tz}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        // Ignoring one would shift every bucket boundary silently, which is
         // the kind of wrong that looks right on a chart.
-        let e = one(json!({
-            "date_histogram": {"field": "at", "fixed_interval": "1d", "time_zone": "+05:30"}
-        }))
-        .expect_err("buckets are cut on UTC boundaries");
-        assert!(e.contains("UTC"), "{e}");
+        for tz in ["Europe/Paris", "+5:30", "+25:00", "+05:99", "", "é"] {
+            let e = zoned(tz).expect_err(tz);
+            assert!(e.contains("fixed offset"), "{e}");
+        }
     }
 
     #[test]

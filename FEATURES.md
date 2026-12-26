@@ -1601,6 +1601,6 @@ returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
 index names the indices there are and refuses. No component templates — an
 [index template](#index-templates-and-rollover) is whole and cannot be composed
-from pieces. No `calendar_interval` on a histogram, no `percentile_ranks`, and
+from pieces. No named time zone on a histogram, only a fixed offset, and
 no sub-aggregations other than under `terms`, `filter` and `filters`. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).

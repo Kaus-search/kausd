@@ -17,6 +17,7 @@
 //! Everything is UTC, which is also what Elasticsearch does unless a time zone
 //! is given, so there is no daylight saving to get wrong.
 
+use kaus_core::date::{add_months, civil_from_days};
 use kaus_core::{KausError, Result};
 
 /// Which end of a range a value is, because rounding differs.
@@ -189,48 +190,6 @@ fn unit_error(unit: u8, whole: &str) -> KausError {
          m and s",
         unit as char
     ))
-}
-
-/// Add `n` months, keeping the time of day and clamping the day of the month.
-///
-/// 31 January plus one month is 28 or 29 February, not 2 or 3 March. Clamping is
-/// what Elasticsearch does and what anyone writing `now-1M` means.
-fn add_months(at: i64, n: i64) -> i64 {
-    let days = at.div_euclid(MS_DAY);
-    let time_of_day = at - days * MS_DAY;
-    let (y, m, d) = civil_from_days(days);
-    let total = y * 12 + (m - 1) + n;
-    let (ny, nm) = (total.div_euclid(12), total.rem_euclid(12) + 1);
-    let d = d.min(days_in_month(ny, nm));
-    kaus_core::date::days_from_civil(ny, nm, d) * MS_DAY + time_of_day
-}
-
-fn is_leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-fn days_in_month(y: i64, m: i64) -> i64 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap(y) => 29,
-        2 => 28,
-        _ => 30,
-    }
-}
-
-/// The inverse of [`kaus_core::date::days_from_civil`].
-fn civil_from_days(z: i64) -> (i64, i64, i64) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 fn bad(msg: impl Into<String>) -> KausError {

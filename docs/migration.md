@@ -121,10 +121,9 @@ not take children, and say so by name rather than dropping them.
 
 **Two shapes that need editing rather than replacing:**
 
-- `calendar_interval` is refused; use `fixed_interval` with an explicit width.
-  A calendar month is 28 to 31 days and a calendar year 365 or 366, so
-  honouring it needs a civil calendar and a time zone that Kaus does not
-  carry. `time_zone` is refused for the same reason.
+- `time_zone` takes `UTC` or a fixed offset such as `+05:30`. A named zone is
+  refused: most have two offsets a year, and Kaus carries no table of which
+  applies when.
 - `cardinality` is exact, not a HyperLogLog sketch, so it does not take
   `precision_threshold` and never reports an approximate count. The cost is
   memory proportional to the distinct values seen.
