@@ -19,6 +19,8 @@ pub struct BulkOp {
     /// `doc_as_upsert` on an `update`: create the document from `doc` when it
     /// is not there, instead of failing the line. Elasticsearch's own default
     /// is false, and an update of a document that does not exist is an error.
+    /// What an update writes where there is no document to update.
+    pub upsert: Option<Value>,
     pub doc_as_upsert: bool,
     /// `if_seq_no` / `if_primary_term` on the action line: the optimistic
     /// concurrency precondition. Elasticsearch requires the pair, and so
@@ -65,6 +67,19 @@ fn scalar_as_id(v: &Value) -> Option<String> {
     }
 }
 
+/// Why a write that carries `key` is refused.
+pub fn unsupported(key: &str) -> &'static str {
+    match key {
+        "pipeline" => {
+            "Wagon has no ingest pipelines, so `pipeline` would leave the document unprocessed"
+        }
+        _ => {
+            "`version` and `version_type` are not supported; use `if_seq_no` and \
+             `if_primary_term` for conditional writes"
+        }
+    }
+}
+
 /// Parse a bulk body into its operations.
 pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
     let mut out = Vec::new();
@@ -96,6 +111,16 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
                 )))
             }
         };
+        // Each of these changes what is written, so none is passed over.
+        let action = match meta.get("op_type").and_then(Value::as_str) {
+            Some("create") if action == Action::Index => Action::Create,
+            _ => action,
+        };
+        for key in ["version", "version_type", "pipeline"] {
+            if meta.get(key).is_some_and(|v| !v.is_null()) {
+                return Err(bad(format!("line {}: {}", lineno + 1, unsupported(key))));
+            }
+        }
         let index = meta
             .get("_index")
             .and_then(Value::as_str)
@@ -119,6 +144,7 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
         }
 
         let mut doc_as_upsert = false;
+        let mut upsert = None;
 
         let doc = if action == Action::Delete {
             None
@@ -141,6 +167,7 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
                     .get("doc_as_upsert")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                upsert = v.get("upsert").cloned();
                 v = v.get("doc").cloned().ok_or_else(|| {
                     bad(format!(
                         "line {}: an `update` needs a `doc`. Wagon has no scripted \
@@ -158,6 +185,7 @@ pub fn parse(body: &str) -> Result<Vec<BulkOp>> {
             id,
             doc,
             doc_as_upsert,
+            upsert,
             if_seq_no,
             if_primary_term,
         });

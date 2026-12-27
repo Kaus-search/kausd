@@ -39,7 +39,7 @@ async fn app() -> (axum::Router, tempfile::TempDir) {
         "f": {"type": "double"}, "b": {"type": "boolean"}, "at": {"type": "date"},
         "o": {"properties": {"x": {"type": "keyword"}, "yy": {"type": "long"}}}}}});
     let (status, body) = call(&app, "PUT", "/t", &mappings).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(status.is_success(), "{body}");
     let docs = [
         json!({"t": "red fox", "tag": "a", "n": 1, "f": -0.5, "b": true, "at": "2024-01-01",
                "o.x": "p", "o.yy": 1}),
@@ -49,10 +49,10 @@ async fn app() -> (axum::Router, tempfile::TempDir) {
     ];
     for (i, doc) in docs.iter().enumerate() {
         let (status, body) = call(&app, "PUT", &format!("/t/_doc/{i}"), doc).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(status.is_success(), "{body}");
     }
     let (status, body) = call(&app, "POST", "/t/_refresh", &json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(status.is_success(), "{body}");
     (app, dir)
 }
 
@@ -280,4 +280,162 @@ async fn buckets_are_named_and_counted_alike() {
     let search = json!({"size": 0, "aggs": {"x": {"histogram": {"field": "f", "interval": 0.5}}}});
     let (status, _) = call(&app, "POST", "/t/_search", &search).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn an_operator_of_lucenes_patterns_is_not_a_character() {
+    let (app, _dir) = app().await;
+    let odd = json!({"tag": "a<b&c"});
+    let (status, body) = call(&app, "PUT", "/t/_doc/odd?refresh=true", &odd).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let asked = |pattern: Value| json!({"query": {"regexp": {"tag": pattern}}});
+    for pattern in ["a<1-5>", "a&b", "~a", "@", "a#", "\"a\""] {
+        let (status, body) = call(&app, "POST", "/t/_search", &asked(json!(pattern))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{pattern}: {body}");
+        assert!(body.to_string().contains("Lucene"), "{pattern}: {body}");
+    }
+    for pattern in [
+        json!("a\\<b\\&c"),
+        json!("a[<]b[&]c"),
+        json!({"value": "a<b&c", "flags": "NONE"}),
+    ] {
+        let (_, hits) = found(&app, &asked(pattern.clone())).await;
+        assert_eq!(hits, [("odd".to_string(), json!(1.0))], "{pattern}");
+    }
+}
+
+#[tokio::test]
+async fn an_instant_is_not_its_whole_second() {
+    let (app, _dir) = app().await;
+    for (id, at) in [("x", 1_700_000_000_200_u64), ("y", 1_700_000_000_700)] {
+        let uri = format!("/t/_doc/{id}?refresh=true");
+        let (status, body) = call(&app, "PUT", &uri, &json!({"at": at})).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+    }
+    for query in [
+        json!({"term": {"at": 1_700_000_000_700_u64}}),
+        json!({"terms": {"at": [1_700_000_000_700_u64, 5]}}),
+    ] {
+        all_score(&app, query, &["y"], 1.0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_write_says_what_it_did_and_does_what_it_was_asked() {
+    let (app, _dir) = app().await;
+    let doc = json!({"tag": "new"});
+    // The path, the body, the status, and what the body then holds.
+    let conflict = json!("version_conflict_engine_exception");
+    for (method, path, body, status, holds, value) in [
+        ("PUT", "_doc/9", &doc, 201, "/result", json!("created")),
+        ("PUT", "_doc/9", &doc, 200, "/result", json!("updated")),
+        // This one replaced the document.
+        (
+            "PUT",
+            "_doc/9?op_type=create",
+            &doc,
+            409,
+            "/error/type",
+            conflict.clone(),
+        ),
+        (
+            "PUT",
+            "_doc/8?op_type=create",
+            &doc,
+            201,
+            "/result",
+            json!("created"),
+        ),
+        (
+            "PUT",
+            "_doc/7?if_seq_no=0&if_primary_term=1",
+            &doc,
+            409,
+            "/error/type",
+            conflict,
+        ),
+        ("DELETE", "_doc/9", &doc, 200, "/_version", json!(3)),
+        ("DELETE", "_doc/9", &doc, 404, "/result", json!("not_found")),
+        ("PUT", "_doc/7?pipeline=p", &doc, 400, "/status", json!(400)),
+        (
+            "POST",
+            "_update/7",
+            &json!({"doc": {"n": 2}, "upsert": {"n": 2, "tag": "x"}}),
+            201,
+            "/result",
+            json!("created"),
+        ),
+        (
+            "POST",
+            "_update/6",
+            &json!({"doc": {"n": 2}, "upsert": {"n": 1}}),
+            400,
+            "/status",
+            json!(400),
+        ),
+        (
+            "PUT",
+            "_mapping",
+            &json!({"properties": {"n": {"type": "keyword"}}}),
+            400,
+            "/status",
+            json!(400),
+        ),
+        (
+            "PUT",
+            "_mapping",
+            &json!({"properties": {"n": {"type": "long"}, "m": {"type": "long"}}}),
+            200,
+            "/acknowledged",
+            json!(true),
+        ),
+    ] {
+        let (got, answer) = call(&app, method, &format!("/t/{path}"), body).await;
+        assert_eq!(got.as_u16(), status, "{method} {path}: {answer}");
+        assert_eq!(
+            answer.pointer(holds),
+            Some(&value),
+            "{method} {path}: {answer}"
+        );
+    }
+    let (_, body) = call(&app, "GET", "/t/_doc/7", &json!({})).await;
+    assert_eq!(body["_source"]["tag"], "x", "{body}");
+}
+
+#[tokio::test]
+async fn a_bulk_line_is_not_read_past() {
+    let (app, _dir) = app().await;
+    let bulk = async |action: Value, doc: Value| {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/_bulk")
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(format!("{action}\n{doc}\n")))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+    };
+    let doc = json!({"tag": "new"});
+    let line = json!({"index": {"_index": "t", "_id": "b", "op_type": "create"}});
+    let (_, made) = bulk(line.clone(), doc.clone()).await;
+    assert_eq!(made["items"][0]["create"]["status"], 201, "{made}");
+    let (_, again) = bulk(line, doc.clone()).await;
+    assert_eq!(again["items"][0]["create"]["status"], 409, "{again}");
+    for (key, value) in [("version", json!(3)), ("pipeline", json!("p"))] {
+        let mut line = json!({"index": {"_index": "t", "_id": "c"}});
+        line["index"][key] = value;
+        let (status, refused) = bulk(line, doc.clone()).await;
+        assert_eq!(status, 400, "{refused}");
+    }
+    let line = json!({"update": {"_index": "t", "_id": "u"}});
+    let (_, made) = bulk(
+        line,
+        json!({"doc": {"n": 1}, "upsert": {"n": 1, "tag": "x"}}),
+    )
+    .await;
+    assert_eq!(made["items"][0]["update"]["status"], 201, "{made}");
 }

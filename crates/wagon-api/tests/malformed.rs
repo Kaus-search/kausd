@@ -44,7 +44,7 @@ async fn index(app: &axum::Router, docs: &[Value]) {
     for (i, doc) in docs.iter().enumerate() {
         let uri = format!("/t/_doc/{i}?refresh=true");
         let (status, body) = call(app, "PUT", &uri, doc.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
 }
 
@@ -171,7 +171,7 @@ async fn a_clause_that_starts_after_the_document_is_no_failure() {
     for i in 0..20 {
         let t = ["fox big quick", "quick big red fox"][i % 2];
         let (status, body) = call(&app, "PUT", &format!("/t/_doc/{i}"), json!({"t": t})).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(status, StatusCode::CREATED, "{body}");
     }
     let (status, body) = call(&app, "POST", "/t/_refresh", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{body}");

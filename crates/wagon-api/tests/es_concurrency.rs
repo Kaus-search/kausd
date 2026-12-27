@@ -87,7 +87,7 @@ async fn seeded() -> Router {
         json!({"title": "first", "n": 1}),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "seed");
+    assert_eq!(st, StatusCode::CREATED, "seed");
     app
 }
 
@@ -439,6 +439,6 @@ async fn refresh_false_does_not_mean_refresh() {
         json!({"title": "three", "n": 3}),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(st, StatusCode::CREATED, "{body}");
     assert_eq!(body["result"], json!("created"));
 }

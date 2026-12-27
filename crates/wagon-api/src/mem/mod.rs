@@ -258,11 +258,10 @@ impl MemEngine {
                 Ok((Some(version), created))
             }
             WriteOp::Delete { id, if_version } => {
+                // `actual: 0` for an absent record, as the document
+                // store itself reports it.
+                let have = st.docs.get(id)?.map_or(0, |(v, _)| v);
                 if let Some(want) = *if_version {
-                    // `actual: 0` for an absent record, as the document
-                    // store itself reports it.
-                    let have = st.docs.get(id)?.map_or(0, |(v, _)| v);
-
                     if have != want {
                         return Err(WagonError::VersionConflict {
                             id: id.to_string(),
@@ -277,7 +276,8 @@ impl MemEngine {
                 if !existed && !in_store {
                     return Err(WagonError::DocNotFound(id.clone()));
                 }
-                Ok((None, false))
+                // The delete is one more change to the document.
+                Ok((Some(have + 1), false))
             }
 
             WriteOp::Counters { id, ops } => {

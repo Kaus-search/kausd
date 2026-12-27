@@ -2032,6 +2032,12 @@ fn stamp_and_apply(
         // never going to work is better not written down at all.
         let id: Option<DocId> = op_id(&op).map(str::to_string);
         let existed = id.as_ref().map(|id| ctx.docs.contains(id)).unwrap_or(false);
+        // A delete leaves nothing to read a version from. It is one more change
+        // to the document, and counts as one.
+        let deletes = match &op {
+            WriteOp::Delete { id, .. } => Some(ctx.docs.version(id) + 1).filter(|v| *v > 1),
+            _ => None,
+        };
         // A counter write never touches the document store, so `existed`
         // above cannot speak for it: the record it creates is the counter
         // row. Asked before the apply, because after it the row is always
@@ -2107,7 +2113,7 @@ fn stamp_and_apply(
         let version = id.as_ref().map(|id| ctx.docs.version(id));
         Ok(WriteAck {
             offset,
-            version: version.filter(|v| *v > 0),
+            version: deletes.or(version.filter(|v| *v > 0)),
             created: match counters_existed {
                 Some(existed) => !existed,
                 None => version.is_some() && !existed,

@@ -150,7 +150,7 @@ async fn writing_to_an_index_a_template_governs_creates_it() {
         Some(json!({"msg": "hello", "level": "info"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // The template's shard count, not the default of one.
     let (status, info) = call(&app, "GET", "/v1/indices/logs-2024", None).await;
@@ -195,7 +195,7 @@ async fn inference_still_fills_in_the_fields_a_template_does_not_name() {
         Some(json!({"msg": "hello", "level": "info", "latency_ms": 12})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     let (_, mapping) = call(&app, "GET", "/logs-2024/_mapping", None).await;
     let props = &mapping["logs-2024"]["mappings"]["properties"];
@@ -359,7 +359,7 @@ async fn an_alias_over_two_indices_writes_to_the_one_marked_and_reads_both() {
         Some(json!({"msg": "hello"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     let (_, count) = call(&app, "POST", "/logs-000002/_count", Some(json!({}))).await;
     assert_eq!(count["count"], json!(1));
     let (_, count) = call(&app, "POST", "/logs-000001/_count", Some(json!({}))).await;
@@ -663,7 +663,7 @@ async fn a_template_with_an_alias_rolls_over_end_to_end() {
         Some(json!({"level": "info"})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 
     // And the template's alias is already pointing at it.
     let (_, aliases) = call(&app, "GET", "/_alias/logs", None).await;

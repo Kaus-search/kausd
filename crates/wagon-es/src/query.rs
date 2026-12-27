@@ -823,12 +823,82 @@ fn regexp(body: &Value) -> Result<Query> {
         .as_str()
         .ok_or_else(|| bad("`regexp` needs a string pattern"))?
         .to_string();
+    if let Some(operator) = lucene_operator(&pattern, opt_str(v, "flags")) {
+        return Err(bad(format!(
+            "`regexp` on `{field}`: `{operator}` is an operator of Lucene's own in this pattern, \
+             which Wagon does not have. For the character itself write `\\{operator}`"
+        )));
+    }
     let q = Query::Regexp {
         field: field.to_string(),
-        pattern,
+        // Escaped, these two are the edges of a word to the engine that reads
+        // the pattern here, and characters to Lucene.
+        pattern: escaped_angles_plain(&pattern),
         case_insensitive: opt_bool("regexp", v, "case_insensitive")?.unwrap_or(false),
     };
     Ok(boost_wrap(q, opt_f32(v, "boost")))
+}
+
+fn escaped_angles_plain(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(angle @ ('<' | '>')) => out.push(angle),
+            next => {
+                out.push(c);
+                out.extend(next);
+            }
+        }
+    }
+    out
+}
+
+/// The first of Lucene's own regular expression operators in a pattern.
+///
+/// Elsewhere these are characters like any other. Taken for that here, the
+/// pattern would find other documents than it does in OpenSearch.
+fn lucene_operator(pattern: &str, flags: Option<&str>) -> Option<char> {
+    let on = |name: &str| {
+        flags.is_none_or(|f| {
+            f.split('|')
+                .any(|f| f.eq_ignore_ascii_case(name) || f.eq_ignore_ascii_case("ALL"))
+        })
+    };
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        let operator = match c {
+            '\\' => {
+                chars.next();
+                false
+            }
+            '[' => {
+                in_class = true;
+                false
+            }
+            ']' => {
+                in_class = false;
+                false
+            }
+            _ if in_class => false,
+            '"' => true,
+            '~' => on("COMPLEMENT"),
+            '<' => on("INTERVAL"),
+            '&' => on("INTERSECTION"),
+            '@' => on("ANYSTRING"),
+            '#' => on("EMPTY"),
+            _ => false,
+        };
+        if operator {
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn fuzzy(body: &Value) -> Result<Query> {
