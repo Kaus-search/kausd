@@ -265,6 +265,8 @@ impl DocStore for TestDocs {
         Ok(ids.iter().map(|id| state.get(id).cloned()).collect())
     }
 
+    fn writing_at(&self, _: wagon_core::LogOffset) {}
+
     fn put(
         &self,
         id: &DocId,

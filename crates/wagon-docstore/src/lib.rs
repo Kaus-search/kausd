@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use wagon_core::error::{Result, WagonError};
 use wagon_core::store::DocStore;
-use wagon_core::{DocId, Version};
+use wagon_core::{version, DocId, Version};
 
 /// Number of independent lock-protected maps the keyspace is split into.
 pub const SHARDS: usize = 64;
@@ -314,6 +314,8 @@ pub struct MemDocStore {
     committed_through: AtomicU64,
     /// The generation writes are landing in now.
     generation: AtomicU64,
+    /// See [`DocStore::writing_at`].
+    log_at: AtomicU64,
     /// Bumped on every read, to order records for eviction.
     clock: AtomicU64,
     hash: RandomState,
@@ -349,6 +351,7 @@ impl MemDocStore {
             shard_bytes: (0..SHARDS).map(|_| AtomicU64::new(0)).collect(),
             committed_through: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            log_at: AtomicU64::new(0),
             clock: AtomicU64::new(0),
         }
     }
@@ -1030,6 +1033,10 @@ impl DocStore for MemDocStore {
         Ok(out)
     }
 
+    fn writing_at(&self, offset: wagon_core::LogOffset) {
+        self.log_at.store(offset, Ordering::Release);
+    }
+
     fn put(
         &self,
         id: &DocId,
@@ -1048,17 +1055,19 @@ impl DocStore for MemDocStore {
             Some(0) => {}
             // Compare-and-set: the current version must match exactly. `actual: 0`
             // means the document is absent.
-            Some(expected) if current != expected => {
-                return Err(WagonError::VersionConflict {
+            Some(want) => version::check(want, current).map_err(|(expected, actual)| {
+                WagonError::VersionConflict {
                     id: id.clone(),
                     expected,
-                    actual: current,
-                })
-            }
-            Some(_) => {}
+                    actual,
+                }
+            })?,
         }
 
-        let version = current + 1;
+        let version = match current {
+            0 => version::first(self.log_at.load(Ordering::Acquire)),
+            _ => version::next(current),
+        };
         let (body, sample_full) = self.encode(serde_json::to_vec(&value)?)?;
         match guard.get_mut(id.as_str()) {
             Some(rec) => {

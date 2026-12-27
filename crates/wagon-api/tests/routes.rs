@@ -998,7 +998,9 @@ async fn elasticsearch_mget_answers_each_document_on_its_own() {
     let docs = body["docs"].as_array().unwrap();
     assert_eq!(docs[0]["_id"], "m2");
     assert_eq!(docs[0]["_source"], json!({"title": "title m2"}));
-    assert_eq!(docs[0]["_seq_no"], docs[0]["_version"]);
+    // The second write to the index, and the first of this document.
+    assert_eq!(docs[0]["_seq_no"], json!(2));
+    assert_eq!(docs[0]["_version"], json!(1));
     assert_eq!(
         docs[1],
         json!({"_index": "posts", "_id": "gone", "found": false})

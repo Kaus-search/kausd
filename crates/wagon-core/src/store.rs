@@ -46,8 +46,13 @@ pub trait CounterView: Send + Sync {
 pub trait DocStore: Send + Sync {
     fn get(&self, id: &DocId) -> Result<Option<(Version, serde_json::Value)>>;
     fn mget(&self, ids: &[DocId]) -> Result<Vec<Option<(Version, serde_json::Value)>>>;
+    /// The place in the write log of the write that comes next. A document it
+    /// makes takes its version from that. See [`crate::version`].
+    fn writing_at(&self, offset: crate::LogOffset);
+
     /// `if_version`: `None` upserts, `Some(0)` requires the document be absent,
-    /// `Some(v)` requires the current version to equal `v`.
+    /// `Some(v)` requires the current version to be `v`, as
+    /// [`crate::version::check`] reads it.
     fn put(
         &self,
         id: &DocId,

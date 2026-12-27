@@ -671,6 +671,10 @@ paths:
                         id: { type: string }
                         found: { type: boolean }
                         version: { type: integer, format: int64 }
+                        seq_no:
+                          type: integer
+                          format: int64
+                          description: What `_seq_no` is on the OpenSearch routes.
                         source: { type: object, additionalProperties: true }
         "400": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
@@ -894,6 +898,9 @@ components:
         (create-if-absent); any other value requires the current version to
         match (compare-and-set). A precondition that does not hold is a 409
         and changes nothing.
+
+        The version counts the writes since the document was made, so one
+        that was deleted and made again starts from 1.
 
         Honoured on `_doc`, `_update` and `DELETE _doc/{id}`. Until 1.7.0 the
         last two accepted it and ignored it, so a guarded read-modify-write

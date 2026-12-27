@@ -23,7 +23,7 @@ use std::sync::Arc;
 use wagon_core::event::UpdateOp;
 use wagon_core::query::Query;
 use wagon_core::store::DocStore;
-use wagon_core::{DocId, Document, Result, Version, WagonError};
+use wagon_core::{version, DocId, Document, Result, Version, WagonError};
 use wagon_docstore::MemDocStore;
 use wagon_index::WagonIndex;
 use wagon_ingest::{IndexSink, WagonIndexSink};
@@ -145,7 +145,7 @@ impl IndexSink for EngineSink {
             None
         };
         let version = self.docs.put(&doc.id, source, if_version)?;
-        // Version 1 means the store had no record of this id, so the index has
+        // Revision 1 means the store had no record of this id, so the index has
         // nothing to replace and the tombstone a replace writes is pure cost:
         // Tantivy keeps deletes in a queue belonging to the index that every
         // writer feeding it contends on. The store decided this under its own
@@ -157,7 +157,9 @@ impl IndexSink for EngineSink {
         // body and version both -- without which a compare-and-set against
         // an evicted document would have to refuse or guess.
         let stored_source = stored_source.as_deref();
-        if version == 1 && !self.replaying.load(std::sync::atomic::Ordering::Acquire) {
+        if version::revision(version) == 1
+            && !self.replaying.load(std::sync::atomic::Ordering::Acquire)
+        {
             self.index()
                 .index_doc_new_versioned(doc, version, stored_source)?;
         } else {
@@ -282,13 +284,13 @@ impl IndexSink for EngineSink {
             // convention for this error, and it is kept here so a client
             // sees one shape whichever path refused it.
             let have = self.docs.get(id)?.map_or(0, |(v, _)| v);
-            if have != want {
-                return Err(WagonError::VersionConflict {
+            version::check(want, have).map_err(|(expected, actual)| {
+                WagonError::VersionConflict {
                     id: id.to_string(),
-                    expected: want,
-                    actual: have,
-                });
-            }
+                    expected,
+                    actual,
+                }
+            })?;
         }
 
         self.inner.delete_doc(id, None)?;
