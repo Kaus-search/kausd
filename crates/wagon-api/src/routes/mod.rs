@@ -21,6 +21,7 @@ mod repositories;
 mod write;
 
 pub use relocation::freeze_layer;
+pub(crate) use relocation::go_by;
 
 use crate::engine::Engine;
 use crate::error::{ApiError, ApiResult};

@@ -113,9 +113,34 @@ pub async fn promote(
         )));
     }
 
-    let (engine, index, shard) = (state.engine.clone(), req.index.clone(), req.shard);
-    let outcome = super::blocking(move || engine.take_over_shards(&index, shard)).await?;
     let auth = crate::forward::Peers::authorization(&headers);
+    let (engine, index, shard) = (state.engine.clone(), req.index.clone(), req.shard);
+    // Nor beside a move of one of them, which has made its own next placement
+    // and would undo this one or be undone by it. A move that lost a node it
+    // needs gives up by itself, and one whose driver is gone is over.
+    let token = format!("promotion-{}", uuid::Uuid::new_v4());
+    if let Err(held) = state
+        .relocations
+        .hold(&index, &token, state.peers.node_id())
+    {
+        if super::relocation::still_moving(&state, &index, &held, &auth).await == Some(true) {
+            return Err(ApiError::from(wagon_core::WagonError::AlreadyExists(
+                format!(
+                    "a shard of index `{index}` is being moved (move `{}`, driven by node \
+                     `{}`). Ask again when that is done, or has given up, which it does \
+                     seconds after a node it needs is gone",
+                    held.token, held.by
+                ),
+            )));
+        }
+        state.relocations.let_go(&held.token);
+        let _ = state
+            .relocations
+            .hold(&index, &token, state.peers.node_id());
+    }
+    let outcome = super::blocking(move || engine.take_over_shards(&index, shard)).await;
+    state.relocations.let_go(&token);
+    let outcome = outcome?;
 
     // The placement changed, so every other node's copy of the schema is now
     // wrong -- including, when it comes back, the node that was demoted.
