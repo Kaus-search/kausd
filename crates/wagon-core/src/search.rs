@@ -249,6 +249,9 @@ pub enum Aggregation {
     Range {
         field: String,
         ranges: Vec<RangeBucket>,
+        /// Aggregations run over the documents in each bucket.
+        #[serde(default)]
+        aggs: BTreeMap<String, Aggregation>,
     },
     /// Exact distinct count. Wagon has the whole dataset locally, so there is no
     /// reason to approximate.
@@ -298,6 +301,9 @@ pub enum Aggregation {
         /// only the buckets that hold something.
         #[serde(default)]
         min_doc_count: u64,
+        /// Aggregations run over the documents in each bucket.
+        #[serde(default)]
+        aggs: BTreeMap<String, Aggregation>,
     },
     Filter {
         query: Box<crate::query::Query>,

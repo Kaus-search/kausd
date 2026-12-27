@@ -28,8 +28,9 @@
 //!
 //! Every value of a document counts. A document with `tags: ["a", "b"]` adds one to
 //! the `a` bucket and one to the `b` bucket, counts as two in `value_count`, and
-//! contributes both values to `stats` and `cardinality`. Its `doc_count` in a
-//! `filter` aggregation is still one: that counts documents, not values.
+//! contributes both values to `stats` and `cardinality`. A `doc_count` counts
+//! documents, whatever the bucket: a document with two values in one bucket is in
+//! it once.
 //!
 //! # Output shapes
 //!
@@ -51,6 +52,7 @@ use crate::filter::{DocPredicate, FastFieldPredicate, PredicateFactory};
 use crate::sort::CompiledSort;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use tantivy::collector::{Collector, SegmentCollector};
@@ -170,6 +172,13 @@ enum AggSpec {
         slot: usize,
         ranges: Vec<RangeBucket>,
     },
+    /// `range` with sub-aggregations. Separate for the reason
+    /// [`AggSpec::TermsNested`] is.
+    RangeNested {
+        slot: usize,
+        ranges: Vec<RangeBucket>,
+        children: AggsPlan,
+    },
     Cardinality {
         slot: usize,
         /// The inverted index whose distinct terms are this field's distinct
@@ -210,6 +219,15 @@ enum AggSpec {
         /// from a request that looks small. Failing loudly beats answering
         /// after eating the machine.
         max_buckets: usize,
+    },
+    /// `date_histogram` with sub-aggregations. Separate for the reason
+    /// [`AggSpec::TermsNested`] is.
+    DateHistogramNested {
+        slot: usize,
+        cut: wagon_core::date::Buckets,
+        min_doc_count: u64,
+        max_buckets: usize,
+        children: AggsPlan,
     },
     Filter {
         factory: Arc<dyn PredicateFactory>,
@@ -323,17 +341,34 @@ impl AggsPlan {
                 },
                 Aggregation::Terms { field, size, aggs } => {
                     let children = AggsPlan::build(aggs, with)?;
-                    children.refuse_under_terms(name)?;
+                    children.refuse_under_buckets(name, "terms")?;
                     AggSpec::TermsNested {
                         slot: (with.slot)(field)?,
                         size: *size,
                         children,
                     }
                 }
-                Aggregation::Range { field, ranges } => AggSpec::Range {
+                Aggregation::Range {
+                    field,
+                    ranges,
+                    aggs,
+                } if aggs.is_empty() => AggSpec::Range {
                     slot: (with.slot)(field)?,
                     ranges: ranges.clone(),
                 },
+                Aggregation::Range {
+                    field,
+                    ranges,
+                    aggs,
+                } => {
+                    let children = AggsPlan::build(aggs, with)?;
+                    children.refuse_under_buckets(name, "range")?;
+                    AggSpec::RangeNested {
+                        slot: (with.slot)(field)?,
+                        ranges: ranges.clone(),
+                        children,
+                    }
+                }
                 Aggregation::Cardinality { field } => AggSpec::Cardinality {
                     slot: (with.slot)(field)?,
                     dictionary: (with.dictionary)(field),
@@ -356,6 +391,7 @@ impl AggsPlan {
                     calendar,
                     offset_ms,
                     min_doc_count,
+                    aggs,
                 } => {
                     let cut = wagon_core::date::Buckets {
                         interval_ms: *interval_ms,
@@ -363,11 +399,26 @@ impl AggsPlan {
                         offset_ms: *offset_ms,
                     };
                     cut.check()?;
-                    AggSpec::DateHistogram {
-                        slot: (with.slot)(field)?,
-                        cut,
-                        min_doc_count: *min_doc_count,
-                        max_buckets: wagon_core::limits::Limits::default().max_agg_buckets,
+                    let slot = (with.slot)(field)?;
+                    let min_doc_count = *min_doc_count;
+                    let max_buckets = wagon_core::limits::Limits::default().max_agg_buckets;
+                    if aggs.is_empty() {
+                        AggSpec::DateHistogram {
+                            slot,
+                            cut,
+                            min_doc_count,
+                            max_buckets,
+                        }
+                    } else {
+                        let children = AggsPlan::build(aggs, with)?;
+                        children.refuse_under_buckets(name, "date_histogram")?;
+                        AggSpec::DateHistogramNested {
+                            slot,
+                            cut,
+                            min_doc_count,
+                            max_buckets,
+                            children,
+                        }
                     }
                 }
                 Aggregation::Percentiles { field, percents } => AggSpec::Percentiles {
@@ -416,12 +467,14 @@ impl AggsPlan {
             AggSpec::TopHits { sort, .. } => sort.needs_score(),
             AggSpec::Filter { children, .. }
             | AggSpec::Filters { children, .. }
+            | AggSpec::RangeNested { children, .. }
+            | AggSpec::DateHistogramNested { children, .. }
             | AggSpec::TermsNested { children, .. } => children.needs_score(),
             _ => false,
         })
     }
 
-    /// Refuse the sub-aggregations a `terms` bucket cannot hold.
+    /// Refuse the sub-aggregations a bucket opened mid-collection cannot hold.
     ///
     /// Every aggregation here needs one accumulator per bucket, and buckets
     /// are discovered while reading documents, long after the segment reader
@@ -429,8 +482,10 @@ impl AggsPlan {
     /// `filter` and `filters`, whose predicates are compiled against the
     /// reader. Rather than keep a reader alive for the length of a
     /// collection, those two are refused by name, here, where the message can
-    /// say which aggregation and why.
-    fn refuse_under_terms(&self, parent: &str) -> Result<()> {
+    /// say which aggregation and why. A `range` knows its buckets up front and
+    /// could hold them, but not once it is itself inside a `terms`, and a rule
+    /// that depends on what is further out is harder to learn than this one.
+    fn refuse_under_buckets(&self, parent: &str, parent_kind: &str) -> Result<()> {
         for (name, spec) in &self.specs {
             let kind = match spec {
                 AggSpec::Filter { .. } => "filter",
@@ -439,8 +494,8 @@ impl AggsPlan {
             };
             return Err(WagonError::BadRequest(format!(
                 "aggregation `{parent}` cannot hold `{name}`: a `{kind}` inside \
-                 a `terms` bucket is not supported. Invert it -- put the \
-                 `terms` inside the `{kind}` -- or ask for the `{kind}` \
+                 a `{parent_kind}` bucket is not supported. Invert it -- put the \
+                 `{parent_kind}` inside the `{kind}` -- or ask for the `{kind}` \
                  alongside."
             )));
         }
@@ -448,7 +503,7 @@ impl AggsPlan {
     }
 
     /// One bucket's accumulators. Buckets appear as documents are read, so
-    /// this takes no reader: see [`AggsPlan::refuse_under_terms`].
+    /// this takes no reader: see [`AggsPlan::refuse_under_buckets`].
     fn fresh_bucket(&self, ff: &Arc<SegmentFastFields>) -> SegAggs {
         SegAggs {
             nodes: self
@@ -462,6 +517,14 @@ impl AggsPlan {
                         overflow: false,
                     },
                     AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
+                    AggSpec::RangeNested {
+                        ranges, children, ..
+                    } => children.fresh_ranges(ranges.len(), ff),
+                    AggSpec::DateHistogramNested { .. } => SegAgg::DateHistogramNested {
+                        ff: Arc::clone(ff),
+                        buckets: HashMap::new(),
+                        overflow: false,
+                    },
                     AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                     AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
                     AggSpec::DateHistogram { .. } => SegAgg::DateHistogram(HashMap::new()),
@@ -472,11 +535,16 @@ impl AggsPlan {
                     AggSpec::TopHits { size, sort } => {
                         SegAgg::TopHits(BoundedTop::new(Arc::clone(sort), *size), 0)
                     }
-                    // Refused at compile time by `refuse_under_terms`.
+                    // Refused at compile time by `refuse_under_buckets`.
                     AggSpec::Filter { .. } | AggSpec::Filters { .. } => SegAgg::ValueCount(0),
                 })
                 .collect(),
         }
+    }
+
+    /// A `range`'s buckets, which are all known before a document is read.
+    fn fresh_ranges(&self, n: usize, ff: &Arc<SegmentFastFields>) -> SegAgg {
+        SegAgg::RangeNested((0..n).map(|_| (0, self.fresh_bucket(ff))).collect())
     }
 
     fn for_segment(&self, reader: &SegmentReader, ff: &Arc<SegmentFastFields>) -> Result<SegAggs> {
@@ -490,6 +558,14 @@ impl AggsPlan {
                     overflow: false,
                 },
                 AggSpec::Range { ranges, .. } => SegAgg::Range(vec![0; ranges.len()]),
+                AggSpec::RangeNested {
+                    ranges, children, ..
+                } => children.fresh_ranges(ranges.len(), ff),
+                AggSpec::DateHistogramNested { .. } => SegAgg::DateHistogramNested {
+                    ff: Arc::clone(ff),
+                    buckets: HashMap::new(),
+                    overflow: false,
+                },
                 AggSpec::Cardinality { .. } => SegAgg::Cardinality(SegSet::default()),
                 AggSpec::ValueCount { .. } => SegAgg::ValueCount(0),
                 AggSpec::DateHistogram { .. } => SegAgg::DateHistogram(HashMap::new()),
@@ -525,10 +601,11 @@ impl AggsPlan {
 
     /// Whether this plan can count a whole segment without walking it.
     ///
-    /// An aggregation that counts *values* can: `range`, `stats` and
-    /// `value_count` each read a column and fold every value in, so the values
-    /// can be taken in column order and nothing cares which document each came
-    /// from.
+    /// An aggregation that counts *values* can: `stats` and `value_count` each
+    /// read a column and fold every value in, so the values can be taken in
+    /// column order and nothing cares which document each came from. A `range`
+    /// counts documents, and can only while no document holds two values;
+    /// [`AggsPlan::scan_all`] checks the column for that.
     ///
     /// A `terms` aggregation cannot, and this is worth being precise about. Its
     /// `doc_count` counts *documents*, so a document holding the same value
@@ -685,7 +762,9 @@ impl AggsPlan {
             .zip(self.specs.iter())
             .all(|(node, (_, spec))| match (node, spec) {
                 (SegAgg::Range(_), AggSpec::Range { slot, .. }) => {
-                    fields::has_num_column(ff, *slot)
+                    // A document with two values in one range counts once,
+                    // and a row does not say whose it is.
+                    fields::has_num_column(ff, *slot) && !fields::is_multi_valued(ff, *slot)
                 }
                 (SegAgg::Stats(_), AggSpec::Stats { slot }) => fields::has_num_column(ff, *slot),
                 // Unlike `date_histogram`, a percentile is over values and not
@@ -715,10 +794,7 @@ impl AggsPlan {
                 (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
                     fields::for_each_num_in_range(ff, *slot, docs.clone(), &mut |v| {
                         for (i, r) in ranges.iter().enumerate() {
-                            // Half-open [from, to), exactly as the walk does it.
-                            let above = r.from.map(|f| v >= f).unwrap_or(true);
-                            let below = r.to.map(|t| v < t).unwrap_or(true);
-                            if above && below {
+                            if in_range(r, v) {
                                 counts[i] += 1;
                             }
                         }
@@ -750,15 +826,12 @@ impl AggsPlan {
                     TermCounts::Ords(by_ord) => {
                         // `doc_count` is a count of documents. A document that
                         // holds the same value twice belongs to that bucket
-                        // once, so a repeat is skipped. Ordinals arrive in
-                        // order, which puts repeats next to each other and
-                        // makes remembering the last one enough.
-                        let mut last: Option<u64> = None;
+                        // once, so a repeat is skipped.
+                        let mut seen = OncePerDoc::default();
                         fields::for_each_ord(ff, *slot, doc, &mut |ord| {
-                            if last == Some(ord) {
+                            if !seen.is_new(&ord) {
                                 return;
                             }
-                            last = Some(ord);
                             if let Some(c) = by_ord.get_mut(ord as usize) {
                                 *c += 1;
                             }
@@ -766,25 +839,39 @@ impl AggsPlan {
                     }
                     TermCounts::Keys(by_key) => {
                         // As above: one document, one count per distinct value.
-                        let mut last: Option<SegKey> = None;
+                        let mut seen = OncePerDoc::default();
                         fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
-                            if last.as_ref() == Some(&k) {
-                                return;
+                            if seen.is_new(&k) {
+                                *by_key.entry(k).or_insert(0) += 1;
                             }
-                            last = Some(k.clone());
-                            *by_key.entry(k).or_insert(0) += 1;
                         });
                     }
                 },
                 (SegAgg::Range(counts), AggSpec::Range { slot, ranges }) => {
+                    let mut seen = OncePerDoc::default();
                     fields::for_each_num(ff, *slot, doc, |v| {
                         for (i, r) in ranges.iter().enumerate() {
-                            // Half-open [from, to): a value on a boundary belongs to
-                            // exactly one of two adjacent buckets, never both.
-                            let above = r.from.map(|f| v >= f).unwrap_or(true);
-                            let below = r.to.map(|t| v < t).unwrap_or(true);
-                            if above && below {
+                            if in_range(r, v) && seen.is_new(&i) {
                                 counts[i] += 1;
+                            }
+                        }
+                    });
+                }
+                (
+                    SegAgg::RangeNested(buckets),
+                    AggSpec::RangeNested {
+                        slot,
+                        ranges,
+                        children,
+                    },
+                ) => {
+                    let mut seen = OncePerDoc::default();
+                    fields::for_each_num(ff, *slot, doc, |v| {
+                        for (i, r) in ranges.iter().enumerate() {
+                            if in_range(r, v) && seen.is_new(&i) {
+                                let (count, state) = &mut buckets[i];
+                                *count += 1;
+                                children.collect(state, doc, ff, eval);
                             }
                         }
                     });
@@ -817,14 +904,40 @@ impl AggsPlan {
                     // One document counts once in a bucket even when it holds
                     // several values that floor to the same one, matching how
                     // `terms` counts documents rather than values.
-                    let mut last: Option<i64> = None;
+                    let mut seen = OncePerDoc::default();
                     fields::for_each_num(ff, *slot, doc, |v| {
                         let bucket = cut.start(v as i64);
-                        if last == Some(bucket) {
+                        if seen.is_new(&bucket) {
+                            *h.entry(bucket).or_insert(0) += 1;
+                        }
+                    });
+                }
+                (
+                    SegAgg::DateHistogramNested {
+                        ff: own_ff,
+                        buckets,
+                        overflow,
+                    },
+                    AggSpec::DateHistogramNested {
+                        slot,
+                        cut,
+                        children,
+                        ..
+                    },
+                ) => {
+                    let mut seen = OncePerDoc::default();
+                    fields::for_each_num(ff, *slot, doc, |v| {
+                        let key = cut.start(v as i64);
+                        if !seen.is_new(&key) {
                             return;
                         }
-                        last = Some(bucket);
-                        *h.entry(bucket).or_insert(0) += 1;
+                        match open_bucket(buckets, key, children, own_ff) {
+                            Some((count, state)) => {
+                                *count += 1;
+                                children.collect(state, doc, ff, eval);
+                            }
+                            None => *overflow = true,
+                        }
                     });
                 }
                 (SegAgg::Percentiles(p), AggSpec::Percentiles { slot, .. }) => {
@@ -879,27 +992,19 @@ impl AggsPlan {
                     // One count per distinct value, as the plain `terms`
                     // path does it: a document holding the same value twice
                     // belongs to that bucket once.
-                    let mut last: Option<SegKey> = None;
-                    let mut distinct: Vec<SegKey> = Vec::new();
-                    fields::for_each_seg_key(ff, *slot, doc, &mut |k| {
-                        if last.as_ref() == Some(&k) {
+                    let mut seen = OncePerDoc::default();
+                    fields::for_each_seg_key(ff, *slot, doc, &mut |key| {
+                        if !seen.is_new(&key) {
                             return;
                         }
-                        last = Some(k.clone());
-                        distinct.push(k);
-                    });
-                    for key in distinct {
-                        if !buckets.contains_key(&key) && buckets.len() >= MAX_NESTED_TERMS_BUCKETS
-                        {
-                            *overflow = true;
-                            continue;
+                        match open_bucket(buckets, key, children, own_ff) {
+                            Some((count, state)) => {
+                                *count += 1;
+                                children.collect(state, doc, ff, eval);
+                            }
+                            None => *overflow = true,
                         }
-                        let bucket = buckets
-                            .entry(key)
-                            .or_insert_with(|| (0, children.fresh_bucket(own_ff)));
-                        bucket.0 += 1;
-                        children.collect(&mut bucket.1, doc, ff, eval);
-                    }
+                    });
                 }
                 // Unreachable: state is built from this very plan.
                 _ => {}
@@ -946,7 +1051,10 @@ impl AggsPlan {
                 (AggSpec::Filter { children, .. }, AggFruit::Filter { children: f, .. }) => {
                     children.trim(f);
                 }
-                (AggSpec::Filters { children, .. }, AggFruit::Filters(buckets)) => {
+                (
+                    AggSpec::Filters { children, .. } | AggSpec::RangeNested { children, .. },
+                    AggFruit::Filters(buckets),
+                ) => {
                     for (_, f) in buckets {
                         children.trim(f);
                     }
@@ -956,9 +1064,31 @@ impl AggsPlan {
                         children.trim(f);
                     }
                 }
+                (
+                    AggSpec::DateHistogramNested { children, .. },
+                    AggFruit::DateHistogramNested { buckets, .. },
+                ) => {
+                    for (_, f) in buckets.values_mut() {
+                        children.trim(f);
+                    }
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Add these aggregations, computed from `fruits`, to a rendered bucket.
+    /// No fruits is a bucket no document fell in, and its aggregations still
+    /// answer: a chart reads the same keys from every bucket.
+    fn render_into(
+        &self,
+        mut bucket: serde_json::Value,
+        fruits: Vec<AggFruits>,
+    ) -> Result<serde_json::Value> {
+        for (name, value) in self.merge(fruits)? {
+            bucket[name] = value;
+        }
+        Ok(bucket)
     }
 
     fn render(&self, fruits: AggFruits) -> Result<BTreeMap<String, serde_json::Value>> {
@@ -968,6 +1098,117 @@ impl AggsPlan {
         }
         Ok(out)
     }
+}
+
+/// Which buckets one document has already been counted in.
+///
+/// A column holds a document's values in the order they were written, repeats
+/// included, so the same bucket can come up again with another in between. A
+/// document with a single value, which is nearly all of them, costs no
+/// allocation here.
+struct OncePerDoc<T> {
+    last: Option<T>,
+    earlier: Vec<T>,
+}
+
+impl<T> Default for OncePerDoc<T> {
+    fn default() -> Self {
+        OncePerDoc {
+            last: None,
+            earlier: Vec::new(),
+        }
+    }
+}
+
+impl<T: Clone + PartialEq> OncePerDoc<T> {
+    #[inline]
+    fn is_new(&mut self, v: &T) -> bool {
+        if self.last.as_ref() == Some(v) || self.earlier.contains(v) {
+            return false;
+        }
+        self.earlier.extend(self.last.replace(v.clone()));
+        true
+    }
+}
+
+/// Half-open `[from, to)`: a value on a boundary belongs to exactly one of two
+/// adjacent buckets, never both.
+#[inline]
+fn in_range(r: &RangeBucket, v: f64) -> bool {
+    r.from.is_none_or(|from| v >= from) && r.to.is_none_or(|to| v < to)
+}
+
+/// The bucket for `key`, opened if this is its first document. `None` once
+/// there are [`MAX_NESTED_BUCKETS`] and this would be another.
+fn open_bucket<'a, K: std::hash::Hash + Eq>(
+    buckets: &'a mut HashMap<K, (u64, SegAggs)>,
+    key: K,
+    children: &AggsPlan,
+    ff: &Arc<SegmentFastFields>,
+) -> Option<&'a mut (u64, SegAggs)> {
+    let full = buckets.len() >= MAX_NESTED_BUCKETS;
+    match buckets.entry(key) {
+        Entry::Occupied(e) => Some(e.into_mut()),
+        Entry::Vacant(_) if full => None,
+        Entry::Vacant(e) => Some(e.insert((0, children.fresh_bucket(ff)))),
+    }
+}
+
+/// The buckets a histogram answers with, in order: those holding at least
+/// `min_doc_count` documents, or every one between the first and the last when
+/// that is zero.
+fn histogram_keys(
+    cut: &wagon_core::date::Buckets,
+    min_doc_count: u64,
+    max_buckets: usize,
+    counted: impl Iterator<Item = (i64, u64)>,
+) -> Result<Vec<i64>> {
+    let mut keys: Vec<i64> = counted
+        .filter(|(_, n)| *n >= min_doc_count)
+        .map(|(k, _)| k)
+        .collect();
+    keys.sort_unstable();
+    let (Some(&first), Some(&last)) = (keys.first(), keys.last()) else {
+        return Ok(keys);
+    };
+    if min_doc_count > 0 {
+        return Ok(keys);
+    }
+    // Fill the gaps. A chart that silently omits an empty Tuesday draws a line
+    // from Monday to Wednesday, which reads as "nothing happened" rather than
+    // "nothing was recorded" -- the two look identical and mean opposite things
+    // during an outage.
+    //
+    // The span is finite because it runs between observed keys, never to now
+    // and never to a bound in the request, so an index holding one old document
+    // and one new one is the worst case and it is capped here.
+    let n = cut.at_most_between(first, last);
+    if n > max_buckets {
+        // Fail the search rather than answer with fewer buckets than were asked
+        // for. A truncated histogram is a chart that is wrong without looking
+        // wrong, and the client has no way to tell from the response that the
+        // tail is missing.
+        return Err(wagon_core::WagonError::TooCostly(format!(
+            "date_histogram would fill {n} buckets between {first} and {last}, over the \
+             limit of {max_buckets}. Widen the interval, or set min_doc_count to 1 to \
+             return only the buckets that hold something"
+        )));
+    }
+    Ok(std::iter::successors(Some(first), |at| Some(cut.next(*at)))
+        .take_while(|at| *at <= last)
+        .collect())
+}
+
+/// Refuse to answer from buckets that stopped being opened part way.
+fn refuse_overflow(kind: &str, overflow: bool, instead: &str) -> Result<()> {
+    if !overflow {
+        return Ok(());
+    }
+    Err(WagonError::BadRequest(format!(
+        "a `{kind}` aggregation with sub-aggregations opened more than \
+         {MAX_NESTED_BUCKETS} buckets. Each bucket carries its own accumulators, \
+         so {instead}."
+    )))
 }
 
 /// Fill in each candidate's document id from its segment-local ordinal.
@@ -1017,33 +1258,28 @@ impl AggSpec {
             AggSpec::Stats { .. } => AggFruit::Stats(StatsAcc::default()),
             AggSpec::Filter { children, .. } => AggFruit::Filter {
                 doc_count: 0,
-                children: AggFruits(
-                    children
-                        .specs
-                        .iter()
-                        .map(|(_, s)| s.empty_fruit())
-                        .collect(),
-                ),
+                children: children.combine(Vec::new()),
             },
             AggSpec::Filters {
                 buckets, children, ..
             } => AggFruit::Filters(
                 buckets
                     .iter()
-                    .map(|_| {
-                        (
-                            0u64,
-                            AggFruits(
-                                children
-                                    .specs
-                                    .iter()
-                                    .map(|(_, s)| s.empty_fruit())
-                                    .collect(),
-                            ),
-                        )
-                    })
+                    .map(|_| (0, children.combine(Vec::new())))
                     .collect(),
             ),
+            AggSpec::RangeNested {
+                ranges, children, ..
+            } => AggFruit::Filters(
+                ranges
+                    .iter()
+                    .map(|_| (0, children.combine(Vec::new())))
+                    .collect(),
+            ),
+            AggSpec::DateHistogramNested { .. } => AggFruit::DateHistogramNested {
+                buckets: HashMap::new(),
+                overflow: false,
+            },
         }
     }
 
@@ -1077,15 +1313,12 @@ impl AggSpec {
                 AggSpec::TermsNested { size, children, .. },
                 AggFruit::TermsNested { buckets, overflow },
             ) => {
-                if overflow {
-                    return Err(WagonError::BadRequest(format!(
-                        "a `terms` aggregation with sub-aggregations opened more \
-                         than {MAX_NESTED_TERMS_BUCKETS} buckets. Each bucket \
-                         carries its own accumulators, so a high-cardinality \
-                         field costs memory per distinct value. Narrow the \
-                         query, or aggregate on a field with fewer values."
-                    )));
-                }
+                refuse_overflow(
+                    "terms",
+                    overflow,
+                    "a high-cardinality field costs memory per distinct value. Narrow \
+                     the query, or aggregate on a field with fewer values",
+                )?;
                 let mut ordered: Vec<(AggKey, (u64, AggFruits))> = buckets.into_iter().collect();
                 // Count descending, key ascending, exactly as the plain
                 // `terms` path orders it: two runs over the same data must
@@ -1094,13 +1327,8 @@ impl AggSpec {
                 ordered.truncate(*size);
                 let mut rendered = Vec::with_capacity(ordered.len());
                 for (key, (count, fruits)) in ordered {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("key".into(), key.to_json());
-                    obj.insert("doc_count".into(), json!(count));
-                    for (name, value) in children.merge(vec![fruits])? {
-                        obj.insert(name, value);
-                    }
-                    rendered.push(serde_json::Value::Object(obj));
+                    let bucket = json!({"key": key.to_json(), "doc_count": count});
+                    rendered.push(children.render_into(bucket, vec![fruits])?);
                 }
                 json!({ "buckets": rendered })
             }
@@ -1127,66 +1355,63 @@ impl AggSpec {
                 },
                 AggFruit::DateHistogram(counts),
             ) => {
-                let mut keys: Vec<i64> = counts.keys().copied().collect();
-                keys.sort_unstable();
-                let mut buckets = Vec::new();
-                if let (Some(&first), Some(&last)) = (keys.first(), keys.last()) {
-                    if *min_doc_count == 0 {
-                        // Fill the gaps. A chart that silently omits an empty
-                        // Tuesday draws a line from Monday to Wednesday, which
-                        // reads as "nothing happened" rather than "nothing was
-                        // recorded" -- the two look identical and mean opposite
-                        // things during an outage.
-                        //
-                        // The span is finite because it runs between observed
-                        // keys, never to now and never to a bound in the
-                        // request, so an index holding one old document and one
-                        // new one is the worst case and it is capped below.
-                        let n = cut.at_most_between(first, last);
-                        if n > *max_buckets {
-                            // Fail the search rather than answer with fewer
-                            // buckets than were asked for. A truncated
-                            // histogram is a chart that is wrong without
-                            // looking wrong, and the client has no way to tell
-                            // from the response that the tail is missing.
-                            return Err(wagon_core::WagonError::TooCostly(format!(
-                                "date_histogram would fill {n} buckets between \
-                                 {first} and {last}, over the limit \
-                                 of {max_buckets}. Widen the interval, or set \
-                                 min_doc_count to 1 to return only the buckets that \
-                                 hold something"
-                            )));
-                        }
-                        let mut at = first;
-                        while at <= last {
-                            buckets.push(json!({
-                                "key": at,
-                                "doc_count": counts.get(&at).copied().unwrap_or(0),
-                            }));
-                            at = cut.next(at);
-                        }
-                    } else {
-                        for k in keys {
-                            let n = counts[&k];
-                            if n >= *min_doc_count {
-                                buckets.push(json!({"key": k, "doc_count": n}));
-                            }
-                        }
-                    }
-                }
+                let counted = counts.iter().map(|(k, n)| (*k, *n));
+                let buckets: Vec<_> = histogram_keys(cut, *min_doc_count, *max_buckets, counted)?
+                    .into_iter()
+                    .map(|k| json!({"key": k, "doc_count": counts.get(&k).unwrap_or(&0)}))
+                    .collect();
                 json!({ "buckets": buckets })
+            }
+            (
+                AggSpec::DateHistogramNested {
+                    cut,
+                    min_doc_count,
+                    max_buckets,
+                    children,
+                    ..
+                },
+                AggFruit::DateHistogramNested {
+                    mut buckets,
+                    overflow,
+                },
+            ) => {
+                refuse_overflow(
+                    "date_histogram",
+                    overflow,
+                    "a narrow interval over a long span costs memory per bucket. Widen \
+                     the interval, or narrow the query",
+                )?;
+                let counted = buckets.iter().map(|(k, (n, _))| (*k, *n));
+                let rendered = histogram_keys(cut, *min_doc_count, *max_buckets, counted)?
+                    .into_iter()
+                    .map(|k| {
+                        let (n, fruits) = buckets.remove(&k).unzip();
+                        let bucket = json!({"key": k, "doc_count": n.unwrap_or(0)});
+                        children.render_into(bucket, fruits.into_iter().collect())
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                json!({ "buckets": rendered })
             }
             (AggSpec::Range { ranges, .. }, AggFruit::Range(counts)) => json!({
                 "buckets": ranges
                     .iter()
                     .zip(counts)
-                    .map(|(r, n)| json!({
-                        "key": r.key.clone().unwrap_or_else(|| range_key(r)),
-                        "from": r.from,
-                        "to": r.to,
-                        "doc_count": n,
-                    }))
+                    .map(|(r, n)| range_bucket(r, n))
                     .collect::<Vec<_>>()
+            }),
+            (
+                AggSpec::RangeNested {
+                    ranges, children, ..
+                },
+                AggFruit::Filters(per_bucket),
+            ) => json!({
+                "buckets": ranges
+                    .iter()
+                    .zip(per_bucket)
+                    .map(|(r, (n, fruits))| {
+                        children.render_into(range_bucket(r, n), vec![fruits])
+                    })
+                    .collect::<Result<Vec<_>>>()?
             }),
             (AggSpec::Cardinality { .. }, AggFruit::Cardinality(seen)) => {
                 json!({ "value": seen.len() })
@@ -1249,6 +1474,15 @@ impl AggSpec {
     }
 }
 
+fn range_bucket(r: &RangeBucket, doc_count: u64) -> serde_json::Value {
+    json!({
+        "key": r.key.clone().unwrap_or_else(|| range_key(r)),
+        "from": r.from,
+        "to": r.to,
+        "doc_count": doc_count,
+    })
+}
+
 fn range_key(r: &RangeBucket) -> String {
     let side = |v: Option<f64>| match v {
         Some(v) => format!("{v}"),
@@ -1300,10 +1534,16 @@ pub enum AggFruit {
         doc_count: u64,
         children: AggFruits,
     },
+    /// Buckets the request listed, by position: those of `filters`, and of a
+    /// `range` with sub-aggregations.
     Filters(Vec<(u64, AggFruits)>),
     TermsNested {
         #[serde(with = "pairs")]
         buckets: HashMap<AggKey, (u64, AggFruits)>,
+        overflow: bool,
+    },
+    DateHistogramNested {
+        buckets: HashMap<i64, (u64, AggFruits)>,
         overflow: bool,
     },
 }
@@ -1340,6 +1580,12 @@ impl AggFruits {
         out
     }
 
+    fn absorb(&mut self, other: AggFruits) {
+        for (slot, value) in self.0.iter_mut().zip(other.0) {
+            slot.merge(value);
+        }
+    }
+
     fn push_top_hits<'a>(&'a mut self, out: &mut Vec<&'a mut TopHit>) {
         for fruit in &mut self.0 {
             match fruit {
@@ -1355,8 +1601,31 @@ impl AggFruits {
                         children.push_top_hits(out);
                     }
                 }
+                AggFruit::DateHistogramNested { buckets, .. } => {
+                    for (_, children) in buckets.values_mut() {
+                        children.push_top_hits(out);
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+}
+
+/// Add one bucket's count and sub-aggregations to those already under `key`.
+fn add_bucket<K: std::hash::Hash + Eq>(
+    into: &mut HashMap<K, (u64, AggFruits)>,
+    key: K,
+    (count, fruits): (u64, AggFruits),
+) {
+    match into.entry(key) {
+        Entry::Occupied(mut e) => {
+            let (have, children) = e.get_mut();
+            *have += count;
+            children.absorb(fruits);
+        }
+        Entry::Vacant(e) => {
+            e.insert((count, fruits));
         }
     }
 }
@@ -1411,9 +1680,7 @@ impl AggFruit {
                 },
             ) => {
                 *doc_count += b_count;
-                for (slot, value) in children.0.iter_mut().zip(b_children.0) {
-                    slot.merge(value);
-                }
+                children.absorb(b_children);
             }
             (
                 AggFruit::TermsNested {
@@ -1426,26 +1693,29 @@ impl AggFruit {
                 },
             ) => {
                 *overflow |= b_overflow;
-                for (key, (count, fruits)) in b {
-                    match a.get_mut(&key) {
-                        Some((have, child)) => {
-                            *have += count;
-                            for (slot, value) in child.0.iter_mut().zip(fruits.0) {
-                                slot.merge(value);
-                            }
-                        }
-                        None => {
-                            a.insert(key, (count, fruits));
-                        }
-                    }
+                for (key, bucket) in b {
+                    add_bucket(a, key, bucket);
+                }
+            }
+            (
+                AggFruit::DateHistogramNested {
+                    buckets: a,
+                    overflow,
+                },
+                AggFruit::DateHistogramNested {
+                    buckets: b,
+                    overflow: b_overflow,
+                },
+            ) => {
+                *overflow |= b_overflow;
+                for (key, bucket) in b {
+                    add_bucket(a, key, bucket);
                 }
             }
             (AggFruit::Filters(a), AggFruit::Filters(b)) => {
                 for ((count, children), (b_count, b_children)) in a.iter_mut().zip(b) {
                     *count += b_count;
-                    for (slot, value) in children.0.iter_mut().zip(b_children.0) {
-                        slot.merge(value);
-                    }
+                    children.absorb(b_children);
                 }
             }
             _ => {}
@@ -1467,6 +1737,8 @@ impl SegAgg {
             SegAgg::Filter { .. } => "filter",
             SegAgg::Filters(_) => "filters",
             SegAgg::TermsNested { .. } => "terms",
+            SegAgg::RangeNested(_) => "range",
+            SegAgg::DateHistogramNested { .. } => "date_histogram",
         }
     }
 }
@@ -1600,16 +1872,23 @@ enum SegAgg {
         /// answer must not be returned as a whole one.
         overflow: bool,
     },
+    RangeNested(Vec<(u64, SegAggs)>),
+    /// As [`SegAgg::TermsNested`], keyed by where each bucket starts.
+    DateHistogramNested {
+        ff: Arc<SegmentFastFields>,
+        buckets: HashMap<i64, (u64, SegAggs)>,
+        overflow: bool,
+    },
 }
 
-/// How many distinct buckets one `terms`-with-sub-aggregations may open in a
-/// segment before the request is refused.
+/// How many buckets one `terms` or `date_histogram` with sub-aggregations may
+/// open in a segment before the request is refused.
 ///
-/// Plain `terms` keeps a counter per value, which is cheap enough to let run.
+/// Without them a bucket is a counter per value, which is cheap enough to let run.
 /// Sub-aggregations keep a whole accumulator set per value, so a high
 /// cardinality field turns into memory fast. Refusing is better than an
 /// out-of-memory kill, and saying the number is better than refusing quietly.
-const MAX_NESTED_TERMS_BUCKETS: usize = 65_536;
+const MAX_NESTED_BUCKETS: usize = 65_536;
 
 /// One segment's aggregation state.
 pub struct SegAggs {
@@ -1723,23 +2002,35 @@ impl AggsPlan {
                                 continue;
                             };
                             let fruits = children.harvest_segment(state, ff, eval);
-                            match out.get_mut(&key) {
-                                Some((have, child)) => {
-                                    *have += count;
-                                    for (slot, value) in child.0.iter_mut().zip(fruits.0) {
-                                        slot.merge(value);
-                                    }
-                                }
-                                None => {
-                                    out.insert(key, (count, fruits));
-                                }
-                            }
+                            add_bucket(&mut out, key, (count, fruits));
                         }
                         AggFruit::TermsNested {
                             buckets: out,
                             overflow,
                         }
                     }
+                    (SegAgg::RangeNested(buckets), AggSpec::RangeNested { children, .. }) => {
+                        AggFruit::Filters(
+                            buckets
+                                .into_iter()
+                                .map(|(n, state)| (n, children.harvest_segment(state, ff, eval)))
+                                .collect(),
+                        )
+                    }
+                    (
+                        SegAgg::DateHistogramNested {
+                            buckets, overflow, ..
+                        },
+                        AggSpec::DateHistogramNested { children, .. },
+                    ) => AggFruit::DateHistogramNested {
+                        buckets: buckets
+                            .into_iter()
+                            .map(|(key, (n, state))| {
+                                (key, (n, children.harvest_segment(state, ff, eval)))
+                            })
+                            .collect(),
+                        overflow,
+                    },
                     // `for_segment` builds one node per spec, in order, so the pairs
                     // above are exhaustive in practice.
                     (node, _) => {

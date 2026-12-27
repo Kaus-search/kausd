@@ -345,7 +345,9 @@ be sent, while the long spelling beside it worked.
 `case_insensitive`.
 
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
-`min`/`max`/`avg`/`sum`, and `terms`, `filter` and `filters` with sub-aggregations.
+`min`/`max`/`avg`/`sum`, `date_histogram`, `histogram`, `percentiles`,
+`percentile_ranks`, `top_hits`, `filter` and `filters`. Those with buckets take
+sub-aggregations.
 
 **Dynamic mapping** — a field Wagon has never heard of is added to the schema
 from the value the document carries, the first time one arrives, exactly as

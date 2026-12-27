@@ -103,19 +103,20 @@ difference:
 This section said the opposite until 1.6.0, and said it long after it stopped
 being true: it claimed there was no `date_histogram`, no `histogram`, no
 `percentiles` and no `filters`, and that sub-aggregations nested only under
-`filter`. All four exist, and `terms` carries sub-aggregations. The list below
+`filter`. All four exist, and so do sub-aggregations. The list below
 was re-checked against a running server rather than read off the source.
 
 **What transfers:** `terms`, `date_histogram`, `histogram`, `range`, `filter`,
 `filters`, `stats`, `sum`, `avg`, `min`, `max`, `value_count`, `cardinality`,
-`percentiles`, `percentile_ranks`.
+`percentiles`, `percentile_ranks`, and `top_hits` without a `sort` or `from`.
 
-**Sub-aggregations** nest under `terms`, `filter` and `filters` — so
-"revenue per category", or a `date_histogram` inside each `terms` bucket,
-translate directly. `range`, `date_histogram` and the metric aggregations do
-not take children, and say so by name rather than dropping them.
+**Sub-aggregations** nest under `terms`, `range`, `date_histogram`,
+`histogram`, `filter` and `filters` — so "revenue per category", "average per
+month", or a `date_histogram` inside each `terms` bucket, translate directly.
+One combination is refused: a `filter` or `filters` inside any of the first
+four. Put the `filter` outside.
 
-**What is refused, by name:** `top_hits`, `composite`, `date_range`,
+**What is refused, by name:** `composite`, `date_range`,
 `extended_stats`, `missing`, `significant_terms`, the geo aggregations,
 `nested` / `reverse_nested`, and every pipeline aggregation.
 

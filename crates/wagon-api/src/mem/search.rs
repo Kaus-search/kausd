@@ -13,7 +13,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_segmentation::UnicodeSegmentation;
 use wagon_core::query::{Query, ScoreMode};
-use wagon_core::search::{Aggregation, Hit, RangeBucket, SortKey};
+use wagon_core::search::{Aggregation, Hit, SortKey};
 use wagon_core::store::{CounterView, EvalContext};
 use wagon_core::{Document, Result, Value, WagonError};
 
@@ -737,6 +737,19 @@ fn compare_order(a: &Hit, b: &Hit, sort: &[SortKey]) -> Ordering {
     Ordering::Equal
 }
 
+/// A bucket's own numbers, with its sub-aggregations over `members` added.
+fn with_sub_aggs(
+    mut bucket: serde_json::Value,
+    aggs: &BTreeMap<String, Aggregation>,
+    members: &[(&Document, f32)],
+    matcher: &Matcher<'_>,
+) -> Result<serde_json::Value> {
+    for (name, agg) in aggs {
+        bucket[name] = aggregate(name, agg, members, matcher)?;
+    }
+    Ok(bucket)
+}
+
 /// Compute one aggregation over the matched documents.
 pub fn aggregate(
     name: &str,
@@ -744,19 +757,18 @@ pub fn aggregate(
     docs: &[(&Document, f32)],
     matcher: &Matcher<'_>,
 ) -> Result<serde_json::Value> {
+    let numbers_of = |d: &Document, field: &str| -> Vec<f64> {
+        let v = d.get(field);
+        let v = if v.is_null() {
+            matcher.counters.get(&d.id, field)
+        } else {
+            v
+        };
+        v.iter_values().filter_map(|x| x.as_f64()).collect()
+    };
     let numeric = |field: &str| -> Vec<f64> {
         docs.iter()
-            .flat_map(|(d, _)| {
-                let v = d.get(field);
-                let v = if v.is_null() {
-                    matcher.counters.get(&d.id, field)
-                } else {
-                    v
-                };
-                v.iter_values()
-                    .filter_map(|x| x.as_f64())
-                    .collect::<Vec<_>>()
-            })
+            .flat_map(|(d, _)| numbers_of(d, field))
             .collect()
     };
     tracing::trace!(agg = name, "computing aggregation");
@@ -786,6 +798,7 @@ pub fn aggregate(
             calendar,
             offset_ms,
             min_doc_count,
+            aggs,
         } => {
             let cut = wagon_core::date::Buckets {
                 interval_ms: *interval_ms,
@@ -793,42 +806,34 @@ pub fn aggregate(
                 offset_ms: *offset_ms,
             };
             cut.check()?;
-            let mut counts: BTreeMap<i64, u64> = BTreeMap::new();
-            for (d, _) in docs {
+            let mut grouped: BTreeMap<i64, Vec<(&Document, f32)>> = BTreeMap::new();
+            for (d, s) in docs {
                 // One document counts once per bucket, as in the Tantivy
                 // engine: two values that floor together are one document.
-                let mut seen: Vec<i64> = Vec::new();
-                let raw = d.get(field);
-                let raw = if raw.is_null() {
-                    matcher.counters.get(&d.id, field)
-                } else {
-                    raw
-                };
-                for v in raw.iter_values().filter_map(|x| x.as_f64()) {
-                    let b = cut.start(v as i64);
-                    if !seen.contains(&b) {
-                        seen.push(b);
-                        *counts.entry(b).or_insert(0) += 1;
-                    }
+                let starts: BTreeSet<i64> = numbers_of(d, field)
+                    .into_iter()
+                    .map(|v| cut.start(v as i64))
+                    .collect();
+                for at in starts {
+                    grouped.entry(at).or_default().push((*d, *s));
+                }
+            }
+            if let (0, Some(&first), Some(&last)) = (
+                *min_doc_count,
+                grouped.keys().next(),
+                grouped.keys().next_back(),
+            ) {
+                let mut at = first;
+                while at <= last {
+                    grouped.entry(at).or_default();
+                    at = cut.next(at);
                 }
             }
             let mut buckets = Vec::new();
-            if let (Some(&first), Some(&last)) = (counts.keys().next(), counts.keys().next_back()) {
-                if *min_doc_count == 0 {
-                    let mut at = first;
-                    while at <= last {
-                        buckets.push(serde_json::json!({
-                            "key": at,
-                            "doc_count": counts.get(&at).copied().unwrap_or(0),
-                        }));
-                        at = cut.next(at);
-                    }
-                } else {
-                    for (k, n) in &counts {
-                        if *n >= *min_doc_count {
-                            buckets.push(serde_json::json!({"key": k, "doc_count": n}));
-                        }
-                    }
+            for (at, members) in grouped {
+                if members.len() as u64 >= *min_doc_count {
+                    let bucket = serde_json::json!({"key": at, "doc_count": members.len()});
+                    buckets.push(with_sub_aggs(bucket, aggs, &members, matcher)?);
                 }
             }
             serde_json::json!({ "buckets": buckets })
@@ -839,7 +844,9 @@ pub fn aggregate(
             // keys ordered, which makes the tie-break below deterministic.
             let mut grouped: BTreeMap<String, Vec<(&Document, f32)>> = BTreeMap::new();
             for (d, s) in docs {
-                for k in keyword_of(&d.get(field)) {
+                // A set: a document is in a bucket once however often it
+                // repeats the value.
+                for k in BTreeSet::from_iter(keyword_of(&d.get(field))) {
                     grouped.entry(k).or_default().push((*d, *s));
                 }
             }
@@ -849,38 +856,37 @@ pub fn aggregate(
             buckets.truncate(*size);
             let mut out = Vec::with_capacity(buckets.len());
             for (key, members) in buckets {
-                let mut obj = serde_json::Map::new();
-                obj.insert("doc_count".into(), serde_json::json!(members.len()));
-                obj.insert("key".into(), serde_json::json!(key));
-                for (n, a) in aggs {
-                    obj.insert(n.clone(), aggregate(n, a, &members, matcher)?);
-                }
-                out.push(serde_json::Value::Object(obj));
+                let bucket = serde_json::json!({"key": key, "doc_count": members.len()});
+                out.push(with_sub_aggs(bucket, aggs, &members, matcher)?);
             }
             serde_json::json!({ "buckets": out })
         }
-        Aggregation::Range { field, ranges } => {
-            let vals = numeric(field);
-            let buckets: Vec<_> = ranges
-                .iter()
-                .map(|r: &RangeBucket| {
-                    let count = vals
-                        .iter()
-                        .filter(|v| {
-                            r.from.map(|f| **v >= f).unwrap_or(true)
-                                && r.to.map(|t| **v < t).unwrap_or(true)
+        Aggregation::Range {
+            field,
+            ranges,
+            aggs,
+        } => {
+            let mut buckets = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                let members: Vec<(&Document, f32)> = docs
+                    .iter()
+                    .filter(|(d, _)| {
+                        numbers_of(d, field).into_iter().any(|v| {
+                            r.from.is_none_or(|from| v >= from) && r.to.is_none_or(|to| v < to)
                         })
-                        .count();
-                    let key = r.key.clone().unwrap_or_else(|| {
-                        format!(
-                            "{}-{}",
-                            r.from.map(|f| f.to_string()).unwrap_or_default(),
-                            r.to.map(|t| t.to_string()).unwrap_or_default()
-                        )
-                    });
-                    serde_json::json!({"key": key, "from": r.from, "to": r.to, "doc_count": count})
-                })
-                .collect();
+                    })
+                    .copied()
+                    .collect();
+                let side = |v: Option<f64>| v.map_or("*".to_string(), |v| v.to_string());
+                let key = r
+                    .key
+                    .clone()
+                    .unwrap_or_else(|| format!("{}-{}", side(r.from), side(r.to)));
+                let bucket = serde_json::json!({
+                    "key": key, "from": r.from, "to": r.to, "doc_count": members.len(),
+                });
+                buckets.push(with_sub_aggs(bucket, aggs, &members, matcher)?);
+            }
             serde_json::json!({ "buckets": buckets })
         }
         Aggregation::Cardinality { field } => {
@@ -943,12 +949,8 @@ pub fn aggregate(
                     kept.push((*d, *s));
                 }
             }
-            let mut sub = serde_json::Map::new();
-            sub.insert("doc_count".into(), serde_json::json!(kept.len()));
-            for (n, a) in aggs {
-                sub.insert(n.clone(), aggregate(n, a, &kept, matcher)?);
-            }
-            serde_json::Value::Object(sub)
+            let bucket = serde_json::json!({"doc_count": kept.len()});
+            with_sub_aggs(bucket, aggs, &kept, matcher)?
         }
         Aggregation::Filters {
             buckets,
@@ -965,12 +967,8 @@ pub fn aggregate(
                         kept.push((*d, *s));
                     }
                 }
-                let mut sub = serde_json::Map::new();
-                sub.insert("doc_count".into(), serde_json::json!(kept.len()));
-                for (n, a) in aggs {
-                    sub.insert(n.clone(), aggregate(n, a, &kept, matcher)?);
-                }
-                rendered.push((b.key.clone(), serde_json::Value::Object(sub)));
+                let bucket = serde_json::json!({"doc_count": kept.len()});
+                rendered.push((b.key.clone(), with_sub_aggs(bucket, aggs, &kept, matcher)?));
             }
             if *anonymous {
                 serde_json::json!({

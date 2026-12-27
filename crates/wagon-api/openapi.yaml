@@ -1082,11 +1082,24 @@ components:
       required: [type]
       description: |
         Discriminated by `type`: `terms`, `range`, `cardinality` (exact),
-        `value_count`, `stats`, `filter`.
+        `value_count`, `stats`, `percentiles`, `percentile_ranks`,
+        `date_histogram`, `filter`, `filters`, `top_hits`. `terms`, `range`,
+        `date_histogram`, `filter` and `filters` take `aggs` of their own.
       properties:
         type:
           type: string
-          enum: [terms, range, cardinality, value_count, stats, filter]
+          enum:
+            - terms
+            - range
+            - cardinality
+            - value_count
+            - stats
+            - percentiles
+            - percentile_ranks
+            - date_histogram
+            - filter
+            - filters
+            - top_hits
       additionalProperties: true
 
     SearchRequest:

@@ -99,6 +99,11 @@ fn agg(result: &Value) -> Value {
             out.insert("sum_other_doc_count".into(), json!(0));
         }
     }
+    match out.get_mut("buckets") {
+        Some(Value::Array(buckets)) => buckets.iter_mut().for_each(|b| *b = agg(b)),
+        Some(Value::Object(buckets)) => buckets.values_mut().for_each(|b| *b = agg(b)),
+        _ => {}
+    }
     // Sub-aggregations under a `filter` are themselves bucket lists.
     let keys: Vec<String> = out.keys().cloned().collect();
     for k in keys {
@@ -111,6 +116,47 @@ fn agg(result: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// Give each `min`, `max`, `avg` and `sum` in a response the `value` that a
+/// client reads it from.
+///
+/// The engine answers all four with one `stats`, and only the request says
+/// which number was asked for. The rest of the `stats` stays, for callers who
+/// read those before `value` was here.
+pub fn metric_values(out: &mut Value, request: &Value) {
+    if let Some(answers) = out.get_mut("aggregations") {
+        metric_values_in(answers, request);
+    }
+}
+
+fn metric_values_in(answers: &mut Value, request: &Value) {
+    let Some(specs) = request
+        .get("aggs")
+        .or_else(|| request.get("aggregations"))
+        .and_then(Value::as_object)
+    else {
+        return;
+    };
+    for (name, spec) in specs {
+        let Some(answer) = answers.get_mut(name) else {
+            continue;
+        };
+        for metric in ["min", "max", "avg", "sum"] {
+            if spec.get(metric).is_some() {
+                answer["value"] = answer[metric].clone();
+            }
+        }
+        match answer.get_mut("buckets") {
+            Some(Value::Array(buckets)) => {
+                buckets.iter_mut().for_each(|b| metric_values_in(b, spec));
+            }
+            Some(Value::Object(buckets)) => {
+                buckets.values_mut().for_each(|b| metric_values_in(b, spec));
+            }
+            _ => metric_values_in(answer, spec),
+        }
+    }
 }
 
 /// The error envelope Elasticsearch clients read when something goes wrong.

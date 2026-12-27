@@ -1022,6 +1022,7 @@ async fn search_one(
         }
         let (resp, id) = blocking(move || engine.scroll_start(&req, ttl, deadline)).await?;
         let mut out = wagon_es::response::search(&name, &resp);
+        wagon_es::response::metric_values(&mut out, &raw);
         with_scroll_id(&mut out, &id);
         note_ignored_keys(&mut out, &ignored);
         return Ok(out);
@@ -1050,6 +1051,7 @@ async fn search_one(
         .await?
         .0;
     let mut out = wagon_es::response::search(&name, &resp);
+    wagon_es::response::metric_values(&mut out, &raw);
     if let Some(specs) = suggesters {
         let found = crate::routes::read::run_suggest(state, &index, &specs, headers).await?;
         out["suggest"] = wagon_es::suggest::render(&specs, &found);

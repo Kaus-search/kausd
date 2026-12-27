@@ -632,25 +632,28 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
         .map(|a| translate_aggs(a, ctx))
         .transpose()?
         .unwrap_or_default();
-    // `terms`, `filter` and `filters` carry sub-aggregations; the rest do not.
-    // Saying which is better than dropping them, which would return buckets
-    // that silently lack their inner numbers.
-    let no_sub = |kind: &str| -> Result<()> {
-        if sub.is_empty() {
-            Ok(())
-        } else {
-            Err(bad(format!(
-                "aggregation `{name}`: Wagon nests sub-aggregations under `terms`, `filter` \
-                 and `filters`, not under `{kind}`. Put the `{kind}` inside a `terms` \
-                 bucket instead, or ask for it alongside as a second aggregation"
-            )))
-        }
-    };
-
     let (kind, body) = obj
         .iter()
         .find(|(k, _)| k.as_str() != "aggs" && k.as_str() != "aggregations")
         .ok_or_else(|| bad(format!("aggregation `{name}` names no type")))?;
+
+    // Only an aggregation with buckets can hold others. Refused rather than
+    // dropped, which would answer without numbers that were asked for.
+    const BUCKETS: [&str; 6] = [
+        "terms",
+        "range",
+        "date_histogram",
+        "histogram",
+        "filter",
+        "filters",
+    ];
+    if !sub.is_empty() && !BUCKETS.contains(&kind.as_str()) {
+        return Err(bad(format!(
+            "aggregation `{name}`: `{kind}` has no buckets to hold sub-aggregations. Put them \
+             beside it, or under one of {}",
+            BUCKETS.join(", ")
+        )));
+    }
 
     let field = |b: &Value| -> Result<String> {
         b.get("field")
@@ -665,12 +668,9 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             size: body.get("size").and_then(Value::as_u64).unwrap_or(10) as usize,
             aggs: sub,
         }),
-        "cardinality" => {
-            no_sub("cardinality")?;
-            Ok(Aggregation::Cardinality {
-                field: field(body)?,
-            })
-        }
+        "cardinality" => Ok(Aggregation::Cardinality {
+            field: field(body)?,
+        }),
         "value_count" => Ok(Aggregation::ValueCount {
             field: field(body)?,
         }),
@@ -712,7 +712,6 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             field: field(body)?,
         }),
         "percentiles" | "percentile_ranks" => {
-            no_sub(kind.as_str())?;
             let numbers = |key: &str| -> Result<Option<Vec<f64>>> {
                 let Some(v) = body.get(key) else {
                     return Ok(None);
@@ -745,7 +744,6 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
             Ok(Aggregation::Percentiles { field, percents })
         }
         "date_histogram" | "histogram" => {
-            no_sub(kind.as_str())?;
             let calendar = body
                 .get("calendar_interval")
                 .map(|v| calendar_unit(name, v))
@@ -802,6 +800,7 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                     .get("min_doc_count")
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
+                aggs: sub,
             })
         }
         "range" => {
@@ -817,10 +816,10 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                     to: r.get("to").and_then(Value::as_f64),
                 })
                 .collect();
-            no_sub("range")?;
             Ok(Aggregation::Range {
                 field: field(body)?,
                 ranges,
+                aggs: sub,
             })
         }
         "filter" => Ok(Aggregation::Filter {
