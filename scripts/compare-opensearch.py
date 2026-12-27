@@ -108,7 +108,8 @@ def a_query(rng, depth=2):
         "range": lambda: rng.choice([
             {"n": bounds(rng, -20, 60, round)}, {"f": bounds(rng, -3, 9)}, {"i": bounds(rng, -5, 400, round)},
             {"n": bounds(rng, -20, 60)}, {"tag": bounds(rng, 0, 8, lambda v: sorted(TAGS)[round(v) % len(TAGS)])},
-            {"d": bounds(rng, 1.68e9, 1.72e9, a_date(rng))}, {"d": bounds(rng, 1.68e9, 1.72e9, a_date(rng))}]),
+            {"d": bounds(rng, 1.68e9, 1.72e9, a_date(rng))}, {"d": bounds(rng, 1.68e9, 1.72e9, a_date(rng))},
+            {"b": bounds(rng, 0, 1, lambda v: v > 0.5)}]),
         "prefix": lambda: rng.choice([{"tag": rng.choice(["a", "r", "red", ""])}, {"title": "r"}]),
         "wildcard": lambda: rng.choice([{"tag": rng.choice(["a*", "*b*", "?", "r?d*", "*"])}, {"title": "*n*"}]),
         "regexp": lambda: {rng.choice(["tag", "title"]): rng.choice(["[ab]+", "r.*", "a|b", "ab?c?", "red.fox", ".*n.*"])},
@@ -189,7 +190,9 @@ def a_search(rng):
         out["aggs"] = {"a": an_aggregation(rng)}
     if rng.random() < 0.1:
         out["_source"] = rng.choice([False, ["n", "o.*"], {"includes": ["t*"], "excludes": ["tags"]}, "title"])
-    if rng.random() < 0.05 and not re.search(SCORED_ALIKE, json.dumps(out)):
+    # With `min_score`, OpenSearch counts documents that it does not find in the
+    # buckets of a `date_histogram`, and in no other aggregation.
+    if rng.random() < 0.05 and not re.search(SCORED_ALIKE + "|date_histogram", json.dumps(out)):
         out["min_score"] = 1
     if rng.random() < 0.05:
         out["post_filter"] = {"term": {"b": True}}

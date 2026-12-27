@@ -439,3 +439,28 @@ async fn a_bulk_line_is_not_read_past() {
     .await;
     assert_eq!(made["items"][0]["update"]["status"], 201, "{made}");
 }
+
+/// Any range at all on a boolean field was an internal error.
+#[tokio::test]
+async fn false_comes_before_true() {
+    let (app, _dir) = app().await;
+    let ids = async |bounds: Value| {
+        let (_, mut hits) = found(&app, &json!({"query": {"range": {"b": bounds}}})).await;
+        hits.sort_by(|a, b| a.0.cmp(&b.0));
+        hits.into_iter().map(|h| h.0).collect::<Vec<_>>()
+    };
+    // Documents 0 and 2 are true, 1 is false, and 3 does not say.
+    assert_eq!(ids(json!({"gte": true})).await, ["0", "2"]);
+    assert_eq!(ids(json!({"gt": "false"})).await, ["0", "2"]);
+    assert_eq!(ids(json!({"lt": true})).await, ["1"]);
+    assert_eq!(ids(json!({"lte": false})).await, ["1"]);
+    assert_eq!(
+        ids(json!({"gte": false, "lte": true})).await,
+        ["0", "1", "2"]
+    );
+    assert!(ids(json!({"gt": true})).await.is_empty());
+    assert!(ids(json!({"lt": false})).await.is_empty());
+    let numbers = json!({"query": {"range": {"b": {"gte": 1, "lt": 20}}}});
+    let (status, body) = call(&app, "POST", "/t/_search", &numbers).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}

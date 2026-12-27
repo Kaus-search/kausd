@@ -14,7 +14,7 @@ use wagon_expr::Expr;
 
 use wagon_index::SubField;
 
-use crate::coerce::{term_for, to_millis};
+use crate::coerce::{term_for, to_bool, to_millis};
 use crate::ctx::QueryCtx;
 use crate::guarded::{clause, excluded};
 use crate::patterns::{check_pattern_len, prefix_to_regex, wildcard_to_regex};
@@ -440,6 +440,9 @@ fn compile_range(
             "range on {field} sets both lte and lt"
         )));
     }
+    if matches!(def.ftype, FieldType::Bool) && [gte, gt, lte, lt].iter().any(Option::is_some) {
+        return bool_range(handle, def, [gte, gt, lte, lt]);
+    }
     // The inverted index holds dates to the second and the column to the
     // millisecond. A range over a fast field reads the column, and a bound cut
     // to the second would leave out the last second of a day.
@@ -472,6 +475,42 @@ fn compile_range(
         )));
     }
     Ok(Box::new(RangeQuery::new(lower, upper)))
+}
+
+/// `range` on a boolean field, where false comes before true. The column that a
+/// range is read from has no order for booleans, and asking it is an error.
+fn bool_range(
+    handle: Field,
+    def: &FieldDef,
+    [gte, gt, lte, lt]: [Option<&Value>; 4],
+) -> Result<Box<dyn TQuery>> {
+    let read = |v: Option<&Value>| match v {
+        // 20 is not true in any order.
+        Some(Value::I64(_) | Value::U64(_) | Value::F64(_)) => Err(WagonError::Query(
+            "a range on a boolean field is between true and false, not numbers".into(),
+        )),
+        v => v.map(to_bool).transpose(),
+    };
+    let (gte, gt, lte, lt) = (read(gte)?, read(gt)?, read(lte)?, read(lt)?);
+    let mut found: Vec<Box<dyn TQuery>> = Vec::new();
+    for b in [false, true] {
+        if gte.is_none_or(|v| b >= v)
+            && gt.is_none_or(|v| b & !v)
+            && lte.is_none_or(|v| b <= v)
+            && lt.is_none_or(|v| !b & v)
+        {
+            let term = Term::from_field_bool(handle, b);
+            found.push(Box::new(TermQuery::new(term, record_option(def))));
+        }
+    }
+    Ok(match found.len() {
+        0 => Box::new(EmptyQuery),
+        1 => found.remove(0),
+        _ => Box::new(ConstScoreQuery::new(
+            Box::new(BooleanQuery::union(found)),
+            1.0,
+        )),
+    })
 }
 
 /// `exists`.
