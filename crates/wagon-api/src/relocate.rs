@@ -65,10 +65,11 @@
 //! ignores; a crash after it leaves a complete shard. There is no third
 //! state, which is the same promise the snapshotter itself makes.
 
+use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -278,7 +279,7 @@ impl std::fmt::Debug for WriteTicket {
 
 impl Drop for WriteTicket {
     fn drop(&mut self) {
-        let mut inner = self.reg.inner.lock().expect("relocation lock");
+        let mut inner = self.reg.inner.lock();
         if let Some(n) = inner.inflight.get_mut(&self.index) {
             *n = n.saturating_sub(1);
             if *n == 0 {
@@ -303,7 +304,7 @@ impl Relocations {
     ///
     /// [`hold`]: Self::hold
     pub fn freeze(&self, index: &str, shard: usize, token: &str) -> Result<Option<String>> {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         let holds = inner.holds.get(index).is_some_and(|h| h.token == token);
         if let Some(held) = inner.frozen.get(index) {
             if held.token != token && held.until > Instant::now() && !holds {
@@ -328,7 +329,7 @@ impl Relocations {
 
     /// Keep the placement of `index` for one move, or say which has it.
     pub fn hold(&self, index: &str, token: &str, by: &str) -> std::result::Result<(), Hold> {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         if let Some(held) = inner.holds.get(index) {
             if held.token != token && held.until > Instant::now() {
                 return Err(held.clone());
@@ -346,14 +347,14 @@ impl Relocations {
     }
 
     pub fn let_go(&self, token: &str) {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         inner.holds.retain(|_, h| h.token != token);
     }
 
     /// The move that has the placement of `index`.
     #[must_use]
     pub fn held(&self, index: &str) -> Option<Hold> {
-        let inner = self.inner.lock().expect("relocation lock");
+        let inner = self.inner.lock();
         let held = inner.holds.get(index)?;
         (held.until > Instant::now()).then(|| held.clone())
     }
@@ -361,13 +362,13 @@ impl Relocations {
     /// Whether this node is still driving the move `token`.
     #[must_use]
     pub fn moving(&self, token: &str) -> bool {
-        let inner = self.inner.lock().expect("relocation lock");
+        let inner = self.inner.lock();
         inner.holds.values().any(|h| h.token == token)
     }
 
     #[must_use]
     pub fn is_frozen_by(&self, token: &str) -> bool {
-        let inner = self.inner.lock().expect("relocation lock");
+        let inner = self.inner.lock();
         let now = Instant::now();
         let mut frozen = inner.frozen.values();
         frozen.any(|f| f.token == token && f.until > now)
@@ -376,7 +377,7 @@ impl Relocations {
     /// Refuse writes for longer, for a move that is still running. False if
     /// they were let through already.
     pub fn keep_frozen(&self, token: &str) -> bool {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         let now = Instant::now();
         let frozen = inner.frozen.values_mut();
         match frozen
@@ -394,7 +395,7 @@ impl Relocations {
     /// Why writes to this index are being refused, if they are.
     #[must_use]
     pub fn frozen_for(&self, index: &str) -> Option<String> {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         let expired = match inner.frozen.get(index) {
             None => return None,
             Some(f) if f.until <= Instant::now() => Some(f.token.clone()),
@@ -426,7 +427,7 @@ impl Relocations {
     #[must_use]
     pub fn any_frozen(&self) -> Option<String> {
         let names: Vec<String> = {
-            let inner = self.inner.lock().expect("relocation lock");
+            let inner = self.inner.lock();
             inner.frozen.keys().cloned().collect()
         };
         names.into_iter().find_map(|name| self.frozen_for(&name))
@@ -439,7 +440,7 @@ impl Relocations {
         if let Some(why) = self.frozen_for(index) {
             return Err(why);
         }
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         if let Some(f) = inner.frozen.get(index) {
             if f.until > Instant::now() {
                 return Err(format!("index `{index}` is being relocated"));
@@ -464,7 +465,7 @@ impl Relocations {
         if let Some(why) = self.any_frozen() {
             return Err(why);
         }
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         if inner.frozen.values().any(|f| f.until > Instant::now()) {
             return Err("an index on this node is being relocated".to_string());
         }
@@ -490,13 +491,13 @@ impl Relocations {
         };
         loop {
             {
-                let inner = self.inner.lock().expect("relocation lock");
+                let inner = self.inner.lock();
                 if count(&inner) == 0 {
                     return Ok(());
                 }
             }
             if Instant::now() >= deadline {
-                let n = count(&self.inner.lock().expect("relocation lock"));
+                let n = count(&self.inner.lock());
                 return Err(WagonError::Internal(format!(
                     "{n} write(s) to index `{index}` were still running {}ms after \
                      writes were frozen for a relocation. The move is abandoned \
@@ -509,27 +510,18 @@ impl Relocations {
     }
 
     pub fn put_outgoing(&self, token: &str, out: Outgoing) {
-        self.inner
-            .lock()
-            .expect("relocation lock")
-            .outgoing
-            .insert(token.to_string(), out);
+        self.inner.lock().outgoing.insert(token.to_string(), out);
     }
 
     #[must_use]
     pub fn outgoing(&self, token: &str) -> Option<Outgoing> {
-        self.inner
-            .lock()
-            .expect("relocation lock")
-            .outgoing
-            .get(token)
-            .cloned()
+        self.inner.lock().outgoing.get(token).cloned()
     }
 
     /// Let writes through again and forget the staged copy. Returns the
     /// staging directory to delete, if there was one.
     pub fn release(&self, token: &str) -> Option<Outgoing> {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         let out = inner.outgoing.remove(token);
         inner.frozen.retain(|_, f| f.token != token);
         out
@@ -538,7 +530,7 @@ impl Relocations {
     /// Claim the right to import under this token, so two installs of one
     /// shard cannot write the same directory at once.
     pub fn start_import(&self, token: &str) -> Result<()> {
-        let mut inner = self.inner.lock().expect("relocation lock");
+        let mut inner = self.inner.lock();
         if !inner.importing.insert(token.to_string()) {
             return Err(WagonError::AlreadyExists(format!(
                 "an install for move `{token}` is already running on this node"
@@ -548,11 +540,7 @@ impl Relocations {
     }
 
     pub fn finish_import(&self, token: &str) {
-        self.inner
-            .lock()
-            .expect("relocation lock")
-            .importing
-            .remove(token);
+        self.inner.lock().importing.remove(token);
     }
 }
 

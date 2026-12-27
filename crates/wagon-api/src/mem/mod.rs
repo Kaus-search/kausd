@@ -22,10 +22,11 @@ use crate::engine::{
     WriteAck, WriteLog,
 };
 use crate::exprs::WagonExprEngine;
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use wagon_core::event::{Checkpoint, UpdateOp};
 use wagon_core::query::Query;
@@ -69,7 +70,7 @@ impl IndexState {
     /// The document as a query sees it: with its id under the name the schema
     /// gives it, which is where a sort, a `term` or an aggregation looks.
     fn with_id(&self, mut doc: Document) -> Document {
-        let name = self.schema.read().expect("schema lock").id_field.clone();
+        let name = self.schema.read().id_field.clone();
         doc.fields.insert(name, Value::Str(doc.id.to_string()));
         doc
     }
@@ -93,19 +94,19 @@ impl IndexState {
     }
 
     fn commit(&self) {
-        let snapshot = Arc::new(self.live.read().expect("live lock").clone());
-        *self.committed.write().expect("committed lock") = snapshot;
+        let snapshot = Arc::new(self.live.read().clone());
+        *self.committed.write() = snapshot;
         self.visible
             .store(self.applied.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     fn reader(&self) -> Arc<DocMap> {
-        Arc::clone(&self.committed.read().expect("committed lock"))
+        Arc::clone(&self.committed.read())
     }
 
     fn stats(&self) -> IndexStats {
         IndexStats {
-            num_docs: self.committed.read().expect("committed lock").len() as u64,
+            num_docs: self.committed.read().len() as u64,
             num_doc_store_records: self.docs.count() as u64,
             doc_store_hits: self.docs.hit_miss().0,
             doc_store_misses: self.docs.hit_miss().1,
@@ -190,7 +191,7 @@ impl MemEngine {
 
     /// Commit every index. The server's commit timer calls this.
     pub fn commit_all(&self) {
-        for st in self.indices.read().expect("indices lock").values() {
+        for st in self.indices.read().values() {
             st.commit();
         }
     }
@@ -198,7 +199,6 @@ impl MemEngine {
     fn state(&self, index: &str) -> Result<Arc<IndexState>> {
         self.indices
             .read()
-            .expect("indices lock")
             .get(index)
             .cloned()
             .ok_or_else(|| WagonError::IndexNotFound(index.to_string()))
@@ -219,7 +219,7 @@ impl MemEngine {
                 // refuse: a failed compare-and-set must leave the index as it
                 // was. One put, so the version returned is the version stored.
                 let version = st.docs.put(&doc.id, source_json(doc), *if_version)?;
-                let mut live = st.live.write().expect("live lock");
+                let mut live = st.live.write();
                 let created = !live.contains_key(&doc.id);
                 live.insert(doc.id.clone(), st.with_id(doc.clone()));
                 Ok((Some(version), created))
@@ -230,7 +230,7 @@ impl MemEngine {
                 upsert,
                 if_version,
             } => {
-                let mut live = st.live.write().expect("live lock");
+                let mut live = st.live.write();
 
                 let (mut doc, created) = match live.get(id) {
                     Some(d) => (d.clone(), false),
@@ -271,7 +271,7 @@ impl MemEngine {
                         });
                     }
                 }
-                let existed = st.live.write().expect("live lock").remove(id).is_some();
+                let existed = st.live.write().remove(id).is_some();
                 st.counters.remove(id)?;
                 let in_store = st.docs.delete(id)?;
                 if !existed && !in_store {
@@ -290,7 +290,7 @@ impl MemEngine {
             }
             WriteOp::DeleteByQuery { query } => {
                 let victims: Vec<DocId> = {
-                    let live = st.live.read().expect("live lock");
+                    let live = st.live.read();
                     let counters = st.counters.snapshot_view();
                     let params = BTreeMap::new();
                     let m = search::Matcher {
@@ -308,7 +308,7 @@ impl MemEngine {
                     }
                     v
                 };
-                let mut live = st.live.write().expect("live lock");
+                let mut live = st.live.write();
                 for id in &victims {
                     live.remove(id);
                     let _ = st.counters.remove(id);
@@ -363,7 +363,7 @@ impl MemEngine {
             let bytes = std::fs::read(&path)?;
             let schema: IndexSchema =
                 serde_json::from_slice(&bytes).map_err(|e| WagonError::Storage(e.to_string()))?;
-            let mut g = self.indices.write().expect("indices lock");
+            let mut g = self.indices.write();
             g.entry(schema.name.clone())
                 .or_insert_with(|| Arc::new(IndexState::new(schema)));
             n += 1;
@@ -375,12 +375,12 @@ impl MemEngine {
     /// Wiring: `wagon_snapshot::LocalSnapshotter`.
     pub fn persist_all(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        for (name, st) in self.indices.read().expect("indices lock").iter() {
+        for (name, st) in self.indices.read().iter() {
             let idir = dir.join("indices").join(name);
             std::fs::create_dir_all(&idir)?;
             let dump = IndexDump {
-                schema: st.schema.read().expect("schema lock").clone(),
-                docs: st.live.read().expect("live lock").clone(),
+                schema: st.schema.read().clone(),
+                docs: st.live.read().clone(),
                 applied: st.applied.load(Ordering::SeqCst),
             };
             std::fs::write(
@@ -395,7 +395,7 @@ impl MemEngine {
             dir.join("checkpoint.json"),
             serde_json::to_vec(&cp).map_err(|e| WagonError::Storage(e.to_string()))?,
         )?;
-        *self.last_snapshot.write().expect("snapshot lock") = Some(cp);
+        *self.last_snapshot.write() = Some(cp);
         Ok(())
     }
 
@@ -414,16 +414,13 @@ impl MemEngine {
                 let dump: IndexDump = serde_json::from_slice(&bytes)
                     .map_err(|e| WagonError::Storage(e.to_string()))?;
                 let st = IndexState::new(dump.schema);
-                let name = st.schema.read().expect("schema lock").name.clone();
-                *st.live.write().expect("live lock") = dump.docs;
+                let name = st.schema.read().name.clone();
+                *st.live.write() = dump.docs;
                 st.applied.store(dump.applied, Ordering::SeqCst);
                 st.counters.load(MemCounters::restore(&idir)?.all());
                 st.docs.load(MemDocs::restore(&idir)?.all());
                 st.commit();
-                self.indices
-                    .write()
-                    .expect("indices lock")
-                    .insert(name, Arc::new(st));
+                self.indices.write().insert(name, Arc::new(st));
             }
         }
         let cp_path = dir.join("checkpoint.json");
@@ -431,7 +428,7 @@ impl MemEngine {
             let bytes = std::fs::read(cp_path)?;
             let cp: Checkpoint =
                 serde_json::from_slice(&bytes).map_err(|e| WagonError::Storage(e.to_string()))?;
-            *self.last_snapshot.write().expect("snapshot lock") = Some(cp.clone());
+            *self.last_snapshot.write() = Some(cp.clone());
             return Ok(cp);
         }
         Ok(Checkpoint::default())
@@ -507,13 +504,7 @@ impl Engine for MemEngine {
     }
 
     fn list_indices(&self) -> Result<Vec<String>> {
-        Ok(self
-            .indices
-            .read()
-            .expect("indices lock")
-            .keys()
-            .cloned()
-            .collect())
+        Ok(self.indices.read().keys().cloned().collect())
     }
 
     fn create_index(&self, schema: IndexSchema) -> Result<Created> {
@@ -531,9 +522,9 @@ impl Engine for MemEngine {
                 schema.id_field
             )));
         }
-        let mut g = self.indices.write().expect("indices lock");
+        let mut g = self.indices.write();
         if let Some(existing) = g.get(&schema.name) {
-            return if *existing.schema.read().expect("schema lock") == schema {
+            return if *existing.schema.read() == schema {
                 Ok(Created::AlreadyIdentical)
             } else {
                 Err(WagonError::AlreadyExists(format!(
@@ -558,11 +549,11 @@ impl Engine for MemEngine {
     /// are the same ones the real engine makes, so that a caller cannot find one
     /// engine stricter than the other.
     fn add_fields(&self, index: &str, fields: Vec<wagon_core::schema::FieldDef>) -> Result<()> {
-        let guard = self.indices.read().expect("indices lock");
+        let guard = self.indices.read();
         let entry = guard
             .get(index)
             .ok_or_else(|| WagonError::IndexNotFound(index.to_string()))?;
-        let mut schema = entry.schema.write().expect("schema lock");
+        let mut schema = entry.schema.write();
         let mut additions = Vec::new();
         for f in fields {
             match schema.fields.iter().find(|e| e.name == f.name) {
@@ -585,7 +576,7 @@ impl Engine for MemEngine {
 
     fn index_info(&self, index: &str) -> Result<IndexInfo> {
         let st = self.state(index)?;
-        let schema = st.schema.read().expect("schema lock").clone();
+        let schema = st.schema.read().clone();
         Ok(IndexInfo {
             schema,
             stats: st.stats(),
@@ -595,7 +586,6 @@ impl Engine for MemEngine {
     fn delete_index(&self, index: &str) -> Result<()> {
         self.indices
             .write()
-            .expect("indices lock")
             .remove(index)
             .ok_or_else(|| WagonError::IndexNotFound(index.to_string()))?;
         if let Some(dir) = &self.data_dir {
@@ -659,7 +649,7 @@ impl Engine for MemEngine {
         let started = Instant::now();
         crate::engine::refuse_unresolved_post_filter(req)?;
         let st = self.state(&req.index)?;
-        req.check_search_after(&st.schema.read().expect("schema lock"))?;
+        req.check_search_after(&st.schema.read())?;
         let docs = st.reader();
         let counters = st.counters.snapshot_view();
         let matcher = search::Matcher {
@@ -699,7 +689,7 @@ impl Engine for MemEngine {
                     doc,
                     &req.source,
                     &req.source_exclude,
-                    &st.schema.read().expect("schema lock"),
+                    &st.schema.read(),
                 )),
                 sort_values,
                 inner_hits: Vec::new(),
@@ -739,7 +729,7 @@ impl Engine for MemEngine {
         // about a document's `_source` -- which is the whole reason this
         // engine exists.
         {
-            let schema_for_project = st.schema.read().unwrap().clone();
+            let schema_for_project = st.schema.read().clone();
             let by_id: std::collections::HashMap<String, &Document> =
                 docs.values().map(|d| (d.id.to_string(), d)).collect();
             crate::agg_source::fill_top_hits_source(&mut aggs, &|ids| {
@@ -795,7 +785,7 @@ impl Engine for MemEngine {
         let st = self.state(index)?;
         let analyzer = match (&req.field, &req.analyzer) {
             (Some(f), _) => {
-                let schema = st.schema.read().expect("schema lock");
+                let schema = st.schema.read();
                 let def = schema
                     .field(f)
                     .ok_or_else(|| WagonError::BadRequest(format!("no such field: {f}")))?;
@@ -841,7 +831,7 @@ impl Engine for MemEngine {
         let mut out = BTreeMap::new();
         for (name, spec) in specs {
             let keyword = {
-                let schema = st.schema.read().expect("schema lock");
+                let schema = st.schema.read();
                 let def = schema
                     .field(&spec.field)
                     .ok_or_else(|| WagonError::Query(format!("no such field: {}", spec.field)))?;
@@ -918,7 +908,7 @@ impl Engine for MemEngine {
 
     fn doc_get(&self, index: &str, id: &DocId) -> Result<Option<StoredDoc>> {
         let st = self.state(index)?;
-        let schema = st.schema.read().expect("schema lock").clone();
+        let schema = st.schema.read().clone();
         Ok(st.docs.get(id)?.map(|(version, mut source)| {
             hide_unstored(&schema, &mut source);
             StoredDoc {
@@ -941,7 +931,6 @@ impl Engine for MemEngine {
         let counters = st
             .schema
             .read()
-            .expect("schema lock")
             .counters
             .iter()
             .map(|def| {
@@ -960,7 +949,7 @@ impl Engine for MemEngine {
 
     fn doc_mget(&self, index: &str, ids: &[DocId]) -> Result<Vec<Option<StoredDoc>>> {
         let st = self.state(index)?;
-        let schema = st.schema.read().expect("schema lock").clone();
+        let schema = st.schema.read().clone();
         Ok(st
             .docs
             .mget(ids)?
@@ -1002,7 +991,7 @@ impl Engine for MemEngine {
 
     fn last_snapshot(&self) -> SnapshotCoverage {
         let mut coverage = SnapshotCoverage::default();
-        let last = self.last_snapshot.read().expect("snapshot lock").clone();
+        let last = self.last_snapshot.read().clone();
         coverage.add("wal", last.as_ref(), self.log.next_offset());
         coverage
     }

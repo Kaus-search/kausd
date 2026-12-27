@@ -23,9 +23,9 @@
 //! paths, so they live in memory behind a lock and are written through to one
 //! JSON file beside `aliases.json`.
 
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -106,7 +106,7 @@ impl Templates {
         // cannot represent is refused by whoever is registering it rather than
         // at the midnight when the first index matching it is written to and a
         // log shipper is the only thing awake to hear about it.
-        let mut state = self.state.write().expect("templates lock");
+        let mut state = self.state.write();
         let absent = missing_parts(&state, &body);
         if !absent.is_empty() {
             return Err(WagonError::BadRequest(format!(
@@ -122,21 +122,16 @@ impl Templates {
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
-        self.state
-            .read()
-            .expect("templates lock")
-            .templates
-            .get(name)
-            .cloned()
+        self.state.read().templates.get(name).cloned()
     }
 
     pub fn all(&self) -> BTreeMap<String, Value> {
-        self.state.read().expect("templates lock").templates.clone()
+        self.state.read().templates.clone()
     }
 
     /// Forget a template. `false` if there was none of that name.
     pub fn delete(&self, name: &str) -> Result<bool> {
-        let mut state = self.state.write().expect("templates lock");
+        let mut state = self.state.write();
         let had = state.templates.remove(name).is_some();
         if had {
             self.persist(&state)?;
@@ -160,7 +155,7 @@ impl Templates {
         }
         apply(name, &alone)?;
 
-        let mut state = self.state.write().expect("templates lock");
+        let mut state = self.state.write();
         let mut next = state.clone();
         next.components.insert(name.to_string(), body);
         for (user, template) in &next.templates {
@@ -179,22 +174,18 @@ impl Templates {
     }
 
     pub fn component(&self, name: &str) -> Option<Value> {
-        let state = self.state.read().expect("templates lock");
+        let state = self.state.read();
         state.components.get(name).cloned()
     }
 
     pub fn components(&self) -> BTreeMap<String, Value> {
-        self.state
-            .read()
-            .expect("templates lock")
-            .components
-            .clone()
+        self.state.read().components.clone()
     }
 
     /// Forget a component template. `false` if there was none of that name, and
     /// an error while an index template still needs it.
     pub fn delete_component(&self, name: &str) -> Result<bool> {
-        let mut state = self.state.write().expect("templates lock");
+        let mut state = self.state.write();
         if !state.components.contains_key(name) {
             return Ok(false);
         }
@@ -226,7 +217,7 @@ impl Templates {
     /// uncreatable until someone noticed, and an arbitrary-but-stable answer
     /// is the one that can be reasoned about afterwards.
     pub fn matching(&self, index: &str) -> Option<(String, Value)> {
-        let state = self.state.read().expect("templates lock");
+        let state = self.state.read();
         state
             .templates
             .iter()
@@ -353,6 +344,9 @@ fn validate_component(name: &str, body: &Value) -> Result<()> {
              reserved for Wagon's own paths"
         )));
     }
+    if let Some(template) = body.get("template") {
+        validate_parts(template)?;
+    }
     if !body.get("template").is_some_and(Value::is_object) {
         return Err(WagonError::BadRequest(
             "a component template needs `template`, an object holding `settings`, \
@@ -446,6 +440,19 @@ fn validate(name: &str, body: &Value) -> Result<()> {
                     .into(),
             ));
         }
+        validate_parts(t)?;
+    }
+    Ok(())
+}
+
+/// Each part of a `template` is merged and translated as an object.
+fn validate_parts(template: &Value) -> Result<()> {
+    for key in ["settings", "mappings", "aliases", "wagon"] {
+        if template.get(key).is_some_and(|part| !part.is_object()) {
+            return Err(WagonError::BadRequest(format!(
+                "`template.{key}` must be an object"
+            )));
+        }
     }
     Ok(())
 }
@@ -515,6 +522,8 @@ pub fn apply(index: &str, body: &Value) -> Result<Applied> {
     if let Some(settings) = template.get("settings") {
         for_translation["settings"] = settings.clone();
     }
+    // One stored by a version that did not look.
+    validate_parts(&template)?;
     if for_translation["mappings"].get("properties").is_none() {
         for_translation["mappings"]["properties"] = json!({});
     }

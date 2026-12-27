@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 
 use wagon_core::{IndexSchema, Result, WagonError};
 
-use crate::validate::validate;
+use crate::validate::{validate, validate_shard_count};
 
 /// Extension of a persisted schema file.
 pub const SCHEMA_FILE_EXT: &str = "json";
@@ -112,6 +112,7 @@ impl SchemaRegistry {
     /// when the caller really means "replace".
     pub fn create(&self, schema: IndexSchema) -> Result<Arc<IndexSchema>> {
         validate(&schema)?;
+        validate_shard_count(&schema)?;
         let mut guard = self.write();
         if guard.contains_key(&schema.name) {
             return Err(WagonError::AlreadyExists(schema.name.clone()));

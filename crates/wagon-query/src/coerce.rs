@@ -12,7 +12,7 @@
 //! an `i64` field, `null` anywhere) are rejected with [`WagonError::Query`].
 
 use tantivy::schema::Field;
-use tantivy::{DateTime, Term};
+use tantivy::Term;
 use wagon_core::schema::{FieldDef, FieldType};
 use wagon_core::{Result, Value, WagonError};
 
@@ -119,7 +119,7 @@ pub(crate) fn term_for(field: Field, def: &FieldDef, v: &Value) -> Result<Term> 
         FieldType::Bool => Ok(Term::from_field_bool(field, to_bool(v)?)),
         FieldType::Date => Ok(Term::from_field_date_for_search(
             field,
-            DateTime::from_timestamp_millis(to_millis(v)?),
+            wagon_index::instant(to_millis(v)?),
         )),
         FieldType::Json => Err(WagonError::Query(format!(
             "field {} is json: stored, not indexed",

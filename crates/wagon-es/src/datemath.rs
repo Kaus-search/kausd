@@ -18,7 +18,7 @@
 //! Elasticsearch does. Only fixed offsets are taken, so there is no daylight
 //! saving to get wrong.
 
-use wagon_core::date::{add_months, civil_from_days};
+use wagon_core::date::{add_months, civil_from_days, FARTHEST_MS};
 use wagon_core::{Result, WagonError};
 
 /// Which end of a range a value is, because rounding differs.
@@ -57,7 +57,7 @@ pub fn resolve_in(expr: &str, now_ms: i64, bound: Bound, offset_ms: i64) -> Resu
         },
     };
 
-    Ok(apply(local, math, bound, expr)? - offset_ms)
+    Ok(apply(local, math, bound, expr)?.saturating_sub(offset_ms))
 }
 
 /// True when a value looks like date math rather than a plain instant.
@@ -81,7 +81,7 @@ fn anchor(s: &str, bound: Bound, offset_ms: i64) -> Result<i64> {
     // as milliseconds they would be two seconds into 1970.
     let year = s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
     if let (false, Ok(ms)) = (year, s.parse::<i64>()) {
-        return Ok(ms + offset_ms);
+        return Ok(ms.saturating_add(offset_ms));
     }
     let at = wagon_core::date::parse_iso(s)?;
     let local = match bound {
@@ -120,7 +120,10 @@ fn apply(mut at: i64, math: &str, bound: Bound, whole: &str) -> Result<i64> {
                     .copied()
                     .ok_or_else(|| bad(format!("{whole:?} ends without a unit")))?;
                 i += 1;
-                at = shift(at, sign * n, unit, whole)?;
+                at = within_reach(
+                    shift(within_reach(at, whole)?, sign * n, unit, whole)?,
+                    whole,
+                )?;
             }
             b'/' => {
                 i += 1;
@@ -129,7 +132,7 @@ fn apply(mut at: i64, math: &str, bound: Bound, whole: &str) -> Result<i64> {
                     .copied()
                     .ok_or_else(|| bad(format!("{whole:?} rounds to nothing")))?;
                 i += 1;
-                at = round(at, unit, bound, whole)?;
+                at = round(within_reach(at, whole)?, unit, bound, whole)?;
             }
             c if (c as char).is_whitespace() => i += 1,
             c => {
@@ -149,7 +152,26 @@ const MS_MINUTE: i64 = 60 * MS_SECOND;
 const MS_HOUR: i64 = 60 * MS_MINUTE;
 const MS_DAY: i64 = 24 * MS_HOUR;
 
+/// An instant is not moved to where the arithmetic on it would overflow.
+fn within_reach(at: i64, whole: &str) -> Result<i64> {
+    if at.saturating_abs() > FARTHEST_MS {
+        return Err(bad(format!("{whole:?} is too far away to be a date")));
+    }
+    Ok(at)
+}
+
 fn shift(at: i64, n: i64, unit: u8, whole: &str) -> Result<i64> {
+    // A month is at least 28 days, and a year is twelve of them.
+    let least = match unit {
+        b's' => MS_SECOND,
+        b'm' => MS_MINUTE,
+        b'h' | b'H' => MS_HOUR,
+        b'd' => MS_DAY,
+        b'w' => 7 * MS_DAY,
+        b'M' => 28 * MS_DAY,
+        _ => 12 * 28 * MS_DAY,
+    };
+    within_reach(n.saturating_mul(least), whole)?;
     Ok(match unit {
         b's' => at + n * MS_SECOND,
         b'm' => at + n * MS_MINUTE,

@@ -119,7 +119,11 @@ fn as_i64(v: &Value, field: &str) -> Result<i64> {
             .as_i64()
             // A whole number that arrived as a float, which JSON does for
             // anything written `7.0`.
-            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64))
+            .or_else(|| {
+                n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && f.abs() < 9.2e18)
+                    .map(|f| f as i64)
+            })
             .ok_or_else(|| {
                 bad(format!(
                     "field `{field}` is a whole number, and {n} has a fractional part"

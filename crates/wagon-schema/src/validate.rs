@@ -51,6 +51,9 @@ use crate::sayt::sayt_subfields;
 /// Smallest commit cadence an index may ask for, in milliseconds.
 pub const MIN_COMMIT_INTERVAL_MS: u64 = 10;
 
+/// The most shards an index may have, which is where OpenSearch stops too.
+pub const MAX_SHARDS: usize = 1024;
+
 /// Longest index name, in characters.
 pub const MAX_INDEX_NAME_LEN: usize = 255;
 
@@ -61,6 +64,21 @@ pub const SORT_EXPR: &str = "_expr";
 
 fn schema_err(msg: impl Into<String>) -> WagonError {
     WagonError::Schema(msg.into())
+}
+
+/// Refuse an index of more than [`MAX_SHARDS`].
+///
+/// Every shard is an index of its own, with a writer and its threads: a number
+/// out of a typing mistake would take the node down with it. Asked only of a
+/// new index, so that one made before there was a limit still opens.
+pub fn validate_shard_count(schema: &IndexSchema) -> Result<()> {
+    if schema.shards > MAX_SHARDS {
+        return Err(schema_err(format!(
+            "an index can have at most {MAX_SHARDS} shards, got {}",
+            schema.shards
+        )));
+    }
+    Ok(())
 }
 
 /// Check a schema against every rule in this module's documentation.

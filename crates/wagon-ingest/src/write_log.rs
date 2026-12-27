@@ -25,7 +25,8 @@
 use crate::kafka::KafkaSource;
 use crate::source::EventSource;
 use crate::wal::Wal;
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use wagon_core::{LogOffset, Result, WagonError, WriteEvent};
 
 /// Where a node's write events are ordered and kept.
@@ -51,7 +52,7 @@ impl WriteLog {
     pub fn batch(&self) -> LogBatch<'_> {
         match self {
             WriteLog::Local(wal) => LogBatch::Local(wal.batch()),
-            WriteLog::Remote(kafka) => LogBatch::Remote(kafka.lock().expect("kafka log lock")),
+            WriteLog::Remote(kafka) => LogBatch::Remote(kafka.lock()),
         }
     }
 
@@ -64,7 +65,7 @@ impl WriteLog {
         match self {
             WriteLog::Local(wal) => wal.append(event),
             WriteLog::Remote(kafka) => {
-                let kafka = kafka.lock().expect("kafka log lock");
+                let kafka = kafka.lock();
                 let offsets = kafka.produce(std::slice::from_ref(event))?;
                 let offset = offsets.first().copied().ok_or_else(|| {
                     WagonError::Storage("kafka: produce returned no offset".into())
@@ -102,7 +103,7 @@ impl WriteLog {
         match self {
             WriteLog::Local(_) => Ok(None),
             WriteLog::Remote(k) => {
-                let source = k.lock().expect("kafka source lock");
+                let source = k.lock();
                 source.end_offset().map(Some)
             }
         }
@@ -116,7 +117,7 @@ impl WriteLog {
                 source.next_batch(max)
             }
             WriteLog::Remote(kafka) => {
-                let mut kafka = kafka.lock().expect("kafka log lock");
+                let mut kafka = kafka.lock();
                 kafka.seek(from)?;
                 kafka.next_batch(max)
             }
@@ -129,7 +130,7 @@ impl std::fmt::Debug for WriteLog {
         match self {
             WriteLog::Local(_) => f.write_str("WriteLog::Local"),
             WriteLog::Remote(k) => {
-                let topic = k.lock().map(|k| k.topic().to_string()).unwrap_or_default();
+                let topic = k.lock().topic().to_string();
                 write!(f, "WriteLog::Remote({topic})")
             }
         }
@@ -141,7 +142,7 @@ pub enum LogBatch<'a> {
     /// The local WAL's own batch, flushed when the run ends.
     Local(crate::wal::WalBatch<'a>),
     /// The broker connection, held for the run.
-    Remote(std::sync::MutexGuard<'a, KafkaSource>),
+    Remote(parking_lot::MutexGuard<'a, KafkaSource>),
 }
 
 impl LogBatch<'_> {

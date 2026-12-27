@@ -53,9 +53,10 @@ use crate::routes::{blocking, AppState};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wagon_core::schema::{FieldDef, ShardNodes};
 use wagon_core::{IndexSchema, LogOffset, WagonError, WriteEvent};
@@ -197,29 +198,29 @@ impl Replicas {
     /// Stop what runs in the background. It holds the engine, and the engine
     /// holds the data directory.
     pub fn stop(&self) {
-        for task in self.tasks.lock().expect("tasks lock").drain(..) {
+        for task in self.tasks.lock().drain(..) {
             task.abort();
         }
     }
 
     fn rests(&self, url: &str) -> bool {
-        let resting = self.resting.lock().expect("resting lock");
+        let resting = self.resting.lock();
         resting
             .get(url)
             .is_some_and(|until| Instant::now() < *until)
     }
 
     fn agreed_on(&self, index: &str, version: u64) -> bool {
-        self.agreed.lock().expect("agreed lock").get(index) == Some(&version)
+        self.agreed.lock().get(index) == Some(&version)
     }
 
     /// Ask the other nodes again before the next write to this index.
     pub(crate) fn ask_again(&self, index: &str) {
-        self.agreed.lock().expect("agreed lock").remove(index);
+        self.agreed.lock().remove(index);
     }
 
     pub(crate) fn track(&self, task: tokio::task::AbortHandle) {
-        let mut tasks = self.tasks.lock().expect("tasks lock");
+        let mut tasks = self.tasks.lock();
         tasks.retain(|t| !t.is_finished());
         tasks.push(task);
     }
@@ -466,7 +467,7 @@ async fn send(
         .peers
         .forward(url, path, None, body, "application/json", authorization)
         .await;
-    let mut resting = state.replicas.resting.lock().expect("resting lock");
+    let mut resting = state.replicas.resting.lock();
     let (status, bytes) = sent.inspect_err(|_| {
         if started.elapsed() >= SILENCE {
             resting.insert(url.to_string(), Instant::now() + REST);
@@ -558,7 +559,7 @@ async fn agree(state: &AppState, index: &str, authorization: Option<&str>) {
             .any(|a| matches!(a, Err(Trouble::Superseded)));
         let named = peers.iter().zip(&answers).filter(|((_, named), _)| *named);
         if !superseded && named.into_iter().all(|(_, answer)| answer.is_ok()) {
-            let mut known = state.replicas.agreed.lock().expect("agreed lock");
+            let mut known = state.replicas.agreed.lock();
             known.insert(index.to_string(), version);
             return;
         }
@@ -612,7 +613,7 @@ struct Busy<'a>(&'a Replicas, (String, String));
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.0.busy.lock().expect("busy lock").remove(&self.1);
+        self.0.busy.lock().remove(&self.1);
     }
 }
 
@@ -630,13 +631,7 @@ impl Drop for Staged<'_> {
 /// Bring a peer's copies up to date however far behind they are.
 async fn bring_back(state: &AppState, index: &str, url: &str, authorization: Option<&str>) {
     let key = (index.to_string(), url.to_string());
-    if !state
-        .replicas
-        .busy
-        .lock()
-        .expect("busy lock")
-        .insert(key.clone())
-    {
+    if !state.replicas.busy.lock().insert(key.clone()) {
         return;
     }
     let _busy = Busy(&state.replicas, key);

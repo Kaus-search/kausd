@@ -125,6 +125,34 @@ Every node has to run this version before a shard can be moved.
 `_source`**, which breaks a client that reads it. It now comes with the fields
 the index stores.
 
+### Requests that stopped the server, and answers that were wrong
+
+Found by `scripts/malformed.py`, which sends requests that are almost right and
+which CI now runs. A request that goes wrong inside the server is now answered
+with a 500 and blocks nobody else, where one such failure used to close the
+connection and could leave a lock that no later request got past.
+
+- **An index with a mistyped `number_of_shards` took the whole process down.**
+  An index can now have 1,024 shards, as in OpenSearch. One that already has
+  more still opens.
+- **An index template whose `settings`, `mappings` or `aliases` was not an
+  object** was accepted, and no index could be created until the next restart.
+- **A date before 1677 or after 2262 sorted and matched as some other date.** A
+  "never expires" of year 9999 came out as 1816. It now counts as the nearest
+  date the index can hold, so it sorts last. `_source` was right all along.
+  Documents already in an index have to be sent again.
+- A date thousands of years away, or a histogram over numbers near the largest a
+  `long` can hold, could be answered wrongly or never.
+- `exists` on `_id` was a 500. It matches every document.
+
+### Upgrading with Helm
+
+**`helm upgrade` to a new chart version was refused**, because the volume claims
+carried the version as a label and Kubernetes does not let a claim template
+change. The label is gone. Going from an earlier version to this one, delete the
+StatefulSet first with `kubectl delete statefulset <name> --cascade=orphan`,
+which leaves the pods and their data running, and then upgrade.
+
 ### Large requests
 
 **A request body over 2 MB was refused** with a 413 on every route, `_bulk`

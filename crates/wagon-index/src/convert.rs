@@ -154,7 +154,7 @@ fn add_scalar(td: &mut TantivyDocument, mapped: &MappedField, value: &Value) -> 
                     .map_err(|_| mismatch(&mapped.name, "epoch milliseconds", value))?,
                 other => return Err(mismatch(&mapped.name, "epoch milliseconds", other)),
             };
-            td.add_date(mapped.field, DateTime::from_timestamp_millis(ms));
+            td.add_date(mapped.field, instant(ms));
         }
         ValueKind::Json => {
             let obj = match value {
@@ -218,6 +218,15 @@ pub(crate) fn tantivy_to_doc(fm: &FieldMap, td: &TantivyDocument) -> Result<Docu
         doc.fields.insert(mapped.name.clone(), value);
     }
     Ok(doc)
+}
+
+/// The index holds an instant as nanoseconds in 64 bits, which reach from 1677
+/// to 2262. One beyond that is kept as the nearest it can hold: a "never" of
+/// year 9999 stays after every date that is not one. Written as it is, it would
+/// wrap around and sort among the others.
+pub fn instant(ms: i64) -> DateTime {
+    const NS: i64 = 1_000_000;
+    DateTime::from_timestamp_millis(ms.clamp(i64::MIN / NS, i64::MAX / NS))
 }
 
 /// Tantivy's owned value, viewed as a Wagon value. Dates come back as epoch

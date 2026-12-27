@@ -45,6 +45,13 @@ jobs:
       # interface for it. Left out, this job would silently stop checking
       # eight of them.
       - run: cargo test --doc --all
+      # Here and not with the release build: a debug one also stops at an
+      # overflow, which in a release one is a wrong answer nobody notices.
+      - name: malformed requests are answered, all of them
+        run: |
+          cargo build -p wagon-server
+          python3 scripts/malformed.py --seconds 45 --seed 1
+          python3 scripts/malformed.py --seconds 45
 
   # -------------------------------------------------------------------------
   # The thing the unit tests cannot tell you: that a real wagond, built from a
@@ -710,6 +717,16 @@ jobs:
                 esac
                 ;;
             esac
+
+            # A release changes the chart's version, and a StatefulSet refuses
+            # an upgrade that touches anything it treats as fixed. Rendering
+            # the chart cannot find that out.
+            before=$(kubectl -n wagon get pvc -o jsonpath='{.items[*].metadata.uid}')
+            rm -rf /tmp/next && cp -r deploy/helm/wagon /tmp/next
+            sed -i 's/^version:.*/version: 999.0.0/; s/^appVersion:.*/appVersion: "999.0.0"/' /tmp/next/Chart.yaml
+            helm upgrade wagon /tmp/next --namespace wagon --reuse-values
+            kubectl -n wagon rollout status statefulset/wagon --timeout=240s
+            test "$before" = "$(kubectl -n wagon get pvc -o jsonpath='{.items[*].metadata.uid}')"
 
             helm uninstall wagon --namespace wagon
             /tmp/kind delete cluster --name "wagon-$v"

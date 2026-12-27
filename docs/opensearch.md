@@ -410,6 +410,11 @@ calendar, so these are resolved during translation: `now` is read once per
 request, the arithmetic is UTC, and months and years go through the calendar so
 that 31 March minus one month is 28 February rather than 3 March.
 
+A date is searched and sorted to the nanosecond in 64 bits, which reaches from
+1677 to 2262. One outside that counts as the nearest end, so a "never expires"
+of year 9999 sorts after every real date, and two dates past the same end are
+equal. `_source` keeps the date that was sent.
+
 The rounding is not symmetric, and that matters. `/h` means "rounded to the
 hour", and which end depends on which bound it is: `"gte": "now/h"` is the first
 millisecond of this hour, `"lte": "now/h"` is its last. Written together they
