@@ -31,18 +31,13 @@ difference: `filter` clauses in Wagon score **exactly zero** (they are wrapped
 in a zero-boost constant-score query), and `script_filter` matches score `0.0`
 rather than the inner query's score.
 
-**3. No client library is tested against Wagon.** The compatibility work that
-exists is real but indirect: `GET /` reports
-`{"distribution": "wagon", "number": "7.10.2"}` so a 7.x-era client proceeds;
-the error envelope carries an `error.type`, because the Ruby client and
-Searchkick reach into it; and `PUT /{index}` tolerates the
-`{"settings": …, "mappings": …}` body shape those clients send. None of that is
-verified against a real client in CI. The differential suite
-(`crates/wagon-parity`) compares the two *engines* on 60 query shapes, writing
-each query twice — once in Wagon's dialect, once in OpenSearch's — so it proves
-the engines agree, not that the translation layer does.
+**3. Of the client libraries, one is tested.** CI runs `opensearch-py` against
+Wagon, and [opensearch.md](opensearch.md) says which others are known to work or
+not to. It also sends thousands of random searches to Wagon and to OpenSearch
+2.17.1 in OpenSearch's own dialect, and fails when an answer differs
+(`scripts/compare-opensearch.py`). What Wagon refuses is not a difference there.
 
-Budget time for a client-library spike before you budget time for the data.
+Budget time for a spike with your own client before you budget time for the data.
 
 ---
 
