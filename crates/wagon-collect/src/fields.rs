@@ -406,6 +406,21 @@ pub fn has_num_column(ff: &SegmentFastFields, slot: usize) -> bool {
     )
 }
 
+/// Whether a document can hold several values in `slot`, which a caller
+/// walking a row range cannot see: a row does not say whose it is.
+pub fn is_multi_valued(ff: &SegmentFastFields, slot: usize) -> bool {
+    let cardinality = match ff.column(slot) {
+        None | Some(FastColumn::Missing) => return false,
+        Some(FastColumn::Str(c)) => c.ords().index.get_cardinality(),
+        Some(FastColumn::I64(c)) => c.index.get_cardinality(),
+        Some(FastColumn::U64(c)) => c.index.get_cardinality(),
+        Some(FastColumn::F64(c)) => c.index.get_cardinality(),
+        Some(FastColumn::Bool(c)) => c.index.get_cardinality(),
+        Some(FastColumn::Date(c)) => c.index.get_cardinality(),
+    };
+    cardinality.is_multivalue()
+}
+
 /// Whether `slot` holds any column at all, which is what
 /// [`count_values_in_range`] needs.
 pub fn has_any_column(ff: &SegmentFastFields, slot: usize) -> bool {

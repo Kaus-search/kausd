@@ -814,6 +814,7 @@ fn range_aggregation_buckets_are_half_open() {
                         to: None,
                     },
                 ],
+                aggs: BTreeMap::new(),
             },
         )],
     );
@@ -1611,9 +1612,12 @@ mod whole_segment_scan {
     /// query matches every document, which takes the scan, and once not, which
     /// takes the per-document walk. The answers must be the same.
     fn scan_and_walk(f: &testfix::Fixture, field: &str) -> (Value2, Value2) {
+        both_ways(f, terms_on(field))
+    }
+
+    fn both_ways(f: &testfix::Fixture, aggs: BTreeMap<String, Aggregation>) -> (Value2, Value2) {
         let reader = f.reader();
         let env = expr_env(&reader, vec![], false);
-        let aggs = terms_on(field);
         let plan = Arc::new(AggsPlan::compile(&aggs, &env).unwrap());
 
         let scan = AggsCollector::new(plan.clone(), env.clone(), Arc::new(Deadline::unbounded()))
@@ -1662,6 +1666,29 @@ mod whole_segment_scan {
         let (scan, walk) = scan_and_walk(&f, "tags");
         assert_eq!(scan, walk);
         assert_ne!(scan["by"]["buckets"], json!([]));
+    }
+
+    #[test]
+    fn a_range_counts_a_document_once_either_way() {
+        let f = testfix::Fixture::default();
+        let many = [1, 20, 2].map(Value::I64).to_vec();
+        f.segment(vec![
+            testfix::doc("a", vec![("many", Value::Arr(many))]),
+            testfix::doc("b", vec![("many", Value::Arr(vec![Value::I64(3)]))]),
+        ]);
+        let low = RangeBucket {
+            key: None,
+            from: None,
+            to: Some(10.0),
+        };
+        let agg = Aggregation::Range {
+            field: "many".into(),
+            ranges: vec![low],
+            aggs: BTreeMap::new(),
+        };
+        let (scan, walk) = both_ways(&f, BTreeMap::from([("by".to_string(), agg)]));
+        assert_eq!(scan, walk);
+        assert_eq!(scan["by"]["buckets"][0]["doc_count"], 2);
     }
 
     #[test]

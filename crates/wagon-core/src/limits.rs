@@ -271,7 +271,10 @@ impl Limits {
         for agg in aggs.values() {
             let n = match agg {
                 Aggregation::Terms { size, .. } => *size,
-                Aggregation::Range { ranges, .. } => ranges.len(),
+                // Every range carries its own copy of the sub-aggregations.
+                Aggregation::Range { ranges, aggs, .. } => ranges
+                    .len()
+                    .saturating_mul(1usize.saturating_add(self.count_buckets(aggs, depth + 1)?)),
                 // A metric aggregation is one number, but `cardinality` is
                 // the expensive one on this list: it holds every distinct
                 // value seen. It is bounded by the data and not by the
@@ -293,7 +296,9 @@ impl Limits {
                 // check that actually holds; counting one here keeps a
                 // thousand histograms in one request from slipping under a
                 // limit meant to stop ten.
-                Aggregation::DateHistogram { .. } => 1,
+                Aggregation::DateHistogram { aggs, .. } => {
+                    1usize.saturating_add(self.count_buckets(aggs, depth + 1)?)
+                }
                 // Not one bucket: `size` whole documents, kept per bucket of
                 // whatever encloses it. A `top_hits` of 100 under a `terms`
                 // of 1000 is 100,000 documents held during collection, which
@@ -404,6 +409,28 @@ mod tests {
         };
         let e = Limits::default().check(&r).unwrap_err();
         assert!(e.to_string().contains("terms query"), "{e}");
+    }
+
+    #[test]
+    fn every_range_counts_its_own_sub_aggregations() {
+        let ranges = |n: usize, aggs| crate::search::Aggregation::Range {
+            field: "f".into(),
+            ranges: vec![
+                crate::search::RangeBucket {
+                    key: None,
+                    from: None,
+                    to: None,
+                };
+                n
+            ],
+            aggs,
+        };
+        let mut r = req();
+        let inner = BTreeMap::from([("in".to_string(), ranges(300, BTreeMap::new()))]);
+        r.aggs = BTreeMap::from([("out".to_string(), ranges(200, inner.clone()))]);
+        assert!(Limits::default().check(&r).is_ok());
+        r.aggs = BTreeMap::from([("out".to_string(), ranges(300, inner))]);
+        assert!(Limits::default().check(&r).is_err());
     }
 
     #[test]

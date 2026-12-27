@@ -41,6 +41,7 @@ pub fn test_schema() -> IndexSchema {
             keyword("group", true, false),
             keyword("tags", true, true),
             field("n", FieldType::I64, true, false),
+            field("many", FieldType::I64, true, true),
             field("price", FieldType::F64, true, false),
             field("flag", FieldType::Bool, true, false),
             field("ts", FieldType::Date, true, false),

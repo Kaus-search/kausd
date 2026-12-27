@@ -418,6 +418,7 @@ Tantivy's own aggregation engine is deliberately not used.
 |---|---|
 | `terms` | `{"buckets": [{"key": k, "doc_count": n}, ...]}` |
 | `range` | `{"buckets": [{"key": s, "from": f, "to": t, "doc_count": n}, ...]}` |
+| `date_histogram` | `{"buckets": [{"key": ms, "doc_count": n}, ...]}` |
 | `cardinality` | `{"value": n}` |
 | `value_count` | `{"value": n}` |
 | `stats` | `{"count", "min", "max", "sum", "avg"}` |
@@ -474,14 +475,16 @@ Caveats:
   aggregation is still one — that counts documents.
 - `stats` over no values returns `{"count": 0, "min": null, "max": null,
   "sum": 0.0, "avg": null}`, matching what the engines people migrate from return.
-- `terms`, `filter` and `filters` nest; `range` and `date_histogram` do not. A
-  `filter` inside a `terms` bucket is refused by name, because a bucket's
-  accumulators are built after the segment reader is gone and a `filter`'s
-  predicate is compiled against it -- invert it, or ask alongside. A `terms`
-  with sub-aggregations opens at most 65,536 buckets a segment and refuses
-  past that, rather than running the process out of memory quietly.
-- No calendar-interval histogram, no percentile ranks, no nested/reverse-nested,
-  no pipeline aggregations.
+- Every aggregation with buckets nests: `terms`, `range`, `date_histogram`,
+  `filter` and `filters`. A `filter` inside a `terms`, `range` or
+  `date_histogram` bucket is refused by name, because a bucket's accumulators
+  are built after the segment reader is gone and a `filter`'s predicate is
+  compiled against it -- invert it, or ask alongside. A `terms` or
+  `date_histogram` with sub-aggregations opens at most 65,536 buckets a segment
+  and refuses past that, rather than running the process out of memory quietly.
+- An empty `date_histogram` bucket, filled in because `min_doc_count` is 0,
+  carries its sub-aggregations too, with the answers they give over nothing.
+- No nested/reverse-nested, no pipeline aggregations.
 - Aggregations honour the request deadline; a search cut short returns partial
   aggregation results alongside `timed_out: true`.
 - **An index with several shards aggregates over all of them, exactly.** Each
@@ -1626,6 +1629,5 @@ No quantisation of a *stored* vector: a `dense_vector` fast field is `f32`, so a
 No phrase or completion suggester. Synonyms are query-time and single-word; a multi-word rule is refused when the index is created. Highlighting
 returns one fragment per field rather than several. No nested documents or
 parent/child joins. No percolation. No cross-index search — `/_search` with no
-index names the indices there are and refuses. No named time zone on a histogram, only a fixed offset, and
-no sub-aggregations other than under `terms`, `filter` and `filters`. No distributed
+index names the indices there are and refuses. No named time zone on a histogram, only a fixed offset. No distributed
 tracing export (there are `tracing` spans, but no OTLP exporter).

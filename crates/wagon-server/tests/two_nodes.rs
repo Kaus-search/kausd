@@ -52,7 +52,8 @@ fn schema(nodes: [&str; 4]) -> Value {
         "fields": [
             {"name": "id", "type": "keyword", "fast": true},
             {"name": "tenant", "type": "keyword", "fast": true},
-            {"name": "title", "type": "text"}
+            {"name": "title", "type": "text"},
+            {"name": "at", "type": "date", "fast": true}
         ],
         "shards": 4,
         "routing_field": "tenant",
@@ -677,7 +678,8 @@ async fn start_pair(
         "fields": [
             {"name": "id", "type": "keyword", "fast": true},
             {"name": "tenant", "type": "keyword", "fast": true},
-            {"name": "title", "type": "text"}
+            {"name": "title", "type": "text"},
+            {"name": "at", "type": "date", "fast": true}
         ],
         "shards": 4,
         "routing_field": "tenant",
@@ -1507,6 +1509,7 @@ async fn aggregations_sorting_and_counts_span_nodes() {
                 "id": format!("p{n:03}"),
                 "tenant": format!("t{}", (n * n) % 8),
                 "title": if n % 3 == 0 { "rust and more rust" } else { "a post about rust" },
+                "at": n * 3_600_000,
             }})
         })
         .collect();
@@ -1525,6 +1528,13 @@ async fn aggregations_sorting_and_counts_span_nodes() {
             "distinct": {"cardinality": {"field": "id"}},
             "rusty": {"filter": {"match": {"title": "more"}}, "aggs": {
                 "n": {"value_count": {"field": "id"}}}},
+        }}),
+        json!({"size": 0, "aggs": {
+            "days": {"date_histogram": {"field": "at", "fixed_interval": "1d"}, "aggs": {
+                "tenants": {"terms": {"field": "tenant", "size": 2}},
+                "last": {"max": {"field": "at"}}}},
+            "halves": {"range": {"field": "at", "ranges": [{"to": 1e8}, {"from": 1e8}]}, "aggs": {
+                "best": {"top_hits": {"size": 2}}}},
         }}),
         json!({"size": 9, "from": 4, "sort": [{"tenant": "desc"}, {"_id": "asc"}]}),
         json!({"size": 9, "sort": [{"tenant": "asc"}, {"_id": "desc"}],

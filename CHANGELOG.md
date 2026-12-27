@@ -44,6 +44,25 @@ them would have orphaned every existing index. These are still accepted too:
 [Moving from Kaus](docs/deployment.md#moving-from-kaus) has the steps for
 Docker, Helm and the operator.
 
+### Revenue per month, and `sum` where a client looks for it
+
+`range` and `date_histogram` buckets hold aggregations of their own, as `terms`
+buckets do, so a total or an average per month is one request. A month with no
+documents carries them too. A `filter` inside such a bucket is refused, as it is
+inside `terms`; put it outside.
+
+`min`, `max`, `avg` and `sum` on the Elasticsearch surface answer with a
+`value`. They answered with a whole `stats` and no `value`, which is the only
+key a client reads. The `stats` keys are still there.
+
+A document is counted once in a bucket, however many of its values fall there.
+`range` counted every value, and `terms` and `date_histogram` counted a document
+twice when it left a bucket and came back, as `["a", "b", "a"]` does. **Counts
+over multi-valued fields can be lower than before.**
+
+Sub-aggregations under a metric, such as `stats` or `value_count`, are refused.
+They were dropped without a word.
+
 ### Buckets of a month, and which percentile a value is
 
 `date_histogram` takes `calendar_interval`: a minute, hour, day, week, month,
