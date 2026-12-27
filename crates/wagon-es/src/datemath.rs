@@ -69,9 +69,9 @@ pub fn looks_like_math(s: &str) -> bool {
 /// An anchor: epoch milliseconds, or an ISO 8601 date or date-time. On the
 /// clock `offset_ms` ahead of UTC.
 ///
-/// A date that leaves something out is all of what it names, so the upper end
-/// of a range takes its last millisecond: `"lte": "2024-01-31"` includes the
-/// 31st, and `"gt": "2024-01-31"` starts after it.
+/// A date without a time is that whole day, so the upper end of a range takes
+/// its last millisecond: `"lte": "2024-01-31"` includes the 31st, and `"gt":
+/// "2024-01-31"` starts after it.
 fn anchor(s: &str, bound: Bound, offset_ms: i64) -> Result<i64> {
     let s = s.trim();
     if s.is_empty() {

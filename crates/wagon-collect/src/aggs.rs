@@ -35,7 +35,7 @@
 //! # Output shapes
 //!
 //! ```text
-//! terms        {"buckets": [{"key": k, "doc_count": n}, ...]}
+//! terms        {"buckets": [{"key": k, "doc_count": n}, ...], "sum_other_doc_count": n}
 //! range        {"buckets": [{"key": s, "from": f, "to": t, "doc_count": n}, ...]}
 //! cardinality  {"value": n}
 //! value_count  {"value": n}
@@ -906,7 +906,7 @@ impl AggsPlan {
                     // `terms` counts documents rather than values.
                     let mut seen = OncePerDoc::default();
                     fields::for_each_num(ff, *slot, doc, |v| {
-                        let bucket = cut.start(v as i64);
+                        let bucket = cut.start(v.floor() as i64);
                         if seen.is_new(&bucket) {
                             *h.entry(bucket).or_insert(0) += 1;
                         }
@@ -927,7 +927,7 @@ impl AggsPlan {
                 ) => {
                     let mut seen = OncePerDoc::default();
                     fields::for_each_num(ff, *slot, doc, |v| {
-                        let key = cut.start(v as i64);
+                        let key = cut.start(v.floor() as i64);
                         if !seen.is_new(&key) {
                             return;
                         }
@@ -1154,6 +1154,16 @@ fn open_bucket<'a, K: std::hash::Hash + Eq>(
     }
 }
 
+/// The answer of a `terms`, with how many documents are in the buckets that
+/// `size` cut off where there are any.
+pub fn terms_answer(buckets: Vec<serde_json::Value>, other: u64) -> serde_json::Value {
+    let mut out = json!({ "buckets": buckets });
+    if other > 0 {
+        out["sum_other_doc_count"] = json!(other);
+    }
+    out
+}
+
 /// The buckets a histogram answers with, in order: those holding at least
 /// `min_doc_count` documents, or every one between the first and the last when
 /// that is zero.
@@ -1322,13 +1332,14 @@ impl AggSpec {
                 // `terms` path orders it: two runs over the same data must
                 // agree on which of several equally common terms made the cut.
                 ordered.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+                let other: u64 = ordered.iter().skip(*size).map(|(_, (n, _))| n).sum();
                 ordered.truncate(*size);
                 let mut rendered = Vec::with_capacity(ordered.len());
                 for (key, (count, fruits)) in ordered {
                     let bucket = json!({"key": key.to_json(), "doc_count": count});
                     rendered.push(children.render_into(bucket, vec![fruits])?);
                 }
-                json!({ "buckets": rendered })
+                terms_answer(rendered, other)
             }
             (AggSpec::Terms { size, .. }, AggFruit::Terms(counts)) => {
                 let mut buckets: Vec<(AggKey, u64)> = counts.into_iter().collect();
@@ -1336,13 +1347,13 @@ impl AggSpec {
                 // key so two runs over the same data agree on which of several
                 // equally common terms made the cut.
                 buckets.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let other = buckets.iter().skip(*size).map(|(_, n)| n).sum();
                 buckets.truncate(*size);
-                json!({
-                    "buckets": buckets
-                        .into_iter()
-                        .map(|(k, n)| json!({"key": k.to_json(), "doc_count": n}))
-                        .collect::<Vec<_>>()
-                })
+                let rendered = buckets
+                    .into_iter()
+                    .map(|(k, n)| json!({"key": k.to_json(), "doc_count": n}))
+                    .collect();
+                terms_answer(rendered, other)
             }
             (
                 AggSpec::DateHistogram {

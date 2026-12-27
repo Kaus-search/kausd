@@ -70,6 +70,11 @@ pub fn functions_to_expr(functions: &[Value], score_mode: &str, ctx: &Ctx) -> Re
     Ok(match score_mode {
         "multiply" => format!("({})", joined("1.0", " * ")),
         "sum" => where_any(format!("({})", joined("0.0", " + "))),
+        // One that applies to every document is not averaged with anything, and
+        // its weight multiplies.
+        "avg" if functions.len() == 1 && functions[0].when.is_none() => {
+            format!("({})", functions[0].value)
+        }
         "avg" => {
             let weights: Vec<String> = functions
                 .iter()

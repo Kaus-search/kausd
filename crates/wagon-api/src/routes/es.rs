@@ -978,6 +978,9 @@ async fn search_one(
     // The body wins where it set the value, because it is the more specific
     // of the two and Elasticsearch resolves it the same way.
     apply_url_search_params(&mut req, &raw, params)?;
+    // OpenSearch works out no score for a search in another order, and says so.
+    let sorted = !req.sort.is_empty() && raw.get("track_scores") != Some(&json!(true));
+    let scored = !sorted || req.sort.iter().any(|k| k.field == "_score");
     if !req.search_after.is_empty() && req.sort.is_empty() {
         return Err(bad(
             "`search_after` needs a `sort`: its values are the last hit's sort values",
@@ -1059,6 +1062,14 @@ async fn search_one(
         .0;
     let mut out = wagon_es::response::search(&name, &resp);
     wagon_es::response::metric_values(&mut out, &raw);
+    if sorted {
+        out["hits"]["max_score"] = Value::Null;
+    }
+    if let (false, Some(hits)) = (scored, out["hits"]["hits"].as_array_mut()) {
+        for hit in hits {
+            hit["_score"] = Value::Null;
+        }
+    }
     if let Some(specs) = suggesters {
         let found = crate::routes::read::run_suggest(state, &index, &specs, headers).await?;
         out["suggest"] = wagon_es::suggest::render(&specs, &found);
@@ -1200,7 +1211,7 @@ fn parse_url_sort(raw: &str) -> ApiResult<Vec<wagon_core::search::SortKey>> {
                 field: field.to_string(),
                 desc,
                 expr: None,
-                missing_last: false,
+                missing_last: true,
             })
         })
         .collect()
@@ -2643,13 +2654,14 @@ fn source_param(params: &std::collections::HashMap<String, String>, key: &str) -
 /// Narrow and then remove, as Elasticsearch does: a field named in both lists
 /// is left out.
 fn filter_source(source: &mut Value, includes: &[String], excludes: &[String]) {
+    use wagon_core::names::covers;
     let Some(map) = source.as_object_mut() else {
         return;
     };
     if !includes.is_empty() {
-        map.retain(|k, _| includes.iter().any(|f| f == k));
+        map.retain(|k, _| includes.iter().any(|f| covers(f, k)));
     }
-    map.retain(|k, _| !excludes.iter().any(|f| f == k));
+    map.retain(|k, _| !excludes.iter().any(|f| covers(f, k)));
 }
 
 /// Which part of a document's source a read asked for.

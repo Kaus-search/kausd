@@ -3957,14 +3957,15 @@ fn project(
     fields: &[String],
     exclude: &[String],
 ) -> BTreeMap<String, Value> {
+    use wagon_core::names::covers;
     let serde_json::Value::Object(map) = json else {
         return BTreeMap::new();
     };
     map.into_iter()
-        .filter(|(k, _)| fields.is_empty() || fields.iter().any(|f| f == k))
+        .filter(|(k, _)| fields.is_empty() || fields.iter().any(|f| covers(f, k)))
         // After the narrowing, as in Elasticsearch: a field named in both
         // `includes` and `excludes` is left out.
-        .filter(|(k, _)| !exclude.iter().any(|e| e == k))
+        .filter(|(k, _)| !exclude.iter().any(|e| covers(e, k)))
         .map(|(k, v)| (k, serde_json::from_value(v).unwrap_or(Value::Null)))
         .collect()
 }

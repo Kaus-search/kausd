@@ -77,26 +77,20 @@ fn node(dir: &std::path::Path, id: &str, addr: &str, peers: Vec<String>) -> Conf
 /// `127.0.0.1:0` only reveals a port once it is already listening, so the
 /// ports have to be taken and let go before the nodes bind them.
 ///
-/// **Both listeners are held at once.** Taking one port, dropping it, then
-/// asking for another lets the operating system hand back the port just
-/// released -- the two nodes are then told to bind the same one, and the
-/// second fails. Holding both open until both numbers are known makes that
-/// impossible. CI caught this as a bind failure in
-/// `a_search_without_a_routing_key_asks_every_node_and_merges`.
-///
-/// What is left is the window between releasing and binding, where another
-/// process could take one. Closing that would mean passing listeners into
-/// `start`, shaping the server's API around a test; the window is a few
-/// microseconds and the same-port bug above was the one actually being hit.
+/// **From below the range the operating system hands out.** Between looking at a
+/// port and binding it, any connection another test opens can be given that
+/// port, and starting the first node takes long enough for it to happen. Every
+/// process looks in a stretch of its own, and never at one port twice.
 fn free_ports() -> (u16, u16) {
-    let a = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let b = std::net::TcpListener::bind("127.0.0.1:0").expect("another free port");
-    let ports = (
-        a.local_addr().expect("its address").port(),
-        b.local_addr().expect("its address").port(),
-    );
-    assert_ne!(ports.0, ports.1, "two live listeners cannot share a port");
-    ports
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let first = 10_000 + (std::process::id() % 200) as u16 * 100;
+    let free = || loop {
+        let port = first + NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    };
+    (free(), free())
 }
 
 /// Which tenant lands on which node, worked out the way the engine does.

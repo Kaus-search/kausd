@@ -145,6 +145,34 @@ connection and could leave a lock that no later request got past.
   `long` can hold, could be answered wrongly or never.
 - `exists` on `_id` was a 500. It matches every document.
 
+### The same answers as OpenSearch
+
+Found by `scripts/compare-opensearch.py`, which asks Wagon and a real OpenSearch
+the same random searches. CI runs it now, and the answers have to be equal. Each
+of these was answered without a word and differently.
+
+- **Which documents are found.** `"gte": 1.5` on a whole-number field was read as
+  1, and so was `"term": 1.5`. `"gt": "2024"` on a date skipped the whole year,
+  where OpenSearch takes a year or a month alone for its first day. `AUTO`
+  fuzziness allowed a typo in words of two letters, and `fuzzy` did not default
+  to it.
+- **What comes first.** Documents without the field came first in an ascending
+  sort; they come last, or first with `"missing": "_first"`, which was refused.
+- **Scores.** A `term` on a number or a date and `terms` on anything are worth 1
+  however rare the value is, and a `bool` with only `must_not` is worth 0. The 1
+  of a clause that every document matches was lost beside other clauses. A
+  `boost` around a `script_score` or `rank_feature` was ignored. A
+  `function_score` with a single `weight` and `score_mode: avg` came to 1.
+- **Shape.** `_score` is null where hits are sorted by something else. Buckets
+  carry `key_as_string` for dates and booleans, whose key is 0 or 1, and `terms`
+  says how many documents its buckets leave out in `sum_other_doc_count`.
+  `_source` takes patterns such as `o.*`.
+- **Histograms.** Values below zero fell in the bucket above theirs, and an
+  `interval` with a fraction was cut to a whole number. It is refused.
+
+The scoring and the fractions hold for `/v1` as well. An index does not have to
+be built again.
+
 ### Upgrading with Helm
 
 **`helm upgrade` to a new chart version was refused**, because the volume claims

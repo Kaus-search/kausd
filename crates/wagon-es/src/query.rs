@@ -30,9 +30,23 @@ pub struct Ctx {
     /// day, and on a keyword as those ten characters. Nothing in the request
     /// says which it is.
     pub dates: Vec<String>,
+    /// What the clauses around this one multiply its score by.
+    ///
+    /// Only a `function_score` asks. Elasticsearch applies a boost from further
+    /// out to the score such a clause starts from rather than to its result,
+    /// which is not the same thing where the two are added or one is dropped.
+    pub(crate) outer_boost: f32,
 }
 
 impl Ctx {
+    /// For the clauses inside one whose own boost is `boost`.
+    pub(crate) fn inside(&self, boost: Option<f32>) -> Ctx {
+        Ctx {
+            outer_boost: self.outer_boost * boost.unwrap_or(1.0),
+            ..self.clone()
+        }
+    }
+
     /// The clock now, for a request against this index.
     pub fn of(schema: &IndexSchema) -> Ctx {
         Ctx {
@@ -59,6 +73,7 @@ impl Default for Ctx {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0),
             dates: Vec::new(),
+            outer_boost: 1.0,
         }
     }
 }
@@ -253,6 +268,10 @@ fn opt_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str)
 }
 
+/// What `"AUTO"` means to Elasticsearch and OpenSearch: none under three letters,
+/// one edit up to five, two from six.
+const AUTO: Fuzziness = Fuzziness::Auto { low: 3, high: 6 };
+
 /// Elasticsearch's `fuzziness`: a number, or `"AUTO"`, or `"AUTO:a,b"`.
 fn fuzziness(v: &Value) -> Result<Option<Fuzziness>> {
     let f = match v.get("fuzziness") {
@@ -264,7 +283,7 @@ fn fuzziness(v: &Value) -> Result<Option<Fuzziness>> {
         other => other.to_string(),
     };
     let parsed = match text.strip_prefix("AUTO") {
-        Some("") => Some(Fuzziness::default()),
+        Some("") => Some(AUTO),
         Some(tiers) => tiers
             .strip_prefix(':')
             .and_then(|t| t.split_once(','))
@@ -834,7 +853,8 @@ fn fuzzy(body: &Value) -> Result<Query> {
     let q = Query::Fuzzy {
         field: field.to_string(),
         value,
-        fuzziness: fuzziness(v)?,
+        // `fuzzy` is `AUTO` where it does not say; `match` is not fuzzy.
+        fuzziness: Some(fuzziness(v)?.unwrap_or(AUTO)),
         // The name this clause has for it is `transpositions`; the other is
         // what `match` calls the same thing.
         transpositions: opt_bool("fuzzy", v, "transpositions")?.or(opt_bool(
@@ -908,12 +928,18 @@ fn boolean(body: &Value, ctx: &Ctx) -> Result<Query> {
             "adjust_pure_negative",
         ],
     )?;
+    let ctx = &ctx.inside(opt_f32(body, "boost"));
     let should = clauses(body.get("should"), ctx)?;
     let must = clauses(body.get("must"), ctx)?;
     let filter = clauses(body.get("filter"), ctx)?;
     let must_not = clauses(body.get("must_not"), ctx)?;
     // Resolved here, because this is where the clause count is known.
-    let required = minimum_should_match(body)?.map(|m| m.resolve(should.len()));
+    // With nothing but `must_not` there is nothing to count either, and the
+    // option says nothing.
+    let countable = !(must.is_empty() && should.is_empty() && filter.is_empty());
+    let required = minimum_should_match(body)?
+        .filter(|_| countable)
+        .map(|m| m.resolve(should.len()));
     let empty = must.is_empty() && filter.is_empty() && must_not.is_empty() && should.is_empty();
     // More than there are is not all of them: it cannot be met. The clauses
     // have been translated all the same, so what is wrong in them is said.
@@ -938,6 +964,7 @@ fn dis_max(body: &Value, ctx: &Ctx) -> Result<Query> {
         body,
         &["queries", "tie_breaker", "boost", "_name"],
     )?;
+    let ctx = &ctx.inside(opt_f32(body, "boost"));
     Ok(Query::DisMax {
         queries: clauses(body.get("queries"), ctx)?,
         tie_breaker: opt_f32(body, "tie_breaker"),
@@ -950,6 +977,11 @@ fn constant_score(body: &Value, ctx: &Ctx) -> Result<Query> {
     let inner = body
         .get("filter")
         .ok_or_else(|| bad("`constant_score` needs a `filter`"))?;
+    // No boost reaches a clause whose score is thrown away.
+    let ctx = &Ctx {
+        outer_boost: 1.0,
+        ..ctx.clone()
+    };
     Ok(Query::ConstScore {
         query: Box::new(translate_query_at(inner, ctx)?),
         boost: opt_f32(body, "boost"),
@@ -976,6 +1008,7 @@ fn boosting(body: &Value, ctx: &Ctx) -> Result<Query> {
     let negative_boost = opt_f32(body, "negative_boost")
         .filter(|b| *b >= 0.0)
         .ok_or_else(|| bad("`boosting` needs a `negative_boost` of 0 or more"))?;
+    let ctx = &ctx.inside(opt_f32(body, "boost"));
     let positive = translate_query_at(positive, ctx)?;
     let negative = translate_query_at(negative, ctx)?;
     let bool_of = |should, must, filter, must_not| Query::Bool {
@@ -1068,7 +1101,7 @@ fn rank_feature(body: &Value) -> Result<Query> {
     })
 }
 
-fn boost_wrap(q: Query, boost: Option<f32>) -> Query {
+pub(crate) fn boost_wrap(q: Query, boost: Option<f32>) -> Query {
     match boost {
         Some(b) if (b - 1.0).abs() > f32::EPSILON => Query::Boost {
             query: Box::new(q),

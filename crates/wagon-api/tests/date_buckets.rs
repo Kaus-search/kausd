@@ -219,9 +219,9 @@ async fn date_and_range_buckets_hold_aggregations_of_their_own() {
             })
             .collect();
         let want = [
-            json!(["*-51", 50, 1275.0, 25.5]),
-            json!(["51-*", 50, 3775.0, 75.5]),
-            json!(["500-*", 0, 0.0, null]),
+            json!(["*-51.0", 50, 1275.0, 25.5]),
+            json!(["51.0-*", 50, 3775.0, 75.5]),
+            json!(["500.0-*", 0, 0.0, null]),
         ];
         assert_eq!(got, want, "{name}");
     }
