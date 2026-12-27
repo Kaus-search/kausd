@@ -42,6 +42,7 @@ QUERIES = [
     {"match_phrase": {"title": {"query": "red fox", "slop": 2}}},
     {"term": {"tag": "a"}}, {"terms": {"n": [1, 2, 3]}}, {"range": {"n": {"gte": 1, "lt": 20}}},
     {"range": {"d": {"gte": "2024-01-01||+1d/d", "lte": "now"}}},
+    {"range": {"b": {"gte": False, "lt": True}}},
     {"prefix": {"tag": "a"}}, {"wildcard": {"tag": "a*"}}, {"regexp": {"tag": "[ab]+"}},
     {"fuzzy": {"title": {"value": "rad", "fuzziness": 1}}}, {"exists": {"field": "n"}}, {"ids": {"values": ["1", "2"]}},
     {"bool": {"must": [{"match": {"title": "fox"}}], "filter": [{"term": {"b": True}}],

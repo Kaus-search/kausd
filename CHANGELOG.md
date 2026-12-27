@@ -158,7 +158,7 @@ of these was answered without a word and differently.
   to it. A `term` on an instant of a date found the others of its second too, and
   a `regexp` took `<`, `&`, `~`, `@`, `#` and `"` for plain characters where they
   are operators of Lucene's. Those are refused now unless escaped or turned off
-  with `"flags": "NONE"`.
+  with `"flags": "NONE"`. A `range` on a boolean field was a 500.
 - **What comes first.** Documents without the field came first in an ascending
   sort; they come last, or first with `"missing": "_first"`, which was refused.
 - **Scores.** A `term` on a number or a date and `terms` on anything are worth 1
