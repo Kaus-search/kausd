@@ -27,7 +27,7 @@ SRC = ROOT / "docs"
 OUT = ROOT / "site" / "docs"
 
 VERSION = "1.7.0"
-REPO = "https://github.com/wagondb/wagondb"
+REPO = "https://github.com/wagonse/wagon"
 
 # The sidebar. Order is editorial, so it lives here rather than being
 # guessed from the filenames; a doc missing from it is still built and is
@@ -189,8 +189,8 @@ HEAD = """<!DOCTYPE html>
       <a href="{docs}" aria-current="page">Docs</a>
     </nav>
     <div class="nav-right">
-      <a class="ver" href="https://github.com/wagondb/wagondb/releases">v{version}</a>
-      <a class="btn btn-ghost" href="https://github.com/wagondb/wagondb">GitHub</a>
+      <a class="ver" href="https://github.com/wagonse/wagon/releases">v{version}</a>
+      <a class="btn btn-ghost" href="https://github.com/wagonse/wagon">GitHub</a>
     </div>
   </div>
 </header>
@@ -201,9 +201,9 @@ FOOT = """<footer class="foot">
     <nav class="foot-links" aria-label="Project links">
       <a href="{up}architecture/">Architecture</a>
       <a href="{docs}">Docs</a>
-      <a href="https://github.com/wagondb/wagondb">Source</a>
+      <a href="https://github.com/wagonse/wagon">Source</a>
       <a href="{edit}">Edit this page</a>
-      <a href="https://github.com/wagondb/wagondb/issues">Issues</a>
+      <a href="https://github.com/wagonse/wagon/issues">Issues</a>
     </nav>
     <p class="foot-fine">Apache-2.0 &middot; v{version} &middot; Rust and Tantivy</p>
   </div>
@@ -264,7 +264,7 @@ def main() -> int:
         pages[slug] = (TITLES[slug], body, toc, first_sentence(raw))
 
     for slug, (title, body, toc, desc) in pages.items():
-        edit = f"https://github.com/wagondb/wagondb/blob/main/docs/{slug}.md"
+        edit = f"https://github.com/wagonse/wagon/blob/main/docs/{slug}.md"
         page = (
             HEAD.format(title=html.escape(title), desc=html.escape(desc), version=VERSION, up="../", docs="./")
             + '<div class="docs" id="main">'
@@ -307,7 +307,7 @@ def main() -> int:
         + '<article class="doc">'
         + '<p class="doc-crumb">Docs</p><h1>Documentation</h1>'
         + "<p>Every page here is generated from the markdown in "
-        '<a href="https://github.com/wagondb/wagondb/tree/main/docs">docs/</a>, '
+        '<a href="https://github.com/wagonse/wagon/tree/main/docs">docs/</a>, '
         "which stays the source of truth and stays readable on GitHub.</p>"
         + "".join(cards)
         + "</article></div>"

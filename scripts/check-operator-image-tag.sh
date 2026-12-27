@@ -48,19 +48,19 @@ while IFS= read -r line; do
   got=$(printf '%s' "$line" | grep -oE 'wagond:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
   [ -n "$got" ] || continue
   [ "$want" = "$got" ] || note "$file:$ln pulls wagond:$got" "$got"
-done < <(grep -rnE 'ghcr\.io/wagondb/wagond:[0-9]+\.[0-9]+\.[0-9]+' \
+done < <(grep -rnE 'ghcr\.io/wagonse/wagond:[0-9]+\.[0-9]+\.[0-9]+' \
            --include='*.md' --include='*.yml' --include='*.yaml' . \
            2>/dev/null | grep -vE '^\./(target|\.claude)/' | grep -v '^\./CHANGELOG\.md:')
 
 
 
 # The operator's own image, in the Deployment that installs it.
-got=$(grep -oE 'ghcr\.io/wagondb/wagon-operator:[^ ]+' operator/deploy/deployment.yaml \
+got=$(grep -oE 'ghcr\.io/wagonse/wagon-operator:[^ ]+' operator/deploy/deployment.yaml \
       | head -1 | cut -d: -f2)
 [ "$want" = "$got" ] || note "operator/deploy/deployment.yaml pins wagon-operator:$got" "$got"
 
 # The same pin in the README's build instructions.
-got=$(grep -oE 'ghcr\.io/wagondb/wagon-operator:[^ ]+' operator/README.md \
+got=$(grep -oE 'ghcr\.io/wagonse/wagon-operator:[^ ]+' operator/README.md \
       | head -1 | cut -d: -f2)
 [ "$want" = "$got" ] || note "operator/README.md builds wagon-operator:$got" "$got"
 
@@ -92,7 +92,7 @@ got=$(grep -m1 '^version:' "$chart" | awk '{print $2}')
 # this survives a change to how the template picks the tag.
 if command -v helm >/dev/null 2>&1; then
   rendered=$(helm template wagon "$(dirname "$(dirname "$chart")")/wagon" 2>/dev/null \
-             | grep -oE 'ghcr\.io/wagondb/wagond:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
+             | grep -oE 'ghcr\.io/wagonse/wagond:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
   if [ -n "$rendered" ] && [ "$want" != "$rendered" ]; then
     note "a plain \`helm install\` renders wagond:$rendered" "$rendered"
   fi

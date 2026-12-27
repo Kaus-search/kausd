@@ -330,7 +330,7 @@ fn default_replicas() -> i32 {
     1
 }
 fn default_image() -> String {
-    "ghcr.io/wagondb/wagond".to_string()
+    "ghcr.io/wagonse/wagond".to_string()
 }
 fn default_version() -> String {
     "1.0.0".to_string()

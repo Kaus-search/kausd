@@ -10,7 +10,7 @@ version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/wagondb/wagondb"
+repository = "https://github.com/wagonse/wagon"
 description = "Kubernetes operator for Wagon: reconciles WagonCluster into a StatefulSet, Services and a ConfigMap."
 publish = false
 

@@ -236,7 +236,7 @@ written against a measured 49% commit duty cycle, and taking that to 20% is
 worth about 1.6x. The collapse it was found in was 291x, and its cause turned
 out to be the bounded document store scanning a shard on every write past its
 cap --- fixed separately. See
-[#47](https://github.com/wagondb/wagondb/issues/47) and
+[#47](https://github.com/wagonse/wagon/issues/47) and
 [scale-testing.md](scale-testing.md).
 
 **What it costs you:** when commits are expensive, writes take longer to
@@ -424,8 +424,8 @@ its two Services exist.
 From a published release:
 
 ```sh
-kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/operator.yaml
-kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/wagoncluster-minimal.yaml
+kubectl apply -f https://github.com/wagonse/wagon/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/wagonse/wagon/releases/latest/download/wagoncluster-minimal.yaml
 kubectl -n search get wagoncluster,sts,svc
 ```
 
@@ -567,7 +567,7 @@ are still read, with a warning that lists them.
 new path:
 
 ```bash
-docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagondb/wagond:1.7.0
+docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagonse/wagond:1.7.0
 ```
 
 A server that finds data only at `/var/lib/kaus` exits and says so.

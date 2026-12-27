@@ -164,7 +164,7 @@ spec:
                     type: integer
                 type: object
               image:
-                default: ghcr.io/wagondb/wagond
+                default: ghcr.io/wagonse/wagond
                 description: Container image repository, without a tag.
                 type: string
               imagePullPolicy:

@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/wagondb/wagondb"
+repository = "https://github.com/wagonse/wagon"
 
 [workspace.dependencies]
 wagon-core      = { path = "crates/wagon-core" }

@@ -10,9 +10,9 @@ you.
 ### Kaus is Wagon now
 
 The project, its server and everything around them are renamed. `kausd` is
-`wagond`, `kausctl` is `wagonctl`, the images are `ghcr.io/wagondb/wagond` and
-`ghcr.io/wagondb/wagon-operator`, the chart is `wagon`, and the repository is
-[wagondb/wagondb](https://github.com/wagondb/wagondb). Releases up to 1.7.0
+`wagond`, `kausctl` is `wagonctl`, the images are `ghcr.io/wagonse/wagond` and
+`ghcr.io/wagonse/wagon-operator`, the chart is `wagon`, and the repository is
+[wagonse/wagon](https://github.com/wagonse/wagon). Releases up to 1.7.0
 below are left as they were written.
 
 **A data directory from 1.7 opens as it is.** The write-ahead log, the vector
@@ -204,7 +204,7 @@ used to compile the engine. `docker-compose.build.yml` still does.
 ### The Helm chart installed a wagond seven releases old
 
 `helm install wagon deploy/helm/wagon`, the command `docs/deployment.md`
-gives, rendered `ghcr.io/wagondb/wagond:1.0.0`. `values.yaml` leaves
+gives, rendered `ghcr.io/wagonse/wagond:1.0.0`. `values.yaml` leaves
 `image.tag` empty and the template reads
 `default .Chart.AppVersion .Values.image.tag`, so the chart's `appVersion`
 alone decides the tag, and it had sat at 1.0.0 since it was written while

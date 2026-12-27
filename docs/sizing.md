@@ -142,7 +142,7 @@ while the fast field is mapped. At a million 768-dimension vectors that is
 3 GB of fast field and 0.9 GB of graph, of which the 0.9 GB is the resident
 part — against 3.2 GB resident before quantisation.
 
-**That is the part of [issue #43](https://github.com/wagondb/wagondb/issues/43)
+**That is the part of [issue #43](https://github.com/wagonse/wagon/issues/43)
 that is done and the part that is not.** The resident cost fell by 3.5x. The
 3 GB of `f32` fast field did not move, and quantising *it* is a different
 decision: that column is the brute-force oracle every recall figure in

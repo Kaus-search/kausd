@@ -102,4 +102,4 @@ whichever form the query uses.
   is twenty terms to look up. That is visible, measurable and the user's
   choice, which index-time skew is not.
 
-[36]: https://github.com/wagondb/wagondb/issues/36
+[36]: https://github.com/wagonse/wagon/issues/36

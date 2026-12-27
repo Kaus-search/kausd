@@ -129,7 +129,7 @@ cannot fix.
   differential suite already compares against OpenSearch; this needs its own
   comparison against exhaustive search on the same corpus.
 
-[34]: https://github.com/wagondb/wagondb/issues/34
+[34]: https://github.com/wagonse/wagon/issues/34
 [h]: https://lib.rs/crates/hnsw_rs
 [i]: https://lib.rs/crates/instant-distance
 [u]: https://docs.rs/crate/usearch/latest

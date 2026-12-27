@@ -5,10 +5,10 @@ Issues and pull requests are welcome.
 ## Where to start
 
 If you want to help and do not have something specific in mind, the issues
-labelled [`good first issue`](https://github.com/wagondb/wagondb/labels/good%20first%20issue)
+labelled [`good first issue`](https://github.com/wagonse/wagon/labels/good%20first%20issue)
 are the ones with a known shape: each says what the problem is, where the
 code lives, and how you would know you had fixed it. The ones labelled
-[`help wanted`](https://github.com/wagondb/wagondb/labels/help%20wanted)
+[`help wanted`](https://github.com/wagonse/wagon/labels/help%20wanted)
 are larger and less decided.
 
 Three kinds of contribution are worth more here than their size suggests:

@@ -106,5 +106,5 @@ nothing that is currently blocked.
   makes a shard cold enough to stop being writable is a product decision
   before it is an engineering one.
 
-[33]: https://github.com/wagondb/wagondb/issues/33
-[42]: https://github.com/wagondb/wagondb/issues/42
+[33]: https://github.com/wagonse/wagon/issues/33
+[42]: https://github.com/wagonse/wagon/issues/42
