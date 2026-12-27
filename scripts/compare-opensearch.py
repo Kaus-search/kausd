@@ -324,6 +324,9 @@ def main():
                     differ[kind].append((len(json.dumps(search)), json.dumps(search), found[:4]))
                 else:
                     same += 1
+            elif wagon[0] == 200 and theirs[0] >= 500:
+                # A fault of its own, and so no answer to compare with.
+                refused[f"OpenSearch itself failed: {str(theirs[1])[:150]}"] += 1
             elif wagon[0] == 200:
                 reason = theirs[1]["error"]["root_cause"][0]["reason"][:150]
                 differ[f"only OpenSearch refuses: {reason[:60]}"].append((0, json.dumps(search), [reason]))
