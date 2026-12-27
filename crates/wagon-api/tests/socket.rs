@@ -707,3 +707,24 @@ async fn the_connection_cap_says_why_rather_than_resetting() {
 
     server.shutdown().await;
 }
+
+/// A client that sends and never reads fills the connection, and the answer
+/// that waits for room kept the process from ever stopping.
+#[tokio::test]
+async fn a_client_that_stopped_reading_does_not_hold_up_a_shutdown() {
+    let big = Router::new().route("/big", get(|| async { "x".repeat(8 << 20) }));
+    let opts = SocketOptions {
+        close_within: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let server = listen(big, opts).await;
+    let mut deaf = Conn::connect(server.addr).await.unwrap();
+    for id in 0..20 {
+        deaf.send(id, "GET", "/big", None, None).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(15), server.shutdown())
+        .await
+        .expect("the shutdown waits for a client that is not reading");
+    drop(deaf);
+}

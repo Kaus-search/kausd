@@ -231,3 +231,24 @@ async fn named_queries_survive_a_restart() {
 
     running.shutdown().await.unwrap();
 }
+
+/// A client that had sent half a request kept the server from ever stopping, so
+/// that it was killed without its last commit and snapshot.
+#[tokio::test]
+async fn half_a_request_does_not_hold_up_a_shutdown() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut running = wagon_server::start(Config::for_test(dir.path().to_path_buf()))
+        .await
+        .expect("server starts");
+    running.close_within = std::time::Duration::from_secs(1);
+    let mut half = tokio::net::TcpStream::connect(running.addr).await.unwrap();
+    let head = "PUT /posts/_doc/1 HTTP/1.1\r\nhost: x\r\ncontent-length: 1000\r\n\r\n{";
+    half.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(15), running.shutdown())
+        .await
+        .expect("the shutdown waits for the other half")
+        .expect("a clean stop");
+    drop(half);
+}

@@ -81,6 +81,7 @@ use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::Router;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -114,7 +115,13 @@ pub struct SocketOptions {
     pub max_connections: usize,
     pub max_frame_bytes: u32,
     pub max_inflight_per_connection: usize,
+    /// How long a connection has to finish once the server is stopping.
+    pub close_within: Duration,
 }
+
+/// Long enough for any request that is still worth answering, and well inside
+/// the two minutes that Kubernetes gives a pod by default in the chart.
+pub const CLOSE_WITHIN: Duration = Duration::from_secs(30);
 
 impl Default for SocketOptions {
     fn default() -> Self {
@@ -122,6 +129,7 @@ impl Default for SocketOptions {
             max_connections: 1024,
             max_frame_bytes: wire::DEFAULT_MAX_FRAME_BYTES,
             max_inflight_per_connection: MAX_INFLIGHT_PER_CONNECTION,
+            close_within: CLOSE_WITHIN,
         }
     }
 }
@@ -138,7 +146,8 @@ impl SocketServer {
     /// Stop accepting, let in-flight requests finish, close.
     ///
     /// Returns once every connection task has ended, which is once every
-    /// request that had been read has been answered and written. A request
+    /// request that had been read has been answered and written, or after
+    /// [`SocketOptions::close_within`] for those that are not done by then. A request
     /// only partly read when this is called is abandoned -- the client is
     /// told so with a connection-error frame rather than finding out from a
     /// closed socket.
@@ -209,6 +218,9 @@ async fn accept_loop(
                     // bad client.
                     Err(e) => {
                         tracing::warn!(error = %e, "socket accept failed");
+                        // Out of file descriptors, the next one fails at once
+                        // as well, and this would take a core to say so.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
                 };
@@ -232,7 +244,15 @@ async fn accept_loop(
     // refused by the kernel from this moment, while the ones already open
     // finish what they were asked.
     drop(listener);
-    while live.join_next().await.is_some() {}
+    let all = async { while live.join_next().await.is_some() {} };
+    // A client that does not read what it asked for never finishes.
+    if tokio::time::timeout(opts.close_within, all).await.is_err() {
+        tracing::warn!(
+            connections = live.len(),
+            "socket connections did not finish in time; closing them"
+        );
+        live.shutdown().await;
+    }
 }
 
 /// Tell a connection over the cap why it is being closed, then close it.
@@ -270,7 +290,9 @@ async fn serve(
     // One writer, so frames never interleave. Two tasks writing to the same
     // socket would eventually split a frame down the middle of a body and
     // the client would resynchronise on garbage.
-    let writing = tokio::spawn(async move {
+    // In a set, which stops it if this connection is given up.
+    let mut writing = JoinSet::new();
+    writing.spawn(async move {
         while let Some(frame) = rx.recv().await {
             if let Err(e) = writer.write_all(&frame).await {
                 tracing::debug!(error = %e, "socket write failed; the client is gone");
@@ -361,7 +383,7 @@ async fn serve(
         let _ = tx.send(frame).await;
     }
     drop(tx);
-    let _ = writing.await;
+    writing.join_next().await;
 
     // The client may still be writing bytes we have refused to read. Closing
     // on top of unread data makes the kernel send a reset, and a reset

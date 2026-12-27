@@ -191,6 +191,17 @@ of these was answered without a word and differently.
 The scoring and the fractions hold for `/v1` as well. An index does not have to
 be built again.
 
+### Stopping
+
+- **One client could keep a node from stopping**: by sending half a request, or by
+  not reading its answers, over HTTP or the socket transport. The node was then
+  killed without its last commit and snapshot, which made the next start slower.
+  Connections now have 30 seconds to finish.
+- **With TLS, requests that were running were cut off** when the listener closed.
+  They are let finish, as they are without it.
+- The socket listener took a whole core for as long as the node was out of file
+  descriptors.
+
 ### Upgrading with Helm
 
 **`helm upgrade` to a new chart version was refused**, because the volume claims
