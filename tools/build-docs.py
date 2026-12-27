@@ -181,7 +181,7 @@ HEAD = """<!DOCTYPE html>
 <a class="skip" href="#main">Skip to content</a>
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="{up}"><img src="{up}img/wagon-mark.png" alt="" width="26" height="26"><span>wagond</span></a>
+    <a class="brand" href="{up}"><img src="{up}img/wagon-mark-dark.svg" alt="" width="26" height="26"><span>wagond</span></a>
     <nav class="nav-links" aria-label="Sections">
       <a href="{up}#why">Why</a>
       <a href="{up}#numbers">Numbers</a>
