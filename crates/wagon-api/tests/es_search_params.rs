@@ -76,7 +76,7 @@ async fn seeded() -> Router {
             json!({"title": format!("doc{i}"), "n": i}),
         )
         .await;
-        assert_eq!(st, StatusCode::OK, "seed {i}: {body}");
+        assert_eq!(st, StatusCode::CREATED, "seed {i}: {body}");
     }
     app
 }

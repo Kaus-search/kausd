@@ -241,7 +241,7 @@ async fn an_index_born_from_a_template_reaches_every_node_too() {
     )
     .await;
     assert!(
-        status == 200 || status == 400,
+        status == 201 || status == 400,
         "the write should either land or be refused for reading statistics, \
          not fail some third way: {status} {body}"
     );

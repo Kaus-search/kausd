@@ -155,7 +155,10 @@ of these was answered without a word and differently.
   1, and so was `"term": 1.5`. `"gt": "2024"` on a date skipped the whole year,
   where OpenSearch takes a year or a month alone for its first day. `AUTO`
   fuzziness allowed a typo in words of two letters, and `fuzzy` did not default
-  to it.
+  to it. A `term` on an instant of a date found the others of its second too, and
+  a `regexp` took `<`, `&`, `~`, `@`, `#` and `"` for plain characters where they
+  are operators of Lucene's. Those are refused now unless escaped or turned off
+  with `"flags": "NONE"`.
 - **What comes first.** Documents without the field came first in an ascending
   sort; they come last, or first with `"missing": "_first"`, which was refused.
 - **Scores.** A `term` on a number or a date and `terms` on anything are worth 1
@@ -169,6 +172,14 @@ of these was answered without a word and differently.
   `_source` takes patterns such as `o.*`.
 - **Histograms.** Values below zero fell in the bucket above theirs, and an
   `interval` with a fraction was cut to a whole number. It is refused.
+
+- **Writes.** `PUT /{index}/_doc/{id}?op_type=create` replaced the document it is
+  there to protect, and so did `op_type` on a bulk line. A mapping that gave a
+  field another type was acknowledged and changed nothing; it is refused. An
+  `upsert` beside `doc` in an `_update` was ignored, and the update answered 404.
+  `pipeline`, and `version` on a bulk line, were read past and are refused. A
+  write that creates a document answers 201, and a delete carries its `_version`
+  and `_seq_no`, which some typed clients require.
 
 The scoring and the fractions hold for `/v1` as well. An index does not have to
 be built again.

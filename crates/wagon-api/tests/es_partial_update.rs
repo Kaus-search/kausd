@@ -344,12 +344,8 @@ async fn deleting_a_document_that_is_there_still_reports_deleted() {
     let item = &body["items"][0]["delete"];
     assert_eq!(item["result"], json!("deleted"), "{item}");
     assert_eq!(item["status"], json!(200), "{item}");
-    // No version to report on a delete, so the key is left out rather than
-    // being handed to the client as JSON null.
-    assert!(
-        item.get("_version").is_none(),
-        "_version was emitted as null: {item}"
-    );
+    // Typed clients refuse an answer that lacks it.
+    assert_eq!(item["_version"], json!(2), "{item}");
 }
 
 /// A 404 from `GET /{index}/_doc/{id}` is a document response, not an error.

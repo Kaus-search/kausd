@@ -1487,7 +1487,7 @@ async fn a_new_field_reaches_every_copy() {
     for (base, id) in [(&a_url, "at_a"), (&b_url, "at_b")] {
         let doc = json!({format!("written_{id}"): "x"});
         let (status, body) = put(base, &format!("/notes/_doc/{id}"), doc).await;
-        assert_eq!(status, 200, "{body}");
+        assert_eq!(status, 201, "{body}");
     }
     assert_eq!(fields(&a_url).await.len(), 5);
     assert_eq!(fields(&a_url).await, fields(&b_url).await);
@@ -1511,7 +1511,7 @@ async fn a_new_field_reaches_every_copy() {
         .expect("node a starts again");
     let doc = json!({"while_a_was_away": "x"});
     let (status, body) = put(&a_url, "/notes/_doc/after", doc).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 201, "{body}");
     soon("a has the field and the document", async || {
         let (stream, engine) = (a.engine().log_streams("notes").unwrap(), a.engine());
         let at = engine.copies_at("notes", "b", &stream[0]).unwrap();
@@ -1561,7 +1561,7 @@ async fn copies_are_kept_with_the_callers_credentials() {
         let url = format!("{base}/posts/_doc/{id}");
         let doc = json!({format!("field_{}", &id[..1]): "x"});
         let (status, body) = ask(reqwest::Method::PUT, url, doc).await;
-        assert_eq!(status, 200, "{id}: {body}");
+        assert_eq!(status, 201, "{id}: {body}");
     };
     let schema = json!({
         "fields": [{"name": "id", "type": "keyword", "fast": true}],

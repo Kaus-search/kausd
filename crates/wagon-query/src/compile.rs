@@ -61,6 +61,9 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
             if fraction(def, value).is_some() {
                 return Ok(Box::new(EmptyQuery));
             }
+            if let Some(at) = this_instant(handle, def, value) {
+                return at;
+            }
             let term = term_for(handle, def, value)?;
             let query = Box::new(TermQuery::new(term, record_option(def)));
             // How rare a number is says nothing about how well it matches.
@@ -346,6 +349,16 @@ fn compile_terms(ctx: &QueryCtx, field: &str, values: &[Value]) -> Result<Box<dy
     }
     let (handle, def) = ctx.resolve(field)?;
     let mut terms = Vec::with_capacity(values.len());
+    let instants: Vec<_> = values
+        .iter()
+        .map_while(|v| this_instant(handle, def, v))
+        .collect::<Result<_>>()?;
+    if !instants.is_empty() {
+        return Ok(Box::new(ConstScoreQuery::new(
+            Box::new(BooleanQuery::union(instants)),
+            1.0,
+        )));
+    }
     for value in values {
         if fraction(def, value).is_none() {
             terms.push(term_for(handle, def, value)?);
@@ -363,6 +376,21 @@ fn compile_terms(ctx: &QueryCtx, field: &str, values: &[Value]) -> Result<Box<dy
         Box::new(BooleanQuery::union(clauses)),
         1.0,
     )))
+}
+
+/// The documents of one instant, where the field is a date that has a column.
+///
+/// The inverted index holds dates to the second, so looked up there an instant
+/// also finds the others of its second.
+fn this_instant(handle: Field, def: &FieldDef, value: &Value) -> Option<Result<Box<dyn TQuery>>> {
+    if !(def.fast && matches!(def.ftype, FieldType::Date)) {
+        return None;
+    }
+    Some(to_millis(value).map(|ms| {
+        let term = Term::from_field_date(handle, wagon_index::instant(ms));
+        let only = RangeQuery::new(Bound::Included(term.clone()), Bound::Included(term));
+        Box::new(ConstScoreQuery::new(Box::new(only), 1.0)) as Box<dyn TQuery>
+    }))
 }
 
 /// A number with a fractional part, asked of a field of whole ones. No document

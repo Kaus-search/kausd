@@ -219,13 +219,17 @@ An `update` merges: the fields under `doc` are written and the rest of the
 document is left alone, including fields that are `stored: false` and so
 cannot be read back. An update of a document that is not there is a 404
 `document_missing_exception`, unless the line carries `doc_as_upsert: true`,
-which creates it from `doc`. There are no scripted updates, so `script` is
+which creates it from `doc`, or an `upsert`, which it is then created from. The
+`upsert` must hold every field of `doc` with the same value, or the request is
+refused. There are no scripted updates, so `script` is
 refused rather than ignored. Until 1.7.0 an `update` replaced the whole
 document, dropping every field it did not name and reporting success.
 
 `create` refuses an id that already exists, with a 409 and
 `version_conflict_engine_exception`, and leaves the document alone; `index`
-replaces it. Until 1.7.0 `create` replaced it too, so replaying a bulk file
+replaces it. `?op_type=create` on `PUT /{index}/_doc/{id}` is the same as
+`_create`. A write that creates a document answers 201 and one that changes it
+200. `pipeline` is refused, since there are no ingest pipelines. Until 1.7.0 `create` replaced it too, so replaying a bulk file
 overwrote whatever had been written since. A `delete` of a document that is
 not there is `result: "not_found"` with status 404 and no error, and does
 not set the batch's `errors` -- deleting something already gone is the
@@ -257,7 +261,9 @@ counts operations across a whole shard while a version counts revisions of
 one document; Wagon has one number and it does both. What a conditional write
 needs from `_seq_no` is that the value changes whenever the document does
 and can be handed back to make the next write conditional, and the version
-does that. `_primary_term` is always `1`: a primary term counts how many
+does that for as long as the document exists. One that is deleted and created
+again starts from 1, so a writer that has held a number since before the delete
+can match the new document. `_primary_term` is always `1`: a primary term counts how many
 times a shard's primary has been reassigned, and nothing here reassigns one.
 A request that sends any other term is guarding against a handover that
 cannot have happened, so it gets the conflict.

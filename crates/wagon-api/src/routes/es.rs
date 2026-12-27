@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query as UrlQuery, State};
+use axum::extract::{Path, Query as UrlQuery, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -855,9 +855,25 @@ pub struct RefreshParams {
     pub version: Option<u64>,
     #[serde(default)]
     pub version_type: Option<String>,
+    /// `create` asks for what `_create` does. Passed over, it replaced the
+    /// document it was there to protect.
+    #[serde(default)]
+    pub op_type: Option<String>,
+    #[serde(default)]
+    pub pipeline: Option<String>,
 }
 
 impl RefreshParams {
+    fn creates(&self) -> ApiResult<bool> {
+        match self.op_type.as_deref() {
+            None | Some("index") => Ok(false),
+            Some("create") => Ok(true),
+            Some(other) => Err(bad(format!(
+                "`op_type` is `index` or `create`, not `{other}`"
+            ))),
+        }
+    }
+
     fn refresh(&self) -> ApiResult<super::Refresh> {
         super::Refresh::parse(self.refresh.as_deref())
     }
@@ -871,10 +887,10 @@ impl RefreshParams {
 
     fn no_external_versioning(&self) -> ApiResult<()> {
         if self.version.is_some() || self.version_type.is_some() {
-            return Err(bad(
-                "`version` and `version_type` are not supported; use `if_seq_no` \
-                 and `if_primary_term` for conditional writes",
-            ));
+            return Err(bad(wagon_es::bulk::unsupported("version")));
+        }
+        if self.pipeline.as_deref().is_some_and(|p| p != "_none") {
+            return Err(bad(wagon_es::bulk::unsupported("pipeline")));
         }
         Ok(())
     }
@@ -2224,12 +2240,10 @@ async fn bulk_inner(
                 if op.action == wagon_es::bulk::Action::Delete
                     && crate::error::error_type(&e.0) == "doc_not_found" =>
             {
-                items.push(json!({action: {
-                    "_index": named, "_id": op.id,
-                    "result": "not_found",
-                    "status": 404,
-                    "_shards": {"total": 1, "successful": 1, "failed": 0}
-                }}));
+                let id = op.id.as_deref().unwrap_or_default();
+                let mut item = nothing_to_delete(&named, id);
+                item["status"] = json!(404);
+                items.push(json!({ action: item }));
             }
             Err(e) => {
                 errored = true;
@@ -2239,11 +2253,7 @@ async fn bulk_inner(
                 // which it cannot fix by retrying.
                 let status = e.status().as_u16();
                 let wagon_kind = crate::error::error_type(&e.0);
-                let kind = if op.action == wagon_es::bulk::Action::Create {
-                    create_error_type(wagon_kind)
-                } else {
-                    es_error_type(wagon_kind)
-                };
+                let kind = create_error_type(wagon_kind);
                 let reason = e.0.to_string();
                 items.push(json!({action: {
                     "_index": named,
@@ -2316,6 +2326,15 @@ fn precondition(
     match (if_seq_no, if_primary_term) {
         (None, None) => Ok(None),
         (Some(seq), Some(term)) => {
+            if seq == 0 {
+                // No document is ever at zero here, and to the document store a
+                // zero means that there must be none.
+                return Err(ApiError::from(wagon_core::WagonError::VersionConflict {
+                    id: id.to_string(),
+                    expected: 0,
+                    actual: 1,
+                }));
+            }
             if term != PRIMARY_TERM {
                 // A term that cannot match is a precondition that cannot
                 // hold, and the honest answer is the conflict rather than a
@@ -2556,7 +2575,37 @@ async fn as_write(
                     ops,
                     // Without `doc_as_upsert` an update of a document that is
                     // not there fails the line, as Elasticsearch's does.
-                    upsert: op.doc_as_upsert.then(|| document.clone()),
+                    upsert: match &op.upsert {
+                        Some(new) if !op.doc_as_upsert => {
+                            let new = wagon_es::bulk::BulkOp {
+                                action: Action::Index,
+                                doc: Some(new.clone()),
+                                upsert: None,
+                                if_seq_no: None,
+                                if_primary_term: None,
+                                ..op.clone()
+                            };
+                            let (_, new) = Box::pin(as_write(state, headers, index, &new)).await?;
+                            let WriteOp::Index { doc: new, .. } = new else {
+                                unreachable!("asked for an index")
+                            };
+                            // The store writes the changes on top of what it
+                            // was given to start from.
+                            if document
+                                .fields
+                                .iter()
+                                .any(|(k, v)| new.fields.get(k) != Some(v))
+                            {
+                                return Err(bad(
+                                    "an `_update` with an `upsert` that lacks a field of `doc`, \
+                                     or has another value for it, is not supported: the new \
+                                     document would have those of `doc`",
+                                ));
+                            }
+                            Some(new)
+                        }
+                        _ => op.doc_as_upsert.then(|| document.clone()),
+                    },
                     if_version,
                 }
             } else {
@@ -2872,7 +2921,7 @@ pub async fn get_doc(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     UrlQuery(params): UrlQuery<std::collections::HashMap<String, String>>,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
@@ -2921,9 +2970,13 @@ pub async fn put_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
+    if params.creates()? {
+        let path = Path((name, id));
+        return create_doc(State(state), headers, path, params, RawQuery(query), body).await;
+    }
     let doc: Value = serde_json::from_slice(&body)?;
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
@@ -2937,6 +2990,7 @@ pub async fn put_doc(
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert: false,
+        upsert: None,
         if_seq_no,
         if_primary_term,
     };
@@ -2946,13 +3000,17 @@ pub async fn put_doc(
         Written::There(theirs) => return Ok(theirs),
     };
     super::settle(&state, &index, ack.offset, refresh).await?;
-    Ok(Json(doc_write_response(
-        &name,
-        &id,
-        &ack,
-        if ack.created { "created" } else { "updated" },
-    ))
-    .into_response())
+    Ok(written(&name, &id, &ack))
+}
+
+/// The answer to a write that may have made the document or changed it.
+fn written(index: &str, id: &str, ack: &crate::engine::WriteAck) -> Response {
+    let (status, result) = if ack.created {
+        (StatusCode::CREATED, "created")
+    } else {
+        (StatusCode::OK, "updated")
+    };
+    (status, Json(doc_write_response(index, id, ack, result))).into_response()
 }
 
 /// The body every single-document write answers with.
@@ -2983,13 +3041,26 @@ fn doc_write_response(index: &str, id: &str, ack: &crate::engine::WriteAck, resu
     body
 }
 
+/// What a delete of a document that is not there answers.
+///
+/// Typed clients refuse an answer without a version. OpenSearch gives 1 to a
+/// document it never saw, and a sequence number of 0 guards nothing here: see
+/// [`precondition`].
+fn nothing_to_delete(index: &str, id: &str) -> Value {
+    json!({
+        "_index": index, "_id": id, "_version": 1, "result": "not_found",
+        "_seq_no": 0, "_primary_term": PRIMARY_TERM,
+        "_shards": {"total": 1, "successful": 1, "failed": 0}
+    })
+}
+
 /// `DELETE /{index}/_doc/{id}`
 pub async fn delete_doc(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
 ) -> ApiResult<Response> {
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
@@ -3000,6 +3071,7 @@ pub async fn delete_doc(
         id: Some(id.clone()),
         doc: None,
         doc_as_upsert: false,
+        upsert: None,
         if_seq_no: params.if_seq_no,
         if_primary_term: params.if_primary_term,
     };
@@ -3020,19 +3092,13 @@ pub async fn delete_doc(
         Err(e) if crate::error::error_type(&e.0) == "doc_not_found" && !guarded => None,
         Err(e) => return Err(e),
     };
-    let deleted = ack.is_some();
     if let Some(ack) = &ack {
         super::settle(&state, &index, ack.offset, refresh).await?;
     }
-    let body = Json(json!({
-        "_index": name, "_id": id,
-        "result": if deleted { "deleted" } else { "not_found" },
-        "_shards": {"total": 1, "successful": 1, "failed": 0}
-    }));
-    if deleted {
-        Ok(body.into_response())
+    if let Some(ack) = &ack {
+        Ok(Json(doc_write_response(&name, &id, ack, "deleted")).into_response())
     } else {
-        Ok((StatusCode::NOT_FOUND, body).into_response())
+        Ok((StatusCode::NOT_FOUND, Json(nothing_to_delete(&name, &id))).into_response())
     }
 }
 
@@ -3143,9 +3209,41 @@ pub async fn put_mapping(
     let translated = wagon_schema::opensearch::translate(&index, &existing.id_field, &raw)
         .map_err(|e| bad(format!("cannot translate the mapping: {e}")))?;
 
-    // Only the genuinely new fields are sent on. The engine refuses a field
-    // redefined differently, which is the right answer: what is already written
-    // means the old thing, and rereading it under a new type would be a guess.
+    // What is already written means the old thing, and rereading it under a new
+    // type would be a guess. Saying `acknowledged` to that and keeping the old
+    // type is worse, because the caller goes on as if it had changed.
+    for new in &translated.schema.fields {
+        let Some(old) = existing.fields.iter().find(|e| e.name == new.name) else {
+            continue;
+        };
+        use wagon_core::schema::FieldType;
+        let kind = std::mem::discriminant::<FieldType>;
+        // An analyzer that the translation had to replace is in its notes, and
+        // `standard` may only mean that none was named.
+        let exact = !translated
+            .approximations
+            .iter()
+            .any(|a| a.field == new.name);
+        let differs = kind(&old.ftype) != kind(&new.ftype)
+            || match (&old.ftype, &new.ftype) {
+                (FieldType::Text { analyzer: old, .. }, FieldType::Text { analyzer: new, .. }) => {
+                    exact && new != "standard" && old != new
+                }
+                (
+                    FieldType::DenseVector { dims: old, .. },
+                    FieldType::DenseVector { dims: new, .. },
+                ) => old != new,
+                _ => false,
+            };
+        if new.name != existing.id_field && differs {
+            return Err(bad(format!(
+                "field `{}` is {:?} in `{index}` and a field keeps its type. Create an \
+                 index with the new mapping and `_reindex` into it",
+                old.name, old.ftype
+            )));
+        }
+    }
+
     let additions: Vec<_> = translated
         .schema
         .fields
@@ -3227,7 +3325,7 @@ pub async fn update_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
     let whole: Value = serde_json::from_slice(&body)?;
@@ -3244,6 +3342,7 @@ pub async fn update_doc(
         .get("doc_as_upsert")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let upsert = whole.get("upsert").cloned();
     let index = state.aliases.resolve_one(&name)?;
     let refresh = params.refresh()?;
     let (if_seq_no, if_primary_term) = match params.precondition(&id)? {
@@ -3256,6 +3355,7 @@ pub async fn update_doc(
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert,
+        upsert,
         if_seq_no,
         if_primary_term,
     };
@@ -3265,13 +3365,7 @@ pub async fn update_doc(
         Written::There(theirs) => return Ok(theirs),
     };
     super::settle(&state, &index, ack.offset, refresh).await?;
-    Ok(Json(doc_write_response(
-        &name,
-        &id,
-        &ack,
-        if ack.created { "created" } else { "updated" },
-    ))
-    .into_response())
+    Ok(written(&name, &id, &ack))
 }
 
 /// `PUT|POST /{index}/_create/{id}` -- index only if the id is free.
@@ -3284,7 +3378,7 @@ pub async fn create_doc(
     headers: axum::http::HeaderMap,
     Path((name, id)): Path<(String, String)>,
     params: UrlQuery<RefreshParams>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
@@ -3299,6 +3393,7 @@ pub async fn create_doc(
         id: Some(id.clone()),
         doc: Some(doc),
         doc_as_upsert: false,
+        upsert: None,
         if_seq_no: params.if_seq_no,
         if_primary_term: params.if_primary_term,
     };
@@ -3338,7 +3433,7 @@ pub async fn post_doc(
     headers: axum::http::HeaderMap,
     Path(name): Path<String>,
     params: UrlQuery<RefreshParams>,
-    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    RawQuery(query): RawQuery,
     body: Bytes,
 ) -> ApiResult<Response> {
     let doc: Value = serde_json::from_slice(&body)?;
@@ -3361,6 +3456,7 @@ pub async fn post_doc(
         id: None,
         doc: Some(doc),
         doc_as_upsert: false,
+        upsert: None,
         if_seq_no: None,
         if_primary_term: None,
     };
@@ -3372,13 +3468,7 @@ pub async fn post_doc(
         Written::There(theirs) => return Ok(theirs),
     };
     super::settle(&state, &index, ack.offset, refresh).await?;
-    Ok(Json(doc_write_response(
-        &name,
-        &id,
-        &ack,
-        if ack.created { "created" } else { "updated" },
-    ))
-    .into_response())
+    Ok(written(&name, &id, &ack))
 }
 
 /// Rewrite error bodies on the Elasticsearch surface into Elasticsearch's shape.
@@ -3407,6 +3497,10 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
             || p == "/metrics"
             || p == "/openapi.yaml"
     };
+    // What "already exists" there is the document and not the index.
+    let about_a_document = ["/_doc/", "/_update/"]
+        .iter()
+        .any(|part| req.uri().path().contains(part));
     let resp = next.run(req).await;
     if is_native || resp.status().is_success() || resp.status().is_redirection() {
         return resp;
@@ -3490,6 +3584,8 @@ pub async fn envelope(req: axum::extract::Request, next: axum::middleware::Next)
             // and threw the handler's answer away.
             let kind = if kind.ends_with("_exception") {
                 kind
+            } else if about_a_document {
+                create_error_type(&kind).to_string()
             } else {
                 es_error_type(&kind).to_string()
             };
