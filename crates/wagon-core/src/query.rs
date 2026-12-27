@@ -82,17 +82,35 @@ pub enum Query {
         fuzziness: Option<Fuzziness>,
         #[serde(default)]
         boost: Option<f32>,
+        /// How many of the words have to match, when `operator` leaves them
+        /// optional.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimum_should_match: Option<MinimumShouldMatch>,
+        #[serde(default, skip_serializing_if = "TextOptions::is_default")]
+        options: TextOptions,
     },
     /// Across several fields. `tie_breaker` selects dis-max behaviour.
     MultiMatch {
         fields: Vec<FieldBoost>,
         text: String,
+        /// What is asked of each field, and how the fields are put together.
+        #[serde(default, skip_serializing_if = "MultiMatchKind::is_default")]
+        kind: MultiMatchKind,
+        /// For the phrase kinds: how far the words may be moved.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        slop: u32,
         #[serde(default)]
         operator: Option<String>,
         #[serde(default)]
         fuzziness: Option<Fuzziness>,
         #[serde(default)]
         tie_breaker: Option<f32>,
+        /// How many of the words have to match, when `operator` leaves them
+        /// optional.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        minimum_should_match: Option<MinimumShouldMatch>,
+        #[serde(default, skip_serializing_if = "TextOptions::is_default")]
+        options: TextOptions,
     },
     Phrase {
         field: String,
@@ -101,6 +119,8 @@ pub enum Query {
         slop: u32,
         #[serde(default)]
         boost: Option<f32>,
+        #[serde(default, skip_serializing_if = "TextOptions::is_default")]
+        options: TextOptions,
     },
     /// Every token must match; the final token matches as a prefix. This is the
     /// search-as-you-type shape.
@@ -109,6 +129,8 @@ pub enum Query {
         text: String,
         #[serde(default)]
         boost: Option<f32>,
+        #[serde(default, skip_serializing_if = "TextOptions::is_default")]
+        options: TextOptions,
     },
     /// Every token must match, and the last one matches as a prefix -- but in any
     /// order, unlike [`Query::PhrasePrefix`], which requires them adjacent.
@@ -124,9 +146,11 @@ pub enum Query {
         #[serde(default)]
         fuzziness: Option<Fuzziness>,
         #[serde(default)]
-        minimum_should_match: Option<i32>,
+        minimum_should_match: Option<MinimumShouldMatch>,
         #[serde(default)]
         boost: Option<f32>,
+        #[serde(default, skip_serializing_if = "TextOptions::is_default")]
+        options: TextOptions,
     },
     /// Score by the best-matching clause rather than the sum of all of them.
     ///
@@ -154,6 +178,9 @@ pub enum Query {
         fuzziness: Option<Fuzziness>,
         #[serde(default)]
         transpositions: Option<bool>,
+        /// How many leading characters have to be exactly right.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        prefix_length: u32,
     },
     Regexp {
         field: String,
@@ -207,6 +234,199 @@ pub enum Query {
         query: Box<Query>,
         expr: String,
     },
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Settings every analysed clause takes, and few requests need.
+///
+/// ```json
+/// {"type": "match", "field": "sku", "text": "AB 12",
+///  "options": {"analyzer": "keyword"}}
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextOptions {
+    /// Analyse the query's text with this analyzer and not the field's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analyzer: Option<String>,
+    /// What a text that analyses to nothing matches: `"none"` or `"all"`.
+    /// A query of nothing but stop words is the usual way to get there.
+    pub zero_terms_query: ZeroTerms,
+    /// With `fuzziness`: how many leading characters have to be exactly right.
+    pub prefix_length: u32,
+    /// With `fuzziness`: whether two swapped neighbours are one edit (the
+    /// default) or two.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transpositions: Option<bool>,
+}
+
+impl TextOptions {
+    pub fn is_default(&self) -> bool {
+        *self == TextOptions::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroTerms {
+    #[default]
+    None,
+    All,
+}
+
+/// What a [`Query::MultiMatch`] asks of its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MultiMatchKind {
+    /// A `match` on each field.
+    #[default]
+    Match,
+    /// The words in order and together, all in one field.
+    Phrase,
+    /// The same, with the last word a prefix.
+    PhrasePrefix,
+    /// The words in any order in one field, with the last one a prefix.
+    BoolPrefix,
+    /// The fields read as one: `operator` and `minimum_should_match` count
+    /// words found in *any* of them, so a first name in one field and a last
+    /// name in another satisfy `"and"`.
+    CrossFields,
+}
+
+impl MultiMatchKind {
+    pub fn is_default(&self) -> bool {
+        *self == MultiMatchKind::Match
+    }
+}
+
+/// `minimum_should_match`, in every spelling Elasticsearch has.
+///
+/// `2`, `-1` (all but one), `"75%"`, `"-25%"` (all but a quarter), and
+/// `"2<75%"`: all of them up to two clauses, three quarters beyond that.
+/// Several of those last ones may follow each other, in increasing order.
+///
+/// It is kept as written until the clauses have been counted, because for a
+/// `match` they are the words the analyzer produces.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MinimumShouldMatch {
+    Count(i64),
+    Percent(i64),
+    Above(Vec<(i64, MinimumShouldMatch)>),
+}
+
+impl MinimumShouldMatch {
+    /// How many of `clauses` have to match.
+    ///
+    /// Never negative, and it may be more than there are: that matches
+    /// nothing, which is what the engines this syntax comes from do.
+    pub fn resolve(&self, clauses: usize) -> usize {
+        let total = clauses as i64;
+        let required = match self {
+            MinimumShouldMatch::Count(n) if *n < 0 => total.saturating_add(*n),
+            MinimumShouldMatch::Count(n) => *n,
+            MinimumShouldMatch::Percent(p) => {
+                // Towards zero on both sides: 75% of three is two, and "all
+                // but 25%" of three lets none be missing.
+                let share = total.saturating_mul(*p) / 100;
+                if *p < 0 {
+                    total + share
+                } else {
+                    share
+                }
+            }
+            MinimumShouldMatch::Above(steps) => {
+                return steps
+                    .iter()
+                    .take_while(|(above, _)| total > *above)
+                    .last()
+                    .map_or(clauses, |(_, then)| then.resolve(clauses))
+            }
+        };
+        required.max(0) as usize
+    }
+}
+
+impl std::str::FromStr for MinimumShouldMatch {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let bad = || {
+            format!(
+                "minimum_should_match {s:?} is not a number, a percentage such as \"75%\", \
+                 or a condition such as \"2<75%\""
+            )
+        };
+        let simple = |t: &str| -> Option<MinimumShouldMatch> {
+            match t.strip_suffix('%') {
+                Some(p) => p.trim().parse().ok().map(MinimumShouldMatch::Percent),
+                None => t.parse().ok().map(MinimumShouldMatch::Count),
+            }
+        };
+        let t = s.trim();
+        if !t.contains('<') {
+            return simple(t).ok_or_else(bad);
+        }
+        // `3 < 90%` is legal, so the spaces around a `<` separate nothing.
+        let joined = t.split('<').map(str::trim).collect::<Vec<_>>().join("<");
+        let mut steps: Vec<(i64, MinimumShouldMatch)> = Vec::new();
+        for step in joined.split_whitespace() {
+            let (above, then) = step.split_once('<').ok_or_else(bad)?;
+            let above: i64 = above.parse().map_err(|_| bad())?;
+            if steps.last().is_some_and(|(before, _)| *before >= above) {
+                return Err(format!(
+                    "minimum_should_match {s:?} has its conditions out of order: each has to be \
+                     for more clauses than the one before"
+                ));
+            }
+            steps.push((above, simple(then).ok_or_else(bad)?));
+        }
+        Ok(MinimumShouldMatch::Above(steps))
+    }
+}
+
+impl std::fmt::Display for MinimumShouldMatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MinimumShouldMatch::Count(n) => write!(f, "{n}"),
+            MinimumShouldMatch::Percent(p) => write!(f, "{p}%"),
+            MinimumShouldMatch::Above(steps) => {
+                for (i, (above, then)) in steps.iter().enumerate() {
+                    write!(f, "{}{above}<{then}", if i > 0 { " " } else { "" })?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Serialize for MinimumShouldMatch {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            MinimumShouldMatch::Count(n) => s.serialize_i64(*n),
+            other => s.collect_str(other),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MinimumShouldMatch {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(
+            untagged,
+            expecting = "minimum_should_match takes a whole number or a string"
+        )]
+        enum Raw {
+            Count(i64),
+            Spec(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Count(n) => Ok(MinimumShouldMatch::Count(n)),
+            Raw::Spec(s) => s.parse().map_err(serde::de::Error::custom),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -511,6 +731,8 @@ mod highlight_text_tests {
             operator: None,
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         }
     }
 
@@ -582,6 +804,10 @@ mod highlight_text_tests {
             operator: None,
             fuzziness: None,
             tie_breaker: None,
+            minimum_should_match: None,
+            kind: Default::default(),
+            slop: 0,
+            options: Default::default(),
         };
         assert_eq!(q.highlight_text("body"), ["red shoes"]);
         assert!(q.highlight_text("other").is_empty());
@@ -699,5 +925,40 @@ mod field_boost_tests {
         // did not, so a misspelt `boost` inside it was a silent boost of 1.
         let e = err(r#"{"type":"multi_match","text":"x","fields":[{"field":"t","boostt":3}]}"#);
         assert!(e.contains("boostt"), "{e}");
+    }
+
+    #[test]
+    fn minimum_should_match_reads_every_spelling_and_writes_it_back() {
+        // Worked out with Lucene's rule: truncate, and never below zero.
+        for (spelling, of_four) in [
+            ("2", 2),
+            ("-1", 3),
+            ("-9", 0),
+            ("9", 9),
+            (r#""75%""#, 3),
+            (r#""70%""#, 2),
+            (r#""-25%""#, 3),
+            (r#""-20%""#, 4),
+            (r#""3<50%""#, 2),
+            (r#""4<50%""#, 4),
+            (r#""2<-1 3<1 9<5""#, 1),
+        ] {
+            let m: MinimumShouldMatch = serde_json::from_str(spelling).expect(spelling);
+            assert_eq!(m.resolve(4), of_four, "{spelling}");
+            assert_eq!(serde_json::to_string(&m).unwrap(), spelling);
+        }
+        for bad in [
+            r#""most""#,
+            r#""7.5%""#,
+            r#""2<""#,
+            r#""3<1 2<1""#,
+            "1.5",
+            "true",
+        ] {
+            assert!(
+                serde_json::from_str::<MinimumShouldMatch>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

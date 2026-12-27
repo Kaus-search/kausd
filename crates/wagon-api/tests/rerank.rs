@@ -126,6 +126,8 @@ impl Fixture {
                 operator: None,
                 fuzziness: None,
                 boost: None,
+                minimum_should_match: None,
+                options: Default::default(),
             },
             from,
             size,

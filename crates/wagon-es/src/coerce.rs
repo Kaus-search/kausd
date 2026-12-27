@@ -183,10 +183,6 @@ fn as_date(v: &Value, field: &str) -> Result<i64> {
             .or_else(|| n.as_f64().map(|f| f as i64))
             .ok_or_else(|| bad(format!("field `{field}`: cannot read {n} as a date"))),
         Value::String(s) => {
-            // Epoch milliseconds may also arrive as a string.
-            if let Ok(ms) = s.trim().parse::<i64>() {
-                return Ok(ms);
-            }
             crate::datemath::resolve(s, 0, crate::datemath::Bound::Lower).map_err(|e| {
                 bad(format!(
                     "field `{field}` is a date, and {s:?} could not be read as one: {e}"

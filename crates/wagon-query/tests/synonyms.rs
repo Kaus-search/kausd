@@ -123,6 +123,8 @@ impl Fixture {
             operator: None,
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         })
     }
 }
@@ -303,6 +305,7 @@ fn a_phrase_means_the_words_in_it_and_does_not_expand() {
             text: text.into(),
             slop: 0,
             boost: None,
+            options: Default::default(),
         })
     };
     assert_eq!(phrase("notebook case"), ["2"], "the literal phrase");
@@ -315,4 +318,30 @@ fn a_phrase_means_the_words_in_it_and_does_not_expand() {
         ["1", "2"],
         "a plain match still expands"
     );
+}
+
+/// A word and its synonyms are one word: any of them satisfies `and`, and
+/// matching two of them is not matching two words.
+#[test]
+fn a_word_and_its_synonyms_count_once() {
+    let f = open(
+        schema(gear(), "gear"),
+        &[
+            ("1", "cheap ultrabook"),
+            ("2", "laptop notebook"),
+            ("3", "cheap chair"),
+        ],
+    );
+    let of = |operator: Option<&str>, minimum: Option<i64>| Query::Match {
+        field: "body".into(),
+        text: "cheap laptop".into(),
+        operator: operator.map(str::to_string),
+        fuzziness: None,
+        boost: None,
+        minimum_should_match: minimum.map(wagon_core::query::MinimumShouldMatch::Count),
+        options: Default::default(),
+    };
+    assert_eq!(f.matching(&of(None, None)), ["1", "2", "3"]);
+    assert_eq!(f.matching(&of(Some("and"), None)), ["1"]);
+    assert_eq!(f.matching(&of(None, Some(2))), ["1"]);
 }

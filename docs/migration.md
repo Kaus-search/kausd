@@ -61,15 +61,15 @@ These routes exist at the same paths, on the same port as `/v1`.
 | Templates and rollover | `GET /_index_template`, `PUT`/`GET`/`DELETE /_index_template/{name}`, the same for `/_component_template`, `POST /{index}/_rollover[/{new_index}]` |
 | Cluster and cat | `GET /_cluster/health[/{index}]`, `GET /_cat/health`, `/_cat/indices`, `/_cat/shards`, `/_cat/nodes` |
 
-Query shapes that translate: `match` (with `operator`), `match_phrase`,
-`match_phrase_prefix`, `multi_match` with per-field boosts and
-`tie_breaker`, `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`,
+Query shapes that translate: `match` (with `operator`,
+`minimum_should_match`, `analyzer` and the fuzzy settings), `match_phrase`,
+`match_phrase_prefix`, `match_bool_prefix`, `multi_match` of every type, `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`,
 `regexp`, `fuzzy`, `bool` with `minimum_should_match`, `constant_score`,
 `function_score` (within limits), and Painless scoring scripts, which are
 compiled into Wagon expressions.
 
-Aggregations that translate: `terms`, `range`, `cardinality`, `value_count`,
-`stats` (and `min`, `max`, `avg`, `sum`, which all map onto it), and `filter`.
+Aggregations that translate are listed
+[below](#aggregations-with-no-equivalent), with what is refused.
 
 `?routing=` works, and means what it means in Elasticsearch: send the search to
 the one shard that can hold its answers. On an unsharded index it is ignored,
@@ -94,7 +94,8 @@ difference:
 | `more_like_this` | Not implemented. |
 | `span_near`, `span_term`, `span_or`, `span_not`, `span_first` | Not implemented. |
 | `geo_distance`, `geo_bounding_box`, `geo_shape`, `geo_polygon` | No geo types. |
-| `function_score` with an unsupported `score_mode` or `boost_mode` | Rewrite as `script_score` with an expression. |
+| `function_score` with `random_score` or a decay function (`gauss`, `exp`, `linear`) | Rewrite as `script_score` with an expression. |
+| A setting its clause does not have, or that is not implemented | Refused by name. See [opensearch.md](opensearch.md#a-query-clause-is-refused-not-noted). |
 | A script in any language but Wagon's own, or Painless using loops, `try`, `throw` or mutable state | Painless is supported for scoring scripts, not as a general language. |
 | Any unrecognised query type | `unknown query type \`{other}\`` |
 
@@ -156,7 +157,12 @@ them before you load a document:
 | `nested` | **dropped**, and the subtree is not walked |
 | `integer_range` and the other range types | **dropped**: range fields hold an interval per document |
 | `rank_features` (plural) | **dropped**: feature names are data, and Wagon fields are declared |
-| `geo_point`, `geo_shape`, `ip`, `dense_vector`, `knn_vector`, `completion` | **dropped**: no such field type |
+| `dense_vector`, `knn_vector` | translated, with `cosine`, `dot_product` or `l2_norm` from `similarity`; any other similarity becomes cosine and is reported |
+| `geo_point`, `geo_shape`, `ip`, `completion` | **dropped**: no such field type |
+
+`copy_to`, `normalizer`, `similarity` on text and `null_value` have no
+equivalent. The field is created without them, and the response to creating the
+index reports each one with what follows from it.
 
 Nested `properties` flatten to dotted names, so `author: {properties: {name}}`
 becomes a field called `author.name`. `index: false` becomes `indexed: false`,

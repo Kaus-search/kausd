@@ -337,12 +337,20 @@ be sent, while the long spelling beside it worked.
 
 **Query clauses** — `match_all`, `match_none`, `term`, `terms`, `range`,
 `exists`, `ids`, `match`, `match_phrase`, `match_phrase_prefix`,
-`match_bool_prefix`, `multi_match` (with `field^boost` and `best_fields` /
-`most_fields` / `cross_fields`), `prefix`, `wildcard`, `regexp`, `fuzzy`, `bool`,
-`dis_max`, `constant_score`, `boosting`, `function_score`, `script_score`,
-`rank_feature`. Parameters: `boost`, `operator`, `fuzziness` (number or `AUTO`),
-`fuzzy_transpositions`, `slop`, `minimum_should_match`, `tie_breaker`,
-`case_insensitive`.
+`match_bool_prefix`, `multi_match` (with `field^boost` and all six types),
+`prefix`, `wildcard`, `regexp`, `fuzzy`, `bool`, `dis_max`, `constant_score`,
+`boosting`, `function_score`, `script_score`, `rank_feature`. Parameters:
+`boost`, `operator`, `minimum_should_match`, `analyzer`, `zero_terms_query`,
+`fuzziness` (0 to 2, `AUTO` or `AUTO:low,high`), `prefix_length`,
+`fuzzy_transpositions`, `slop`, `tie_breaker`, `case_insensitive`, and
+`time_zone` and `format` on a `range`. A parameter a clause does not have is an
+error; see [below](#a-query-clause-is-refused-not-noted).
+
+`cross_fields` finds the documents Elasticsearch finds: the words are looked for
+across all the fields that share an analyzer, and `operator` and
+`minimum_should_match` count words and not fields. Scores differ, because
+Elasticsearch also blends how rare each word is across those fields and Wagon
+takes the best field's own.
 
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
 `min`/`max`/`avg`/`sum`, `date_histogram`, `histogram`, `percentiles`,
@@ -382,10 +390,11 @@ sent `true` is indexed as `"true"`, a `long` field sent `"42"` as `42`, and a
 unambiguous conversions are made — `"forty-two"` in a numeric field is an error
 naming the field, because guessing would store a number nobody sent.
 
-**`function_score` without a script** — `weight`, `field_value_factor` and a
-filter on either. A filtered weight is "multiply the score by 2 where this is
+**`function_score`** — `weight`, `field_value_factor`, `script_score` and a
+filter on any of them, with every `score_mode` and `boost_mode`, and
+`max_boost`. A filtered weight is "multiply the score by 2 where this is
 true", which is arithmetic over values the document holds, and that is exactly
-what Wagon scores with: it becomes `(field("active") == true) ? 2.0 : 1.0`. Not
+what Wagon scores with: it becomes `any(field("active"), true) ? 2.0 : 1.0`. Not
 an approximation — the same arithmetic on the same values. A filter that is a
 full-text query is refused by name, because it asks which documents *match*,
 which an expression cannot answer.
@@ -406,17 +415,24 @@ hour", and which end depends on which bound it is: `"gte": "now/h"` is the first
 millisecond of this hour, `"lte": "now/h"` is its last. Written together they
 mean the whole hour, which is what they mean in Elasticsearch.
 
+**Part of a date** — on a `date` field, `"2024-01-31"` is that whole day. As a
+`lte` or in a `gt` it stands for the day's last millisecond, as a `gte` or `lt`
+for its first, and a `term` finds everything in between. `"2024-01"` and
+`"2024"` are a month and a year in the same way.
+
 **Wildcard field names** — `"fields": ["*.analyzed"]` is expanded against the
 schema when the query is compiled, because that is where the field list is
 known. A pattern matching no analysed field is an error rather than an empty
 search: a search over no fields returns nothing and looks exactly like a search
 that found nothing.
 
-**`minimum_should_match`** in all four spellings — a count, a negative count
-("all but this many"), a percentage and a negative percentage. Wagon takes a
-plain count, and each of these resolves to one exactly once the clause count is
-known, which it is during translation. The rounding is Elasticsearch's: down,
-so `"75%"` of three clauses is two.
+**`minimum_should_match`** in every spelling — a count, a negative count ("all
+but this many"), a percentage, a negative percentage, and conditions such as
+`"2<75%"`. In a `bool` it counts clauses; in `match`, `multi_match` and
+`match_bool_prefix` it counts the words the analyzer finds, a word and its
+synonyms being one. The rounding is Elasticsearch's: down, so `"75%"` of three
+is two. More than there are matches nothing, and a `match` of a single word
+ignores it, both as they are there.
 
 **Painless** — scoring scripts are compiled into Wagon expressions. Statements and
 declarations (`def`, `double`, `long`, `int`, `String`, `boolean`), `return`,
@@ -449,19 +465,21 @@ the way in rather than rejected, for a document and for a query alike, so
 nothing has to be rewritten to cross. What cannot be read is an error naming the
 field, never a date quietly set to the epoch.
 
-A date with a time zone offset is refused rather than read as UTC, because
-reading `+05:30` as UTC moves the instant by five and a half hours and looks
-like it worked.
+A date with an offset, such as `+05:30`, is converted to UTC. A date that does
+not exist, such as 30 February, is an error. A `range` takes a `time_zone` for
+dates that carry none, as a fixed offset: named zones are refused, because most
+have two offsets a year.
 
 **`rank_feature`** is stored as a fast number. Elasticsearch hides the number
 behind a field type so it can store it compactly and apply a saturation curve at
 query time; Wagon applies the same curve in an expression, where it is visible and
 adjustable. The value crosses unchanged.
 
-**`boosting`** becomes a `should` over a negatively-boosted copy of the negative
-clause. Elasticsearch multiplies the score of a matching negative by
-`negative_boost`; Wagon has no multiplicative demotion, so this is the nearest
-honest arrangement.
+**`copy_to`, `normalizer`, `similarity` and `null_value`** in a mapping are not
+carried over, and each one is reported when the index is created. In place of a
+`copy_to`, search the fields together with a `multi_match` of type
+`cross_fields`. Everything else a mapping may say is either read, makes no
+difference to an answer, or is reported too.
 
 **`text` fields are never sortable or aggregatable**, which is also true in
 Elasticsearch — it gives `text` no doc values either. Use a `keyword` field, and
@@ -561,10 +579,9 @@ closing it. Neither empties the result, so both look like numbers.
 
 ## A query clause is refused, not noted
 
-Unknown keys inside `bool`, `dis_max`, `constant_score` and `boosting` are an
-error, and so is a `sort` parameter Wagon does not read. These clauses hold
-their operands under named keys, so a misspelt one is not an extra — it is an
-operand that was dropped:
+Unknown keys inside a query clause are an error, and so is a `sort` parameter
+Wagon does not read. A misspelt key is not an extra — it is a condition that was
+dropped:
 
 ```
 {"bool": {"mst": [...]}}
@@ -575,9 +592,15 @@ nothing in it matches the whole index. Answering that with results and a note
 would mean returning every document you own and calling it a success, so it is
 a 400 instead.
 
-`bool` accepts Elasticsearch's `_name` and `adjust_pure_negative`, which Wagon
-does not act on but which a real client does send; neither changes which
-documents match. `sort` reads `order` and nothing else — `missing` and `mode`
+The same goes for a setting that is spelled right and not implemented: `slop` on
+a `match_phrase_prefix`, or a `format` Wagon cannot read.
+
+A few settings are accepted without being acted on, because none of them can
+make the answer wrong: `adjust_pure_negative`, `rewrite`, `fuzzy_rewrite`,
+`max_expansions`, `cutoff_frequency`, `lenient` and
+`auto_generate_synonyms_phrase_query`. The rewrites and
+limits trade completeness for speed, and Wagon always finds every match. `_name` is accepted and noted:
+`matched_queries` is not returned. `sort` reads `order` and nothing else — `missing` and `mode`
 would change which documents come first, so they are refused rather than
 accepted and ignored.
 

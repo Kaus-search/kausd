@@ -1878,7 +1878,7 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `multi_match_tie_breaker`
 
-> Wagon always uses dis-max when `tie_breaker` is set; OpenSearch's default multi_match type is `best_fields`, which is dis-max, so these line up — but OpenSearch's other multi_match types have no Wagon counterpart.
+> Wagon always uses dis-max when `tie_breaker` is set; OpenSearch's default multi_match type is `best_fields`, which is dis-max, so these line up. Its other types are `kind` here.
 
 Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 

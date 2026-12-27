@@ -48,8 +48,14 @@ fn bad(msg: impl Into<String>) -> ApiError {
 /// Read once per request so that `now` means the same millisecond in every
 /// clause of it. Two bounds of one range that disagreed about when "now" was
 /// would describe a window nobody asked for.
-fn request_ctx() -> wagon_es::query::Ctx {
-    wagon_es::query::Ctx::default()
+///
+/// It also carries which of the index's fields are dates. An index that is
+/// not here has none, and the search itself says that it is missing.
+fn request_ctx(state: &AppState, index: &str) -> wagon_es::query::Ctx {
+    match state.engine.schema_of(index) {
+        Ok(schema) => wagon_es::query::Ctx::of(&schema),
+        Err(_) => wagon_es::query::Ctx::default(),
+    }
 }
 
 /// `GET /_cluster/health` and `GET /_cluster/health/{index}`
@@ -938,6 +944,7 @@ async fn search_one(
                 .map(|path| format!("aggs.{path}")),
         );
     }
+    ignored.extend(wagon_es::search::named_clauses(&raw));
     let suggesters = match raw.get("suggest") {
         None | Some(Value::Null) => None,
         Some(s) => {
@@ -946,7 +953,7 @@ async fn search_one(
             Some(specs)
         }
     };
-    let mut req = wagon_es::search::translate_search_at(&index, &raw, &request_ctx())?;
+    let mut req = wagon_es::search::translate_search_at(&index, &raw, &request_ctx(state, &index))?;
     // The query-string spellings, which Elasticsearch accepts alongside the
     // `_source` object in the body. Ignored here until 1.6.5, so a caller who
     // excluded a field on the URL was handed it regardless.
@@ -1511,7 +1518,8 @@ pub async fn reindex(
         "size": REINDEX_BATCH,
     });
     let started = Instant::now();
-    let mut req = wagon_es::search::translate_search_at(&from, &search_body, &request_ctx())?;
+    let mut req =
+        wagon_es::search::translate_search_at(&from, &search_body, &request_ctx(&state, &from))?;
     req.timeout_ms = Some(state.default_timeout_ms);
     req.track_total_hits = true;
     state.limits.check(&req)?;
@@ -1737,7 +1745,7 @@ pub async fn count(
     reject_uri_query(&params)?;
     let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
-        Some(q) => wagon_es::query::translate_query_at(q, &request_ctx())?,
+        Some(q) => wagon_es::query::translate_query_at(q, &request_ctx(&state, &index))?,
         None => wagon_core::Query::MatchAll,
     };
 
@@ -3038,8 +3046,9 @@ pub async fn delete_by_query(
              `{\"query\": {...}}`"));
     }
     let raw: Value = serde_json::from_slice(&body)?;
+    let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
-        Some(q) => wagon_es::query::translate_query_at(q, &request_ctx())?,
+        Some(q) => wagon_es::query::translate_query_at(q, &request_ctx(&state, &index))?,
         None => {
             return Err(bad(
                 "`_delete_by_query` with no query would delete everything; send \
@@ -3047,7 +3056,6 @@ pub async fn delete_by_query(
             ))
         }
     };
-    let index = state.aliases.resolve_one(&name)?;
     let engine = state.engine.clone();
     let before = {
         let e = state.engine.clone();

@@ -171,6 +171,8 @@ fn adas_invoices() -> Query {
             operator: None,
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         }],
         filter: vec![Query::Term {
             field: "owner".into(),
@@ -267,6 +269,8 @@ fn a_query_with_no_slice_is_refused_rather_than_scanning_everything() {
                 operator: None,
                 fuzziness: None,
                 boost: None,
+                minimum_should_match: None,
+                options: Default::default(),
             }),
             None,
         )
@@ -300,6 +304,8 @@ fn a_slice_under_should_does_not_count() {
                         operator: None,
                         fuzziness: None,
                         boost: None,
+                        minimum_should_match: None,
+                        options: Default::default(),
                     },
                 ],
                 must: Vec::new(),

@@ -39,12 +39,17 @@ queries is `crates/wagon-query/src/compile.rs` and `crates/wagon-query/src/text.
 
 | Query | What it does |
 |---|---|
-| `match` | Analyses the text with **the field's own analyzer**, then combines the tokens. `operator` is `"or"` (default) or `"and"`. |
-| `multi_match` | The same analysis per field, with per-field boosts. With `tie_breaker` the fields compete through a dis-max; without it the per-field scores add. |
+| `match` | Analyses the text with **the field's own analyzer**, then combines the tokens. `operator` is `"or"` (default) or `"and"`, and `minimum_should_match` takes a count, a percentage or a condition such as `"2<75%"`. |
+| `multi_match` | The same analysis per field, with per-field boosts. With `tie_breaker` the fields compete through a dis-max; without it the per-field scores add. `kind` is `match`, `phrase` (with `slop`), `phrase_prefix`, `bool_prefix` or `cross_fields`, which looks for each word in any of the fields. |
 | `phrase` | Tokens in order, with `slop`. |
 | `phrase_prefix` | Every token must match in order; the last matches as a prefix. The search-as-you-type shape. |
 | `prefix`, `wildcard`, `regexp` | Pattern queries, each with a `case_insensitive` flag. |
-| `fuzzy` | Levenshtein, with length-tiered edit distance. |
+| `fuzzy` | Levenshtein, with length-tiered edit distance. `prefix_length` leading characters have to be exactly right. |
+
+The analysed clauses also take `options`: `analyzer` in place of the field's own,
+`zero_terms_query` (`"all"` matches everything when the text comes to no words,
+as with nothing but stop words), and `prefix_length` and `transpositions` for
+`fuzziness`.
 
 ### Analysis
 

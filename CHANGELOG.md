@@ -7,6 +7,46 @@ you.
 
 ## Unreleased
 
+### OpenSearch settings that were accepted and ignored
+
+Many settings of an OpenSearch query were read past in silence, and the request
+was answered with the documents of a different query. Each is now honoured or
+refused by name.
+
+**Honoured:** `minimum_should_match` in `match` and `multi_match`, and its
+conditional form; `multi_match` of type `phrase`, `phrase_prefix`,
+`cross_fields` and `bool_prefix`; `analyzer`, `zero_terms_query`,
+`prefix_length`, `fuzzy_transpositions` and `AUTO:low,high`; `time_zone` and
+`format` on a `range`; `max_boost`, every `score_mode` and `boost_mode`, and
+more than one function beside a script in a `function_score`; `boost` on
+`exists`, `ids`, `knn` and `match_all`. The native query language has the same,
+under `minimum_should_match`, `kind`, `slop` and `options`.
+
+**These answers change:**
+
+- `"lte": "2024-01-31"` on a date includes the 31st, and `"gt"` starts after it.
+  Both used to mean its first millisecond. A `term` on a date finds the whole
+  day. The native API still reads a date as the instant it starts.
+- A range over a fast date field is exact to the millisecond. Bounds were cut to
+  the second.
+- `boosting` multiplies by `negative_boost`, which it now requires. It used to
+  *add* to the score of what it was meant to demote.
+- `score_mode: first` takes the first function whose filter passes, and not the
+  first in the list. With `sum`, a document no filter passes keeps its score
+  and is not given 0.
+- In a `function_score` filter, a field with several values matches on any of
+  them, and a `should` beside a `must` is optional.
+- `minimum_should_match` above the number of clauses matches nothing.
+- `operator: and` counts a word and its synonyms as one word.
+- A date with an offset such as `+05:30` is converted and no longer refused, and
+  one that does not exist, such as 30 February, is refused.
+
+**Refused:** any setting a clause does not have, so a misspelt one is a 400. If a
+query of yours starts failing, it was not doing what it said.
+
+**Reported** when an index is created: `copy_to`, `normalizer`, `similarity`,
+`null_value` and any other mapping setting that is not carried over.
+
 ### Kaus is Wagon now
 
 The project, its server and everything around them are renamed. `kausd` is

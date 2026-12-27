@@ -12,7 +12,9 @@ use crate::engine::ExprEngine;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use unicode_segmentation::UnicodeSegmentation;
-use wagon_core::query::{Query, ScoreMode};
+use wagon_core::query::{
+    Fuzziness, MinimumShouldMatch, MultiMatchKind, Query, ScoreMode, TextOptions, ZeroTerms,
+};
 use wagon_core::search::{Aggregation, Hit, SortKey};
 use wagon_core::store::{CounterView, EvalContext};
 use wagon_core::{Document, Result, Value, WagonError};
@@ -97,20 +99,77 @@ fn value_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+/// The words of a query, by the analyzer it names or as every field here is
+/// split.
+fn needles(text: &str, options: &TextOptions) -> Result<Vec<String>> {
+    Ok(match &options.analyzer {
+        Some(named) => wagon_analysis::analyze(named, text)?
+            .into_iter()
+            .map(|t| t.text)
+            .collect(),
+        None => tokenize(text).into_iter().map(|(t, _, _)| t).collect(),
+    })
+}
+
+fn zero_terms(options: &TextOptions, boost: Option<f32>) -> Option<f32> {
+    (options.zero_terms_query == ZeroTerms::All).then(|| boost.unwrap_or(1.0))
+}
+
+/// Whether enough of a query's words were found.
+fn enough(
+    operator: &Option<String>,
+    minimum: &Option<MinimumShouldMatch>,
+    hits: usize,
+    words: usize,
+) -> bool {
+    let required = match minimum {
+        _ if operator.as_deref() == Some("and") => words,
+        // It does not apply to a single word: see `Words::combine` in
+        // wagon-query.
+        Some(m) if words > 1 => m.resolve(words).max(1),
+        _ => 1,
+    };
+    hits >= required
+}
+
+fn has_word(
+    haystack: &[String],
+    word: &str,
+    fuzziness: Option<&Fuzziness>,
+    options: &TextOptions,
+) -> bool {
+    let distance = fuzziness.map_or(0, |f| f.distance_for(word.chars().count())) as usize;
+    haystack.iter().any(|h| {
+        let fixed = options.prefix_length as usize;
+        h == word
+            || (h.chars().take(fixed).eq(word.chars().take(fixed))
+                && word.chars().nth(fixed).is_some()
+                && levenshtein(h, word, options.transpositions.unwrap_or(true)) <= distance)
+    })
+}
+
+/// Edits between two words, a swap of neighbours being one with
+/// `transpositions` and two without.
+fn levenshtein(a: &str, b: &str, transpositions: bool) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0usize; b.len() + 1];
+    let mut rows = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    rows[0] = (0..=b.len()).collect();
     for i in 1..=a.len() {
-        cur[0] = i;
+        rows[i][0] = i;
         for j in 1..=b.len() {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            cur[j] = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+            let mut best = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + cost);
+            let swapped = i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1];
+            if transpositions && swapped {
+                best = best.min(rows[i - 2][j - 2] + 1);
+            }
+            rows[i][j] = best;
         }
-        std::mem::swap(&mut prev, &mut cur);
     }
-    prev[b.len()]
+    rows[a.len()][b.len()]
 }
 
 /// `*` and `?` globbing, used for `Wildcard`.
@@ -269,44 +328,91 @@ impl Matcher<'_> {
                 operator,
                 fuzziness,
                 boost,
+                minimum_should_match,
+                options,
             } => {
+                let words = needles(text, options)?;
+                if words.is_empty() {
+                    return Ok(zero_terms(options, *boost));
+                }
                 let haystack = terms_of(&doc.get(field));
-                let needles = tokenize(text);
-                if needles.is_empty() {
-                    return Ok(None);
-                }
-                let and = operator.as_deref() == Some("and");
-                let mut hits = 0usize;
-                for (needle, _, _) in &needles {
-                    let hit = haystack.iter().any(|h| match fuzziness {
-                        Some(f) => {
-                            let d = f.distance_for(needle.chars().count()) as usize;
-                            h == needle || levenshtein(h, needle) <= d
-                        }
-                        None => h == needle,
-                    });
-                    if hit {
-                        hits += 1;
-                    }
-                }
-                let ok = if and { hits == needles.len() } else { hits > 0 };
-                ok.then(|| hits as f32 * boost.unwrap_or(1.0))
+                let hits = words
+                    .iter()
+                    .filter(|w| has_word(&haystack, w, fuzziness.as_ref(), options))
+                    .count();
+                enough(operator, minimum_should_match, hits, words.len())
+                    .then(|| hits as f32 * boost.unwrap_or(1.0))
             }
             Query::MultiMatch {
                 fields,
                 text,
+                kind,
+                slop,
                 operator,
                 fuzziness,
                 tie_breaker,
+                minimum_should_match,
+                options,
             } => {
+                if *kind == MultiMatchKind::CrossFields {
+                    let words = needles(text, options)?;
+                    if words.is_empty() {
+                        return Ok(zero_terms(options, None));
+                    }
+                    let mut hits = 0;
+                    let mut total = 0.0;
+                    for word in &words {
+                        let best = fields
+                            .iter()
+                            .filter(|fb| {
+                                let haystack = terms_of(&doc.get(&fb.field));
+                                has_word(&haystack, word, fuzziness.as_ref(), options)
+                            })
+                            .map(|fb| fb.boost)
+                            .reduce(f32::max);
+                        hits += usize::from(best.is_some());
+                        total += best.unwrap_or(0.0);
+                    }
+                    return Ok(
+                        enough(operator, minimum_should_match, hits, words.len()).then_some(total)
+                    );
+                }
                 let mut scores = Vec::new();
                 for fb in fields {
-                    let sub = Query::Match {
-                        field: fb.field.clone(),
-                        text: text.clone(),
-                        operator: operator.clone(),
-                        fuzziness: *fuzziness,
-                        boost: Some(fb.boost),
+                    let (field, text, boost) = (fb.field.clone(), text.clone(), Some(fb.boost));
+                    let options = options.clone();
+                    let sub = match kind {
+                        MultiMatchKind::Phrase => Query::Phrase {
+                            field,
+                            text,
+                            slop: *slop,
+                            boost,
+                            options,
+                        },
+                        MultiMatchKind::PhrasePrefix => Query::PhrasePrefix {
+                            field,
+                            text,
+                            boost,
+                            options,
+                        },
+                        MultiMatchKind::BoolPrefix => Query::MatchBoolPrefix {
+                            field,
+                            text,
+                            operator: operator.clone(),
+                            fuzziness: *fuzziness,
+                            minimum_should_match: minimum_should_match.clone(),
+                            boost,
+                            options,
+                        },
+                        MultiMatchKind::Match | MultiMatchKind::CrossFields => Query::Match {
+                            field,
+                            text,
+                            operator: operator.clone(),
+                            fuzziness: *fuzziness,
+                            boost,
+                            minimum_should_match: minimum_should_match.clone(),
+                            options,
+                        },
                     };
                     if let Some(s) = self.score(doc, &sub)? {
                         scores.push(s);
@@ -326,15 +432,27 @@ impl Matcher<'_> {
                 text,
                 slop,
                 boost,
+                options,
             } => {
+                let words = needles(text, options)?;
+                if words.is_empty() {
+                    return Ok(zero_terms(options, *boost));
+                }
                 let haystack = terms_of(&doc.get(field));
-                let needles: Vec<String> = tokenize(text).into_iter().map(|(t, _, _)| t).collect();
-                phrase_hit(&haystack, &needles, *slop as usize, false).then(|| boost.unwrap_or(1.0))
+                phrase_hit(&haystack, &words, *slop as usize, false).then(|| boost.unwrap_or(1.0))
             }
-            Query::PhrasePrefix { field, text, boost } => {
+            Query::PhrasePrefix {
+                field,
+                text,
+                boost,
+                options,
+            } => {
+                let words = needles(text, options)?;
+                if words.is_empty() {
+                    return Ok(zero_terms(options, *boost));
+                }
                 let haystack = terms_of(&doc.get(field));
-                let needles: Vec<String> = tokenize(text).into_iter().map(|(t, _, _)| t).collect();
-                phrase_hit(&haystack, &needles, 0, true).then(|| boost.unwrap_or(1.0))
+                phrase_hit(&haystack, &words, 0, true).then(|| boost.unwrap_or(1.0))
             }
             Query::MatchBoolPrefix {
                 field,
@@ -343,38 +461,22 @@ impl Matcher<'_> {
                 fuzziness,
                 minimum_should_match,
                 boost,
+                options,
             } => {
+                let words = needles(text, options)?;
                 // Every token is a term except the last, which matches as a
                 // prefix -- the word still under the typist's cursor.
-                let haystack = terms_of(&doc.get(field));
-                let needles = tokenize(text);
-                if needles.is_empty() {
-                    return Ok(None);
-                }
-                let last = needles.len() - 1;
-                let mut hits = 0usize;
-                for (i, (needle, _, _)) in needles.iter().enumerate() {
-                    let hit = if i == last {
-                        haystack.iter().any(|h| h.starts_with(needle))
-                    } else {
-                        haystack.iter().any(|h| match fuzziness {
-                            Some(f) => {
-                                let d = f.distance_for(needle.chars().count()) as usize;
-                                h == needle || levenshtein(h, needle) <= d
-                            }
-                            None => h == needle,
-                        })
-                    };
-                    if hit {
-                        hits += 1;
-                    }
-                }
-                let required = if operator.as_deref() == Some("and") {
-                    needles.len()
-                } else {
-                    minimum_should_match.unwrap_or(1).max(1) as usize
+                let Some((last, finished)) = words.split_last() else {
+                    return Ok(zero_terms(options, *boost));
                 };
-                (hits >= required).then(|| boost.unwrap_or(1.0) * hits as f32)
+                let haystack = terms_of(&doc.get(field));
+                let hits = finished
+                    .iter()
+                    .filter(|w| has_word(&haystack, w, fuzziness.as_ref(), options))
+                    .count()
+                    + usize::from(haystack.iter().any(|h| h.starts_with(last)));
+                enough(operator, minimum_should_match, hits, words.len())
+                    .then(|| boost.unwrap_or(1.0) * hits as f32)
             }
             Query::DisMax {
                 queries,
@@ -419,17 +521,22 @@ impl Matcher<'_> {
                 field,
                 value,
                 fuzziness,
-                ..
+                transpositions,
+                prefix_length,
             } => {
-                let d = fuzziness
-                    .unwrap_or_default()
-                    .distance_for(value.chars().count()) as usize;
-                let hit = terms_of(&doc.get(field))
-                    .iter()
-                    .any(|t| levenshtein(t, &value.to_lowercase()) <= d)
-                    || keyword_of(&doc.get(field))
-                        .iter()
-                        .any(|k| levenshtein(k, value) <= d);
+                let options = TextOptions {
+                    prefix_length: *prefix_length,
+                    transpositions: *transpositions,
+                    ..Default::default()
+                };
+                let fuzziness = Some(fuzziness.unwrap_or_default());
+                let v = doc.get(field);
+                let hit = has_word(
+                    &terms_of(&v),
+                    &value.to_lowercase(),
+                    fuzziness.as_ref(),
+                    &options,
+                ) || has_word(&keyword_of(&v), value, fuzziness.as_ref(), &options);
                 hit.then_some(1.0)
             }
             Query::Regexp { field, pattern, .. } => {
@@ -1019,8 +1126,10 @@ mod tests {
 
     #[test]
     fn levenshtein_is_symmetric_and_zero_on_equal() {
-        assert_eq!(levenshtein("wagon", "wagon"), 0);
-        assert_eq!(levenshtein("wagon", "wgaon"), 2);
-        assert_eq!(levenshtein("wagon", "wgaon"), levenshtein("wgaon", "wagon"));
+        assert_eq!(levenshtein("wagon", "wagon", true), 0);
+        for (transpositions, edits) in [(false, 2), (true, 1)] {
+            assert_eq!(levenshtein("wagon", "wgaon", transpositions), edits);
+            assert_eq!(levenshtein("wgaon", "wagon", transpositions), edits);
+        }
     }
 }
