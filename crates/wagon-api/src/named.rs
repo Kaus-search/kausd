@@ -67,11 +67,11 @@ impl NamedQueries {
         // Fail registration rather than first use when the template is not a
         // SearchRequest at all.
         validate(&q)?;
-        self.inner
-            .write()
-            .expect("named queries lock")
-            .insert(q.name.clone(), q);
-        self.persist()
+        // Held until the file is written: two registrations at once would
+        // otherwise write it together, or the older of them last.
+        let mut queries = self.inner.write().expect("named queries lock");
+        queries.insert(q.name.clone(), q);
+        self.persist(&queries)
     }
 
     pub fn get(&self, name: &str) -> Result<NamedQuery> {
@@ -96,27 +96,23 @@ impl NamedQueries {
     }
 
     pub fn delete(&self, name: &str) -> Result<bool> {
-        let removed = self
-            .inner
-            .write()
-            .expect("named queries lock")
-            .remove(name)
-            .is_some();
-        self.persist()?;
+        let mut queries = self.inner.write().expect("named queries lock");
+        let removed = queries.remove(name).is_some();
+        self.persist(&queries)?;
         Ok(removed)
     }
 
-    fn persist(&self) -> Result<()> {
+    fn persist(&self, queries: &BTreeMap<String, NamedQuery>) -> Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            wagon_core::fsutil::create_dir_all(parent)?;
         }
-        let bytes = serde_json::to_vec_pretty(&*self.inner.read().expect("named queries lock"))
-            .map_err(|e| WagonError::Storage(e.to_string()))?;
-        std::fs::write(path, bytes)?;
-        Ok(())
+        let bytes =
+            serde_json::to_vec_pretty(queries).map_err(|e| WagonError::Storage(e.to_string()))?;
+        // Every named query is in this one file, so half of it is none of them.
+        wagon_core::fsutil::atomic_write(path, &bytes)
     }
 }
 

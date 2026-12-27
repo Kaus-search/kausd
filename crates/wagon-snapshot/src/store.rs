@@ -69,7 +69,7 @@ pub struct LocalDirStore {
 impl LocalDirStore {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = root.into();
-        fs::create_dir_all(&root)?;
+        wagon_core::fsutil::create_dir_all(&root)?;
         Ok(LocalDirStore { root })
     }
 

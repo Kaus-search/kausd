@@ -84,8 +84,12 @@ impl Templates {
         let path = data_dir.map(|d| d.join("index_templates.json"));
         let state = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Stored>(&b).ok())
+            .and_then(|p| {
+                wagon_core::fsutil::read_json::<Stored>(p).unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "starting without any index templates");
+                    None
+                })
+            })
             .map(Stored::with_current_names)
             .unwrap_or_default();
         Templates {
@@ -240,14 +244,8 @@ impl Templates {
         };
         let body = serde_json::to_vec_pretty(state)
             .map_err(|e| WagonError::Internal(format!("cannot write index templates: {e}")))?;
-        // Written beside the target and renamed, so a crash mid-write leaves
-        // the previous set rather than half of this one.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)
-            .map_err(|e| WagonError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| WagonError::Internal(format!("cannot rename {}: {e}", tmp.display())))?;
-        Ok(())
+        wagon_core::fsutil::atomic_write(path, &body)
+            .map_err(|e| WagonError::Internal(format!("cannot write {}: {e}", path.display())))
     }
 }
 

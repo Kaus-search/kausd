@@ -313,11 +313,7 @@ impl Repositories {
     /// truncated file that would lose every registration at once.
     pub fn save(&self, data_dir: &Path) -> Result<()> {
         let path = data_dir.join(REPOSITORIES_FILE);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &path)?;
-        wagon_ingest::fsutil::fsync_dir(data_dir);
-        Ok(())
+        wagon_ingest::fsutil::atomic_write(&path, &serde_json::to_vec_pretty(self)?)
     }
 
     pub fn get(&self, name: &str) -> Result<&Repository> {

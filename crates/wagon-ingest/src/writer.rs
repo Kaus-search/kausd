@@ -12,7 +12,7 @@
 //! | `Index`         | index          | yes                |
 //! | `Update`        | index          | yes                |
 //! | `Delete`        | index, counters| yes                |
-//! | `DeleteByQuery` | index          | yes                |
+//! | `DeleteByQuery` | index, counters| yes                |
 //! | `Counters`      | counters       | **no**             |
 //! | `DocPut`        | doc store      | no                 |
 //! | `DocDelete`     | doc store      | no                 |
@@ -130,7 +130,12 @@ pub trait IndexSink: Send + Sync {
     ) -> Result<()>;
     fn delete_doc(&self, id: &DocId, if_version: Option<Version>) -> Result<()>;
 
-    fn delete_by_query(&self, query: &Query) -> Result<()>;
+    /// Delete what `query` matches, and say which documents those were.
+    ///
+    /// `now_ms` is when the delete was asked for, not when this runs. A
+    /// retention query says "older than a week", and the log is replayed at
+    /// some later time, when more documents are.
+    fn delete_by_query(&self, query: &Query, now_ms: i64) -> Result<Vec<DocId>>;
     /// Make everything written so far visible to new readers.
     fn commit(&self) -> Result<()>;
     /// Write the committed state into `dir`, for a snapshot. Implementations
@@ -209,14 +214,21 @@ impl IndexSink for WagonIndexSink {
     ///   counters happened to hold at replay time.
     /// * **No request params.** A `DeleteByQuery` event carries only the query;
     ///   there is no request behind it when it is replayed from the log.
-    ///
-    /// Documents written since the last commit are not visible to the reader the
-    /// context is built from; see `WagonIndex::delete_by_query`.
-    fn delete_by_query(&self, query: &Query) -> Result<()> {
+    fn delete_by_query(&self, query: &Query, now_ms: i64) -> Result<Vec<DocId>> {
+        // A reader sees committed documents only, and a document written just
+        // before the delete is one the delete was meant for.
+        self.index.wait_for_commit()?;
         let reader = self.index.reader();
-        let ctx = wagon_query::QueryCtx::from_reader(&reader).with_now_ms(now_ms());
+        let ctx = wagon_query::QueryCtx::from_reader(&reader).with_now_ms(now_ms);
         let compiled = wagon_query::compile(query, &ctx)?;
-        self.index.delete_by_query(compiled)
+        let ids = reader.matching_ids(compiled.as_ref())?;
+        // By id, not by handing Tantivy the query to run again: the caller
+        // drops these documents from the other stores, and has to drop the
+        // same ones.
+        for id in &ids {
+            self.index.delete_doc(id)?;
+        }
+        Ok(ids)
     }
 
     fn commit(&self) -> Result<()> {
@@ -777,7 +789,7 @@ impl Writer {
             }
         }
 
-        let routed = self.route(&event.op);
+        let routed = self.route(&event.op, event.ts);
 
         // The fence advances whatever the outcome; see "What happens when an
         // event fails" in the module docs.
@@ -802,7 +814,7 @@ impl Writer {
     }
 
     /// Route one op to exactly one store. Returns whether the index was touched.
-    fn route(&self, op: &WriteOp) -> Result<bool> {
+    fn route(&self, op: &WriteOp, ts: i64) -> Result<bool> {
         match op {
             WriteOp::Index { doc, if_version } => {
                 self.index.index_doc(doc, *if_version)?;
@@ -827,7 +839,10 @@ impl Writer {
                 Ok(true)
             }
             WriteOp::DeleteByQuery { query } => {
-                self.index.delete_by_query(query)?;
+                // The counters go too, as they do for a delete by id.
+                for id in self.index.delete_by_query(query, ts)? {
+                    self.counters.remove(&id)?;
+                }
                 Ok(true)
             }
             // The hot path. Never marks the index dirty, so a burst of likes

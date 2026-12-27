@@ -14,18 +14,12 @@
 //!   too: the write-through happens inside the writer, so a restored snapshot
 //!   plus a replayed log reproduces it exactly.
 //!
-//! * **Document-store cleanup on `delete_by_query`.** The index deletion is a
-//!   Tantivy `delete_query`; the matching ids have to be resolved by running the
-//!   query, so the records can be dropped too. A document written earlier in the
-//!   same commit window is not visible to a reader, so the index is committed
-//!   first — otherwise a bulk that indexes and then deletes by query leaves the
-//!   document out of the index and still in the document store, where
-//!   `GET /_doc/{id}` would keep serving it. A delete-by-query is a retention
-//!   operation, not a hot path, so paying a commit for that is the right trade.
+//! * **Document-store cleanup on `delete_by_query`.** The writer's own sink
+//!   finds the matching documents and deletes them from the index; their
+//!   records go here, or `GET /_doc/{id}` would keep serving them.
 
 use std::path::Path;
 use std::sync::Arc;
-use tantivy::collector::DocSetCollector;
 use wagon_core::event::UpdateOp;
 use wagon_core::query::Query;
 use wagon_core::store::DocStore;
@@ -78,24 +72,6 @@ impl EngineSink {
         self.inner.index()
     }
 
-    /// Ids matching `query`, including documents written in this commit window.
-    fn matching_ids(&self, query: &Query) -> Result<Vec<DocId>> {
-        // A reader only sees committed documents; see the module docs.
-        self.index().wait_for_commit()?;
-        let reader = self.index().reader();
-        let ctx = wagon_query::QueryCtx::from_reader(&reader).with_now_ms(wagon_ingest::now_ms());
-        let compiled = wagon_query::compile(query, &ctx)?;
-        let addresses = reader
-            .searcher()
-            .search(compiled.as_ref(), &DocSetCollector)
-            .map_err(|e| WagonError::Internal(format!("delete_by_query: {e}")))?;
-        let mut ids = Vec::with_capacity(addresses.len());
-        for address in addresses {
-            ids.push(reader.document_at(address)?.id);
-        }
-        Ok(ids)
-    }
-
     /// Give an evicted record back to the store before writing to it.
     ///
     /// Cheap and skipped entirely when the store is unbounded, which is the
@@ -125,14 +101,23 @@ impl EngineSink {
         // every field the mapping declares `stored: false`. Hydrating from
         // the reconstruction would hand `update_doc` below exactly the lossy
         // copy it reads the store to avoid.
-        let body = match source {
-            Some(text) => serde_json::from_str(&text).map_err(|e| {
-                WagonError::Storage(format!("stored body for `{id}` is not valid JSON: {e}"))
-            })?,
-            None => source_json(&doc),
-        };
+        let body = body_of(&doc, source)?;
         self.docs.hydrate(id, version, body)?;
         Ok(())
+    }
+}
+
+/// A document's body from what the index stores of it: word for word when the
+/// index keeps that, and put together from its fields when it does not.
+pub(super) fn body_of(doc: &Document, source: Option<String>) -> Result<serde_json::Value> {
+    match source {
+        Some(text) => serde_json::from_str(&text).map_err(|e| {
+            WagonError::Storage(format!(
+                "stored body for `{}` is not valid JSON: {e}",
+                doc.id
+            ))
+        }),
+        None => Ok(source_json(doc)),
     }
 }
 
@@ -315,11 +300,12 @@ impl IndexSink for EngineSink {
         Ok(())
     }
 
-    fn delete_by_query(&self, query: &Query) -> Result<()> {
-        for id in self.matching_ids(query)? {
-            self.docs.delete(&id)?;
+    fn delete_by_query(&self, query: &Query, now_ms: i64) -> Result<Vec<DocId>> {
+        let ids = self.inner.delete_by_query(query, now_ms)?;
+        for id in &ids {
+            self.docs.delete(id)?;
         }
-        self.inner.delete_by_query(query)
+        Ok(ids)
     }
 
     fn commit(&self) -> Result<()> {

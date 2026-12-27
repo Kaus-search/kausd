@@ -681,6 +681,18 @@ not handed to the writer as a corrupt event.
 In every policy the record reaches the OS before `append` returns, so only a
 machine-level failure loses data.
 
+A record that does not fit on a full disk is cut off again and its write is
+refused, so the log stays readable and takes writes once there is room. After a
+**failed fsync** the log refuses writes until the node restarts: the kernel may
+have dropped the pages it could not write, and a later fsync that succeeds says
+nothing about them.
+
+A power cut can leave the newest snapshot ahead of the log, because snapshots are
+synced as they are taken. The log then continues from the snapshot's offset.
+
+`scripts/power-cut/run.py` tests this table. It keeps only what was synced when
+it kills a node, starts another on that, and checks every acknowledged write.
+
 `--index-sync` is a different fsync and a different question. A Tantivy
 commit both makes documents searchable and flushes them to the device;
 `--index-sync on-demand` keeps the first and drops the second, which is the
@@ -709,7 +721,8 @@ guarantees an applied event is never applied twice, with two rules
    dropped untouched; an event *above* it is a gap and is **refused**, because
    silently skipping a lost event corrupts state as badly as applying one twice.
 2. **The fence and the store state are durable together, or not at all.** The only
-   durable state is a snapshot. On boot the three live store directories are
+   durable state is a snapshot. With none, the log is replayed onto nothing: what
+   the last run left in the live directories is removed first. On boot the three live store directories are
    replaced wholesale from the newest snapshot, so all three go back to one instant
    together; the snapshot carries the checkpoint recorded under the apply gate, so
    its offset is exactly the fence matching those files.
@@ -754,7 +767,9 @@ Per index, in order: restore the newest snapshot over the live store directories
 (before any store object exists, because restore replaces files), construct the
 three stores from those files, open the WAL, build the writer at the snapshot's
 offset, replay the log tail. Only when every index has been through that does
-`/readyz` turn true. Restore-and-replay can take minutes, which is why the
+`/readyz` turn true. A shard this node leads but held as another node's copy is
+not in this node's log, so it starts from what the copy holds, and a snapshot of
+it is taken before it accepts a write. Restore-and-replay can take minutes, which is why the
 Kubernetes probes are wired the way they are.
 
 ---
@@ -1606,9 +1621,10 @@ than about the controller:
 Fields can be **added** to an index that already exists, through
 `PUT /{index}/_mapping` on the Elasticsearch-compatible surface, and through
 dynamic mapping on its write routes. Adding one rebuilds the index from the
-documents the doc store already holds, into a sibling directory that is swapped
-in at the end, so a crash leaves either the old index or the new one and never a
-half-converted one.
+documents it holds and publishes the result as a snapshot, so a crash leaves
+either the old index or the new one and never a half-converted one. Counters and
+document versions are kept. Writes wait while it runs; searches that had begun
+finish on the old index.
 
 What is not there:
 
@@ -1617,11 +1633,10 @@ What is not there:
   documents already written mean the old thing and rereading them under a new
   type would be a guess. `PUT /v1/indices/{index}` with a different schema is
   still a 409.
-- **Adding a field needs a single-shard index.** The rebuild swaps one staging
-  directory over the live one, and on a sharded index that directory holds every
-  shard, so rebuilding from one shard would swap a fraction of the data over all
-  of it. Doing it properly means rebuilding every shard and swapping them
-  together, recoverably. Until then a sharded index is refused.
+- **Adding a field needs a single-shard index.** Each shard has snapshots of its
+  own, so a crash between two of them would leave shards of one index under two
+  schemas. Doing it properly means publishing every shard's together,
+  recoverably. Until then a sharded index is refused.
 - **There is no native `/v1` route for it**, only the Elasticsearch-compatible
   one.
 - **`_reindex` copies between two Wagon indices**, so moving to a schema that

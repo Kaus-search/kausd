@@ -31,10 +31,13 @@
 //! runs past end-of-file, or bytes that do not match their checksum. [`Wal::open`]
 //! scans forward from the start of each segment, stops at the first record that
 //! fails any of those checks, and **truncates the file to the end of the last
-//! good record**, deleting any later segments. The log then continues from
-//! `last_good_offset + 1`. The partial write is therefore detected and discarded
+//! good record**. The log then continues from `last_good_offset + 1`. The partial write is therefore detected and discarded
 //! rather than being handed to the writer as a corrupt event — which is the
 //! whole point of checksumming each record.
+//!
+//! Only the last segment can be torn that way, because a segment is synced
+//! before the next is started. Damage with whole segments after it is a disk
+//! fault, and those segments are renamed to `*.wal.damaged` and kept.
 //!
 //! An important consequence: a record that was `append`ed but not yet fsynced
 //! may be lost on a power cut. That is not corruption, it is the durability
@@ -44,7 +47,7 @@
 use crate::crc::{crc32_begin, crc32_finish, crc32_update};
 use parking_lot::{Condvar, Mutex};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,6 +60,8 @@ const REC_HEADER_LEN: usize = 16;
 /// A single event larger than this is treated as a torn length prefix rather
 /// than an allocation request. 64 MiB is far above any legitimate document.
 const MAX_RECORD_BYTES: u32 = 64 * 1024 * 1024;
+/// How much of a run of appends is held before it is handed to the OS.
+const FLUSH_BYTES: usize = 1024 * 1024;
 
 /// When the log is handed to the operating system, and when the operating
 /// system is told to put it on the disk.
@@ -124,7 +129,19 @@ impl Default for WalConfig {
 
 struct WalInner {
     dir: PathBuf,
-    file: BufWriter<File>,
+    file: File,
+    /// Records written and not yet handed to the OS.
+    buf: Vec<u8>,
+    /// Bytes of the active segment the OS has. Anything in the file past this
+    /// is part of a write that failed, and is cut off before the next one.
+    written: u64,
+    /// Whether the file may hold something past `written`.
+    torn: bool,
+    /// The last flush failed, so `buf` holds records that were applied and
+    /// not acknowledged. Nothing else is accepted until they are written.
+    stuck: bool,
+    /// Set for good when a sync fails. See [`WalInner::sync`].
+    broken: Option<String>,
     seg_base: LogOffset,
     seg_bytes: u64,
     /// Offset the next appended event will be given. Also the exclusive end of
@@ -139,10 +156,52 @@ struct WalInner {
 }
 
 impl WalInner {
+    /// Hand every buffered record to the OS.
+    ///
+    /// All of them or none: a disk that fills up takes half a record, and the
+    /// next one written after that half could never be read back, nor any
+    /// record after it. A failed write is cut off again, and the records stay
+    /// in the buffer for the next attempt.
+    fn flush(&mut self) -> Result<()> {
+        if let Some(why) = &self.broken {
+            return Err(WagonError::Storage(why.clone()));
+        }
+        if self.torn {
+            self.file.set_len(self.written)?;
+            self.torn = false;
+        }
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        if let Err(e) = self.file.write_all(&self.buf) {
+            self.torn = self.file.set_len(self.written).is_err();
+            return Err(e.into());
+        }
+        self.written += self.buf.len() as u64;
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// Flush, then put what the OS has on the disk.
+    ///
+    /// A sync that fails is not tried again. The kernel reports the error
+    /// once and may drop the pages it could not write, so a second sync
+    /// succeeds and proves nothing. What is really on the disk is known only
+    /// by reading it back, which is what a restart does; until then nothing
+    /// more is accepted, because nothing more could honestly be acknowledged.
     fn sync(&mut self) -> Result<()> {
-        self.file.flush()?;
+        self.flush()?;
         if self.unsynced {
-            crate::fsutil::sync_file_data(self.file.get_ref())?;
+            if let Err(e) = crate::fsutil::sync_file_data(&self.file) {
+                let why = format!(
+                    "the write log in {} could not be synced ({e}), so what it holds is not \
+                     known to be on the disk. Restart this node to read back what is there",
+                    self.dir.display()
+                );
+                tracing::error!("{why}");
+                self.broken = Some(why.clone());
+                return Err(WagonError::Storage(why));
+            }
             self.unsynced = false;
             self.last_sync = Instant::now();
         }
@@ -155,21 +214,40 @@ impl WalInner {
         {
             // Seal the current segment: everything in it is final, so make it
             // durable regardless of policy before we stop writing to it.
-            self.file.flush()?;
-            crate::fsutil::sync_file_all(self.file.get_ref())?;
-            let base = self.next_offset;
-            let (file, bytes) = create_segment(&self.dir, base)?;
-            self.file = file;
-            self.seg_base = base;
-            self.seg_bytes = bytes;
-            self.segments.push(base);
-            self.unsynced = false;
-            fsync_dir_quiet(&self.dir);
+            self.unsynced = true;
+            self.sync()?;
+            self.start_segment(self.next_offset)?;
         }
         Ok(())
     }
 
+    /// Continue the log in a new segment, whose first record will be `base`.
+    fn start_segment(&mut self, base: LogOffset) -> Result<()> {
+        let (file, bytes) = create_segment(&self.dir, base)?;
+        self.file = file;
+        self.seg_base = base;
+        self.seg_bytes = bytes;
+        self.written = bytes;
+        self.torn = false;
+        self.segments.push(base);
+        self.unsynced = false;
+        fsync_dir_quiet(&self.dir);
+        Ok(())
+    }
+
+    /// Add one record, or refuse it and leave the log as it was.
     fn write_record(&mut self, event: &mut WriteEvent) -> Result<LogOffset> {
+        // Records still here came back from a write that failed, or are more
+        // than is worth holding. If they cannot be written now, neither can
+        // this one, and saying so before it has an offset means the caller
+        // can still refuse it cleanly.
+        if self.stuck || self.buf.len() >= FLUSH_BYTES {
+            self.flush()?;
+            self.stuck = false;
+        }
+        if let Some(why) = &self.broken {
+            return Err(WagonError::Storage(why.clone()));
+        }
         let offset = self.next_offset;
         event.offset = offset;
         let payload = serde_json::to_vec(event)
@@ -192,8 +270,8 @@ impl WalInner {
         let record_len = (REC_HEADER_LEN + payload.len()) as u64;
         self.roll_if_needed(record_len)?;
 
-        self.file.write_all(&header)?;
-        self.file.write_all(&payload)?;
+        self.buf.extend_from_slice(&header);
+        self.buf.extend_from_slice(&payload);
         self.seg_bytes += record_len;
         self.next_offset = offset + 1;
         self.unsynced = true;
@@ -202,7 +280,10 @@ impl WalInner {
 
     /// Push the in-process buffer to the OS, then fsync if the policy says so.
     fn after_append(&mut self) -> Result<()> {
-        self.file.flush()?;
+        if let Err(e) = self.flush() {
+            self.stuck = true;
+            return Err(e);
+        }
         match self.cfg.sync {
             SyncPolicy::EveryWrite => self.sync()?,
             SyncPolicy::Interval(d) => {
@@ -235,7 +316,7 @@ impl Wal {
     /// Open (creating if absent) the log in `dir`, recovering from any torn tail.
     pub fn open(dir: impl AsRef<Path>, cfg: WalConfig) -> Result<Wal> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        wagon_core::fsutil::create_dir_all(&dir)?;
 
         let mut segments = list_segments(&dir)?;
         let recovered = recover(&dir, &mut segments)?;
@@ -246,7 +327,7 @@ impl Wal {
                     .append(true)
                     .open(segment_path(&dir, base))?;
                 let len = f.metadata()?.len();
-                (BufWriter::new(f), base, len)
+                (f, base, len)
             }
             None => {
                 let base = 0;
@@ -260,6 +341,11 @@ impl Wal {
         let inner = Arc::new(Mutex::new(WalInner {
             dir,
             file,
+            buf: Vec::new(),
+            written: seg_bytes,
+            torn: false,
+            stuck: false,
+            broken: None,
             seg_base,
             seg_bytes,
             next_offset: recovered,
@@ -335,6 +421,51 @@ impl Wal {
     /// Force everything written so far onto the disk, whatever the policy.
     pub fn sync(&self) -> Result<()> {
         self.inner.lock().sync()
+    }
+
+    /// Make this log fit snapshots that cover more of it than it holds.
+    ///
+    /// Snapshots are synced when they are taken and the log is synced on its
+    /// own schedule, so a power cut can leave a snapshot of events the log has
+    /// lost. Appending where the log now ends would give new events the
+    /// offsets of old ones, and a writer resuming at the snapshot drops those
+    /// as already applied: accepted, acknowledged and never seen again.
+    ///
+    /// `highest` is the furthest offset any snapshot covers, and the log
+    /// continues from there. `lowest` is the least: a shard whose snapshot is
+    /// older still needs what the log has from there on, and reads it in
+    /// sequence, so the lost offsets are filled with records that name no
+    /// index and that every writer passes over.
+    ///
+    /// Returns how many offsets had been lost.
+    pub fn catch_up_to(&self, lowest: LogOffset, highest: LogOffset) -> Result<u64> {
+        let mut inner = self.inner.lock();
+        let end = inner.next_offset;
+        if end >= highest {
+            return Ok(0);
+        }
+        if end < lowest {
+            // Every shard is past everything the log holds.
+            inner.start_segment(lowest)?;
+            inner.next_offset = lowest;
+        }
+        while inner.next_offset < highest {
+            inner.write_record(&mut WriteEvent {
+                offset: 0,
+                index: String::new(),
+                ts: 0,
+                op: wagon_core::WriteOp::DocDelete { id: String::new() },
+                epoch: wagon_core::Epoch::none(),
+            })?;
+        }
+        inner.sync()?;
+        tracing::warn!(
+            lost = highest - end,
+            from = end,
+            "wal: the log ends before the newest snapshot does, as after a power cut; \
+             continuing from the snapshot"
+        );
+        Ok(highest - end)
     }
 
     /// Read the log forward from `from`, in offset order.
@@ -615,17 +746,23 @@ fn list_segments(dir: &Path) -> Result<Vec<LogOffset>> {
     Ok(bases)
 }
 
-fn create_segment(dir: &Path, base: LogOffset) -> Result<(BufWriter<File>, u64)> {
+fn create_segment(dir: &Path, base: LogOffset) -> Result<(File, u64)> {
     let path = segment_path(dir, base);
     let mut f = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&path)?;
-    f.write_all(MAGIC)?;
-    f.write_all(&base.to_le_bytes())?;
-    crate::fsutil::sync_file_all(&f)?;
+    let written = f
+        .write_all(MAGIC)
+        .and_then(|()| f.write_all(&base.to_le_bytes()))
+        .and_then(|()| crate::fsutil::sync_file_all(&f));
+    if let Err(e) = written {
+        // Out of the way of the next attempt, which will want this name.
+        let _ = fs::remove_file(&path);
+        return Err(e.into());
+    }
     let f = OpenOptions::new().append(true).open(&path)?;
-    Ok((BufWriter::new(f), SEG_HEADER_LEN))
+    Ok((f, SEG_HEADER_LEN))
 }
 
 /// Scan every segment, truncate at the first damaged record and drop everything
@@ -701,8 +838,24 @@ fn recover(dir: &Path, segments: &mut Vec<LogOffset>) -> Result<LogOffset> {
 
     if let Some(from) = damaged_from {
         for base in segments.split_off(from) {
-            tracing::warn!(base, "wal: deleting segment that follows damaged data");
-            fs::remove_file(segment_path(dir, base))?;
+            let path = segment_path(dir, base);
+            if fs::metadata(&path)?.len() <= SEG_HEADER_LEN {
+                // Begun and never written to, which is what a crash while
+                // starting a segment leaves.
+                fs::remove_file(path)?;
+                continue;
+            }
+            // A crash tears the end of the log and nothing else: a segment is
+            // synced before the next one is started. So this is a disk or a
+            // person, and what is in these files was acknowledged. They cannot
+            // be replayed over the hole, but they are not garbage either.
+            let aside = path.with_extension("wal.damaged");
+            tracing::error!(
+                file = %aside.display(),
+                "wal: the log is damaged before its end. The writes after the damage are \
+                 not in the index; the file holding them was kept under this name"
+            );
+            fs::rename(&path, &aside)?;
         }
         if segments.is_empty() {
             next_offset = 0;
@@ -718,6 +871,88 @@ fn fsync_dir_quiet(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file that refuses every write, as one on a full disk does.
+    fn full() -> File {
+        OpenOptions::new().write(true).open("/dev/full").unwrap()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_disk_refuses_writes_and_loses_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = WalConfig {
+            sync: SyncPolicy::Never,
+            ..WalConfig::default()
+        };
+        let wal = Wal::open(tmp.path(), cfg.clone()).unwrap();
+        wal.append(&mut event("before")).unwrap();
+
+        // What a disk with room for part of the next record does to the file.
+        let good = {
+            let mut inner = wal.inner.lock();
+            inner.file.write_all(b"half of a rec").unwrap();
+            inner.torn = true;
+            std::mem::replace(&mut inner.file, full())
+        };
+        // This one was already given an offset, so it stays to be written.
+        assert!(wal.append(&mut event("during")).is_err());
+        // This one was not, and must not take one.
+        assert!(wal.append(&mut event("refused")).is_err());
+        assert_eq!(wal.next_offset(), 2);
+
+        // Somebody makes room.
+        {
+            let mut inner = wal.inner.lock();
+            inner.file = good;
+            inner.torn = true;
+        }
+        assert_eq!(wal.append(&mut event("after")).unwrap(), 2);
+        drop(wal);
+        let wal = Wal::open(tmp.path(), cfg).unwrap();
+        let ids: Vec<_> = wal.replay_from(0).map(|e| id_of(&e.unwrap())).collect();
+        assert_eq!(ids, ["before", "during", "after"]);
+    }
+
+    #[test]
+    fn a_log_that_ends_before_the_snapshots_continues_after_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wal = Wal::open(tmp.path(), WalConfig::default()).unwrap();
+        for id in ["a", "b", "c"] {
+            wal.append(&mut event(id)).unwrap();
+        }
+        assert_eq!(wal.catch_up_to(1, 3).unwrap(), 0, "nothing is missing");
+
+        // One shard's snapshot is at 1 and still needs b and c; another's is
+        // at 6. The log goes on from 6 with every offset below it present.
+        assert_eq!(wal.catch_up_to(1, 6).unwrap(), 3);
+        assert_eq!(wal.append(&mut event("d")).unwrap(), 6);
+        drop(wal);
+        let wal = Wal::open(tmp.path(), WalConfig::default()).unwrap();
+        let read: Vec<_> = wal
+            .replay_from(1)
+            .map(|e| e.unwrap())
+            .map(|e| (e.offset, id_of(&e), e.index.is_empty()))
+            .collect();
+        let want = [
+            (1, "b", false),
+            (2, "c", false),
+            (3, "", true),
+            (4, "", true),
+            (5, "", true),
+            (6, "d", false),
+        ];
+        assert_eq!(read, want.map(|(o, id, lost)| (o, id.to_string(), lost)));
+
+        // Every snapshot is past the end: nothing needs filling in.
+        assert_eq!(wal.catch_up_to(1000, 1000).unwrap(), 993);
+        assert_eq!(wal.append(&mut event("e")).unwrap(), 1000);
+        drop(wal);
+        let wal = Wal::open(tmp.path(), WalConfig::default()).unwrap();
+        assert_eq!(wal.next_offset(), 1001);
+        assert_eq!(wal.replay_from(1000).count(), 1);
+    }
+
     use wagon_core::{Document, Value, WriteOp};
 
     fn event(id: &str) -> WriteEvent {
@@ -733,13 +968,16 @@ mod tests {
         }
     }
 
+    fn id_of(event: &WriteEvent) -> String {
+        match &event.op {
+            WriteOp::Index { doc, .. } => doc.id.clone(),
+            WriteOp::DocDelete { id } => id.clone(),
+            other => panic!("unexpected op {other:?}"),
+        }
+    }
+
     fn ids(wal: &Wal, from: LogOffset) -> Vec<String> {
-        wal.replay_from(from)
-            .map(|r| match r.unwrap().op {
-                WriteOp::Index { doc, .. } => doc.id,
-                other => panic!("unexpected op {other:?}"),
-            })
-            .collect()
+        wal.replay_from(from).map(|r| id_of(&r.unwrap())).collect()
     }
 
     #[test]

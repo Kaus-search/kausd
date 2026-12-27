@@ -7,6 +7,57 @@ you.
 
 ## Unreleased
 
+### Writes that were acknowledged and then lost
+
+Found by cutting the power under a node repeatedly, by filling its disk, and by
+changing who leads a shard. Each has a test that fails without its fix.
+
+**Adding a field wiped every counter in the index** and set every document back
+to version 1. It happened through `PUT /{index}/_mapping`, and through any
+document sent to an Elasticsearch route with a field the index did not have.
+Writes that arrived during the rebuild were lost too, and so were documents a
+capped document cache had evicted. Counters lost this way are not recoverable
+from the index; a backup from before the change has them.
+
+**After a power cut:**
+
+- An index created shortly before could be gone, documents and all.
+- A snapshot could cover writes the log had not yet synced. New writes then took
+  the offsets of the lost ones, were acknowledged, and were dropped.
+- The alias and template files could come back empty.
+
+**On a full disk**, half a record was left in the log and every record after it
+was unreadable at the next start. A write that does not fit is now refused and
+leaves nothing behind. After a failed fsync the log takes no more writes until
+the node is restarted, because the kernel may have dropped what it could not
+write.
+
+**When a shard changed leader:**
+
+- A copy that was promoted lost the shard's counters, and its documents could be
+  found and not fetched by id.
+- A copy whose own log had already been trimmed could not be promoted at all.
+- A node leading a shard for the second time replayed its first leadership over
+  what had been written since.
+- With replication through a bucket, a new leader's generations could sort below
+  the old leader's, and readers of the bucket ignored them.
+
+**Otherwise:**
+
+- An on-demand snapshot or backup of a sharded index released log that other
+  shards still needed.
+- A restored backup whose name sorts after `snap-`, such as `weekly`, came back
+  over everything written since at each restart.
+- `delete_by_query` left the counters of what it deleted, for the next document
+  with the same id. Replayed, it read `now()` as the time of the replay.
+- An `update` with an `upsert`, replayed with no snapshot, was applied twice.
+- A `_bulk` on an index with a routing field ran deletes by id last, whatever
+  their place in the request.
+
+Deleting an index is now all or nothing across a crash, and no longer races with
+the merges it interrupts. A damaged alias or template file is reported and set
+aside, where it used to be read as empty in silence and then overwritten.
+
 ### OpenSearch settings that were accepted and ignored
 
 Many settings of an OpenSearch query were read past in silence, and the request

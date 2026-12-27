@@ -15,7 +15,6 @@
 //! write, fsync file, rename, fsync directory.
 
 use std::fs::{self, File};
-use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wagon_core::{Result, WagonError};
@@ -209,7 +208,7 @@ pub fn replace_dir(dst: &Path, src: &Path) -> Result<()> {
         fs::remove_dir_all(dst)?;
     }
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+        wagon_core::fsutil::create_dir_all(parent)?;
     }
     copy_dir_all(src, dst)?;
     fsync_tree(dst)?;
@@ -221,17 +220,9 @@ pub fn replace_dir(dst: &Path, src: &Path) -> Result<()> {
 
 /// Write a file so a crash leaves either the old contents or the new ones.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp-write");
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(bytes)?;
-        sync_file_all(&f)?;
-    }
-    fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        fsync_dir(parent);
-    }
-    Ok(())
+    FSYNC_FILES.fetch_add(1, Ordering::Relaxed);
+    FSYNC_DIRS.fetch_add(1, Ordering::Relaxed);
+    wagon_core::fsutil::atomic_write(path, bytes)
 }
 
 #[cfg(test)]
