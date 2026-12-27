@@ -567,6 +567,9 @@ pub struct MgetItem {
     pub found: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
+    /// For the node that asked, which may be answering an `_mget` of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq_no: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<serde_json::Value>,
 }
@@ -620,12 +623,12 @@ pub(crate) async fn docs_by_id(
         let idx = index.to_string();
         let records = blocking(move || engine.doc_mget(&idx, &wanted)).await?;
         for (slot, record) in here.into_iter().zip(records) {
-            let (version, source) = record.map(|d| (d.version, d.source)).unzip();
             found[slot] = Some(MgetItem {
                 id: ids[slot].clone(),
-                found: version.is_some(),
-                version,
-                source,
+                found: record.is_some(),
+                version: record.as_ref().map(|d| d.version),
+                seq_no: record.as_ref().map(|d| d.seq),
+                source: record.map(|d| d.source),
             });
         }
     }

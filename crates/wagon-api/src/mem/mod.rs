@@ -34,8 +34,8 @@ use wagon_core::search::{Hit, SearchRequest, SearchResponse};
 use wagon_core::store::{CounterStore, DocStore};
 use wagon_core::suggest::{Candidates, Near, TermSuggest};
 use wagon_core::{
-    DocId, Document, IndexSchema, LogOffset, Result, Value, Version, WagonError, WriteEvent,
-    WriteOp,
+    version, DocId, Document, IndexSchema, LogOffset, Result, Value, Version, WagonError,
+    WriteEvent, WriteOp,
 };
 
 pub fn now_ms() -> i64 {
@@ -262,13 +262,13 @@ impl MemEngine {
                 // store itself reports it.
                 let have = st.docs.get(id)?.map_or(0, |(v, _)| v);
                 if let Some(want) = *if_version {
-                    if have != want {
-                        return Err(WagonError::VersionConflict {
+                    version::check(want, have).map_err(|(expected, actual)| {
+                        WagonError::VersionConflict {
                             id: id.to_string(),
-                            expected: want,
-                            actual: have,
-                        });
-                    }
+                            expected,
+                            actual,
+                        }
+                    })?;
                 }
                 let existed = st.live.write().remove(id).is_some();
                 st.counters.remove(id)?;
@@ -277,7 +277,7 @@ impl MemEngine {
                     return Err(WagonError::DocNotFound(id.clone()));
                 }
                 // The delete is one more change to the document.
-                Ok((Some(have + 1), false))
+                Ok((Some(version::next(have)), false))
             }
 
             WriteOp::Counters { id, ops } => {
@@ -609,18 +609,21 @@ impl Engine for MemEngine {
         // Append first: the log is the source of truth, and the offset it hands
         // back is what `?refresh=wait_for` waits on.
         let offset = self.log.append(&mut event)?;
+        st.docs.writing_at(offset);
         let (version, created) = self.apply_op(&st, &event.op, event.ts)?;
         st.applied.store(offset + 1, Ordering::SeqCst);
         self.maybe_commit(&st);
         Ok(WriteAck {
             offset,
-            version,
+            version: version.map(version::revision),
+            seq: version.map(version::seq),
             created,
         })
     }
 
     fn replay(&self, event: &WriteEvent) -> Result<()> {
         let st = self.state(&event.index)?;
+        st.docs.writing_at(event.offset);
         self.apply_op(&st, &event.op, event.ts)?;
         st.applied.store(event.offset + 1, Ordering::SeqCst);
         Ok(())
@@ -911,11 +914,7 @@ impl Engine for MemEngine {
         let schema = st.schema.read().clone();
         Ok(st.docs.get(id)?.map(|(version, mut source)| {
             hide_unstored(&schema, &mut source);
-            StoredDoc {
-                id: id.clone(),
-                version,
-                source,
-            }
+            StoredDoc::new(id, version, source)
         }))
     }
 
@@ -958,11 +957,7 @@ impl Engine for MemEngine {
             .map(|(rec, id)| {
                 rec.map(|(version, mut source)| {
                     hide_unstored(&schema, &mut source);
-                    StoredDoc {
-                        id: id.clone(),
-                        version,
-                        source,
-                    }
+                    StoredDoc::new(id, version, source)
                 })
             })
             .collect())

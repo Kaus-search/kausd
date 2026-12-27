@@ -256,14 +256,15 @@ action line. A write whose precondition does not hold is a 409
 `version_conflict_engine_exception` and changes nothing; in a bulk request
 it fails its own item and leaves the rest of the batch alone.
 
-`_seq_no` here is the document's version. In Elasticsearch a sequence number
-counts operations across a whole shard while a version counts revisions of
-one document; Wagon has one number and it does both. What a conditional write
-needs from `_seq_no` is that the value changes whenever the document does
-and can be handed back to make the next write conditional, and the version
-does that for as long as the document exists. One that is deleted and created
-again starts from 1, so a writer that has held a number since before the delete
-can match the new document. `_primary_term` is always `1`: a primary term counts how many
+`_seq_no` rises with every write to a document, and a document that is deleted
+and made again starts above every number the one before it had. A writer that
+read the old one is therefore refused. (The numbers come from the shard's write
+log. If another node takes the shard over between the delete and the new
+document, its log may be shorter, and the same number could in principle come up
+again.) `_version` counts the writes since the
+document was made, and starts from 1 each time. The two are the same only for
+the first document of an index. A document written before this keeps its count
+as its `_seq_no`. `_primary_term` is always `1`: a primary term counts how many
 times a shard's primary has been reassigned, and nothing here reassigns one.
 A request that sends any other term is guarding against a handover that
 cannot have happened, so it gets the conflict.

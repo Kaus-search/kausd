@@ -24,7 +24,10 @@ pub struct WriteAck {
     pub offset: LogOffset,
     /// Document-store version after the write, where one applies.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub version: Option<Version>,
+    pub version: Option<u64>,
+    /// [`wagon_core::version::seq`] of the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
     /// True when the write created a document that did not exist.
     pub created: bool,
 }
@@ -131,8 +134,22 @@ pub struct ExplainResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredDoc {
     pub id: DocId,
-    pub version: Version,
+    /// How many times it has been written since it was made.
+    pub version: u64,
+    /// [`wagon_core::version::seq`] of the same.
+    pub seq: u64,
     pub source: serde_json::Value,
+}
+
+impl StoredDoc {
+    pub fn new(id: &DocId, version: Version, source: serde_json::Value) -> Self {
+        StoredDoc {
+            id: id.clone(),
+            version: wagon_core::version::revision(version),
+            seq: wagon_core::version::seq(version),
+            source,
+        }
+    }
 }
 
 /// Which history the contents of a shard belong to.

@@ -2222,9 +2222,8 @@ async fn bulk_inner(
                 if item["_version"].is_null() {
                     item.as_object_mut().unwrap().remove("_version");
                 } else {
-                    // Same number as `_version`, under the name a client
-                    // reads when it is about to send `if_seq_no` back.
-                    item["_seq_no"] = json!(ack.version);
+                    // What a client sends back as `if_seq_no`.
+                    item["_seq_no"] = json!(ack.seq);
                 }
 
                 items.push(json!({ action: item }));
@@ -2307,12 +2306,9 @@ pub(crate) const PRIMARY_TERM: u64 = 1;
 /// Translate `if_seq_no` / `if_primary_term` into the document store's
 /// `if_version` precondition.
 ///
-/// `_seq_no` is the document-store version. In Elasticsearch a sequence
-/// number counts operations across a whole shard and a version counts
-/// revisions of one document; here there is one number and it does both.
-/// What a client needs from `_seq_no` is that the value it read changes
-/// whenever the document changes and can be handed back to make the write
-/// conditional, and the version does that.
+/// What a client needs from `_seq_no` is that no two states of a document have
+/// the same one, a document deleted and made again included. See
+/// [`wagon_core::version::seq`].
 ///
 /// The pair must be given together, as Elasticsearch requires. Accepting
 /// one alone and ignoring it is the failure this whole function exists to
@@ -2455,7 +2451,8 @@ async fn as_write(
         op.id.as_deref().unwrap_or_default(),
         op.if_seq_no,
         op.if_primary_term,
-    )?;
+    )?
+    .map(wagon_core::version::if_seq);
 
     if if_version.is_some() && op.action == Action::Create {
         return Err(bad(
@@ -2894,7 +2891,7 @@ async fn mget_inner(
                     let mut doc = json!({"_index": name, "_id": item.id, "found": item.found});
                     if let Some(version) = item.version {
                         doc["_version"] = json!(version);
-                        doc["_seq_no"] = json!(version);
+                        doc["_seq_no"] = json!(item.seq_no.unwrap_or(version));
                         doc["_primary_term"] = json!(PRIMARY_TERM);
                     }
                     if let Some(source) = item.source.and_then(|s| asked[slot].source.of(s)) {
@@ -2947,7 +2944,7 @@ pub async fn get_doc(
                 // the read there is no way to start a read-modify-write
                 // that the server can refuse, so the guard existed and
                 // nothing could reach it.
-                "_seq_no": doc.version, "_primary_term": PRIMARY_TERM,
+                "_seq_no": doc.seq, "_primary_term": PRIMARY_TERM,
                 "found": true
             });
             if let Some(source) = wanted.of(doc.source) {
@@ -3027,7 +3024,7 @@ fn doc_write_response(index: &str, id: &str, ack: &crate::engine::WriteAck, resu
         "_primary_term": PRIMARY_TERM,
         "_shards": {"total": 1, "successful": 1, "failed": 0}
     });
-    match ack.version {
+    match ack.seq {
         Some(v) => {
             body["_seq_no"] = json!(v);
         }

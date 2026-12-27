@@ -181,6 +181,13 @@ of these was answered without a word and differently.
   write that creates a document answers 201, and a delete carries its `_version`
   and `_seq_no`, which some typed clients require.
 
+- **Conditional writes.** A document that was deleted and made again started its
+  numbers over, so a writer that had read the first one matched the second with
+  `if_seq_no` and overwrote it. `_seq_no` now never comes back to a number it had
+  and is no longer the same as `_version`. Send back the `_seq_no` you read.
+  `if_version` on `/v1` still compares the count of revisions, which does start
+  over.
+
 The scoring and the fractions hold for `/v1` as well. An index does not have to
 be built again.
 

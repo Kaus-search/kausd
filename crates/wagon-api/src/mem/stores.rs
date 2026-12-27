@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use wagon_core::event::CounterOp;
 use wagon_core::store::{CounterStore, CounterView, DocStore};
-use wagon_core::{DocId, Result, Value, Version, WagonError};
+use wagon_core::{version, DocId, Result, Value, Version, WagonError};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -200,6 +200,8 @@ pub struct MemDocs {
     /// exist, never that it was evicted.
     hits: AtomicU64,
     misses: AtomicU64,
+    /// See [`DocStore::writing_at`].
+    log_at: AtomicU64,
 }
 
 impl MemDocs {
@@ -248,6 +250,10 @@ impl DocStore for MemDocs {
         Ok(out)
     }
 
+    fn writing_at(&self, offset: wagon_core::LogOffset) {
+        self.log_at.store(offset, Ordering::Release);
+    }
+
     fn put(
         &self,
         id: &DocId,
@@ -260,16 +266,20 @@ impl DocStore for MemDocs {
             (None, _) => {}
             (Some(0), None) => {}
             (Some(0), Some(_)) => return Err(WagonError::AlreadyExists(id.clone())),
-            (Some(want), Some(have)) if want == have => {}
             (Some(want), have) => {
-                return Err(WagonError::VersionConflict {
-                    id: id.clone(),
-                    expected: want,
-                    actual: have.unwrap_or(0),
-                })
+                version::check(want, have.unwrap_or(0)).map_err(|(expected, actual)| {
+                    WagonError::VersionConflict {
+                        id: id.clone(),
+                        expected,
+                        actual,
+                    }
+                })?
             }
         }
-        let next = current.unwrap_or(0) + 1;
+        let next = match current {
+            None => version::first(self.log_at.load(Ordering::Acquire)),
+            Some(have) => version::next(have),
+        };
         g.insert(id.clone(), (next, value));
         Ok(next)
     }

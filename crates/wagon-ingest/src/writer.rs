@@ -779,6 +779,7 @@ impl Writer {
             }
         }
 
+        self.docs.writing_at(event.offset);
         let routed = self.route(&event.op, event.ts);
 
         // The fence advances whatever the outcome; see "What happens when an

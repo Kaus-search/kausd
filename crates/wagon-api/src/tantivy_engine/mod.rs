@@ -61,7 +61,8 @@ use wagon_core::stats::ClusterStats;
 use wagon_core::store::{CounterStore, CounterView, DocStore};
 use wagon_core::suggest::{Candidates, TermSuggest};
 use wagon_core::{
-    DocId, Epoch, FieldType, IndexSchema, LogOffset, Result, Value, WagonError, WriteEvent, WriteOp,
+    version, DocId, Epoch, FieldType, IndexSchema, LogOffset, Result, Value, WagonError,
+    WriteEvent, WriteOp,
 };
 use wagon_counters::MemCounterStore;
 use wagon_docstore::MemDocStore;
@@ -2035,7 +2036,9 @@ fn stamp_and_apply(
         // A delete leaves nothing to read a version from. It is one more change
         // to the document, and counts as one.
         let deletes = match &op {
-            WriteOp::Delete { id, .. } => Some(ctx.docs.version(id) + 1).filter(|v| *v > 1),
+            WriteOp::Delete { id, .. } => Some(ctx.docs.version(id))
+                .filter(|v| *v > 0)
+                .map(version::next),
             _ => None,
         };
         // A counter write never touches the document store, so `existed`
@@ -2111,9 +2114,11 @@ fn stamp_and_apply(
         }
 
         let version = id.as_ref().map(|id| ctx.docs.version(id));
+        let after = deletes.or(version.filter(|v| *v > 0));
         Ok(WriteAck {
             offset,
-            version: deletes.or(version.filter(|v| *v > 0)),
+            version: after.map(version::revision),
+            seq: after.map(version::seq),
             created: match counters_existed {
                 Some(existed) => !existed,
                 None => version.is_some() && !existed,
@@ -5554,18 +5559,14 @@ impl Engine for TantivyEngine {
         for ctx in shards.lookup_by_id(id)? {
             if let Some((version, mut source)) = ctx.docs.get(id)? {
                 hide_unstored(ctx, &mut source);
-                return Ok(Some(StoredDoc {
-                    id: id.clone(),
-                    version,
-                    source,
-                }));
+                return Ok(Some(StoredDoc::new(id, version, source)));
             }
             // A miss in the store is not an answer when the store is a
             // bounded cache: the record may simply have been evicted. The
             // index carries body and version both, so it can rebuild it.
-            if let Some(mut doc) = rebuild_from_index(ctx, id)? {
-                hide_unstored(ctx, &mut doc.source);
-                return Ok(Some(doc));
+            if let Some((version, mut source)) = rebuild_from_index(ctx, id)? {
+                hide_unstored(ctx, &mut source);
+                return Ok(Some(StoredDoc::new(id, version, source)));
             }
         }
         Ok(None)
@@ -5578,13 +5579,7 @@ impl Engine for TantivyEngine {
             return Ok(mget_with_fallback(ctx, ids)?
                 .into_iter()
                 .zip(ids)
-                .map(|(rec, id)| {
-                    rec.map(|(version, source)| StoredDoc {
-                        id: id.clone(),
-                        version,
-                        source,
-                    })
-                })
+                .map(|(rec, id)| rec.map(|(version, source)| StoredDoc::new(id, version, source)))
                 .collect());
         }
 
@@ -5614,11 +5609,7 @@ impl Engine for TantivyEngine {
             let ctx = shards.at(i)?;
             for (slot, rec) in slots.into_iter().zip(mget_with_fallback(ctx, &want)?) {
                 if let Some((version, source)) = rec {
-                    out[slot] = Some(StoredDoc {
-                        id: ids[slot].clone(),
-                        version,
-                        source,
-                    });
+                    out[slot] = Some(StoredDoc::new(&ids[slot], version, source));
                 }
             }
         }
@@ -5984,9 +5975,7 @@ fn mget_with_fallback(
     if ctx.docs.is_bounded() {
         for (slot, rec) in found.iter_mut().enumerate() {
             if rec.is_none() {
-                if let Some(doc) = rebuild_from_index(ctx, &ids[slot])? {
-                    *rec = Some((doc.version, doc.source));
-                }
+                *rec = rebuild_from_index(ctx, &ids[slot])?;
             }
         }
     }
@@ -6001,7 +5990,10 @@ fn mget_with_fallback(
 /// Only reached when the store has a cap, because without one a miss
 /// means the document does not exist and this would be a wasted index
 /// lookup on every 404.
-fn rebuild_from_index(ctx: &IndexCtx, id: &DocId) -> Result<Option<StoredDoc>> {
+fn rebuild_from_index(
+    ctx: &IndexCtx,
+    id: &DocId,
+) -> Result<Option<(wagon_core::Version, serde_json::Value)>> {
     if !ctx.docs.is_bounded() {
         return Ok(None);
     }
@@ -6040,11 +6032,7 @@ fn rebuild_from_index(ctx: &IndexCtx, id: &DocId) -> Result<Option<StoredDoc>> {
             )))
         }
     };
-    Ok(Some(StoredDoc {
-        id: id.clone(),
-        version,
-        source,
-    }))
+    Ok(Some((version, source)))
 }
 
 /// What happens to a write a deposed leader accepts.
