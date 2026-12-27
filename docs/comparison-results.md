@@ -4,7 +4,7 @@ Every number in [comparison.md](comparison.md) comes from one laptop. That is
 the weakest possible basis for a performance claim, and this page is where it
 stops being the only basis.
 
-[Issue #29](https://github.com/wagondb/wagondb/issues/29) is the call, and
+[Issue #29](https://github.com/wagonse/wagon/issues/29) is the call, and
 this page is where the answers land.
 
 **The first answer disagrees with the published table in three places.** See
@@ -18,7 +18,7 @@ python3 scripts/compare-hardened.py ./wagond /tmp/out
 
 Needs Docker and [k6](https://k6.io); builds nothing. It prints a block that
 already carries your CPU, core count, RAM and version — paste it into a
-[benchmark result issue](https://github.com/wagondb/wagondb/issues/new?template=benchmark-result.md).
+[benchmark result issue](https://github.com/wagonse/wagon/issues/new?template=benchmark-result.md).
 
 A cloud VM, a desktop, a Raspberry Pi: all useful. **A result that disagrees
 with the published table is the most useful of all** — please post it rather
@@ -77,7 +77,7 @@ to hardware.
 
 **Indexing does not fall as shard count rises.** This is the important one,
 because that fall is the whole premise of
-[#33](https://github.com/wagondb/wagondb/issues/33):
+[#33](https://github.com/wagonse/wagon/issues/33):
 
 | Wagon indexing | 4 shards | 16 shards | change |
 |---|---:|---:|---:|

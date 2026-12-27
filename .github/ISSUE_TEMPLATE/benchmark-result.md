@@ -14,7 +14,7 @@ kind**, so please post it rather than assuming you ran it wrong.
 
 Needs Docker (it starts a real OpenSearch) and [k6](https://k6.io). No Rust
 knowledge, and it builds nothing — point it at a `wagond` binary from
-[releases](https://github.com/wagondb/wagondb/releases).
+[releases](https://github.com/wagonse/wagon/releases).
 
 ```bash
 python3 scripts/compare-hardened.py ./wagond /tmp/out

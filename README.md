@@ -40,21 +40,21 @@ code cited for each.
 **Docker** — nothing to build:
 
 ```bash
-git clone https://github.com/wagondb/wagondb && cd wagondb
+git clone https://github.com/wagonse/wagon && cd wagon
 docker compose up          # wagond on :8080, demo corpus, dashboard
 ```
 
 Or straight from the published image, no clone:
 
 ```bash
-docker run -p 8080:8080 ghcr.io/wagondb/wagond:1.7.0
+docker run -p 8080:8080 ghcr.io/wagonse/wagond:1.7.0
 ```
 
 It is public and needs no login. Open <http://localhost:8080> in a browser
 for the dashboard; `curl` the same URL and you get the version banner
 instead, because the root answers to whoever asked.
 
-**Binary** — [the release page](https://github.com/wagondb/wagondb/releases/latest)
+**Binary** — [the release page](https://github.com/wagonse/wagon/releases/latest)
 has builds for Linux and macOS, x86-64 and arm64:
 
 ```bash
@@ -120,7 +120,7 @@ own:
 | **You need automatic failover outside Kubernetes** | The Kubernetes operator does promote a copy when a leader's pod goes, borrowing etcd's agreement to decide safely. Without it, promotion is an operator calling an API. |
 | **You need fine-grained security** | Users, API keys, roles, TLS, mTLS and an audit log all exist and are off until configured. Granularity stops at the index: no document- or field-level security, no OIDC, and mTLS authenticates the transport without mapping a certificate to a user ([SECURITY.md](SECURITY.md)). |
 | **You need vector search over many millions of vectors** | `knn` searches an HNSW graph per segment, but the graph is built on one thread and the vectors stay `f32`, so a 768-dimension corpus costs 3 KB a document. A freshly written segment is scanned until its graph lands. [docs/vector-search.md](docs/vector-search.md) has the recall and the timings. |
-| **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python, Ruby, Go, Rust and Java ([wagondb/wagon-clients](https://github.com/wagondb/wagon-clients)) and nothing else. The source is the documentation. |
+| **You need a mature ecosystem** | No managed service, no Kibana, no Logstash or Beats, no Stack Overflow answers. There are official clients for TypeScript, Python, Ruby, Go, Rust and Java ([wagonse/wagon-clients](https://github.com/wagonse/wagon-clients)) and nothing else. The source is the documentation. |
 | **Postgres or SQLite would do** | If your search is a `WHERE` clause with a text match over a few hundred thousand rows, a second datastore buys you a sync problem and a second thing to be paged about. |
 
 The shape this fits: a few million to a few hundred million documents, on
@@ -238,9 +238,9 @@ safe: [docs/migration.md](docs/migration.md).
 
 ## Contributing
 
-Issues marked [good first issue](https://github.com/wagondb/wagondb/labels/good%20first%20issue)
+Issues marked [good first issue](https://github.com/wagonse/wagon/labels/good%20first%20issue)
 are scoped and have a pointer to where in the code to start. The
-[retrieval milestone](https://github.com/wagondb/wagondb/milestone/1) holds
+[retrieval milestone](https://github.com/wagonse/wagon/milestone/1) holds
 the larger pieces — vector search, phased ranking, grouping — each with the
 open design questions written down rather than decided in advance.
 
@@ -250,7 +250,7 @@ open design questions written down rather than decided in advance.
 
 ## Related
 
-- [wagondb/wagon-clients](https://github.com/wagondb/wagon-clients) — official TypeScript, Python, Ruby, Go, Rust and Java clients
+- [wagonse/wagon-clients](https://github.com/wagonse/wagon-clients) — official TypeScript, Python, Ruby, Go, Rust and Java clients
 - [Tantivy](https://github.com/quickwit-oss/tantivy) — the index Wagon is built on
 
 ## Licence

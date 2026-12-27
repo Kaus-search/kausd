@@ -360,7 +360,7 @@ if __name__ == "__main__":
     with open(os.path.join(work, "hardened.json"), "w") as f:
         json.dump({"machine": host, "shards": shards, "rows": rows}, f, indent=2)
 
-    # Ready to paste into https://github.com/wagondb/wagondb/issues/29
+    # Ready to paste into https://github.com/wagonse/wagon/issues/29
     print()
     print("--- copy from here -------------------------------------------")
     print()

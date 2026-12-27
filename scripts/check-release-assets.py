@@ -109,7 +109,7 @@ def main() -> int:
         print("The site tells people to download these, and the release does "
               "not publish them:")
         for name in missing:
-            print(f"  https://github.com/wagondb/wagondb/releases/latest/"
+            print(f"  https://github.com/wagonse/wagon/releases/latest/"
                   f"download/{name}")
         print()
         print("Either build the asset in .github/workflows/release.yml, or "

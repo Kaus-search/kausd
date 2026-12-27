@@ -79,7 +79,7 @@ Be clear about this before deploying anything:
 
 ```sh
 # CRD, namespace, ServiceAccount, RBAC and the operator Deployment.
-kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/wagonse/wagon/releases/latest/download/operator.yaml
 ```
 
 That is one file holding the CRD, the `wagon-system` namespace, the
@@ -91,7 +91,7 @@ query to. That is the install working, not failing. The second step is what
 makes a cluster:
 
 ```sh
-kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/wagoncluster-minimal.yaml
+kubectl apply -f https://github.com/wagonse/wagon/releases/latest/download/wagoncluster-minimal.yaml
 kubectl -n search get wagoncluster,sts,svc
 ```
 
@@ -631,7 +631,7 @@ short name `wagon`, with a `status` subresource.
 ```yaml
 spec:
   replicas: 1                    # full copies. Not shards.
-  image: ghcr.io/wagondb/wagond
+  image: ghcr.io/wagonse/wagond
   version: "1.7.0"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
@@ -762,7 +762,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/wagondb/wagon-operator:1.7.0 operator/
+docker build -t ghcr.io/wagonse/wagon-operator:1.7.0 operator/
 ```
 
 ## Dependencies

@@ -22,7 +22,7 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  repository: ghcr.io/wagondb/wagond
+  repository: ghcr.io/wagonse/wagond
   # Defaults to .Chart.AppVersion when empty.
   tag: ""
   pullPolicy: IfNotPresent

@@ -109,7 +109,7 @@ LABEL org.opencontainers.image.title="wagond" \
       org.opencontainers.image.description="Wagon search engine server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/wagondb/wagondb"
+      org.opencontainers.image.source="https://github.com/wagonse/wagon"
 
 # ca-certificates: wagonctl talks HTTPS. curl: the HEALTHCHECK below needs
 # *something* that speaks HTTP, and bookworm-slim ships neither curl nor wget.

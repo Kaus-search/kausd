@@ -50,7 +50,7 @@ argument is that nothing Wagon is distinctive for lives in the postings: the
 counter store, the document store and the expression language are all
 *beside* the Tantivy index, not inside it, and the three-store split in
 [architecture.md](architecture.md) is the design. The companion project
-[`wagondb/search-engines-book`](https://github.com/wagondb/search-engines-book) is where inverted
+[`wagonse/search-engines-book`](https://github.com/wagonse/search-engines-book) is where inverted
 indexes, BM25, Levenshtein automata, FSTs and BKD trees are built from first
 principles; this repository is not that project.
 

@@ -223,7 +223,7 @@ to know about them: **the query path is not where the recall goes**.
 
 ## Quantisation: the graph holds `i8`
 
-[Issue #43](https://github.com/wagondb/wagondb/issues/43) argued this from
+[Issue #43](https://github.com/wagonse/wagon/issues/43) argued this from
 memory: a 768-dimension `f32` vector is 3 KB a document and 3 GB at a million
 documents, and the graph holds its own copy on top. The graph now stores one
 `i8` a dimension and one `f32` scale a vector instead.

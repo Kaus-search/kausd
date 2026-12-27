@@ -305,8 +305,8 @@ jobs:
           set -euo pipefail
           V=$(python3 -c "import re;print(re.search(r'^version = \"(.+?)\"', open('Cargo.toml').read(), re.M).group(1))")
           echo "building $V"
-          docker build -t "ghcr.io/wagondb/wagond:$V" .
-          docker build -t "ghcr.io/wagondb/wagon-operator:$V" operator/
+          docker build -t "ghcr.io/wagonse/wagond:$V" .
+          docker build -t "ghcr.io/wagonse/wagon-operator:$V" operator/
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: a cluster
@@ -315,8 +315,8 @@ jobs:
           curl -fsSLo /tmp/kind https://kind.sigs.k8s.io/dl/v0.24.0/kind-linux-amd64
           chmod +x /tmp/kind
           /tmp/kind create cluster --name wagon-install --wait 120s
-          /tmp/kind load docker-image "ghcr.io/wagondb/wagond:$VERSION" --name wagon-install
-          /tmp/kind load docker-image "ghcr.io/wagondb/wagon-operator:$VERSION" --name wagon-install
+          /tmp/kind load docker-image "ghcr.io/wagonse/wagond:$VERSION" --name wagon-install
+          /tmp/kind load docker-image "ghcr.io/wagonse/wagon-operator:$VERSION" --name wagon-install
 
       - name: step one of the quick start, with no warnings at all
         run: |

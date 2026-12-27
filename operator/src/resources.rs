@@ -767,7 +767,7 @@ mod tests {
             "demo",
             WagonClusterSpec {
                 replicas: 3,
-                image: "ghcr.io/wagondb/wagond".into(),
+                image: "ghcr.io/wagonse/wagond".into(),
                 version: "0.1.0".into(),
                 image_pull_policy: None,
                 replication: Default::default(),

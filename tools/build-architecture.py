@@ -11,7 +11,7 @@ Run: python3 tools/build-architecture.py
 import os, pathlib, html
 
 VERSION = "1.7.0"
-REPO = "https://github.com/wagondb/wagondb"
+REPO = "https://github.com/wagonse/wagon"
 OUT = pathlib.Path("site/architecture")
 
 HEAD = """<!DOCTYPE html>

@@ -4,7 +4,7 @@
 # because it is a standalone cargo project and not a member of the engine
 # workspace:
 #
-#     docker build -t ghcr.io/wagondb/wagon-operator:0.1.0 operator/
+#     docker build -t ghcr.io/wagonse/wagon-operator:0.1.0 operator/
 #
 # Distroless here, unlike the wagond image. The operator does serve HTTP now
 # (/healthz, /readyz and /metrics on :9090), but a distroless image has no
@@ -41,7 +41,7 @@ LABEL org.opencontainers.image.title="wagon-operator" \
       org.opencontainers.image.description="Kubernetes operator for Wagon" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/wagondb/wagondb"
+      org.opencontainers.image.source="https://github.com/wagonse/wagon"
 
 COPY --from=builder /src/target/release/wagon-operator /usr/local/bin/wagon-operator
 # `kubectl apply -f <(docker run --rm IMAGE --emit-crd)` works, but having the

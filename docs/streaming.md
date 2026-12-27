@@ -60,7 +60,7 @@ commit are, and streaming mode pays all three exactly as the normal path does.
 
 That is a more useful result than a crossover would have been. It says the
 indexing cost this feature was built to avoid is not the bottleneck, and
-points at [#33](https://github.com/wagondb/wagondb/issues/33) — the commit,
+points at [#33](https://github.com/wagonse/wagon/issues/33) — the commit,
 which is where the write budget really goes — as the thing worth fixing.
 
 An earlier version of this measurement used a three-word subject instead of a

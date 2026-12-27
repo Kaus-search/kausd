@@ -28,9 +28,9 @@ keywords:
   - search
   - full-text
   - ranking
-home: https://github.com/wagondb/wagondb
+home: https://github.com/wagonse/wagon
 sources:
-  - https://github.com/wagondb/wagondb
+  - https://github.com/wagonse/wagon
 
 annotations:
   # Deliberate, so nobody has to find this out from diverging results:
@@ -40,7 +40,7 @@ annotations:
 
 maintainers:
   - name: Wagon maintainers
-    url: https://github.com/wagondb/wagondb
+    url: https://github.com/wagonse/wagon
 
 # A StatefulSet with a startup probe, which has been there since 1.20. The
 # floor is 1.29 because that is what the rest of the chart is tested against.
