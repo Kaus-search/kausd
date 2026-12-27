@@ -25,7 +25,7 @@ note() {
 
 # CHANGELOG.md is excluded too, for the opposite reason: it is a record of
 # what happened, so it names old tags on purpose -- the 1.7.0 entry quotes
-# the `kausd:1.0.0` the Helm chart used to render. Nobody installs from a
+# the `wagond:1.0.0` the Helm chart used to render. Nobody installs from a
 # changelog. Without this, every future entry about a stale pin would fail
 # the check that entry exists to describe.
 #
@@ -37,7 +37,7 @@ note() {
 # has no such directory -- passed. A check that only fails on the
 # developer's machine teaches people to ignore it.
 #
-# kausd's own image, in the README's "no clone" one-liner. The most
+# wagond's own image, in the README's "no clone" one-liner. The most
 
 # copied command in the project and the one nothing was checking: it is
 # not under operator/, so the loops below never looked at it, and a
@@ -45,26 +45,26 @@ note() {
 # previous one.
 while IFS= read -r line; do
   file=${line%%:*}; rest=${line#*:}; ln=${rest%%:*}
-  got=$(printf '%s' "$line" | grep -oE 'kausd:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
+  got=$(printf '%s' "$line" | grep -oE 'wagond:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
   [ -n "$got" ] || continue
-  [ "$want" = "$got" ] || note "$file:$ln pulls kausd:$got" "$got"
-done < <(grep -rnE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' \
+  [ "$want" = "$got" ] || note "$file:$ln pulls wagond:$got" "$got"
+done < <(grep -rnE 'ghcr\.io/wagondb/wagond:[0-9]+\.[0-9]+\.[0-9]+' \
            --include='*.md' --include='*.yml' --include='*.yaml' . \
            2>/dev/null | grep -vE '^\./(target|\.claude)/' | grep -v '^\./CHANGELOG\.md:')
 
 
 
 # The operator's own image, in the Deployment that installs it.
-got=$(grep -oE 'ghcr\.io/kaus-search/kaus-operator:[^ ]+' operator/deploy/deployment.yaml \
+got=$(grep -oE 'ghcr\.io/wagondb/wagon-operator:[^ ]+' operator/deploy/deployment.yaml \
       | head -1 | cut -d: -f2)
-[ "$want" = "$got" ] || note "operator/deploy/deployment.yaml pins kaus-operator:$got" "$got"
+[ "$want" = "$got" ] || note "operator/deploy/deployment.yaml pins wagon-operator:$got" "$got"
 
 # The same pin in the README's build instructions.
-got=$(grep -oE 'ghcr\.io/kaus-search/kaus-operator:[^ ]+' operator/README.md \
+got=$(grep -oE 'ghcr\.io/wagondb/wagon-operator:[^ ]+' operator/README.md \
       | head -1 | cut -d: -f2)
-[ "$want" = "$got" ] || note "operator/README.md builds kaus-operator:$got" "$got"
+[ "$want" = "$got" ] || note "operator/README.md builds wagon-operator:$got" "$got"
 
-# spec.version is the *kausd* image tag, in every example and in the CRD
+# spec.version is the *wagond* image tag, in every example and in the CRD
 # reference. A user copies one of these verbatim; all of them must resolve.
 while IFS=: read -r file line rest; do
   got=$(printf '%s' "$rest" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
@@ -76,13 +76,13 @@ done < <(grep -rnE '^\s*version: "[0-9]+\.[0-9]+\.[0-9]+"' \
 # The Helm chart's appVersion, which is the default image tag. values.yaml
 # leaves `image.tag` empty and the template reads
 #   default .Chart.AppVersion .Values.image.tag
-# so appVersion alone decides what `helm install kaus deploy/helm/kaus`
+# so appVersion alone decides what `helm install wagon deploy/helm/wagon`
 # pulls. It sat at 1.0.0 while the engine went to 1.6.7, and because 1.0.0
 # is a real published tag the install did not fail -- it quietly ran an
 # engine seven minor releases old. The chart job in CI cannot see this: it
 # installs with `--set image.tag=ci`, so the default is never the thing
 # under test. Hence a static check here.
-chart=deploy/helm/kaus/Chart.yaml
+chart=deploy/helm/wagon/Chart.yaml
 got=$(grep -m1 '^appVersion:' "$chart" | cut -d'"' -f2)
 [ "$want" = "$got" ] || note "$chart sets appVersion \"$got\", the default image tag" "$got"
 got=$(grep -m1 '^version:' "$chart" | awk '{print $2}')
@@ -91,13 +91,13 @@ got=$(grep -m1 '^version:' "$chart" | awk '{print $2}')
 # And a direct check of the rendered default, when helm is available, so
 # this survives a change to how the template picks the tag.
 if command -v helm >/dev/null 2>&1; then
-  rendered=$(helm template kaus "$(dirname "$(dirname "$chart")")/kaus" 2>/dev/null \
-             | grep -oE 'ghcr\.io/kaus-search/kausd:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
+  rendered=$(helm template wagon "$(dirname "$(dirname "$chart")")/wagon" 2>/dev/null \
+             | grep -oE 'ghcr\.io/wagondb/wagond:[0-9]+\.[0-9]+\.[0-9]+' | head -1 | cut -d: -f2)
   if [ -n "$rendered" ] && [ "$want" != "$rendered" ]; then
-    note "a plain \`helm install\` renders kausd:$rendered" "$rendered"
+    note "a plain \`helm install\` renders wagond:$rendered" "$rendered"
   fi
 fi
 
 [ "$fail" -eq 0 ] || exit 1
-echo "version pins (kausd, operator and the Helm chart): every one matches the workspace version, $want"
+echo "version pins (wagond, operator and the Helm chart): every one matches the workspace version, $want"
 

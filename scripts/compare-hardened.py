@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Kaus and OpenSearch, both configured the way you would actually run them.
+"""Wagon and OpenSearch, both configured the way you would actually run them.
 
-    python3 scripts/compare-hardened.py <kausd> <workdir>
+    python3 scripts/compare-hardened.py <wagond> <workdir>
 
 The existing three-way comparison runs OpenSearch with its security plugin
-disabled and Kaus with no authentication, because at the time neither had
+disabled and Wagon with no authentication, because at the time neither had
 any. That measured the engines. It did not measure what an operator gets,
 because nobody runs a search cluster on an open port.
 
@@ -12,14 +12,14 @@ This runs four configurations over the same corpus and the same queries:
 
     OpenSearch, open          security plugin off, plain HTTP
     OpenSearch, secured       security plugin on, HTTPS, basic auth
-    Kaus, open                no auth, plain HTTP, cost limits off
-    Kaus, secured             auth file, HTTPS, cost limits on
+    Wagon, open                no auth, plain HTTP, cost limits off
+    Wagon, secured             auth file, HTTPS, cost limits on
 
 The pairs are the point. Comparing a secured engine with an open one would
 flatter whichever was left open, and the interesting question is not which
 is faster but what each charges for the same protection.
 
-Needs k6 and Docker. Builds nothing: point it at a kausd binary.
+Needs k6 and Docker. Builds nothing: point it at a wagond binary.
 
 It refuses to print a number it does not trust. A bulk write that reported
 errors, a document count that does not match what was sent, or a k6 run with
@@ -39,17 +39,17 @@ _spec = importlib.util.spec_from_file_location(
 cmpver = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cmpver)
 
-DOCS, TENANTS, KAUS_FIELDS = cmpver.DOCS, cmpver.TENANTS, cmpver.KAUS_FIELDS
+DOCS, TENANTS, WAGON_FIELDS = cmpver.DOCS, cmpver.TENANTS, cmpver.WAGON_FIELDS
 corpus, cpu_of = cmpver.corpus, cmpver.cpu_of
 
 # Both engines get the same number, which is the whole point. 16 matches the
-# configuration the older three-way comparison used for Kaus -- and that
-# comparison gave OpenSearch one shard and no routing, so each Kaus query
+# configuration the older three-way comparison used for Wagon -- and that
+# comparison gave OpenSearch one shard and no routing, so each Wagon query
 # touched a sixteenth of the corpus and each OpenSearch query touched all of
-# it. Override with KAUS_BENCH_SHARDS to see how each engine answers to the
-# shard count, which they do differently: a Kaus shard is a directory and a
+# it. Override with WAGON_BENCH_SHARDS to see how each engine answers to the
+# shard count, which they do differently: a Wagon shard is a directory and a
 # writer, an OpenSearch shard is a Lucene index with its own threads.
-SHARDS = int(os.environ.get("KAUS_BENCH_SHARDS", "16"))
+SHARDS = int(os.environ.get("WAGON_BENCH_SHARDS", "16"))
 USER, PASSWORD = "bench", "bench-password-not-a-secret"
 OS_USER, OS_PASSWORD = "admin", "Bench-OpenSearch-1!"
 
@@ -97,7 +97,7 @@ def k6(base, routed, auth=None, vus=40, duration="15s"):
     for k, v in env.items():
         cmd[2:2] = ["-e", f"{k}={v}"]
     out = subprocess.run(cmd, capture_output=True, text=True, cwd=HERE)
-    m = re.search(r'KAUSJSON(.*?)KAUSJSON', out.stdout, re.S)
+    m = re.search(r'WAGONJSON(.*?)WAGONJSON', out.stdout, re.S)
     if not m:
         print(out.stdout[-3000:], out.stderr[-3000:], file=sys.stderr)
         raise SystemExit("k6 produced no summary")
@@ -138,7 +138,7 @@ def auth_file(binary, work):
     return path
 
 
-def kaus(binary, work, port, label, secured):
+def wagon(binary, work, port, label, secured):
     data_dir = os.path.join(work, label.replace(" ", "-").replace(",", ""))
     os.makedirs(data_dir, exist_ok=True)
     argv = [binary, "--data-dir", data_dir, "--addr", f"127.0.0.1:{port}",
@@ -165,7 +165,7 @@ def kaus(binary, work, port, label, secured):
             raise SystemExit(f"{label} never came up; see {data_dir}.log")
         req("PUT", f"{base}/v1/indices/posts", {
             "name": "posts", "id_field": "id", "commit_interval_ms": 1000,
-            "fields": KAUS_FIELDS, "shards": SHARDS, "routing_field": "tenant",
+            "fields": WAGON_FIELDS, "shards": SHARDS, "routing_field": "tenant",
         }, auth=auth)
 
         t0 = time.time()
@@ -200,7 +200,7 @@ def kaus(binary, work, port, label, secured):
 
 
 def opensearch(port, label, secured, shards=SHARDS, routed=True):
-    name = "kaus-hardened-os"
+    name = "wagon-hardened-os"
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     env = ["-e", "discovery.type=single-node",
            "-e", "OPENSEARCH_JAVA_OPTS=-Xms2g -Xmx2g"]
@@ -308,11 +308,11 @@ def machine():
     # Disk type is not reliably knowable from here, and guessing it wrong is
     # worse than asking. The report block leaves a blank for it.
     try:
-        out["kausd_version"] = subprocess.run(
+        out["wagond_version"] = subprocess.run(
             [sys.argv[1], "--version"], capture_output=True, text=True,
             timeout=10).stdout.strip() or "unknown"
     except Exception:
-        out["kausd_version"] = "unknown"
+        out["wagond_version"] = "unknown"
     return out
 
 if __name__ == "__main__":
@@ -324,7 +324,7 @@ if __name__ == "__main__":
     rows = []
     # `--as-published` reproduces the configuration the older three-way
     # comparison used for OpenSearch -- one shard, no routing, searching the
-    # whole corpus with a tenant filter -- while Kaus had four shards and a
+    # whole corpus with a tenant filter -- while Wagon had four shards and a
     # routing key, so each of its queries touched a quarter of the data.
     # That asymmetry is where the published "2.5x" came from, and this is
     # how to see it rather than take my word for it.
@@ -340,8 +340,8 @@ if __name__ == "__main__":
     for fn in (
         lambda: opensearch(9211, "OpenSearch, open", secured=False),
         lambda: opensearch(9212, "OpenSearch, secured", secured=True),
-        lambda: kaus(binary, work, 8311, "Kaus, open", secured=False),
-        lambda: kaus(binary, work, 8312, "Kaus, secured", secured=True),
+        lambda: wagon(binary, work, 8311, "Wagon, open", secured=False),
+        lambda: wagon(binary, work, 8312, "Wagon, secured", secured=True),
     ):
         row = fn()
         rows.append(row)
@@ -356,18 +356,18 @@ if __name__ == "__main__":
         print(f"| {r['label']} | {r['index_s']:,.0f} | {r['qps']:,.0f} | "
               f"{r['p50']:.1f} | {r['p95']:.1f} | {r['rss_mb']:.0f} |")
     host = machine()
-    shards = os.environ.get("KAUS_BENCH_SHARDS", "4")
+    shards = os.environ.get("WAGON_BENCH_SHARDS", "4")
     with open(os.path.join(work, "hardened.json"), "w") as f:
         json.dump({"machine": host, "shards": shards, "rows": rows}, f, indent=2)
 
-    # Ready to paste into https://github.com/Kaus-search/kausd/issues/29
+    # Ready to paste into https://github.com/wagondb/wagondb/issues/29
     print()
     print("--- copy from here -------------------------------------------")
     print()
     print(f"**{host.get('cpu', 'unknown')}**, {host.get('cores', '?')} cores, "
           f"{host.get('ram_gb', '?')} GB RAM, disk: _(SSD / NVMe / spinning / cloud — "
           f"please fill in)_")
-    print(f"{host['os']} {host['arch']} · {host['kausd_version']} · {shards} shards")
+    print(f"{host['os']} {host['arch']} · {host['wagond_version']} · {shards} shards")
     print()
     print("| | index/s | query/s | p50 ms | p95 ms | memory MB |")
     print("|---|---:|---:|---:|---:|---:|")

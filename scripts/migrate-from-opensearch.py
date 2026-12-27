@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Move documents from a running OpenSearch or Elasticsearch index into Kaus.
+"""Move documents from a running OpenSearch or Elasticsearch index into Wagon.
 
-The mapping is translated separately, by `kausctl migrate schema`, which reports
+The mapping is translated separately, by `wagonctl migrate schema`, which reports
 what will not survive. This script moves the documents, and it does the four
 things the report tells you to do and that a plain scroll-and-copy would not:
 
   - sends the source id as "id", wherever the source index keyed it;
-  - converts every date field to epoch milliseconds, which is all Kaus takes;
-  - copies each text field into its `.keyword` twin, since Kaus has no
+  - converts every date field to epoch milliseconds, which is all Wagon takes;
+  - copies each text field into its `.keyword` twin, since Wagon has no
     multi-fields and an unfilled twin aggregates to nothing;
   - drops the fields the translator dropped, rather than having every write
     rejected.
@@ -116,7 +116,7 @@ def load_schema(path: str):
 
 
 def to_epoch_ms(value, field: str):
-    """Kaus takes epoch milliseconds and nothing else."""
+    """Wagon takes epoch milliseconds and nothing else."""
     if value is None:
         return None
     if isinstance(value, bool):
@@ -171,7 +171,7 @@ def main() -> int:
     p.add_argument("--to", dest="dst", required=True,
                    help="target index URL, e.g. http://localhost:8080/v1/indices/my-index")
     p.add_argument("--schema", required=True,
-                   help="the Kaus schema from `kausctl migrate schema`")
+                   help="the Wagon schema from `wagonctl migrate schema`")
     p.add_argument("--batch", type=int, default=1000, help="documents per request")
     p.add_argument("--scroll", default="5m", help="how long the source holds the scroll open")
     p.add_argument("--dry-run", action="store_true",
@@ -296,7 +296,7 @@ def main() -> int:
           f"{' (sampled)' if args.limit and args.limit < available else ''}",
           file=sys.stderr)
     print(f"wrote   {moved:,}", file=sys.stderr)
-    print(f"landed  {landed:,} in Kaus", file=sys.stderr)
+    print(f"landed  {landed:,} in Wagon", file=sys.stderr)
     if landed != expected:
         print(f"\nMISMATCH: {expected - landed:,} documents did not arrive.", file=sys.stderr)
         print("Nothing was deleted from the source. Do not cut over.", file=sys.stderr)

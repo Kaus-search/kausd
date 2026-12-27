@@ -13,7 +13,7 @@
 # at once.
 #
 #   scripts/test-parallel.sh                 # whole workspace
-#   scripts/test-parallel.sh -p kaus-query   # cargo args pass through
+#   scripts/test-parallel.sh -p wagon-query  # cargo args pass through
 #   JOBS=4 scripts/test-parallel.sh          # fewer at a time
 #
 # Exit status is non-zero if any binary failed, and every failing binary's

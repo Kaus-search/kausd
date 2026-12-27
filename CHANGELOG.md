@@ -7,10 +7,47 @@ you.
 
 ## Unreleased
 
+### Kaus is Wagon now
+
+The project, its server and everything around them are renamed. `kausd` is
+`wagond`, `kausctl` is `wagonctl`, the images are `ghcr.io/wagondb/wagond` and
+`ghcr.io/wagondb/wagon-operator`, the chart is `wagon`, and the repository is
+[wagondb/wagondb](https://github.com/wagondb/wagondb). Releases up to 1.7.0
+below are left as they were written.
+
+**A data directory from 1.7 opens as it is.** The write-ahead log, the vector
+graphs and two internal columns keep the old name on disk, because renaming
+them would have orphaned every existing index. These are still accepted too:
+
+- `KAUS_*` environment variables, with a warning naming the ones that were
+  read. A `WAGON_*` variable wins where both are set.
+- `kaus` as the key for `id_field`, `routing_field` and `shard_nodes` in an
+  Elasticsearch create body or an index template, including templates already
+  stored, and as a script `lang`.
+- the header nodes mark forwarded requests with, so a cluster can be upgraded
+  one node at a time.
+
+**What needs a change on your side:**
+
+- Container volumes mount at `/var/lib/wagon`. If the only data is at
+  `/var/lib/kaus`, `wagond` refuses to start and says so, instead of coming up
+  empty.
+- Metrics are `wagon_*`. Dashboards and alerts need the new prefix.
+- `kaus_notes` in responses is `wagon_notes`, and `version.kaus_version` and
+  `version.distribution` in `GET /` follow.
+- With a shared Kafka log and no `--kafka-topic-prefix`, the default is now
+  `wagon`. Set it to `kaus` to keep reading the topics you have.
+- Log filters name crates: `kaus_api=debug` is `wagon_api=debug`.
+- The operator's kind is `WagonCluster` in the group `wagon.sh`. It does not
+  see `KausCluster` objects.
+
+[Moving from Kaus](docs/deployment.md#moving-from-kaus) has the steps for
+Docker, Helm and the operator.
+
 ### Buckets of a month, and which percentile a value is
 
 `date_histogram` takes `calendar_interval`: a minute, hour, day, week, month,
-quarter or year. It was refused because a month has no fixed width and Kaus was
+quarter or year. It was refused because a month has no fixed width and Wagon was
 said to have no calendar, which it did, for date math. `time_zone` takes `UTC`
 or a fixed offset. A named zone is still refused, because most have two offsets
 a year.
@@ -65,7 +102,7 @@ the oldest of those, and `null` when there is none; a new `replay` counts the
 events a restart would read back from the log. **A client that parses
 `taken_at` as a plain integer has to accept `null`.**
 
-`kaus_search_duration_seconds` was recorded from a whole number of
+`wagon_search_duration_seconds` was recorded from a whole number of
 milliseconds, so a search faster than one was recorded as zero (#51). It is
 the measured time now, taken on the node that answered the request.
 
@@ -144,7 +181,7 @@ last.
 ### Three search keys that did nothing
 
 `search_after`, `min_score` and `post_filter` were read by nothing and
-mentioned in `kaus_notes`. A walk with `search_after` got the first page for
+mentioned in `wagon_notes`. A walk with `search_after` got the first page for
 ever; the other two got documents they had excluded. They work, on both
 surfaces, on one shard and across nodes.
 
@@ -164,10 +201,10 @@ which clients to use, and why Elastic's 8.x Python client refuses.
 `docker compose up` pulls the published image, as the README always said. It
 used to compile the engine. `docker-compose.build.yml` still does.
 
-### The Helm chart installed a kausd seven releases old
+### The Helm chart installed a wagond seven releases old
 
-`helm install kaus deploy/helm/kaus`, the command `docs/deployment.md`
-gives, rendered `ghcr.io/kaus-search/kausd:1.0.0`. `values.yaml` leaves
+`helm install wagon deploy/helm/wagon`, the command `docs/deployment.md`
+gives, rendered `ghcr.io/wagondb/wagond:1.0.0`. `values.yaml` leaves
 `image.tag` empty and the template reads
 `default .Chart.AppVersion .Values.image.tag`, so the chart's `appVersion`
 alone decides the tag, and it had sat at 1.0.0 since it was written while
@@ -182,7 +219,7 @@ data-loss bugs this release exists to fix.
 Nothing could have caught it. `scripts/check-operator-image-tag.sh` checks
 the operator Deployment, the README and every example, and was written
 after exactly this class of drift, but it never looked at the chart. The
-chart job in CI installs with `--set image.repository=kausd
+chart job in CI installs with `--set image.repository=wagond
 --set image.tag=ci`, so the default is overridden before it is ever
 exercised: the one test that runs the chart on a real cluster could not
 see the bug by construction.

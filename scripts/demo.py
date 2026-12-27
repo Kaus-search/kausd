@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The one thing Kaus does that the Elasticsearch family does not do cheaply.
+"""The one thing Wagon does that the Elasticsearch family does not do cheaply.
 
 A product search ranked by relevance and popularity. Then a few thousand
 people like one of the results. In Elasticsearch that number lives inside
@@ -22,7 +22,7 @@ import time
 import urllib.error
 import urllib.request
 
-KAUS = os.environ.get("KAUS_URL", "http://localhost:8080")
+WAGON = os.environ.get("WAGON_URL", "http://localhost:8080")
 FAST = bool(os.environ.get("DEMO_FAST"))
 TERM = "aurora"
 # Well below the likes the corpus already carries, so the curve is still
@@ -36,7 +36,7 @@ BOLD, DIM, GREEN, RED, OFF = "\033[1m", "\033[2m", "\033[32m", "\033[31m", "\033
 
 def call(method, path, body=None):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(KAUS + path, data=data, method=method)
+    req = urllib.request.Request(WAGON + path, data=data, method=method)
     if data:
         req.add_header("content-type", "application/json")
     try:
@@ -45,7 +45,7 @@ def call(method, path, body=None):
     except urllib.error.HTTPError as e:
         sys.exit(f"{RED}{method} {path} -> {e.code}: {e.read().decode()[:300]}{OFF}")
     except urllib.error.URLError as e:
-        sys.exit(f"{RED}no kausd at {KAUS} ({e.reason}). Try: docker compose up -d{OFF}")
+        sys.exit(f"{RED}no wagond at {WAGON} ({e.reason}). Try: docker compose up -d{OFF}")
 
 
 def search(use_likes):

@@ -1,0 +1,141 @@
+{{ .Chart.Name }} {{ .Chart.AppVersion }} installed as release "{{ .Release.Name }}" in namespace {{ .Release.Namespace }}.
+
+{{- if gt (int .Values.replicaCount) 1 }}
+
+  ####################################################################
+  #  WARNING: replicaCount is {{ .Values.replicaCount }}.
+  #
+  #  wagond v0.1 implements the single-node LOCAL WAL path only. The
+  #  Kafka-sourced replicated mode in SPEC.md is NOT built yet. You
+  #  have just asked for {{ .Values.replicaCount }} independent engines, each with its
+  #  own write-ahead log, each holding only the writes that happened
+  #  to reach it. They will not agree with each other.
+  #
+  #  Reads will return different results depending on which replica
+  #  answers. Set replicaCount to 1 until the shared log ships.
+  ####################################################################
+{{- end }}
+
+Endpoints
+---------
+  In-cluster:  http://{{ include "wagon.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+  Per replica: http://{{ include "wagon.fullname" . }}-0.{{ include "wagon.headlessServiceName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.config.port }}
+
+  Any ready replica can answer any query: each one holds a full copy of the
+  data. There is nothing to route by.
+
+Try it
+------
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "wagon.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+
+  curl -s localhost:{{ .Values.service.port }}/healthz    # process is up
+  curl -s localhost:{{ .Values.service.port }}/readyz     # snapshot restored, log replayed
+  curl -s localhost:{{ .Values.service.port }}/metrics    # Prometheus text format
+
+Watch it come up
+----------------
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "wagon.fullname" . }}
+
+  A replica that is Running but not Ready is almost certainly fine — it is
+  restoring its snapshot and replaying the write log, and /readyz stays false
+  until that finishes. The startup probe allows {{ mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold }}s for this before
+  Kubernetes gives up; raise probes.startup.failureThreshold for a large
+  dataset.
+
+Configuration in effect
+-----------------------
+  image                 {{ include "wagon.image" . }}
+  replicas (full copies){{ if .Values.autoscaling.enabled }} {{ .Values.autoscaling.minReplicas }}-{{ .Values.autoscaling.maxReplicas }} (HPA){{ else }} {{ .Values.replicaCount }}{{ end }}
+  commit interval       {{ .Values.config.commitIntervalMs }}ms   (how long a write waits to become searchable)
+  snapshot interval     {{ .Values.config.snapshotIntervalS }}s    (bounds how much log a restarting replica replays)
+  wal sync              {{ .Values.config.walSync }}
+{{- if .Values.persistence.enabled }}
+  storage               {{ .Values.persistence.size }} per replica{{ if .Values.persistence.storageClass }}, class {{ .Values.persistence.storageClass }}{{ end }}
+{{- else }}
+
+  !! persistence.enabled is false. Every replica uses an emptyDir, so every
+  !! restart replays the entire log from the beginning and a pod deletion
+  !! loses the WAL. Do not run anything you care about this way.
+{{- end }}
+{{- if eq .Values.config.walSync "never" }}
+
+  !! config.walSync is "never". An unclean node failure can lose the tail of
+  !! the write-ahead log, and with a single replica there is no other copy to
+  !! recover it from.
+{{- end }}
+{{- if not .Values.metrics.serviceMonitor.enabled }}
+
+  metrics.serviceMonitor.enabled is false. /metrics is still served on the
+  main port; nothing is scraping it unless you have Prometheus discovering
+  pods by annotation.
+{{- end }}
+
+{{- if and (gt (int .Values.lifecycle.preStopSleepSeconds) 0) (not (include "wagon.supportsSleepHook" .)) }}
+
+Connection draining is OFF on this cluster
+------------------------------------------
+  This is Kubernetes {{ .Capabilities.KubeVersion.Version }}. The `sleep` preStop
+  handler needs 1.30 or later, so it has been left out: on an older cluster the
+  API server strips it and no pod is ever created.
+
+  A replica therefore takes SIGTERM as soon as it is deleted, without waiting
+  for its removal from Service endpoints to propagate, so a rolling restart can
+  cut off requests already in flight. Upgrade to 1.30+ to get it back.
+{{- end }}
+
+Turning up the logs without a restart:
+
+  kubectl exec -n {{ .Release.Namespace }} {{ include "wagon.fullname" . }}-0 -- \
+    curl -sX PUT localhost:{{ .Values.config.port }}/v1/_logging \
+      -H 'content-type: application/json' -d '{"level":"wagon_api=debug"}'
+
+  GET the same path to see the level in force. It lasts until the pod
+  restarts; `config.logLevel` is the durable setting.
+
+What to watch
+-------------
+  - /readyz per replica. False for long after a restart means replay is slow;
+    shorten config.snapshotIntervalS so there is less log to replay.
+  - Snapshot age. A snapshot that stops advancing means every restart gets
+    slower, silently, until the day you need one.
+  - Commit duration and segment count, against config.commitIntervalMs.
+  - Disk use on the data PVC: index plus doc store plus counters plus WAL plus
+    a snapshot being written, not just the raw documents.
+
+  Full details, including backup and restore: docs/deployment.md
+
+{{ if .Values.replication.enabled -}}
+Replication is ON. {{ .Values.replicaCount }} node(s) over one Kafka partition
+per index, topics named "{{ .Values.replication.topicPrefix }}.<index>".
+
+  {{ include "wagon.fullname" . }}-0   leader   accepts writes
+{{- if gt (int .Values.replicaCount) 1 }}
+  the rest             followers      refuse writes, serve reads
+{{- end }}
+
+Send writes to pod 0. A follower refuses them with a message saying so; it
+does not forward them, and it is not a degraded leader.
+
+A rolling update restarts the followers first and pod 0 last, so writes stop
+only at the very end of a rollout, and only until pod 0 is back. Nothing
+promotes a follower in the meantime.
+{{- else -}}
+Replication is OFF: this is a single node, and it accepts writes.
+
+Raising replicaCount without replication.enabled is refused at template time.
+Each replica would open its own private write log and they would diverge on
+the first write, with nothing to say they had.
+{{- end }}
+
+{{ if .Values.replication.enabled -}}
+Promote or demote a node without restarting it, which is what shortens a
+rollout's write outage from one pod restart to one API call:
+
+    kubectl -n {{ .Release.Namespace }} exec {{ include "wagon.fullname" . }}-1 -- \
+      curl -sX PUT localhost:{{ .Values.config.port }}/v1/_cluster/role \
+      -H 'content-type: application/json' -d '{"role":"leader"}'
+
+The change is not persisted: a role set by hand lasts until that process
+ends, and the pod comes back as whatever its ordinal says. Nothing drives
+this automatically yet.
+{{- end }}

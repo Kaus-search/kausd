@@ -9,7 +9,7 @@
 # four on both workspaces; see .github/workflows/ci.yml.
 
 [graph]
-# Only the platforms Kaus is built for. Without this, cargo-deny pulls in
+# Only the platforms Wagon is built for. Without this, cargo-deny pulls in
 # Windows and wasm-only dependency trees and reports duplicates that no build
 # of ours ever sees.
 targets = [
@@ -38,7 +38,7 @@ ignore = [
     #
     # bincode 1.3.3 is unmaintained by decision, not by neglect: the authors
     # consider 1.3.3 finished and there is no fixed version to move to. It is
-    # used by kaus-counters and kaus-docstore for on-disk encoding, where the
+    # used by wagon-counters and wagon-docstore for on-disk encoding, where the
     # input is always a file this process wrote. Revisit when the stores grow a
     # format version, which is the moment to pick a successor (postcard, rkyv).
     { id = "RUSTSEC-2025-0141", reason = "bincode is complete, not broken; no fixed version exists. Revisit at the next store format change.", expiry = "2027-06-30" },
@@ -48,7 +48,7 @@ ignore = [
 # Licences
 # ---------------------------------------------------------------------------
 [licenses]
-# Kaus itself is Apache-2.0. Permissive dependencies only: nothing copyleft,
+# Wagon itself is Apache-2.0. Permissive dependencies only: nothing copyleft,
 # nothing that would make the licence of a binary built from this repository
 # anything other than what LICENSE says.
 allow = [
@@ -91,7 +91,7 @@ ignore = true
 # their own, a defect. Warn so the list is visible without blocking a PR.
 multiple-versions = "warn"
 # Every crate in this workspace depends on its siblings through
-# `[workspace.dependencies] kaus-x = { path = "..." }`, which resolves to a `*`
+# `[workspace.dependencies] wagon-x = { path = "..." }`, which resolves to a `*`
 # version requirement. `allow-wildcard-paths` is meant to exempt exactly that,
 # but cargo-deny only applies it to crates marked `publish = false`, and the
 # engine crates are not. Until the workspace sets `publish = false` (or real

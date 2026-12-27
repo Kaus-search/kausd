@@ -1,13 +1,13 @@
 # Design decisions
 
-Every significant algorithm in Kaus, why it was chosen, what the alternatives
+Every significant algorithm in Wagon, why it was chosen, what the alternatives
 were, and why each of those was rejected.
 
 Most of this is collected from the source, where the reasoning was written down
-at the time: `crates/kaus-api/src/replicate.rs`,
-`crates/kaus-ingest/src/wal.rs`, `crates/kaus-ingest/src/writer.rs`,
-`crates/kaus-auth/src/secret.rs`, `crates/kaus-core/src/limits.rs`,
-`crates/kaus-snapshot/src/lib.rs`, `operator/src/failover.rs`. Where the code
+at the time: `crates/wagon-api/src/replicate.rs`,
+`crates/wagon-ingest/src/wal.rs`, `crates/wagon-ingest/src/writer.rs`,
+`crates/wagon-auth/src/secret.rs`, `crates/wagon-core/src/limits.rs`,
+`crates/wagon-snapshot/src/lib.rs`, `operator/src/failover.rs`. Where the code
 records no reason, this page says **rationale not recorded** and describes what
 the thing does instead of inventing a motive. That marker appears eight times
 below. It is not an oversight in this document; it is the state of the
@@ -23,7 +23,7 @@ which says how it was measured.
 
 **Chosen: Tantivy 0.26, one `tantivy::Index` per shard.**
 
-`crates/kaus-index` wraps it. A document write is `delete_term(id)` +
+`crates/wagon-index` wraps it. A document write is `delete_term(id)` +
 `add_document`, so every index operation is an upsert. Nothing is visible to
 readers until a commit; a background thread commits every
 `commit_interval_ms` (1000 ms by default) when there is anything pending, and
@@ -33,24 +33,24 @@ meanwhile. The directory is `MmapDirectory`.
 
 **Rationale not recorded.** No ADR and no module comment says why Tantivy
 rather than something else. What the code does show is which of Tantivy's
-capabilities Kaus is built on top of, and therefore what any replacement would
+capabilities Wagon is built on top of, and therefore what any replacement would
 have had to provide:
 
 | Used | Where | What depends on it |
 |---|---|---|
-| `Searcher::search_with_statistics_provider` / `Bm25StatisticsProvider` | `kaus-index`, `kaus-collect` | Global IDF across shards, which is what keeps sharded scores identical to unsharded ones to 1e-4 (`crates/kaus-index/tests/global_idf.rs`) |
+| `Searcher::search_with_statistics_provider` / `Bm25StatisticsProvider` | `wagon-index`, `wagon-collect` | Global IDF across shards, which is what keeps sharded scores identical to unsharded ones to 1e-4 (`crates/wagon-index/tests/global_idf.rs`) |
 | `DistributedAggregationCollector`, `IntermediateAggregationResults::merge_fruits` | aggregation merging | Aggregations over a sharded index |
-| Columnar fast fields | `kaus-index/src/fastfields.rs` | Expression scoring, sort keys, aggregations |
-| Term ordinals | `kaus-collect` | Sorting and tie-breaking on integers rather than text; see [architecture.md](architecture.md#the-read-path) |
+| Columnar fast fields | `wagon-index/src/fastfields.rs` | Expression scoring, sort keys, aggregations |
+| Term ordinals | `wagon-collect` | Sorting and tie-breaking on integers rather than text; see [architecture.md](architecture.md#the-read-path) |
 
 ### Alternatives
 
 **Writing an index format.** Rejected, rationale not recorded. The observable
-argument is that nothing Kaus is distinctive for lives in the postings: the
+argument is that nothing Wagon is distinctive for lives in the postings: the
 counter store, the document store and the expression language are all
 *beside* the Tantivy index, not inside it, and the three-store split in
 [architecture.md](architecture.md) is the design. The companion project
-[`Kaus-search/kaus`](https://github.com/Kaus-search/kaus) is where inverted
+[`wagondb/search-engines-book`](https://github.com/wagondb/search-engines-book) is where inverted
 indexes, BM25, Levenshtein automata, FSTs and BKD trees are built from first
 principles; this repository is not that project.
 
@@ -59,24 +59,24 @@ what it would have cost, because two of the measured results in
 [comparison.md](comparison.md) depend on there being no JVM in the process:
 472 MB of resident memory against OpenSearch's 2,672 MB, and a p95 of 7.2 ms
 against 16.3 ms, of which that page attributes most to garbage collection —
-"Kaus has no collector to pause it, which shows up in the tail long before it
+"Wagon has no collector to pause it, which shows up in the tail long before it
 shows up in the mean." A JNI binding would have kept the index format and
 given both of those back.
 
 **`tantivy-py`.** Not a real alternative: it is a Python binding to the same
-library, and Kaus is a Rust process. Listed only because it comes up.
+library, and Wagon is a Rust process. Listed only because it comes up.
 
 ### What this costs
 
 Tantivy's feature set bounds the engine's, and where it provides a piece the
 cost of using it is wiring rather than invention: highlighting is Tantivy's
 offsets, and the eighteen language analyzers are its Snowball binding. What it
-does not provide, Kaus does not have in the index: the shipped
+does not provide, Wagon does not have in the index: the shipped
 analysers remove no stop words and add no synonyms, and an index that wants
-either says so. Vector search is the one place Kaus went
+either says so. Vector search is the one place Wagon went
 past it -- Tantivy has no kNN, so `knn` reads a fast-field column itself,
 either scanning it exactly or walking an HNSW graph written here and kept
-beside the segment. Where Kaus goes beyond
+beside the segment. Where Wagon goes beyond
 Tantivy it does so by putting another store next to the index, which is
 exactly what the counter store is, and why a like does not reindex a
 document.
@@ -158,7 +158,7 @@ The default is `interval`, and the honest description of it is in the source:
 "a bounded window of data loss in exchange for not paying a device flush per
 write". OpenSearch's default is the other way round — it fsyncs its translog
 per bulk request — which is why matched-durability comparisons in
-[comparison.md](comparison.md) run Kaus with `--wal-sync always`.
+[comparison.md](comparison.md) run Wagon with `--wal-sync always`.
 
 ### Group commit
 
@@ -185,7 +185,7 @@ store and never has been — it is the ordering mechanism that makes one writer
 per index possible.
 
 **A second journal, per store.** Rejected, and here the reasoning is recorded,
-in `kaus-snapshot`'s module docs, in the inverse: the three stores must be
+in `wagon-snapshot`'s module docs, in the inverse: the three stores must be
 frozen *together*, because if the counters were persisted a few milliseconds
 after the index, events applied in that window would be in the counter files
 and absent from the index files, and replay would apply them to the counters a
@@ -209,7 +209,7 @@ has to decide is acceptable.
 the shard count.**
 
 ```rust
-// crates/kaus-core/src/schema.rs
+// crates/wagon-core/src/schema.rs
 pub fn shard_of(&self, routing_key: &str) -> usize {
     if self.shards <= 1 { return 0; }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -244,16 +244,16 @@ do; an unstable one would strand data.
 properties the code does document.
 
 **Range partitioning** — shard by key interval rather than by hash — buys two
-things Kaus does not currently have a use for and costs one it depends on. It
+things Wagon does not currently have a use for and costs one it depends on. It
 buys range-scoped queries (a search over a key interval touches only the shards
 covering it) and cheap rebalancing (split a hot range, move half). It costs a
 *maintained range map*: a mutable mapping from interval to shard that every
-node must agree on. Kaus has nowhere to put one. Placement lives in the index's
+node must agree on. Wagon has nowhere to put one. Placement lives in the index's
 schema, written by hand, precisely so that "one copy of the placement, read by
 all of them, cannot disagree with itself" ([sharding.md](sharding.md)); a range
 map that changes as data moves is the opposite of that, and the thing that
-would keep it consistent is the consensus component Kaus does not have (see
-[Consensus](#consensus-and-why-kaus-does-not-implement-one)). Hash
+would keep it consistent is the consensus component Wagon does not have (see
+[Consensus](#consensus-and-why-wagon-does-not-implement-one)). Hash
 partitioning needs no map at all: the placement is a pure function of the key
 and the shard count.
 
@@ -271,7 +271,7 @@ maintain, at the price of uneven *document* distribution when keys are skewed.
 
 ### What the routing key buys
 
-Measured in `crates/kaus-index/tests/shard_fanout_cost.rs` and
+Measured in `crates/wagon-index/tests/shard_fanout_cost.rs` and
 `routing_vs_filter.rs`, 200,000 documents, every core busy:
 
 | | queries/s | against one index |
@@ -351,9 +351,9 @@ in a different order after a reindex. Elasticsearch accepts this by default and
 describes the result as usually close enough, which it usually is and sometimes
 is not.
 
-Keeping global IDF also means sharding Kaus does not change its scores:
+Keeping global IDF also means sharding Wagon does not change its scores:
 sharded scores match unsharded ones to 1e-4, asserted by
-`crates/kaus-index/tests/global_idf.rs`, which also asserts that shards scoring
+`crates/wagon-index/tests/global_idf.rs`, which also asserts that shards scoring
 alone do *not* match — with the provider removed, the top hit scores 6.97
 against 7.70, about 9.5% out — so the test cannot pass by accident.
 
@@ -396,7 +396,7 @@ term.
 
 Elasticsearch defaults this to true: a search that lost a shard returns 200,
 the reachable shards' hits, and a count of failed shards somewhere in the body,
-which almost nothing reads. Kaus defaults it to false. A search missing a
+which almost nothing reads. Wagon defaults it to false. A search missing a
 shard's documents is not a slower search, it is a different answer, and the
 caller cannot tell. The error names the shards that could not be read and says
 how to ask for the incomplete answer instead; ask for it and the response comes
@@ -431,7 +431,7 @@ across nodes, aggregations refuse until every node has the new version.
 
 ## Replication
 
-Kaus has two replication mechanisms. They are independent, they solve different
+Wagon has two replication mechanisms. They are independent, they solve different
 problems, and the documentation has historically conflated them.
 
 | | Shared-log replication | Shard-copy replication |
@@ -442,7 +442,7 @@ problems, and the documentation has historically conflated them.
 | Who writes | one leader per index, elected by nobody | the first node named for each shard |
 | Role change | `PUT /v1/_cluster/role`, `POST /v1/_cluster/promote` | `POST /v1/_cluster/promote` |
 | Fencing | epoch stamped into the log | none — epochs are unclaimed (see below) |
-| Code | `kaus-ingest/src/{source,kafka,write_log}.rs` | `kaus-api/src/replicate.rs` |
+| Code | `wagon-ingest/src/{source,kafka,write_log}.rs` | `wagon-api/src/replicate.rs` |
 
 ### Shard-copy replication: synchronous push before the client is answered
 
@@ -479,7 +479,7 @@ client has been told nothing about.
 Shipping happens in a middleware (`replicate::layer`), not in each write
 handler, "because there are a dozen write handlers across two API surfaces and
 the one that got missed would be the one that lost data". The layer reads which
-requests write from the same route table `kaus-auth` uses for permissions,
+requests write from the same route table `wagon-auth` uses for permissions,
 rather than keeping a second list that could disagree with it.
 
 #### Alternatives
@@ -491,7 +491,7 @@ replication was added to prevent.
 
 **Quorum (ack when a majority have it).** Rejected, and the reason is recorded
 in the inverse: quorum writes are only useful alongside quorum *reads* and an
-election, and the election is the part Kaus has no component for. Without one,
+election, and the election is the part Wagon has no component for. Without one,
 a quorum ack buys a slightly better tail latency and nothing else, while making
 "which copy has the write" a question with more than two answers.
 
@@ -502,7 +502,7 @@ reliable configuration manager to repair the chain when a link dies. That
 manager is the same missing component as above, so chain replication does not
 avoid the problem; it relocates it.
 
-**A Raft group per shard.** See [Consensus](#consensus-and-why-kaus-does-not-implement-one).
+**A Raft group per shard.** See [Consensus](#consensus-and-why-wagon-does-not-implement-one).
 
 #### Why writes go only to the leader
 
@@ -514,7 +514,7 @@ histories, and the next thing the leader replicated would overwrite one of them
 
 #### Why reads go to the leader too
 
-Kaus does not spread reads over copies. A replica is a moment behind, and
+Wagon does not spread reads over copies. A replica is a moment behind, and
 reading from one would let a search miss a write that had already been
 acknowledged. A copy is used only when the leader does not answer, and then the
 search says so if anything was missing. This is the opposite of Elasticsearch's
@@ -566,7 +566,7 @@ fresh one; every event it writes carries it; and every writer, on every node,
 drops an event whose epoch is older than the newest it has seen.
 
 ```rust
-// crates/kaus-ingest/src/writer.rs
+// crates/wagon-ingest/src/writer.rs
 if event.epoch < *seen {
     // ... fence advances, event is never applied
     return Ok(ApplyOutcome::Fenced(event.offset));
@@ -603,7 +603,7 @@ including eventually the node that wrote it. What *has* changed is that the
 client is no longer told otherwise: the acknowledging path turns a fenced
 outcome into `409 not_leader`, naming both epochs and the offset and saying
 to retry against the current leader, and the loss is logged at `warn` and
-counted in `kaus_fenced_writes_total`. The fence protects the index's
+counted in `wagon_fenced_writes_total`. The fence protects the index's
 consistency; the refusal is what protects the client.
 
 Note the asymmetry that makes this work: a fenced outcome is an ordinary
@@ -614,7 +614,7 @@ could never start again. Only `stamp_and_apply`, the single path that answers
 a client, treats it as a failure.
 
 Still missing: there is no divergence log. The fenced record stays in the
-shared log and Kaus will not replay it against the new leader for you.
+shared log and Wagon will not replay it against the new leader for you.
 
 **Epoch fencing does not apply to shard-copy replication.** `promote()` refuses
 on a node with no `--kafka-brokers`, so without a shared log no epoch is ever
@@ -680,7 +680,7 @@ and no pointer object.
 
 Quickwit has a metastore (Postgres, or a file) because it tracks far more
 than "what is the newest split": split lifecycle, merges, deletions,
-per-index checkpoints across many indexers. Kaus's publisher is one leader
+per-index checkpoints across many indexers. Wagon's publisher is one leader
 per shard publishing whole-shard generations in offset order, which is
 exactly the amount of state a sorted listing already holds. Adding a
 metastore would add a second source of truth, a thing that can disagree
@@ -736,7 +736,7 @@ newest rather than the one it wanted.
 **Not built:** reading segments from the bucket without downloading them.
 Quickwit's searchers fetch byte ranges out of object storage and cache
 them, so a searcher needs no local copy of the index at all and can be
-scaled to zero. Kaus downloads whole generations, so a follower still
+scaled to zero. Wagon downloads whole generations, so a follower still
 holds a full copy on local disk. The saving here is in the write path and
 in not needing the nodes to know about each other -- not yet in storage.
 That is the obvious next step and it is not written.
@@ -745,12 +745,12 @@ See [replication.md](replication.md#the-other-mode-replication-through-a-bucket)
 
 ---
 
-## Consensus, and why Kaus does not implement one
+## Consensus, and why Wagon does not implement one
 
 **Chosen: no consensus protocol in the engine. Borrow Kubernetes' instead.**
 
 Raft and Paxos were both considered for the core and rejected. The reasoning is
-recorded in two places: `crates/kaus-api/src/routes/cluster.rs` and, at length,
+recorded in two places: `crates/wagon-api/src/routes/cluster.rs` and, at length,
 `operator/src/failover.rs`.
 
 > In Kubernetes that agreement already exists. The API server, over etcd, is the
@@ -766,18 +766,18 @@ Three properties of that argument are worth separating, because each is a
 reason on its own:
 
 - **The majority already exists.** etcd is a Raft cluster. Running a second one
-  inside kausd would mean two quorums with different membership, two failure
+  inside wagond would mean two quorums with different membership, two failure
   detectors, and two opinions about who is up.
 - **The failure detector and the actuator share a quorum.** The thing that says
   a pod is gone and the thing that enforces one-writer-at-a-time are the same
-  component. A Raft group inside kausd would have its own view of liveness,
+  component. A Raft group inside wagond would have its own view of liveness,
   which could disagree with the one the scheduler is acting on.
 - **A wrong decision is much worse than a late one.** The operator blocks the
   entire failover pass on anything it cannot establish — pods it could not
   list, a placement the CRD and the engine do not agree on, a node named in a
   placement that is not a pod of this cluster, a pod it cannot date. "A late
   promotion costs a writer some errors. A wrong one costs a cluster its
-  writes." It also never sends `force`: a 409 from kausd means the engine can
+  writes." It also never sends `force`: a 409 from wagond means the engine can
   still reach the leader the operator believed was gone, and the engine is
   closer to the question than the operator is.
 
@@ -800,14 +800,14 @@ and it would still be a second quorum beside etcd in the deployment target.
 the engineering literature and the available Rust implementations are mostly
 Raft.
 
-**An external lock service** (etcd or ZooKeeper, used directly by kausd rather
+**An external lock service** (etcd or ZooKeeper, used directly by wagond rather
 than through an operator). Not considered in the repo. It is more or less what
-the Kubernetes path does, without the Kubernetes part, and would make kausd
+the Kubernetes path does, without the Kubernetes part, and would make wagond
 depend on a service that a single-binary deployment does not have.
 
 ### What this costs, stated plainly
 
-**Outside Kubernetes, Kaus has no automatic failover.** Reads fail over to a
+**Outside Kubernetes, Wagon has no automatic failover.** Reads fail over to a
 copy on their own; writes to a shard whose leader is gone are refused until
 something calls `POST /v1/_cluster/promote` — a person, a script, or nothing.
 That is the price of this decision and it is not a small one.
@@ -824,7 +824,7 @@ schema, and nothing discovers, joins, drains or rebalances. See
 **Chosen: a segment-level copy of all three stores, frozen together under the
 apply gate, with the log checkpoint written inside the same critical section.**
 
-The procedure, from `kaus-snapshot`'s module docs:
+The procedure, from `wagon-snapshot`'s module docs:
 
 1. Take every `ApplyGate`. Each writer takes its gate around every event, so
    holding it means the writer is *between* events, never inside one. No
@@ -936,7 +936,7 @@ Against, and these are the ones that decide it:
 Three of those are undocumented rather than known-bad, so this is not
 "impossible" — it is **unknown in exactly the places where being wrong is
 silent**. Anyone who wants it should prove `fsync`, `mmap` and `rename` on a
-real mount first; the crash tests in `crates/kaus-ingest/tests/` are the
+real mount first; the crash tests in `crates/wagon-ingest/tests/` are the
 tool for it.
 
 ### The idea actually worth taking
@@ -969,7 +969,7 @@ the reasoning rather than an opinion.
 **Chosen: argon2id for user passwords, SHA-256 for API keys.** Both comparisons
 constant-time.
 
-The reasoning, from `crates/kaus-auth/src/secret.rs`, is entirely about the
+The reasoning, from `crates/wagon-auth/src/secret.rs`, is entirely about the
 entropy of the secret:
 
 A **user password** is chosen by a person, so its entropy is low and an
@@ -1008,14 +1008,14 @@ Password Hashing Competition winner. Nothing in the repo says this was weighed.
   difference tells an attacker which usernames are real.
 - **Argon2's slowness is itself an attack surface.** A flood of distinct wrong
   passwords is an efficient way to use up every core, and the verification
-  cache cannot help because no guess repeats. So Kaus caps how many verify at
+  cache cannot help because no guess repeats. So Wagon caps how many verify at
   once and answers **429, not 401** — a client told 401 would go and fetch new
   credentials it does not need.
 - **A verified credential is cached for 60 seconds**, keyed on
   `SHA-256(len(principal) || principal || secret)` — length-prefixed so that
   `("ab","c")` and `("a","bc")` cannot collide, and hashed rather than kept so a
   memory dump does not hand over live passwords. This is why turning
-  authentication on costs Kaus 5% of its query throughput and OpenSearch 11%
+  authentication on costs Wagon 5% of its query throughput and OpenSearch 11%
   ([comparison.md](comparison.md)). It is also why a password removed from the
   credentials file keeps working for up to a minute.
 - **A malformed stored hash is a failed verification, not an error that lets
@@ -1026,7 +1026,7 @@ Password Hashing Competition winner. Nothing in the repo says this was weighed.
 
 ## Rate limiting
 
-**Chosen: a token bucket per caller.** `crates/kaus-api/src/ratelimit.rs`.
+**Chosen: a token bucket per caller.** `crates/wagon-api/src/ratelimit.rs`.
 
 Tokens refill at `--rate-limit-rps` a second and a request spends one.
 `--rate-limit-burst` is what accumulates while a caller is quiet, defaulting to
@@ -1095,7 +1095,7 @@ different things.
 
 ### Refusing before running
 
-`crates/kaus-core/src/limits.rs` checks the *shape* of a request before any of
+`crates/wagon-core/src/limits.rs` checks the *shape* of a request before any of
 it runs:
 
 | Limit | Default | Flag |
@@ -1197,7 +1197,7 @@ timeouts, and the replication pushes.
 
 **Run searches directly in async tasks.** Rejected for the reason above; it is
 the standard Tokio failure mode, and the tail-latency effect would land exactly
-where [comparison.md](comparison.md) measures Kaus's clearest advantage.
+where [comparison.md](comparison.md) measures Wagon's clearest advantage.
 
 **A dedicated rayon or custom thread pool instead of Tokio's blocking pool.**
 **Rationale not recorded.** Tokio's blocking pool is unbounded-ish and grows
@@ -1223,5 +1223,5 @@ engine work inside each of those is on the blocking pool.
 - [architecture.md](architecture.md) — the read path and the write path
 - [sharding.md](sharding.md) — the measurements behind the sharding section
 - [replication.md](replication.md) — what a copy promises
-- [comparison.md](comparison.md) — Kaus and OpenSearch, measured the same way
+- [comparison.md](comparison.md) — Wagon and OpenSearch, measured the same way
 - [adr/](adr/) — the two decision records, both predating the sharding work

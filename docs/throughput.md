@@ -1,6 +1,6 @@
 # Indexing throughput: where it goes, and what fixed it
 
-Kaus indexed at about 34,000 documents a second on a 64-core machine, using
+Wagon indexed at about 34,000 documents a second on a 64-core machine, using
 1.7 cores. The other 62 were idle. This page is how that was found, the two
 defects behind it, and what the numbers are now.
 
@@ -120,8 +120,8 @@ later on twenty million it settles at 268,380 — see
 the figure came down a little, as a short run's figure usually does.
 
 **One Tantivy index is not the constraint either.** A direct probe
-(`crates/kaus-index/tests/write_concurrency.rs`, ten cores) feeding threads
-straight into one `KausIndex`:
+(`crates/wagon-index/tests/write_concurrency.rs`, ten cores) feeding threads
+straight into one `WagonIndex`:
 
 | Feeder threads | Writer threads | docs/s |
 |---:|---:|---:|
@@ -142,7 +142,7 @@ then the parallelism does not need separate indices, and the read path -- search
 scoring, BM25 term statistics, aggregations, cursors, snapshots -- does not have
 to change at all. There is still exactly one index to compute all of it from.
 
-The first fix followed directly: `KausIndex`'s writer moved from a `Mutex` to an
+The first fix followed directly: `WagonIndex`'s writer moved from a `Mutex` to an
 `RwLock`, with `add_document`, `delete_term` and `delete_query` taking the read
 side and only `commit` taking the write side.
 
@@ -176,7 +176,7 @@ One stream writes plain `wal/`, exactly as before, so the default layout is
 unchanged byte for byte and an index written by an older build opens here.
 
 ```
-kausd --write-streams 16
+wagond --write-streams 16
 ```
 
 ## The commit that multiplied
@@ -215,12 +215,12 @@ half before you believe the first.
 A Tantivy commit does two jobs. It seals the in-memory segments and
 republishes `meta.json`, which is what makes documents findable, and it
 `fdatasync`s every file it wrote and then the directory, which is what makes
-them survive a power cut. Kaus needs the first once a second, per shard.
+them survive a power cut. Wagon needs the first once a second, per shard.
 Lucene splits them -- `refresh` is visibility, `flush` is durability and is
 rare -- which is why OpenSearch's indexing rate is flat across shard counts
-(49,219 at 4, 51,172 at 8, 48,114 at 16) and Kaus's was not.
+(49,219 at 4, 51,172 at 8, 48,114 at 16) and Wagon's was not.
 
-`kaus_index::Durability::OnDemand` takes the fsyncs out of the commit.
+`wagon_index::Durability::OnDemand` takes the fsyncs out of the commit.
 Measured as an A/B of one binary against itself, one flag apart, 600,000
 documents in bulk requests of 2,000, seven interleaved repetitions, median:
 
@@ -231,7 +231,7 @@ documents in bulk requests of 2,000, seven interleaved repetitions, median:
 | 16 | 83,148 | 104,712 | +25.9% |
 
 The second column is the point, more than the third: it does not move with
-the shard count. Taking the fsync out is what makes Kaus's indexing flat the
+the shard count. Taking the fsync out is what makes Wagon's indexing flat the
 way OpenSearch's is, and the gap at sixteen shards was the fsync and not the
 sealing.
 
@@ -264,7 +264,7 @@ percent and four percent, within the noise of each other -- so there is a
 second, smaller, platform-independent shard cost that this change does not
 touch and that nothing on this page has yet explained.
 
-Worth recording while looking: during a bulk load on that VM `kausd` used
+Worth recording while looking: during a bulk load on that VM `wagond` used
 **1.3 of 16 cores** and the client used 5%. Neither the disk nor the client
 is the limit there, and the number is larger than anything in this section.
 It is not a new mystery -- [Where the ceiling actually is](#where-the-ceiling-actually-is)
@@ -276,11 +276,11 @@ differ.
 Two things follow for anyone reading this to decide something.
 
 The optimisation is **not** a durability trade, whatever its size. The fsync
-inside a commit buys nothing Kaus relies on: a boot replaces the live index
+inside a commit buys nothing Wagon relies on: a boot replaces the live index
 directory from the newest snapshot, and with no snapshot the writer replays
 the log from offset zero, so the directory is never the record of anything.
 What the fsync did buy, accidentally, was that the directory was always
-*openable*; `kaus_index::durability` is the interlock that replaces it, and
+*openable*; `wagon_index::durability` is the interlock that replaces it, and
 an index directory left unsynced is discarded at boot rather than handed to
 a Tantivy that cannot read it.
 
@@ -291,7 +291,7 @@ have measured it -- which, if you develop on a Mac, you probably should.
 
 ### The interlock, tested against a real power cut
 
-The paragraph above claims the fsync buys nothing Kaus relies on. That is a
+The paragraph above claims the fsync buys nothing Wagon relies on. That is a
 claim about recovery, and until now nothing had tested it against the thing
 it is a claim about: every crash test in this repository kills the process
 with `SIGKILL`, which leaves the page cache intact and so proves survival of
@@ -435,14 +435,14 @@ holds would double every document. Two million in, two million out.
 The concurrency probe, which needs no server:
 
 ```sh
-cargo test --release -p kaus-index --test write_concurrency -- --ignored --nocapture
+cargo test --release -p wagon-index --test write_concurrency -- --ignored --nocapture
 ```
 
 The correctness tests for streams -- restart replay, snapshot and restore,
 ordering within a document, deletes across streams, and the layout guard:
 
 ```sh
-cargo test -p kaus-api --test write_streams
+cargo test -p wagon-api --test write_streams
 ```
 
 Every run that produced a number on this page asserted the landed document

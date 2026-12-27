@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build site/architecture/: the picture-first explanation of how Kaus works.
+"""Build site/architecture/: the picture-first explanation of how Wagon works.
 
 The existing docs/ pages are reference: correct, dense, and useless to
 somebody who does not already know what a segment is. These pages are the
@@ -11,7 +11,7 @@ Run: python3 tools/build-architecture.py
 import os, pathlib, html
 
 VERSION = "1.7.0"
-REPO = "https://github.com/Kaus-search/kausd"
+REPO = "https://github.com/wagondb/wagondb"
 OUT = pathlib.Path("site/architecture")
 
 HEAD = """<!DOCTYPE html>
@@ -19,7 +19,7 @@ HEAD = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} &middot; Kaus architecture</title>
+<title>{title} &middot; Wagon architecture</title>
 <meta name="description" content="{desc}">
 <link rel="icon" href="../img/favicon-32.png" sizes="32x32">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -32,7 +32,7 @@ HEAD = """<!DOCTYPE html>
 <a class="skip" href="#main">Skip to content</a>
 <header class="nav">
   <div class="wrap nav-inner">
-    <a class="brand" href="../"><img src="../img/kaus-mark.png" alt="" width="26" height="26"><span>kausd</span></a>
+    <a class="brand" href="../"><img src="../img/wagon-mark.png" alt="" width="26" height="26"><span>wagond</span></a>
     <nav class="nav-links" aria-label="Sections">
       <a href="../#why">Why</a>
       <a href="../#numbers">Numbers</a>
@@ -144,7 +144,7 @@ def p_basics():
     880, 160) + """
 <h2>The three words you need</h2>
 <div class="cards3">
-  <div class="c"><b>Document</b><p>One thing you can search for. A user, a post, a product. In Kaus it is a JSON object.</p></div>
+  <div class="c"><b>Document</b><p>One thing you can search for. A user, a post, a product. In Wagon it is a JSON object.</p></div>
   <div class="c"><b>Index</b><p>A collection of documents of the same shape, plus the machinery that makes them findable.</p></div>
   <div class="c"><b>Score</b><p>A number per document per query. Higher means <em>better match</em>. Sorting by it is the result.</p></div>
 </div>
@@ -167,7 +167,7 @@ def p_basics():
     "A database scans every row; an inverted index jumps straight to a precomputed list",
     720, 190) + """
 <p>That precomputed list is called an <b>inverted index</b> &mdash; inverted because instead of
-document&nbsp;&rarr;&nbsp;words, it stores word&nbsp;&rarr;&nbsp;documents. Kaus does not implement one;
+document&nbsp;&rarr;&nbsp;words, it stores word&nbsp;&rarr;&nbsp;documents. Wagon does not implement one;
 it uses <a href="https://github.com/quickwit-oss/tantivy">Tantivy</a>, a Rust library that does, in the same
 way OpenSearch uses Lucene.</p>
 """
@@ -180,13 +180,13 @@ way OpenSearch uses Lucene.</p>
 
 def p_search():
     stages = [
-        ("HTTP", "POST /i/_search", "kaus-api"),
-        ("Translate", "ES JSON → Kaus", "kaus-es"),
-        ("Compile", "AST → Tantivy", "kaus-query"),
+        ("HTTP", "POST /i/_search", "wagon-api"),
+        ("Translate", "ES JSON → Wagon", "wagon-es"),
+        ("Compile", "AST → Tantivy", "wagon-query"),
         ("Match", "which documents", "tantivy"),
-        ("Score", "how good each is", "kaus-expr"),
-        ("Collect", "top k + aggs", "kaus-collect"),
-        ("Respond", "ES-shaped JSON", "kaus-api"),
+        ("Score", "how good each is", "wagon-expr"),
+        ("Collect", "top k + aggs", "wagon-collect"),
+        ("Respond", "ES-shaped JSON", "wagon-api"),
     ]
     svg, x = "", 14
     for i, (t, s, crate) in enumerate(stages):
@@ -205,7 +205,7 @@ def p_search():
       "A search request passes through seven stages from HTTP to response",
       980, 140) + """
 <h2>Match and score are different jobs</h2>
-<p>This is the distinction most people miss, and the rest of Kaus is organised around it.</p>
+<p>This is the distinction most people miss, and the rest of Wagon is organised around it.</p>
 """ + fig(
       box(20, 34, 170, 54, "MATCH", "is this a candidate?")
       + '<text class="n" x="20" y="108">yes / no, per document</text>'
@@ -230,7 +230,7 @@ def p_search():
 <tr><td><code>{"term": {...}}</code></td><td>a Tantivy <code>TermQuery</code></td><td>Match</td></tr>
 <tr><td><code>{"bool": {"filter": [...]}}</code></td><td>an intersection, unscored</td><td>Match</td></tr>
 <tr><td><code>{"range": {...}}</code></td><td>a fast-field range scan</td><td>Match</td></tr>
-<tr><td><code>{"script_score": {...}}</code></td><td>a compiled Kaus expression</td><td>Score</td></tr>
+<tr><td><code>{"script_score": {...}}</code></td><td>a compiled Wagon expression</td><td>Score</td></tr>
 <tr><td><code>{"aggs": {...}}</code></td><td>a collector that sees every hit</td><td>Collect</td></tr>
 </tbody></table>
 """
@@ -245,7 +245,7 @@ def p_write():
     svg = (
       box(16, 40, 120, 52, "POST /_bulk", "your documents")
       + arrow(136, 66, 196, 66, "append", accent=True)
-      + box(196, 40, 130, 52, "write-ahead log", "kaus-ingest", accent=True)
+      + box(196, 40, 130, 52, "write-ahead log", "wagon-ingest", accent=True)
       + arrow(326, 66, 386, 66, "acked")
       + box(386, 24, 130, 40, "doc store", "the JSON")
       + box(386, 76, 130, 40, "counters", "fast numbers")
@@ -286,7 +286,7 @@ merging the results.</p>
     "Segments accumulate with each refresh and are periodically merged into fewer, larger ones",
     560, 120) + """
 <h2>One writer per index</h2>
-<p>Kaus allows exactly one writer per index. Not a limitation that was worked around &mdash; a decision.
+<p>Wagon allows exactly one writer per index. Not a limitation that was worked around &mdash; a decision.
 Two writers mean two orderings, and two orderings mean the log cannot be replayed into a known state.
 Reads scale across replicas; writes do not need to, because a single writer already saturates the disk
 long before it saturates the CPU.</p>
@@ -339,12 +339,12 @@ machine doing nothing else.</p>
       + box(360, 34, 110, 40, "tombstone old", "")
       + arrow(470, 54, 490, 54)
       + box(490, 34, 92, 40, "merge", "later")
-      + '<text class="h" x="16" y="108">Kaus: a counter change</text>'
+      + '<text class="h" x="16" y="108">Wagon: a counter change</text>'
       + box(16, 122, 160, 40, "add 1 to a slot", "", accent=True)
       + '<text class="n acc-t" x="190" y="147">no segment is touched</text>',
     "The top row is five steps and a deferred merge. The bottom is one in-place addition to a numeric slot "
     "that lives outside the segments entirely, which is why the segments do not have to be rewritten.",
-    "Updating a counter in OpenSearch takes five steps; in Kaus it is one in-place addition",
+    "Updating a counter in OpenSearch takes five steps; in Wagon it is one in-place addition",
     620, 180) + """
 <p>The cost of that trade: a counter is a number, not a document field. It cannot be matched on with
 <code>term</code>, and it is not in <code>_source</code>. It can be read during scoring, which is what it
@@ -396,25 +396,25 @@ def p_ranking():
       + box(250, 100, 160, 56, "one expression", "evaluated per document", accent=True)
       + arrow(410, 128, 480, 128, "a number")
       + box(480, 104, 110, 48, "score", ""),
-    "Four kinds of input, one expression, one number out. Kaus compiles that expression once per request "
+    "Four kinds of input, one expression, one number out. Wagon compiles that expression once per request "
     "and runs it per surviving document &mdash; it does not interpret a script per document, which is where "
     "a scripted score usually becomes slow.",
     "Text relevance, field values, counters and query parameters combine into one scoring expression",
     610, 258) + """
 <h2>Two ways to write one</h2>
 <table class="t">
-<thead><tr><th></th><th>Painless</th><th>Kaus expression</th></tr></thead>
+<thead><tr><th></th><th>Painless</th><th>Wagon expression</th></tr></thead>
 <tbody>
 <tr><td>Looks like</td><td><code>return params.w * doc['views'].value;</code></td><td><code>param("w") * field("views")</code></td></tr>
 <tr><td>Why</td><td>your OpenSearch scripts already exist</td><td>no translation layer</td></tr>
 <tr><td>Loops</td><td>refused</td><td>not a concept</td></tr>
 </tbody></table>
-<p>Painless is accepted so an existing OpenSearch query body runs unchanged. It is <em>compiled</em> to a Kaus
+<p>Painless is accepted so an existing OpenSearch query body runs unchanged. It is <em>compiled</em> to a Wagon
 expression, not interpreted &mdash; which is why the subset is real: <code>if/else</code>, ternaries, arithmetic,
 <code>Math.*</code>, <code>doc[...]</code>, <code>params</code>, and nothing that loops.</p>
 
 <h2>Why loops are refused</h2>
-<p>Kaus compiles a script to a single expression evaluated once per document. An expression has nowhere
+<p>Wagon compiles a script to a single expression evaluated once per document. An expression has nowhere
 to put a loop. That is a real limit, and the error says so by name rather than failing at run time.
 <a href="../docs/ranking-phases.html">Ranking phases in detail &rarr;</a></p>
 """
@@ -466,7 +466,7 @@ def p_distribution():
 <h2>Shards: cut the work up</h2>
 """ + fig(s1,
       "A shard is a whole little index. Four shards means a query does a quarter of the work in four places at "
-      "once &mdash; and it means the merge at the end has to be right. Kaus merges exactly: an aggregation over "
+      "once &mdash; and it means the merge at the end has to be right. Wagon merges exactly: an aggregation over "
       "four shards returns the same number a single shard would have.",
       "An index split into four shards, each queried in parallel, their top-ten lists merged into one",
       700, 346) + """
@@ -539,7 +539,7 @@ def p_algorithms():
       + box(418, 60, 118, 34, "old one dies")
       + arrow(536, 77, 566, 77)
       + box(566, 60, 104, 34, "merge later")
-      + '<text class="n acc-t" x="16" y="126">Kaus</text>'
+      + '<text class="n acc-t" x="16" y="126">Wagon</text>'
       + box(16, 138, 170, 34, "add 1 to a counter", "", accent=True)
       + '<text class="n" x="208" y="160">Done. The document is never rewritten.</text>'
     )
@@ -553,7 +553,7 @@ scans documents. Everything below assumes it.</p>
 
 <h2>2. BM25 &mdash; how &ldquo;relevant&rdquo; becomes a number</h2>
 """ + fig(bm25,
-    "BM25 is the default when you do not write a score of your own. Kaus uses Tantivy's implementation, "
+    "BM25 is the default when you do not write a score of your own. Wagon uses Tantivy's implementation, "
     "which is the same formula Lucene &mdash; and therefore OpenSearch &mdash; uses, so a plain text query "
     "ranks the same way on both.",
     "A common word scores low and a rare word scores high under BM25",
@@ -576,9 +576,9 @@ At real embedding sizes the vectors are what is worth compressing, not the graph
 """ + fig(counters,
     "This is the single largest behavioural difference from OpenSearch, and it exists because counting is "
     "what search-backed products actually do all day. In OpenSearch a document is immutable, so changing one "
-    "field rewrites the whole document and leaves a tombstone for the merger. In Kaus a counter is a separate "
+    "field rewrites the whole document and leaves a tombstone for the merger. In Wagon a counter is a separate "
     "live number the scorer can read.",
-    "Updating a count takes five steps in OpenSearch and one in Kaus",
+    "Updating a count takes five steps in OpenSearch and one in Wagon",
     690, 182) + """
 <h2>5. Exact aggregations across shards</h2>
 <p>Most engines merge <em>finished</em> per-shard results. A <code>terms</code> result has already been cut to
@@ -597,7 +597,7 @@ OpenSearch returns a field called <code>doc_count_error_upper_bound</code>.</p>
       + arrow(330, 158, 400, 158, "merge", accent=True)
       + box(400, 138, 180, 40, "right", "cut once, at the end", accent=True)
       + '<text class="n acc-t" x="600" y="162">no error bound to report</text>',
-    "Kaus merges the uncut counts, so a four-shard aggregation returns the number a one-shard index would "
+    "Wagon merges the uncut counts, so a four-shard aggregation returns the number a one-shard index would "
     "have. The cost is memory: a shard holds its whole term map until the merge, so it scales with distinct "
     "values, not with <code>size</code>. <code>cardinality</code> is exact too &mdash; a real hash set, not "
     "HyperLogLog &mdash; for the same reason and at the same kind of cost.",
@@ -618,7 +618,7 @@ def p_compat():
     gate = (
       box(16, 70, 140, 52, "your existing", "OpenSearch client")
       + arrow(156, 96, 236, 96, "same JSON")
-      + box(236, 56, 120, 80, "kausd", "port 9200", accent=True)
+      + box(236, 56, 120, 80, "wagond", "port 9200", accent=True)
       + '<text class="n" x="396" y="52">Accepted as written</text>'
       + '<text class="g" x="396" y="74">match, bool, range, terms, aggs,</text>'
       + '<text class="g" x="396" y="92">script_score, sort, scroll, _bulk</text>'
@@ -630,7 +630,7 @@ def p_compat():
     )
 
     body = """<h1>What it accepts</h1>
-<p class="lede">Kaus answers on port 9200 and reports itself as Elasticsearch 7.10.2. An existing client
+<p class="lede">Wagon answers on port 9200 and reports itself as Elasticsearch 7.10.2. An existing client
 does not know the difference &mdash; until it asks for something that is not there, which it is told by name.</p>
 """ + fig(gate,
       "The design rule throughout: <strong>never approximate silently</strong>. Something unsupported comes "
@@ -706,27 +706,27 @@ def p_versus():
     size = (
       '<text class="h" x="16" y="20">What you install</text>'
       + bar(16, 60, 420, 22, "OpenSearch 2.7.0", "916 MB", 1.0)
-      + bar(16, 116, 420, 22, "kausd", "21.6 MB", 21.6/916, accent=True)
+      + bar(16, 116, 420, 22, "wagond", "21.6 MB", 21.6/916, accent=True)
       + '<text class="h" x="16" y="186">What you pull</text>'
       + bar(16, 226, 420, 22, "opensearch image", "1.21 GB", 1.0)
-      + bar(16, 282, 420, 22, "kaus image", "139 MB", 0.139/1.21, accent=True)
+      + bar(16, 282, 420, 22, "wagon image", "139 MB", 0.139/1.21, accent=True)
       + '<text class="n" x="16" y="340">A JVM, 494 MB of plugins and 85 MB of modules against one static binary.</text>'
     )
 
     body = """<h1>Versus OpenSearch</h1>
 <p class="lede">The honest version: what is genuinely different, what is merely smaller, and what OpenSearch
-still does that Kaus does not.</p>
+still does that Wagon does not.</p>
 
 <h2>Size</h2>
 """ + fig(size,
       "Measured on disk, not estimated. OpenSearch 2.7.0 is 916&nbsp;MB installed &mdash; 268&nbsp;MB of that is "
-      "a bundled JDK and 494&nbsp;MB is plugins. kausd is a single 21.6&nbsp;MB binary, and the release profile "
+      "a bundled JDK and 494&nbsp;MB is plugins. wagond is a single 21.6&nbsp;MB binary, and the release profile "
       "does not even strip symbols yet.",
-      "OpenSearch installs at 916 MB against kausd at 21.6 MB; images 1.21 GB against 139 MB",
+      "OpenSearch installs at 916 MB against wagond at 21.6 MB; images 1.21 GB against 139 MB",
       760, 356) + """
 <h2>The four differences that are about design, not size</h2>
 <table class="t">
-<thead><tr><th></th><th>OpenSearch</th><th>Kaus</th></tr></thead>
+<thead><tr><th></th><th>OpenSearch</th><th>Wagon</th></tr></thead>
 <tbody>
 <tr><td><strong>Changing a number</strong></td><td>rewrite the document, tombstone the old one, merge later</td><td>increment a counter; the document is untouched</td></tr>
 <tr><td><strong>Aggregating across shards</strong></td><td>merge finished top-N lists; reports <code>doc_count_error_upper_bound</code></td><td>merge uncut counts; exact</td></tr>
@@ -734,7 +734,7 @@ still does that Kaus does not.</p>
 <tr><td><strong>Unsupported things</strong></td><td>often a silent empty result</td><td>a 400 naming the construct</td></tr>
 </tbody></table>
 
-<h2>What OpenSearch does that Kaus does not</h2>
+<h2>What OpenSearch does that Wagon does not</h2>
 <table class="t">
 <tbody>
 <tr><td>Nested and parent/child documents</td><td>not implemented</td></tr>
@@ -755,14 +755,14 @@ The 60-million-document figures elsewhere come from a <em>write</em> test, not a
 here as a reason to run your own, which is why
 <a href="../docs/benchmarks.html">the benchmark harness is in the repository</a>.</p>
 
-<h2>When not to use Kaus</h2>
+<h2>When not to use Wagon</h2>
 <p>If you need nested documents, pipeline aggregations, a plugin, or approximate vector search today, use
 OpenSearch. Those are not gaps that a configuration flag closes.</p>
 <p><a href="../docs/comparison.html">Full comparison &rarr;</a> &middot;
 <a href="../docs/migration.html">Migration guide &rarr;</a> &middot;
 <a href="../docs/faq.html">FAQ &rarr;</a></p>
 """
-    return page("versus", "Versus OpenSearch", "What is genuinely different, what is merely smaller, and what OpenSearch still does that Kaus does not.", body,
+    return page("versus", "Versus OpenSearch", "What is genuinely different, what is merely smaller, and what OpenSearch still does that Wagon does not.", body,
         '<a class="nx" href="compatibility.html">&larr; What it accepts</a><a class="nx" href="./">Back to the map</a>')
 
 
@@ -796,24 +796,24 @@ CARDS = [
      "Every field type, query, aggregation and Painless construct, and what is refused.",
      "the full surface"),
     ("versus.html", "09", "Versus OpenSearch",
-     "What is genuinely different, and what OpenSearch still does that Kaus does not.",
+     "What is genuinely different, and what OpenSearch still does that Wagon does not.",
      "including the gaps"),
 ]
 
 def p_index():
     road = (
       '<text class="h" x="16" y="20">The shape of the whole thing</text>'
-      + box(16, 44, 118, 46, "HTTP", "kaus-server")
+      + box(16, 44, 118, 46, "HTTP", "wagon-server")
       + arrow(134, 67, 176, 67)
-      + box(176, 44, 118, 46, "translate", "kaus-es")
+      + box(176, 44, 118, 46, "translate", "wagon-es")
       + arrow(294, 67, 336, 67)
-      + box(336, 44, 118, 46, "compile", "kaus-query")
+      + box(336, 44, 118, 46, "compile", "wagon-query")
       + arrow(454, 67, 496, 67)
-      + box(496, 44, 118, 46, "collect", "kaus-collect")
+      + box(496, 44, 118, 46, "collect", "wagon-collect")
       + arrow(555, 90, 555, 134, accent=True)
-      + box(496, 134, 118, 46, "storage", "kaus-index", accent=True)
-      + box(336, 134, 118, 46, "counters", "kaus-counters", accent=True)
-      + box(176, 134, 118, 46, "doc store", "kaus-docstore", accent=True)
+      + box(496, 134, 118, 46, "storage", "wagon-index", accent=True)
+      + box(336, 134, 118, 46, "counters", "wagon-counters", accent=True)
+      + box(176, 134, 118, 46, "doc store", "wagon-docstore", accent=True)
       + '<line class="ar" x1="496" y1="157" x2="458" y2="157" marker-end="url(#ah)" stroke="#35baf3"/>'
       + '<line class="ar" x1="336" y1="157" x2="298" y2="157" marker-end="url(#ah)" stroke="#35baf3"/>'
       + '<text class="n" x="16" y="210">Eighteen crates. These six are where nearly everything happens.</text>'
@@ -827,7 +827,7 @@ def p_index():
   <span class="card-tags">{tags}</span>
 </a>''' for href, num, title, blurb, tags in CARDS)
 
-    body = """<h1>How Kaus works</h1>
+    body = """<h1>How Wagon works</h1>
 <p class="lede">Nine pages, built around diagrams rather than prose. No prior search-engine knowledge
 assumed &mdash; page one starts at what a document is.</p>
 """ + fig(road,
@@ -844,7 +844,7 @@ assumed &mdash; page one starts at what a document is.</p>
 <a href="compatibility.html">what it accepts</a> for the exact surface. The reference documentation
 &mdash; dense, complete, no pictures &mdash; is <a href="../docs/">over here</a>.</p>
 """
-    return page("index", "How Kaus works", "A picture-first explanation of Kaus: nine pages from what a document is to how it differs from OpenSearch.", body,
+    return page("index", "How Wagon works", "A picture-first explanation of Wagon: nine pages from what a document is to how it differs from OpenSearch.", body,
         '<a class="nx" href="basics.html">Start at page one &rarr;</a>')
 
 

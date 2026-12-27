@@ -10,7 +10,7 @@ asked for is cut from the reordered result.
 
 ```json
 {
-  "query": {"type": "match", "field": "body", "text": "kaus"},
+  "query": {"type": "match", "field": "body", "text": "wagon"},
   "size": 3,
   "rerank": {
     "expr": "score() * saturation(field(\"quality\"), 5.0)",

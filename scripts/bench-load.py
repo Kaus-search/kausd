@@ -6,7 +6,7 @@ under load, which is the figure that decides what you have to provision: an
 engine whose memory triples during a burst has to be bought for the burst,
 all year.
 
-    kausd --data-dir /tmp/bench --addr 127.0.0.1:9200 &
+    wagond --data-dir /tmp/bench --addr 127.0.0.1:9200 &
     python3 scripts/bench-load.py --docs 200000 --cycles 12
 
 Three phases:
@@ -200,7 +200,7 @@ def find_pid(url):
         r = subprocess.run(["ps", "-o", "command=", "-p", str(p)], capture_output=True, text=True)
         return r.stdout.strip()
 
-    named = [p for p in pids if "kausd" in command(p)]
+    named = [p for p in pids if "wagond" in command(p)]
     if len(named) == 1:
         return named[0]
     if len(pids) == 1:

@@ -1,6 +1,6 @@
 # Coming from OpenSearch or Elasticsearch
 
-Kaus answers the Elasticsearch API on the same port as its own, so an existing
+Wagon answers the Elasticsearch API on the same port as its own, so an existing
 client can be pointed at it unchanged. This page is what that layer accepts, what
 it refuses, and how to move an index across.
 
@@ -12,31 +12,31 @@ it refuses, and how to move an index across.
 ## What the compatibility layer takes
 
 
-Kaus has its own query language. Every node in it carries a `"type"`, which makes
+Wagon has its own query language. Every node in it carries a `"type"`, which makes
 a request unambiguous to parse, to validate and to give errors about — and which
 means nothing already written for Elasticsearch can send one.
 
 That is a real cost. Most of what talks to a search engine talks Elasticsearch:
 the official clients, the framework integrations, the tooling people already
-have. Asking all of it to be rewritten before Kaus can be tried is asking too
-much, so Kaus answers Elasticsearch's API as well, on the same port, at the paths
+have. Asking all of it to be rewritten before Wagon can be tried is asking too
+much, so Wagon answers Elasticsearch's API as well, on the same port, at the paths
 those clients already use.
 
 ```
 POST /things/_search          # Elasticsearch's shape
-POST /v1/indices/things/_search   # Kaus's own
+POST /v1/indices/things/_search   # Wagon's own
 ```
 
 Both reach the same engine. Nothing in the engine knows the translation exists.
 
 ## The rule this layer is built on
 
-**It never guesses.** A clause Kaus cannot express is refused by name, with what
+**It never guesses.** A clause Wagon cannot express is refused by name, with what
 it would take to say the same thing where there is a way:
 
 ```json
 {"error": {"type": "illegal_argument_exception",
-           "reason": "`nested` has no Kaus equivalent: nested documents match
+           "reason": "`nested` has no Wagon equivalent: nested documents match
                       independently of their parent, and flattening would change
                       which documents match. Index the nested documents as their
                       own index and join in the caller"}}
@@ -52,7 +52,7 @@ refusal here exists because the alternative was a silently wrong answer.
 `GET`, `DELETE`, `HEAD`, `GET /{index}/_settings`, `GET /{index}/_mapping`.
 
 **Aliases** — `POST /_aliases`, `GET|HEAD /_alias/{name}`, `GET /{index}/_alias`.
-Kaus has no aliases of its own; these exist because reindexing without downtime
+Wagon has no aliases of its own; these exist because reindexing without downtime
 depends on them. The swap is atomic, which is the whole point:
 
 ```json
@@ -76,7 +76,7 @@ refused for a write, because there is no answer to give. The mark comes back on
 `size`, `suggest_mode`, `sort`, `max_edits`, `prefix_length`,
 `min_word_length` and `accuracy` are read. `shard_size` and `max_inspections`
 are accepted and change nothing, because every near term is looked at. Any
-other option is listed in `kaus_notes`. A body that asks for suggestions and no
+other option is listed in `wagon_notes`. A body that asks for suggestions and no
 query finds no hits, as in Elasticsearch.
 
 **Index templates** — `PUT|GET|DELETE /_index_template/{name}` and
@@ -106,7 +106,7 @@ Two things consult a template:
   two.
 - **A write to an index that does not exist.** It is created from the template
   first. Without a matching template the write is still
-  `index_not_found_exception`, exactly as before: Kaus will not invent an index
+  `index_not_found_exception`, exactly as before: Wagon will not invent an index
   from one document, and a mistyped index name should be heard about.
 
 A template beats inference, and inference still fills in what the template does
@@ -133,22 +133,22 @@ next index and none that exist. A name that is not registered is refused unless
 `ignore_missing_component_templates` lists it, and a piece cannot be deleted
 while a template needs it.
 
-Three Kaus-only keys live under `template.kaus`, named so they cannot be
+Three Wagon-only keys live under `template.wagon`, named so they cannot be
 mistaken for anything Elasticsearch defines: `id_field`, the field holding the
 document id; `routing_field`, the field whose value decides a document's shard;
 and `shard_nodes`, which machine holds which shard. A `routing_field` the
 template's own mappings do not declare is refused, because a field that may
 never arrive cannot decide where documents go. The same three keys are taken by
-`PUT /{index}` under a top-level `kaus` object:
+`PUT /{index}` under a top-level `wagon` object:
 
 ```json
 {"settings": {"index": {"number_of_shards": 4}},
  "mappings": {"properties": {"tenant": {"type": "keyword"}}},
- "kaus": {"routing_field": "tenant", "shard_nodes": ["a", "a", "b", "b"]}}
+ "wagon": {"routing_field": "tenant", "shard_nodes": ["a", "a", "b", "b"]}}
 ```
 
 An Elasticsearch mapping says how many shards an index has and never which
-machine holds them — there, allocation is the cluster's business. Kaus reads the
+machine holds them — there, allocation is the cluster's business. Wagon reads the
 placement from the schema, so without these an index created by an
 Elasticsearch client could not be spread across nodes at all.
 
@@ -246,7 +246,7 @@ in between. Elasticsearch does that with `_seq_no` and `_primary_term`: both
 come back on a read and on a write, and you send them back as `if_seq_no`
 and `if_primary_term` on the next write.
 
-Kaus reports both and honours both, on `PUT|POST /{index}/_doc/{id}`,
+Wagon reports both and honours both, on `PUT|POST /{index}/_doc/{id}`,
 `POST /{index}/_update/{id}`, `DELETE /{index}/_doc/{id}`, and on a bulk
 action line. A write whose precondition does not hold is a 409
 `version_conflict_engine_exception` and changes nothing; in a bulk request
@@ -254,7 +254,7 @@ it fails its own item and leaves the rest of the batch alone.
 
 `_seq_no` here is the document's version. In Elasticsearch a sequence number
 counts operations across a whole shard while a version counts revisions of
-one document; Kaus has one number and it does both. What a conditional write
+one document; Wagon has one number and it does both. What a conditional write
 needs from `_seq_no` is that the value changes whenever the document does
 and can be handed back to make the next write conditional, and the version
 does that. `_primary_term` is always `1`: a primary term counts how many
@@ -294,11 +294,11 @@ the parameter was present, so `?refresh=false` committed and a typo in
 and the body wins where it sets the same thing. `sort` takes Elasticsearch's
 URL spelling: `field`, `field:asc` or `field:desc`, comma-joined.
 
-`q` is **not** supported. It is a Lucene query string, which Kaus does not
+`q` is **not** supported. It is a Lucene query string, which Wagon does not
 parse -- `query_string` in the body is refused by name for the same reason
 -- so `?q=` is a 400 pointing at the body instead.
 
-A query-string parameter Kaus does not read is reported under `kaus_notes`
+A query-string parameter Wagon does not read is reported under `wagon_notes`
 rather than passed over in silence, the same way an unread top-level key in
 the body already was. A misspelt `size` returns the default page and a
 misspelt filter returns everything, and both look like ordinary results.
@@ -309,7 +309,7 @@ returned ten, `?from=` never paged, `?sort=` left the order to scoring, and
 `?q=title:something` returned every document in the index.
 
 `track_total_hits` is accepted and the total is always exact, so asking for
-it changes nothing and asking to skip it only saves time Kaus does not
+it changes nothing and asking to skip it only saves time Wagon does not
 spend. `terminate_after` is accepted and ignored; it can only make an answer
 less complete, never wrong.
 
@@ -347,7 +347,7 @@ be sent, while the long spelling beside it worked.
 **Aggregations** — `terms`, `range`, `cardinality`, `value_count`, `stats`,
 `min`/`max`/`avg`/`sum`, and `terms`, `filter` and `filters` with sub-aggregations.
 
-**Dynamic mapping** — a field Kaus has never heard of is added to the schema
+**Dynamic mapping** — a field Wagon has never heard of is added to the schema
 from the value the document carries, the first time one arrives, exactly as
 Elasticsearch does. A client that declares a dozen fields and sends fifty is
 doing something completely ordinary, and without this it could not write its
@@ -359,7 +359,7 @@ thirty fields cost one rebuild, not thirty. The type comes from the value —
 `true` is a boolean, `42` a whole number, `7.0` and `1.5` numbers, a string
 analysed text, an array the same type held many times. An object is refused
 rather than flattened, because Elasticsearch would spread it into `a.b` names
-and Kaus has no nested documents, so flattening would change what a query for
+and Wagon has no nested documents, so flattening would change what a query for
 `a` means. A `null` infers nothing and is dropped: there is no evidence in it,
 and Elasticsearch does not map a field whose every value has been null either.
 
@@ -383,18 +383,18 @@ naming the field, because guessing would store a number nobody sent.
 **`function_score` without a script** — `weight`, `field_value_factor` and a
 filter on either. A filtered weight is "multiply the score by 2 where this is
 true", which is arithmetic over values the document holds, and that is exactly
-what Kaus scores with: it becomes `(field("active") == true) ? 2.0 : 1.0`. Not
+what Wagon scores with: it becomes `(field("active") == true) ? 2.0 : 1.0`. Not
 an approximation — the same arithmetic on the same values. A filter that is a
 full-text query is refused by name, because it asks which documents *match*,
 which an expression cannot answer.
 
 Note that `function_score` multiplies the query's score by its functions'
-result, while `script_score` replaces it. Kaus keeps both defaults, because
+result, while `script_score` replaces it. Wagon keeps both defaults, because
 taking one for both would quietly discard the text relevance of every query of
 the other kind.
 
 **Date math** — `now`, `now-3d`, `now+1h`, `now-1M/d`, `2026-01-01||+1y/M`, with
-the units `y M w d h m s`. Kaus dates are epoch milliseconds and have no
+the units `y M w d h m s`. Wagon dates are epoch milliseconds and have no
 calendar, so these are resolved during translation: `now` is read once per
 request, the arithmetic is UTC, and months and years go through the calendar so
 that 31 March minus one month is 28 February rather than 3 March.
@@ -411,16 +411,16 @@ search: a search over no fields returns nothing and looks exactly like a search
 that found nothing.
 
 **`minimum_should_match`** in all four spellings — a count, a negative count
-("all but this many"), a percentage and a negative percentage. Kaus takes a
+("all but this many"), a percentage and a negative percentage. Wagon takes a
 plain count, and each of these resolves to one exactly once the clause count is
 known, which it is during translation. The rounding is Elasticsearch's: down,
 so `"75%"` of three clauses is two.
 
-**Painless** — scoring scripts are compiled into Kaus expressions. Statements and
+**Painless** — scoring scripts are compiled into Wagon expressions. Statements and
 declarations (`def`, `double`, `long`, `int`, `String`, `boolean`), `return`,
 `if`/`else` folded into a ternary, `doc['f'].value` / `.size()` / `.empty`,
 `params.x`, `params._source.x`, `_score`, `Math.*`, and
-`new Date().getTime()`. See [the compiler](../crates/kaus-painless/src/lib.rs)
+`new Date().getTime()`. See [the compiler](../crates/wagon-painless/src/lib.rs)
 for exactly what it takes and what it refuses.
 
 ## What is refused, and why
@@ -428,21 +428,21 @@ for exactly what it takes and what it refuses.
 | Asked for | Why not |
 |---|---|
 | `nested` | Nested documents match independently of their parent. Flattening would change which documents match, not just how they score. |
-| `geo_*` | Kaus has no geospatial support. |
+| `geo_*` | Wagon has no geospatial support. |
 | `span_*` | Not implemented. `match_phrase` with `slop` covers terms near each other. |
 | `more_like_this` | Not implemented. |
 | `phrase` and `completion` suggesters | Not implemented. A `term` suggester corrects each word, and a `search_as_you_type` field completes them. |
 | `rank_feature` with no function | Elasticsearch's default pivot is derived from the indexed data and cannot be reproduced. Name `saturation`, `log`, `sigmoid` or `linear`. |
-| `GET /_search` (all indices) | Kaus searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
-| `max_primary_shard_size`, `max_primary_shard_docs` on a rollover | Kaus measures the whole index, not one shard of it. Use `max_size` and `max_docs`, which mean the index. |
-| A write to an index no template governs | Kaus will not invent a schema from whichever document arrived first. Create the index, or register a template that covers the name. |
-| Loops, `try`, `throw` in Painless | A Kaus expression is evaluated once per document and has no mutable state. `+=`, `++` and `--` as whole statements *are* taken: each one rebinds a name, which is something an expression can say. |
+| `GET /_search` (all indices) | Wagon searches one index at a time. Searching only the first would be a wrong answer rather than a missing feature. |
+| `max_primary_shard_size`, `max_primary_shard_docs` on a rollover | Wagon measures the whole index, not one shard of it. Use `max_size` and `max_docs`, which mean the index. |
+| A write to an index no template governs | Wagon will not invent a schema from whichever document arrived first. Create the index, or register a template that covers the name. |
+| Loops, `try`, `throw` in Painless | A Wagon expression is evaluated once per document and has no mutable state. `+=`, `++` and `--` as whole statements *are* taken: each one rebinds a name, which is something an expression can say. |
 | A `function_score` filter that is a full-text query | Scoring is arithmetic over values the document holds; a `match` clause asks which documents match, which no expression can answer. Move it into the `query`. |
-| An object where a field is inferred | Elasticsearch would map `{"a": {"b": 1}}` as a field named `a.b`; Kaus has no nested documents, so flattening would change what a query for `a` means. Declare the field, or flatten it first. |
+| An object where a field is inferred | Elasticsearch would map `{"a": {"b": 1}}` as a field named `a.b`; Wagon has no nested documents, so flattening would change what a query for `a` means. Declare the field, or flatten it first. |
 
 ## What is translated, but not exactly
 
-**Dates** are epoch milliseconds inside Kaus. An ISO 8601 string is converted on
+**Dates** are epoch milliseconds inside Wagon. An ISO 8601 string is converted on
 the way in rather than rejected, for a document and for a query alike, so
 nothing has to be rewritten to cross. What cannot be read is an error naming the
 field, never a date quietly set to the epoch.
@@ -453,12 +453,12 @@ like it worked.
 
 **`rank_feature`** is stored as a fast number. Elasticsearch hides the number
 behind a field type so it can store it compactly and apply a saturation curve at
-query time; Kaus applies the same curve in an expression, where it is visible and
+query time; Wagon applies the same curve in an expression, where it is visible and
 adjustable. The value crosses unchanged.
 
 **`boosting`** becomes a `should` over a negatively-boosted copy of the negative
 clause. Elasticsearch multiplies the score of a matching negative by
-`negative_boost`; Kaus has no multiplicative demotion, so this is the nearest
+`negative_boost`; Wagon has no multiplicative demotion, so this is the nearest
 honest arrangement.
 
 **`text` fields are never sortable or aggregatable**, which is also true in
@@ -466,16 +466,16 @@ Elasticsearch — it gives `text` no doc values either. Use a `keyword` field, a
 copy the value into it when indexing.
 
 **`.keyword` multi-fields** become ordinary fields. Elasticsearch derives them
-from the parent; Kaus does not, so an unfilled one aggregates to empty buckets
+from the parent; Wagon does not, so an unfilled one aggregates to empty buckets
 rather than failing. The translator reports each one.
 
-`PUT /{index}` returns these under `kaus_notes`, named so it cannot be mistaken
+`PUT /{index}` returns these under `wagon_notes`, named so it cannot be mistaken
 for something Elasticsearch sends:
 
 ```json
 {"acknowledged": true, "index": "things",
- "kaus_notes": [{"field": "location", "type": "geo_point", "dropped": true,
-                 "reason": "Kaus has no `geo_point` field type"}]}
+ "wagon_notes": [{"field": "location", "type": "geo_point", "dropped": true,
+                 "reason": "Wagon has no `geo_point` field type"}]}
 ```
 
 ## `_source` filtering
@@ -500,7 +500,7 @@ that field present. If you are on an earlier version and rely on excluding
 something, check what you are actually receiving.
 
 `_source` filtering decides what a response carries, not what a caller may
-read. It is not an access control in Kaus and it is not one in Elasticsearch
+read. It is not an access control in Wagon and it is not one in Elasticsearch
 either; there is no field-level security here, as FEATURES.md says plainly.
 
 ## `_source` is the document you wrote
@@ -518,25 +518,25 @@ so `hit._source.id` was empty while `get._source.id` was not, and on an index
 keyed on something else an ordinary field named `id` went missing from search
 results entirely.
 
-## A search body Kaus does not fully read
+## A search body Wagon does not fully read
 
-Elasticsearch refuses a search body carrying a key it does not know. Kaus
+Elasticsearch refuses a search body carrying a key it does not know. Wagon
 answers it instead, and says what it skipped:
 
 ```json
 {"hits": {...},
- "kaus_notes": [{"key": "collapse", "ignored": true,
-                 "reason": "Kaus does not read `collapse` in a search body; it had no effect"}]}
+ "wagon_notes": [{"key": "collapse", "ignored": true,
+                 "reason": "Wagon does not read `collapse` in a search body; it had no effect"}]}
 ```
 
-Refusing would mean refusing every body that carries a field Kaus has not
+Refusing would mean refusing every body that carries a field Wagon has not
 implemented yet, which turns each gap in this document into a hard stop for a
 caller that merely sends the field and does not depend on it. Reporting costs
 the caller nothing and closes the hole that matters: a misspelt `query` is one
 letter from searching the whole index, and without the note it looks exactly
 like a search that worked.
 
-The keys Kaus reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
+The keys Wagon reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
 (or `aggregations`), `timeout`, `highlight`, `track_total_hits`,
 `search_after`, `min_score`, `post_filter` and `suggest`. Anything else is listed in the
 note.
@@ -549,7 +549,7 @@ the `sort` with `_id` so that no two documents share a position.
 The same note covers a key inside an aggregation, named by its path:
 
 ```json
-{"kaus_notes": [{"key": "aggs.byCat.terms.siz", "ignored": true, ...}]}
+{"wagon_notes": [{"key": "aggs.byCat.terms.siz", "ignored": true, ...}]}
 ```
 
 A typo there is the same trap in a smaller place: `siz` leaves the bucket
@@ -560,7 +560,7 @@ closing it. Neither empties the result, so both look like numbers.
 ## A query clause is refused, not noted
 
 Unknown keys inside `bool`, `dis_max`, `constant_score` and `boosting` are an
-error, and so is a `sort` parameter Kaus does not read. These clauses hold
+error, and so is a `sort` parameter Wagon does not read. These clauses hold
 their operands under named keys, so a misspelt one is not an extra — it is an
 operand that was dropped:
 
@@ -573,7 +573,7 @@ nothing in it matches the whole index. Answering that with results and a note
 would mean returning every document you own and calling it a success, so it is
 a 400 instead.
 
-`bool` accepts Elasticsearch's `_name` and `adjust_pure_negative`, which Kaus
+`bool` accepts Elasticsearch's `_name` and `adjust_pure_negative`, which Wagon
 does not act on but which a real client does send; neither changes which
 documents match. `sort` reads `order` and nothing else — `missing` and `mode`
 would change which documents come first, so they are refused rather than
@@ -588,7 +588,7 @@ search, page, scan, update and delete.
 Of the **Elasticsearch** clients, `elasticsearch-py` 7.17 passes the same
 script. `elasticsearch-py` 8 does not start: it looks for a response header
 that says the server is Elastic's product and raises `UnsupportedProductError`
-without it. Kaus does not send that header, because it is not. Moving is usually
+without it. Wagon does not send that header, because it is not. Moving is usually
 the import line, since the OpenSearch clients are forks of the 7.x ones:
 
 ```python
@@ -608,7 +608,7 @@ to. Rather than making one of them lose, the handler reads the `Accept` header
 the client already sends: HTML to something that asked for HTML, JSON to
 everything else.
 
-The banner says `"distribution": "kaus"`, plainly, so anything that looks is
+The banner says `"distribution": "wagon"`, plainly, so anything that looks is
 told what is really there. The version it reports is `7.10.2`, which is the API
 generation implemented here -- down to `hits.total` being an object rather than
 a bare number.
@@ -618,11 +618,11 @@ That number is not chosen to slip past anything. A strict client checks it:
 newer that is not OpenSearch itself, because a later number would promise
 features that are not here -- runtime fields, the point-in-time API, kNN.
 Claiming 8.x would be both a lie and a worse experience, because the client would
-start sending requests Kaus has to refuse.
+start sending requests Wagon has to refuse.
 
-Kaus's own version is in the same banner, as `version.kaus_version`, but a
+Wagon's own version is in the same banner, as `version.wagon_version`, but a
 native client should not have to know that: `GET /v1` answers with the name,
-the Kaus version and the API generation, in a shape that owes Elasticsearch
+the Wagon version and the API generation, in a shape that owes Elasticsearch
 nothing. It is unauthenticated, like the probes — a client reads it to decide
 what to send, which includes deciding how to authenticate.
 
@@ -633,8 +633,8 @@ what to send, which includes deciding how to authenticate.
 
 Two things are true at once, and the second is the reason this page is long:
 
-- Moving an index to Kaus is mechanical and the tooling does most of it.
-- An OpenSearch snapshot cannot be loaded into Kaus, and no amount of work here
+- Moving an index to Wagon is mechanical and the tooling does most of it.
+- An OpenSearch snapshot cannot be loaded into Wagon, and no amount of work here
   would change that.
 
 ## Why a snapshot cannot be restored
@@ -645,7 +645,7 @@ An OpenSearch snapshot is a copy of Lucene's own files. Listing one shows
 dictionaries, BKD trees for numerics, Lucene's doc-values columns, its compound
 segment container.
 
-Kaus stores postings and dictionaries through Tantivy, which uses sstable term
+Wagon stores postings and dictionaries through Tantivy, which uses sstable term
 dictionaries and a different columnar layout, and shares none of those formats.
 Reading a snapshot would mean implementing the Lucene codecs — a project the size
 of the rest of this engine, which would then need to track Lucene's format
@@ -660,7 +660,7 @@ because the documents are readable from a running cluster.
 
 ```
 curl -s localhost:9200/my-index/_mapping > mapping.json
-kausctl migrate schema mapping.json --name my-index --id-field id --out schema.json
+wagonctl migrate schema mapping.json --name my-index --id-field id --out schema.json
 ```
 
 The schema goes to standard output (or `--out`); the report goes to standard
@@ -673,7 +673,7 @@ dropped silently, because a mapping translator that quietly approximates gives
 you an index that builds, queries, and is wrong months later.
 
 ```
-kausctl index create my-index schema.json
+wagonctl index create my-index schema.json
 ```
 
 ### 2. Know what the report is telling you
@@ -685,23 +685,23 @@ kausctl index create my-index schema.json
 | `nested` | Nested documents match independently of their parent. Flattening would change which documents match, silently. |
 | `geo_point`, `geo_shape` | No geospatial support. |
 | `ip` | No IP type; a `keyword` would not give you range or CIDR matching. |
-| `dense_vector`, `knn_vector` | Supported. `dims` or `dimension` carries over, as does `similarity` (cosine, dot_product, l2_norm). `index_options` is reported as an approximation: Kaus builds one HNSW graph per sealed segment with fixed parameters, and the only knob is `num_candidates` on the query. |
-| `*_range` | Range fields hold an interval per document; Kaus holds a value. |
-| `completion` | Kaus does search-as-you-type with `search_as_you_type` on a text field instead, which you declare yourself. |
+| `dense_vector`, `knn_vector` | Supported. `dims` or `dimension` carries over, as does `similarity` (cosine, dot_product, l2_norm). `index_options` is reported as an approximation: Wagon builds one HNSW graph per sealed segment with fixed parameters, and the only knob is `num_candidates` on the query. |
+| `*_range` | Range fields hold an interval per document; Wagon holds a value. |
+| `completion` | Wagon does search-as-you-type with `search_as_you_type` on a text field instead, which you declare yourself. |
 
 **Approximated — these exist, with a difference you must act on.**
 
-*Dates.* Kaus takes epoch milliseconds and nothing else. OpenSearch returns
+*Dates.* Wagon takes epoch milliseconds and nothing else. OpenSearch returns
 whatever was indexed, ISO 8601 by default. **Every date field needs converting as
 the documents move**, which is why every date field is reported whatever its
 mapping says.
 
-*Analyzers.* Only analyzers registered with Kaus exist. A field mapped to
+*Analyzers.* Only analyzers registered with Wagon exist. A field mapped to
 `english` or any other unregistered analyzer is translated to `standard`, and
 tokenisation will differ — stemming in particular. Register a matching analyzer
 before loading documents if recall matters.
 
-*Multi-fields.* `title.keyword` is derived automatically in OpenSearch. Kaus has
+*Multi-fields.* `title.keyword` is derived automatically in OpenSearch. Wagon has
 no multi-fields, so it becomes an ordinary field, and **the migration has to fill
 it with a copy of the parent's value**. Skip that and nothing fails: the field is
 simply empty, and aggregating or sorting on it returns no buckets.
@@ -728,7 +728,7 @@ repeat.
 Any scrolling client will do instead. What matters is what happens between
 reading and writing, and it is what that script does:
 
-- Send the id as `"id"` in the document body. Kaus writes it into whatever field
+- Send the id as `"id"` in the document body. Wagon writes it into whatever field
   the schema's `id_field` names, so a source index keyed on `sku` still works —
   the value travels as `id`.
 - Convert every date to epoch milliseconds.

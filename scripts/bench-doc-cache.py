@@ -7,8 +7,8 @@ answered from a hash map. That the miss is more expensive is obvious. How
 much more, and whether it degrades under concurrency, was not measured, so
 the sizing advice in docs/memory.md was reasoning rather than evidence.
 
-    kausd --data-dir /tmp/c1 --addr 127.0.0.1:9311 &                       # uncapped
-    kausd --data-dir /tmp/c2 --addr 127.0.0.1:9312 --doc-cache-entries 64 &  # capped
+    wagond --data-dir /tmp/c1 --addr 127.0.0.1:9311 &                       # uncapped
+    wagond --data-dir /tmp/c2 --addr 127.0.0.1:9312 --doc-cache-entries 64 &  # capped
     python3 scripts/bench-doc-cache.py --hit-url http://127.0.0.1:9311 \
         --miss-url http://127.0.0.1:9312 --docs 20000
 

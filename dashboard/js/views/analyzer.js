@@ -1,7 +1,7 @@
 // Analyzer: what the tokeniser actually does to a string.
 //
 // The samples are multilingual on purpose. Correct UAX #29 word segmentation
-// is a headline property of Kaus — Indic scripts have to tokenise at word
+// is a headline property of Wagon — Indic scripts have to tokenise at word
 // boundaries rather than fracturing at vowel signs and viramas — so the first
 // thing this view shows is Telugu, Tamil, Kannada, Malayalam and Hindi text
 // with its offsets.

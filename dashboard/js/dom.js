@@ -268,7 +268,7 @@ export function highlightJSON(src) {
 }
 
 /**
- * Highlighter for `kaus-expr` source: the accessors and rank features of
+ * Highlighter for `wagon-expr` source: the accessors and rank features of
  * SPEC.md get the function colour, everything else falls out of the grammar.
  */
 export function highlightExpr(src) {

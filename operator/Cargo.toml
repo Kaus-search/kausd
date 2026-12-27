@@ -1,21 +1,21 @@
-# The Kaus operator is deliberately NOT a member of the root workspace.
+# The Wagon operator is deliberately NOT a member of the root workspace.
 # The root workspace globs `crates/*`, so `operator/` already falls outside it;
 # this empty `[workspace]` table makes that explicit and stops cargo from
 # walking up and adopting this crate into the engine workspace.
 [workspace]
 
 [package]
-name = "kaus-operator"
+name = "wagon-operator"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
-repository = "https://github.com/Kaus-search/kausd"
-description = "Kubernetes operator for Kaus: reconciles KausCluster into a StatefulSet, Services and a ConfigMap."
+repository = "https://github.com/wagondb/wagondb"
+description = "Kubernetes operator for Wagon: reconciles WagonCluster into a StatefulSet, Services and a ConfigMap."
 publish = false
 
 [[bin]]
-name = "kaus-operator"
+name = "wagon-operator"
 path = "src/main.rs"
 
 [dependencies]
@@ -47,14 +47,14 @@ futures = "0.3"
 # under `kube`, so naming them here adds a line to this file and nothing to
 # the build; reqwest would drag in a second TLS stack and a second connection
 # pool to make two kinds of request we already have the pieces for. What we
-# need is HTTP/1 to a pod on the cluster network (kausd) and a plain HTTP/1
+# need is HTTP/1 to a pod on the cluster network (wagond) and a plain HTTP/1
 # listener (our own /healthz and /metrics), and that is exactly what hyper is.
 hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 
-# TLS to the kausd pods (`src/tls.rs`). Design question 1, "which stack, and
+# TLS to the wagond pods (`src/tls.rs`). Design question 1, "which stack, and
 # does it duplicate one already here": there is exactly one TLS stack in this
 # binary and these lines do not add a second. `kube`'s client already pulls in
 # rustls 0.23 + tokio-rustls 0.26 + rustls-pki-types with the **ring** provider
@@ -69,7 +69,7 @@ bytes = "1"
 # `ring` is what kube already resolved to, so we ask for exactly that.
 #
 # Not hyper-rustls, even though it is also already in the graph: it is built
-# around `hyper-util`'s pooling client, and `kausd.rs` deliberately makes one
+# around `hyper-util`'s pooling client, and `wagond.rs` deliberately makes one
 # connection per request to a pod that may be rolling. tokio-rustls gives us
 # the one piece we actually need -- a `TlsStream` to hand to the same
 # `hyper::client::conn::http1::handshake` call as before.

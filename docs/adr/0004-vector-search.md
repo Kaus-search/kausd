@@ -4,14 +4,14 @@
 
 ## Context
 
-[Issue #34][34] says Kaus has no vector search, "which in 2026 is the first
+[Issue #34][34] says Wagon has no vector search, "which in 2026 is the first
 question most people ask", and asks for a design before much code. It names
 four questions. Three have ordinary answers and one decides whether this is
 part of the engine or bolted onto the side of it.
 
 ## The question that matters
 
-Kaus exists to rank by things that change: counters updated in place, and a
+Wagon exists to rank by things that change: counters updated in place, and a
 compiled expression that reads them. A vector score that cannot appear *in
 that expression* would make vector search a separate ranking path -- a
 `knn` block whose result is either the answer or is combined with the real
@@ -19,7 +19,7 @@ ranking by a fixed formula somebody picked. That is what "bolted on" means
 here, and it is worth more than the index choice.
 
 The engine already has the shape for the answer.
-`EvalContext` (`crates/kaus-collect/src/eval.rs`) hands an expression four
+`EvalContext` (`crates/wagon-collect/src/eval.rs`) hands an expression four
 things: `field(name)`, `counter(name)`, `param(name)` and `score()`. A
 `script_score` wraps an inner query and sees that query's score through
 `score()`.
@@ -43,7 +43,7 @@ That is the design. The rest follows from it.
 
 **1. `knn` is a `Query` variant, not a sibling of `query`.**
 
-Elasticsearch has both: a top-level `knn` and a `knn` query clause. Kaus
+Elasticsearch has both: a top-level `knn` and a `knn` query clause. Wagon
 implements the clause. A top-level block that bypasses the query tree cannot
 be put inside a `bool`, which is exactly where a filtered vector search needs
 to be, and cannot be wrapped by `script_score`, which is the point above.
@@ -55,7 +55,7 @@ It composes: `bool.filter` narrows, `knn` scores, `script_score` combines.
 The first version of this record said a `dense_vector` had to live in its own
 store beside the index, "because a counter update must not touch the vector".
 **That reasoning was wrong and is retracted.** Counters are already a separate
-store -- `kaus-counters` does not reference Tantivy anywhere -- so a counter
+store -- `wagon-counters` does not reference Tantivy anywhere -- so a counter
 update does not touch the Tantivy document whether the vector sits in it or
 not. The answer to issue #34's question about in-place counter updates is
 still "nothing happens to the vector", and it was already true without a new
@@ -101,7 +101,7 @@ documentation rather than on this corpus, and one third-party evaluation
 record fixes is the **bar**: recall measured against brute force on a real
 corpus, a reproducible build, and no C++ toolchain requirement added to a
 `cargo install`. An implementation is in scope if nothing clears it, because
-a graph is a few hundred lines and the alternative is a dependency Kaus
+a graph is a few hundred lines and the alternative is a dependency Wagon
 cannot fix.
 
 ## Consequences
@@ -129,7 +129,7 @@ cannot fix.
   differential suite already compares against OpenSearch; this needs its own
   comparison against exhaustive search on the same corpus.
 
-[34]: https://github.com/Kaus-search/kausd/issues/34
+[34]: https://github.com/wagondb/wagondb/issues/34
 [h]: https://lib.rs/crates/hnsw_rs
 [i]: https://lib.rs/crates/instant-distance
 [u]: https://docs.rs/crate/usearch/latest

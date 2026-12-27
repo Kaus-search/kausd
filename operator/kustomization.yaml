@@ -3,8 +3,8 @@ kind: Kustomization
 
 # kubectl apply -k operator
 #
-# Installs the CRD, the kaus-system namespace, the ServiceAccount, the RBAC and
-# the operator Deployment. It creates no KausCluster; see operator/examples/.
+# Installs the CRD, the wagon-system namespace, the ServiceAccount, the RBAC and
+# the operator Deployment. It creates no WagonCluster; see operator/examples/.
 resources:
   - crds
   - deploy

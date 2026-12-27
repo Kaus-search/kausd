@@ -79,5 +79,5 @@ export function handleSummary(data) {
     failed_frac: m.http_req_failed ? m.http_req_failed.values.rate : 0,
     checks_failed: m.checks ? (1 - m.checks.values.rate) : 0,
   };
-  return { stdout: 'KAUSJSON' + JSON.stringify(out) + 'KAUSJSON' };
+  return { stdout: 'WAGONJSON' + JSON.stringify(out) + 'WAGONJSON' };
 }

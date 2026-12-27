@@ -60,7 +60,7 @@ the index. Measured, with a cap of 50,000:
 Flat. Reproduce it with:
 
 ```bash
-cargo run --release -p kaus-docstore --example spillcost -- 2000000 /tmp/spill 50000
+cargo run --release -p wagon-docstore --example spillcost -- 2000000 /tmp/spill 50000
 ```
 
 ## The three things that make it safe, and the one that nearly didn't
@@ -120,7 +120,7 @@ still holds it until the segment merges.
 ## On a running server
 
 ```bash
-kausd --data-dir ./data --doc-cache-entries 1000000
+wagond --data-dir ./data --doc-cache-entries 1000000
 ```
 
 Two servers, the same 200,000-document corpus loaded into each over HTTP:
@@ -205,7 +205,7 @@ changes shape.
 `--doc-cache-bytes` bounds the thing the box actually has:
 
 ```
-kausd --data-dir ./data --doc-cache-bytes 2147483648   # 2 GiB per shard
+wagond --data-dir ./data --doc-cache-bytes 2147483648   # 2 GiB per shard
 ```
 
 Set both and whichever binds first wins, which is what setting both means: a

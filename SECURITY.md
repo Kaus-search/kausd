@@ -15,7 +15,7 @@ gives a working engine; it is not a configuration to leave in place. `--anonymou
 sits between the two, giving unauthenticated callers a named role — the usual use is a
 read-only one for a dashboard that cannot hold a secret.
 
-`--tls-cert` and `--tls-key` serve HTTPS directly. Without them Kaus speaks plain HTTP
+`--tls-cert` and `--tls-key` serve HTTPS directly. Without them Wagon speaks plain HTTP
 and the credentials above cross the network in the clear, which is worse than no
 credentials at all if the network is not trusted.
 
@@ -148,15 +148,15 @@ that reproduces it is the fastest route to a fix.
 
 If you are looking for somewhere to start, these take untrusted input:
 
-- The expression language parser (`kaus-expr`) — deeply nested or malformed source
+- The expression language parser (`wagon-expr`) — deeply nested or malformed source
   must return an error, never overflow the stack or panic.
-- Regexp and wildcard patterns (`kaus-query`) — user patterns must not hang the server
+- Regexp and wildcard patterns (`wagon-query`) — user patterns must not hang the server
   or escape into unintended regex semantics.
 - The query DSL deserializer — malformed JSON and extreme values must be rejected
   cleanly.
-- The write-ahead log reader (`kaus-ingest`) — a truncated or corrupted log must be
+- The write-ahead log reader (`wagon-ingest`) — a truncated or corrupted log must be
   detected, not silently applied.
-- The socket frame decoder (`kaus-api/src/socket/wire.rs`) — it reads lengths an
+- The socket frame decoder (`wagon-api/src/socket/wire.rs`) — it reads lengths an
   unauthenticated client chose, before any credential has been checked. A frame that
   lies about its own size must be refused without allocating what it claimed and
   without desynchronising the stream.
@@ -170,7 +170,7 @@ still expensive, so a caller who is permitted to search can still make a node wo
 hard. Finding one that is cheap to send and dear to answer is worth reporting.
 
 Password verification is itself a target: argon2id is slow on purpose, which makes a
-flood of distinct wrong passwords an efficient way to use up every core. Kaus caps how
+flood of distinct wrong passwords an efficient way to use up every core. Wagon caps how
 many verify at once and answers 429 beyond that, and caches a verification for 60
 seconds so a legitimate caller never reaches the cap. A way around either is worth
 reporting.

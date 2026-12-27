@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """0.1, 0.2 and OpenSearch over the same corpus and the same queries.
 
-    python3 scripts/compare-versions.py <kausd-0.1> <kausd-0.2> <workdir>
+    python3 scripts/compare-versions.py <wagond-0.1> <wagond-0.2> <workdir>
 
-Needs k6 and Docker. Builds nothing: point it at two kausd binaries.
+Needs k6 and Docker. Builds nothing: point it at two wagond binaries.
 
 It refuses to print a number it does not trust -- a bulk write that reported
 errors, a document count that does not match what was sent, or a k6 run with
@@ -74,10 +74,10 @@ def query_body(r, tenant=None, routed=False):
         q["bool"]["filter"] = [{"term": {"tenant": tenant}}]
     return {"size": 20, "query": q}
 
-# The schema every Kaus configuration here is created with. Flat `type`, not
+# The schema every Wagon configuration here is created with. Flat `type`, not
 # a nested object -- the engine rejects the latter with a bare "missing field
 # `type`" that is easy to misread.
-KAUS_FIELDS = [
+WAGON_FIELDS = [
     {"name":"id","type":"keyword","stored":True,"indexed":True,"fast":True},
     {"name":"tenant","type":"keyword","stored":True,"indexed":True,"fast":True},
     {"name":"title","type":"text","analyzer":"standard","positions":True,
@@ -95,7 +95,7 @@ def k6(base, routed, vus=40, duration="15s"):
         cmd[2:2] = ["-e", f"{k}={v}"]
     out = subprocess.run(cmd, capture_output=True, text=True,
                          cwd=HERE)
-    m = re.search(r'KAUSJSON(.*?)KAUSJSON', out.stdout, re.S)
+    m = re.search(r'WAGONJSON(.*?)WAGONJSON', out.stdout, re.S)
     if not m:
         print(out.stdout[-3000:], out.stderr[-3000:], file=sys.stderr)
         raise SystemExit("k6 produced no summary")
@@ -110,7 +110,7 @@ def cpu_of(pid):
                          capture_output=True, text=True).stdout.split()
     return (float(out[0]), int(out[1])/1024) if len(out) == 2 else (0.0, 0.0)
 
-def kaus(binary, data_dir, port, shards, routing_field, label, wal="always"):
+def wagon(binary, data_dir, port, shards, routing_field, label, wal="always"):
     proc = subprocess.Popen(
         [binary,"--data-dir",data_dir,"--addr",f"127.0.0.1:{port}",
          "--engine","tantivy","--wal-sync",wal],
@@ -118,7 +118,7 @@ def kaus(binary, data_dir, port, shards, routing_field, label, wal="always"):
     try:
         if not wait_up(f"http://127.0.0.1:{port}/v1/indices"):
             raise SystemExit(f"{label} never came up")
-        sc = {"name":"posts","id_field":"id","commit_interval_ms":1000,"fields":KAUS_FIELDS}
+        sc = {"name":"posts","id_field":"id","commit_interval_ms":1000,"fields":WAGON_FIELDS}
         if shards > 1:
             sc["shards"] = shards
             sc["routing_field"] = routing_field
@@ -150,7 +150,7 @@ def kaus(binary, data_dir, port, shards, routing_field, label, wal="always"):
         except subprocess.TimeoutExpired: proc.kill()
 
 def opensearch(port, label):
-    name = "kaus-cmp-os"
+    name = "wagon-cmp-os"
     subprocess.run(["docker","rm","-f",name], capture_output=True)
     subprocess.run(["docker","run","-d","--name",name,"-p",f"{port}:9200",
         "-e","discovery.type=single-node","-e","plugins.security.disabled=true",
@@ -187,7 +187,7 @@ def opensearch(port, label):
         # after a run and swings with whenever the collector last ran -- it
         # read 1,126 MB and 260 MB on two runs of the same workload, so it
         # cannot be compared with anything. Resident set is what the machine
-        # actually has to find, which is the number Kaus is reporting too.
+        # actually has to find, which is the number Wagon is reporting too.
         out = subprocess.run(["docker","stats","--no-stream","--format","{{.MemUsage}}",name],
                              capture_output=True, text=True).stdout.strip()
         m = re.match(r"([\d.]+)\s*([KMG])iB", out)
@@ -201,18 +201,18 @@ if __name__ == "__main__":
     rows = []
     print(f"{DOCS:,} documents, 16 tenants; queries driven by k6, 40 virtual users, 15s\n", flush=True)
     for args in [
-        (v01, f"{work}/a", 18701, 1,  None,     "Kaus 0.1"),
-        (v02, f"{work}/b", 18702, 1,  None,     "Kaus 0.2, unsharded"),
-        (v02, f"{work}/c", 18703, 16, "tenant", "Kaus 0.2, 16 shards routed"),
+        (v01, f"{work}/a", 18701, 1,  None,     "Wagon 0.1"),
+        (v02, f"{work}/b", 18702, 1,  None,     "Wagon 0.2, unsharded"),
+        (v02, f"{work}/c", 18703, 16, "tenant", "Wagon 0.2, 16 shards routed"),
     ]:
         print(f"  {args[5]} ...", flush=True)
-        rows.append(kaus(*args))
+        rows.append(wagon(*args))
     # The same sharded configuration with the write-ahead log synced on a
     # timer instead of per request. Durability is weaker than everything
     # above, so it is not comparable on indexing -- it is here because it is
     # the lever that answers the collapse the row above shows.
-    print("  Kaus 0.2, 16 shards routed, interval sync ...", flush=True)
-    rows.append(kaus(v02, f"{work}/d", 18704, 16, "tenant",
+    print("  Wagon 0.2, 16 shards routed, interval sync ...", flush=True)
+    rows.append(wagon(v02, f"{work}/d", 18704, 16, "tenant",
                      "  ^ same, --wal-sync interval", wal="interval"))
     print("  OpenSearch 2.17.1 ...", flush=True)
     rows.append(opensearch(19200, "OpenSearch 2.17.1"))

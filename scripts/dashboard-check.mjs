@@ -1,7 +1,7 @@
-// Drive the dashboard in a real browser against a running kausd.
+// Drive the dashboard in a real browser against a running wagond.
 //
 //   npm install --no-save playwright && npx playwright install chromium
-//   ./target/debug/kausd --data-dir "$(mktemp -d)" --addr 127.0.0.1:8080 &
+//   ./target/debug/wagond --data-dir "$(mktemp -d)" --addr 127.0.0.1:8080 &
 //   node scripts/dashboard-check.mjs http://127.0.0.1:8080
 //
 // The dashboard has no build step and no unit tests, and every bug this checks
@@ -54,7 +54,7 @@ const check = (name, run) => checks.push({ name, run });
 async function open(view, { width = 1280, before } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 900 } });
   await context.addInitScript(() => {
-    if (!localStorage.getItem('kaus.index')) localStorage.setItem('kaus.index', 'dash_a');
+    if (!localStorage.getItem('wagon.index')) localStorage.setItem('wagon.index', 'dash_a');
   });
   const page = await context.newPage();
   if (before) await before(page);
@@ -93,7 +93,7 @@ check('Overview stops polling once it is left', async () => {
 
 check('captions stay inside their cards', async () => {
   const page = await open('overview', { width: 1087 });
-  await page.waitForSelector('text=kaus_http_requests_total');
+  await page.waitForSelector('text=wagon_http_requests_total');
   const over = await page.locator('.stat .sub').evaluateAll((nodes) =>
     nodes.filter((n) => n.scrollWidth > n.clientWidth).map((n) => n.textContent));
   assert.deepEqual(over, []);

@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: Version
-      description: "`kausd --version`, or the image tag"
+      description: "`wagond --version`, or the image tag"
     validations: { required: true }
   - type: dropdown
     id: how

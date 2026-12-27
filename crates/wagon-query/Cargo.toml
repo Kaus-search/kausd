@@ -1,0 +1,27 @@
+[package]
+name = "wagon-query"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Query AST to Tantivy query compilation."
+
+[dependencies]
+wagon-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tantivy.workspace = true
+tantivy-fst.workspace = true
+levenshtein_automata.workspace = true
+roaring.workspace = true
+wagon-schema.workspace = true
+wagon-analysis.workspace = true
+wagon-expr.workspace = true
+wagon-index.workspace = true
+wagon-counters.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

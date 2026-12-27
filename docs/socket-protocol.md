@@ -9,7 +9,7 @@ its behaviour, it remains the default, and a deployment that does not set the
 flag runs exactly what it ran before.
 
 ```bash
-kausd --data-dir ./data --addr 0.0.0.0:8080 --socket-addr 0.0.0.0:8081
+wagond --data-dir ./data --addr 0.0.0.0:8080 --socket-addr 0.0.0.0:8081
 ```
 
 This page is the whole specification. Nothing below needs the Rust.
@@ -233,7 +233,7 @@ already answered stay answered; anything still outstanding will not be.
 
 ## Shutdown
 
-When `kausd` is shutting down:
+When `wagond` is shutting down:
 
 1. The listener stops accepting. New connections are refused by the kernel.
 2. Requests already read are finished and their answers are written.
@@ -281,9 +281,9 @@ tens of microseconds is not worth sending credentials in the clear for.
 
 | Flag | Environment | Default | What it does |
 |---|---|---|---|
-| `--socket-addr` | `KAUS_SOCKET_ADDR` | unset | Address for the socket listener. Unset, there is no listener. |
-| `--socket-max-connections` | `KAUS_SOCKET_MAX_CONNECTIONS` | 1024 | Connections held at once. |
-| `--socket-max-frame-bytes` | `KAUS_SOCKET_MAX_FRAME_BYTES` | 67108864 | Largest frame read. |
+| `--socket-addr` | `WAGON_SOCKET_ADDR` | unset | Address for the socket listener. Unset, there is no listener. |
+| `--socket-max-connections` | `WAGON_SOCKET_MAX_CONNECTIONS` | 1024 | Connections held at once. |
+| `--socket-max-frame-bytes` | `WAGON_SOCKET_MAX_FRAME_BYTES` | 67108864 | Largest frame read. |
 
 ---
 
@@ -323,8 +323,8 @@ Two things a first client usually gets wrong:
    the second request. Use the id.
 
 A worked implementation of both sides lives in
-`crates/kaus-api/tests/socket.rs`; the encoder and decoder themselves are
-`crates/kaus-api/src/socket/wire.rs`, which is small and readable and is the
+`crates/wagon-api/tests/socket.rs`; the encoder and decoder themselves are
+`crates/wagon-api/src/socket/wire.rs`, which is small and readable and is the
 definition if this page and it ever disagree.
 
 ---
@@ -333,7 +333,7 @@ definition if this page and it ever disagree.
 
 Yes, by about a fifth, and that is the whole of it.
 
-`cargo run --release --example socket-vs-http -p kaus-server` runs the
+`cargo run --release --example socket-vs-http -p wagon-server` runs the
 measurement: one process, one corpus, the same search both ways, both clients
 keeping their connection open with `TCP_NODELAY` set. Run it on the machine
 you care about. The numbers below are from one laptop, over 20,000 searches

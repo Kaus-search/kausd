@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: kaus-system
+  name: wagon-system
   labels:
-    app.kubernetes.io/name: kaus-operator
-    app.kubernetes.io/part-of: kaus
+    app.kubernetes.io/name: wagon-operator
+    app.kubernetes.io/part-of: wagon
     # The operator runs with no elevated privileges at all.
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted

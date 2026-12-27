@@ -17,9 +17,19 @@ const VIEWS = { overview, indices, search, ranking, counters, aggs, analyzer, do
 const DEFAULT_VIEW = 'overview';
 
 const LS = {
-  theme: 'kaus.theme',
-  index: 'kaus.index',
+  theme: 'wagon.theme',
+  index: 'wagon.index',
 };
+
+// Saved under the project's former name up to 1.7. Moved once, so an upgrade
+// does not forget the theme.
+for (const key of Object.values(LS)) {
+  const old = key.replace('wagon.', 'kaus.');
+  const saved = localStorage.getItem(old);
+  if (saved === null) continue;
+  if (localStorage.getItem(key) === null) localStorage.setItem(key, saved);
+  localStorage.removeItem(old);
+}
 
 // ------------------------------------------------------------------ state --
 

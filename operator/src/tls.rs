@@ -1,8 +1,8 @@
 //! The operator's own TLS client: what it trusts, and under which name.
 //!
-//! kausd serves HTTPS when it is given `--tls-cert` and `--tls-key`. Until
+//! wagond serves HTTPS when it is given `--tls-cert` and `--tls-key`. Until
 //! this module existed the operator could not talk to a pod in that state at
-//! all — [`crate::kausd`] opened a `TcpStream` and handed it straight to
+//! all — [`crate::wagond`] opened a `TcpStream` and handed it straight to
 //! hyper's HTTP/1 client — so index reconciliation, pre-rollout snapshots and
 //! failover promotion all failed on exactly the deployment the project
 //! recommends. This is the client half of that story.
@@ -21,14 +21,14 @@
 //! startup cannot change what the operator's own client is built from.
 //!
 //! Not `hyper-rustls`, which is also already in the graph: it is shaped around
-//! `hyper-util`'s pooling client, and [`crate::kausd`] deliberately makes one
+//! `hyper-util`'s pooling client, and [`crate::wagond`] deliberately makes one
 //! connection per request to pods that may be mid-rollout. `tokio-rustls`
 //! gives us the single piece we need — a stream to hand to the same
 //! `hyper::client::conn::http1::handshake` call as before.
 //!
 //! # 2. What it trusts
 //!
-//! The certificate kausd serves is the user's: usually cert-manager with a
+//! The certificate wagond serves is the user's: usually cert-manager with a
 //! private issuer, sometimes a bundle mounted by hand. `config.extraEnv` is a
 //! `map<string,string>` and cannot reference a Secret, so where the CA comes
 //! from is a CRD field of its own — `spec.tls.caSecret` or
@@ -68,7 +68,7 @@
 //!
 //! Nothing here runs unless the pods actually serve TLS, which is decided by
 //! [`crate::resources::serves_tls`] reading the same `config.extraEnv` that
-//! configures kausd. A cluster without those keys gets `None` for its TLS
+//! configures wagond. A cluster without those keys gets `None` for its TLS
 //! client and the byte-for-byte code path it had before this module existed.
 
 use std::sync::{Arc, OnceLock};
@@ -107,7 +107,7 @@ pub enum Error {
     },
     #[error(
         "this container's own trust store holds no usable CA certificates, so every \
-             kausd certificate would be rejected. Name the CA with spec.tls.caSecret or \
+             wagond certificate would be rejected. Name the CA with spec.tls.caSecret or \
              spec.tls.caConfigMap"
     )]
     NoNativeRoots,
@@ -126,14 +126,14 @@ pub enum Error {
 
 /// A PEM CA bundle and where it came from, for the error message.
 pub struct CaBundle<'a> {
-    /// Something a human can act on, e.g. `Secret search/kausd-ca key ca.crt`.
+    /// Something a human can act on, e.g. `Secret search/wagond-ca key ca.crt`.
     pub origin: String,
     pub pem: &'a [u8],
 }
 
 /// The operator's client-side TLS settings for one cluster.
 ///
-/// Built once per reconcile pass and shared by every [`crate::kausd::Node`]
+/// Built once per reconcile pass and shared by every [`crate::wagond::Node`]
 /// in it: the handshake re-reads nothing, and the session cache that comes
 /// with the `ClientConfig` is then shared across the pass's requests.
 #[derive(Clone)]
@@ -183,9 +183,9 @@ impl Tls {
             builder.with_root_certificates(roots).with_no_client_auth()
         };
 
-        // kausd offers `h2` first and `http/1.1` second, and the protocol is
+        // wagond offers `h2` first and `http/1.1` second, and the protocol is
         // chosen from what the client offers. This client speaks HTTP/1 only
-        // (see `kausd::Node::send_inner`), so it must offer only HTTP/1 —
+        // (see `wagond::Node::send_inner`), so it must offer only HTTP/1 —
         // offer h2 as well and the handshake can settle on it, after which
         // the two ends are speaking different protocols down one socket.
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -442,9 +442,9 @@ mod tests {
 
     #[test]
     fn server_name_overrides_the_pods_own() {
-        let tls = Tls::new(None, true, Some("kausd.search.svc".to_string())).unwrap();
+        let tls = Tls::new(None, true, Some("wagond.search.svc".to_string())).unwrap();
         let name = tls.name_for("demo-0.demo-headless.search.svc").unwrap();
-        assert_eq!(name, ServerName::try_from("kausd.search.svc").unwrap());
+        assert_eq!(name, ServerName::try_from("wagond.search.svc").unwrap());
     }
 
     /// An IP literal is a valid server name, verified against an IP SAN.
@@ -457,7 +457,7 @@ mod tests {
         ));
     }
 
-    /// Offering h2 would let kausd pick it, and this client cannot speak it.
+    /// Offering h2 would let wagond pick it, and this client cannot speak it.
     #[test]
     fn the_client_offers_http1_only() {
         let tls = Tls::new(None, true, None).unwrap();

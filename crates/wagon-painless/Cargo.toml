@@ -1,0 +1,11 @@
+[package]
+name = "wagon-painless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+wagon-core.workspace = true
+
+[dev-dependencies]

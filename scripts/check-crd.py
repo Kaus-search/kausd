@@ -75,7 +75,7 @@ for path in sys.argv[1:]:
                     "unsigned integer formats Kubernetes cannot read: "
                     + ", ".join(unsigned[:8])
                     + (f" and {len(unsigned) - 8} more" if len(unsigned) > 8 else "")
-                    + ". Regenerate with `cargo run -p kaus-operator -- --emit-crd`; "
+                    + ". Regenerate with `cargo run -p wagon-operator -- --emit-crd`; "
                     "operator/src/crd.rs rewrites these to int32/int64."
                 )
         print(f"ok {where}: group={spec.get('group')} scope={spec.get('scope')} "

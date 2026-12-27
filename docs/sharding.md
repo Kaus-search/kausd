@@ -1,8 +1,8 @@
 # What multi-machine sharding would do to the numbers
 
 Sharding is asked for to hold more data. The question nobody asks first is what
-it does to everything else, and for Kaus specifically the answer is awkward,
-because most of what Kaus beats OpenSearch at today it beats *because* it is a
+it does to everything else, and for Wagon specifically the answer is awkward,
+because most of what Wagon beats OpenSearch at today it beats *because* it is a
 single process holding one copy. Distributing it spends those advantages to buy
 capacity.
 
@@ -11,13 +11,13 @@ explicit about the part that can only be reasoned about.
 
 ## The measurement
 
-`crates/kaus-index/tests/shard_fanout_cost.rs` builds 200,000 documents as one
+`crates/wagon-index/tests/shard_fanout_cost.rs` builds 200,000 documents as one
 index and again as 4, 8 and 16 shards, and runs the same queries against both,
 twice over: once a query at a time on an idle machine, and once with every core
 saturated by concurrent clients. Run it with
 
 ```
-cargo test --release -p kaus-index --test shard_fanout_cost -- --ignored --nocapture
+cargo test --release -p wagon-index --test shard_fanout_cost -- --ignored --nocapture
 ```
 
 **local** means each shard scores on its own statistics, which is what
@@ -94,9 +94,9 @@ quicker because it is a smaller search.
 
 What a multi-tenant application actually writes on the unsharded engine is a
 filter — `tenant = T` alongside the query — which returns exactly what a shard
-routed on tenant returns. `crates/kaus-index/tests/routing_vs_filter.rs`
+routed on tenant returns. `crates/wagon-index/tests/routing_vs_filter.rs`
 measures that, using the same `ConstScoreQuery(.., 0.0)` filter clause
-`kaus-query` itself compiles, and asserts both sides return an identical set of
+`wagon-query` itself compiles, and asserts both sides return an identical set of
 documents before reporting any timing.
 
 | 200,000 documents, 16 tenants | queries/s | |
@@ -121,7 +121,7 @@ version does, it does on top of them.
 
 A query here takes between 0.25 and 0.9 ms. A round trip between two machines
 in the same availability zone is roughly 0.2 to 0.5 ms. **The network is the
-same size as the entire query.** A distributed Kaus query is therefore not the
+same size as the entire query.** A distributed Wagon query is therefore not the
 local number plus a little; for small, fast queries it is roughly double,
 before the coordinator has merged anything.
 
@@ -131,9 +131,9 @@ OpenSearch calls `dfs_query_then_fetch`, and exactly why it is not OpenSearch's
 default. The choice was between:
 
 - **Keep global IDF.** Scores stay identical to the unsharded engine and to
-  what Kaus documents elsewhere. Pay two round trips per query and the
+  what Wagon documents elsewhere. Pay two round trips per query and the
   throughput penalty in the table.
-- **Drop to per-shard IDF.** One round trip, and Kaus's scoring becomes what a
+- **Drop to per-shard IDF.** One round trip, and Wagon's scoring becomes what a
   sharded engine's scoring is: dependent on where documents happen to live.
   The claim that IDF is global stops being true.
 
@@ -143,9 +143,9 @@ global IDF unless the request asks for the other. See
 
 ## What this means against OpenSearch
 
-Kaus currently wins on memory (1.7x lighter against OpenSearch's working
+Wagon currently wins on memory (1.7x lighter against OpenSearch's working
 floor), on indexing (1.90x at matched durability), and on query latency at p50.
-Sharding across machines changes each of those, and not in Kaus's favour:
+Sharding across machines changes each of those, and not in Wagon's favour:
 
 | | today | sharded across machines |
 |---|---|---|
@@ -156,7 +156,7 @@ Sharding across machines changes each of those, and not in Kaus's favour:
 | Exact cardinality | exact | not mergeable; pay memory proportional to cardinality or give up the guarantee ([ADR 0002](adr/0002-sharding-feasibility.md)) |
 | Operations | one binary | membership, rebalancing, partial failure, a query path that must answer when a shard is down |
 
-The honest summary: **a multi-machine Kaus converges on OpenSearch's cost
+The honest summary: **a multi-machine Wagon converges on OpenSearch's cost
 structure, because those costs are not OpenSearch being badly built — they are
 what distribution costs.** What would survive is per-node efficiency: Rust and
 one copy per node would still beat a JVM per node, probably by something like
@@ -259,8 +259,8 @@ An index can say which node holds each of its shards:
 Each node is started with its own name and the addresses of the others:
 
 ```
-kausd --node-id a --peer b=http://10.0.0.2:9200 ...
-kausd --node-id b --peer a=http://10.0.0.1:9200 ...
+wagond --node-id a --peer b=http://10.0.0.2:9200 ...
+wagond --node-id b --peer a=http://10.0.0.1:9200 ...
 ```
 
 Placement lives in the schema rather than in each node's configuration so
@@ -334,7 +334,7 @@ read the same two parameters below, with the same defaults.
 
 This was not true until recently: the Elasticsearch route went straight to
 the engine on the node it reached, so the same unrouted search was answered
-through `/v1` and refused through `/{index}/_search`. That made Kaus a
+through `/v1` and refused through `/{index}/_search`. That made Wagon a
 drop-in replacement only for callers who knew to stop being one. The two
 now share one function for reading the parameters, so they cannot drift back
 into disagreeing about what the default is -- the kind of difference nobody
@@ -364,12 +364,12 @@ segment's dictionary, so there is nothing to ask for and those terms fall back
 to each node's own statistics — which is what Elasticsearch does for every
 term.
 
-`allow_partial_search_results` is the one place Kaus deliberately departs from
+`allow_partial_search_results` is the one place Wagon deliberately departs from
 Elasticsearch's default rather than copying it. Elasticsearch defaults it to
 true: a search that lost a shard returns 200, the reachable shards' hits, and a
 count of failed shards somewhere in the body, which almost nothing reads. A
 search missing a shard's documents is not a slower search, it is a different
-answer, and the caller cannot tell. So Kaus refuses by default, and the error
+answer, and the caller cannot tell. So Wagon refuses by default, and the error
 names the shards that could not be read and says how to ask for the incomplete
 answer instead. Ask for it and the response comes back marked
 `timed_out: true`, because the one thing worse than a partial answer is a
@@ -410,7 +410,7 @@ that could not be reached to be told the new placement, so a partial
 announcement is visible rather than silent.
 
 What is checked, over real nodes, in
-`crates/kaus-api/tests/relocation.rs`:
+`crates/wagon-api/tests/relocation.rs`:
 
 | Case | What it means for an operator |
 |---|---|
@@ -435,7 +435,7 @@ Relocation also moves a shard rather than splitting one, so changing
 ## What has not been measured
 
 Everything involving an actual second machine. The round-trip figures here are
-standard intra-zone latencies, not measurements of a Kaus cluster, because
-there is no Kaus cluster to measure. Rebalancing cost, behaviour under partial
+standard intra-zone latencies, not measurements of a Wagon cluster, because
+there is no Wagon cluster to measure. Rebalancing cost, behaviour under partial
 failure, and the coordinator's own overhead at high fan-out are unknown and
 will not be known until something is built.

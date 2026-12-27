@@ -1,6 +1,6 @@
 # `scripts/parity`
 
-Everything the `kaus-parity` differential harness needs to bring OpenSearch up
+Everything the `wagon-parity` differential harness needs to bring OpenSearch up
 locally.
 
 | File | What it is |
@@ -9,10 +9,10 @@ locally.
 | `thresholds.json` | The pass/fail rules, as data. Pass it with `--thresholds` so a CI gate can be tightened without editing Rust. |
 | `run.sh` | Build both binaries and run the harness. `run.sh quick` or `run.sh full`. |
 
-`kaus-parity` is the honest comparison and it needs Docker and about seventeen
-minutes. For optimisation work that is the wrong loop to sit in: use `kaus-bench`,
-which runs the same corpus and the same query shapes against Kaus alone, and with
-`--compare-bin` against a second Kaus binary **interleaved** — both answering each
+`wagon-parity` is the honest comparison and it needs Docker and about seventeen
+minutes. For optimisation work that is the wrong loop to sit in: use `wagon-bench`,
+which runs the same corpus and the same query shapes against Wagon alone, and with
+`--compare-bin` against a second Wagon binary **interleaved** — both answering each
 case alternately so a noisy machine hits both. See
 [`docs/benchmarks.md`](../../docs/benchmarks.md).
 | `.opensearch-data/`, `.opensearch-logs/` | Created at run time, gitignored. |

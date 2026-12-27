@@ -18,7 +18,7 @@ That difference is the whole decision.
 were, and nothing in the query path knows synonyms exist.
 
 Two costs. The list becomes part of the index: changing it means reindexing
-every document, which for the corpus sizes Kaus targets is hours. And it skews
+every document, which for the corpus sizes Wagon targets is hours. And it skews
 IDF. A term expanded into five makes all five look five times commoner than
 they are, so a search for the rarest member of a synonym group gets the
 ranking of the commonest. That is a quiet, permanent distortion of scoring
@@ -37,7 +37,7 @@ that `new york` occupies, or a phrase query spanning it matches wrongly.
 
 ### 1. Query time, and only query time.
 
-Kaus exists to make things changeable without reindexing. Counters are the
+Wagon exists to make things changeable without reindexing. Counters are the
 central example: a like changes ranking with no commit and no rewrite. A
 synonym list that can only be changed by reindexing the corpus would be the
 one piece of ranking configuration in the engine that works the opposite way
@@ -102,4 +102,4 @@ whichever form the query uses.
   is twenty terms to look up. That is visible, measurable and the user's
   choice, which index-time skew is not.
 
-[36]: https://github.com/Kaus-search/kausd/issues/36
+[36]: https://github.com/wagondb/wagondb/issues/36

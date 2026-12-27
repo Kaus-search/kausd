@@ -9,8 +9,8 @@
 #
 #   scripts/verify-docker.sh                 build, then verify
 #   scripts/verify-docker.sh --no-build      use an image that already exists
-#   KAUS_IMAGE=kaus:dev scripts/verify-docker.sh
-#   KAUS_DOCKER_DATA=/some/dir scripts/verify-docker.sh   bind-mount instead of
+#   WAGON_IMAGE=wagon:dev scripts/verify-docker.sh
+#   WAGON_DOCKER_DATA=/some/dir scripts/verify-docker.sh   bind-mount instead of
 #       creating a named volume — useful when the Docker VM's own disk is full,
 #       which fails as "No space left on device" from inside the container.
 #
@@ -22,8 +22,8 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
-IMAGE="${KAUS_IMAGE:-kaus:verify}"
-CONTAINER="kaus-verify-$$"
+IMAGE="${WAGON_IMAGE:-wagon:verify}"
+CONTAINER="wagon-verify-$$"
 BUILD=1
 for arg in "$@"; do
     case "$arg" in
@@ -45,7 +45,7 @@ fi
 PASSES=0
 FAILS=0
 FAILED_NAMES=()
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/kaus-verify-docker.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/wagon-verify-docker.XXXXXX")"
 BODY="$TMP/body"
 
 cleanup() {
@@ -91,7 +91,7 @@ sys.exit(0 if ok else 1)
 ' "$BODY" "$2"; then ok "$1"; else bad "$1"; fi
 }
 
-printf '\033[1mKaus container image verification\033[0m\n'
+printf '\033[1mWagon container image verification\033[0m\n'
 printf 'image:     %s\n' "$IMAGE"
 printf 'container: %s\n' "$CONTAINER"
 
@@ -125,7 +125,7 @@ VAL="$(docker image inspect "$IMAGE" --format '{{if .Config.Healthcheck}}yes{{el
 ckv "the image declares a HEALTHCHECK" 'v == "yes"'
 
 VAL="$(docker image inspect "$IMAGE" --format '{{json .Config.Entrypoint}}')"
-ckv "the entrypoint is kausd" '"kausd" in v'
+ckv "the entrypoint is wagond" '"wagond" in v'
 
 # ---------------------------------------------------------------------------
 section "2. run it with the demo seed corpus"
@@ -138,24 +138,24 @@ print(s.getsockname()[1])
 s.close()')"
 BASE="http://127.0.0.1:$PORT"
 
-if [ -n "${KAUS_DOCKER_DATA:-}" ]; then
-    rm -rf "$KAUS_DOCKER_DATA"
-    mkdir -p "$KAUS_DOCKER_DATA"
-    chmod 777 "$KAUS_DOCKER_DATA"
-    DATA_MOUNT="$KAUS_DOCKER_DATA:/var/lib/kaus"
+if [ -n "${WAGON_DOCKER_DATA:-}" ]; then
+    rm -rf "$WAGON_DOCKER_DATA"
+    mkdir -p "$WAGON_DOCKER_DATA"
+    chmod 777 "$WAGON_DOCKER_DATA"
+    DATA_MOUNT="$WAGON_DOCKER_DATA:/var/lib/wagon"
 else
     docker volume create "$CONTAINER-data" >/dev/null
-    DATA_MOUNT="$CONTAINER-data:/var/lib/kaus"
+    DATA_MOUNT="$CONTAINER-data:/var/lib/wagon"
 fi
 docker run -d \
     --name "$CONTAINER" \
     -p "127.0.0.1:$PORT:8080" \
     -v "$DATA_MOUNT" \
-    -v "$REPO/deploy/seed:/etc/kaus/seed:ro" \
-    -e KAUS_COMMIT_INTERVAL_MS=250 \
-    -e KAUS_SNAPSHOT_INTERVAL_S=0 \
-    -e KAUS_WAL_SYNC=always \
-    "$IMAGE" --seed /etc/kaus/seed/demo.json >/dev/null
+    -v "$REPO/deploy/seed:/etc/wagon/seed:ro" \
+    -e WAGON_COMMIT_INTERVAL_MS=250 \
+    -e WAGON_SNAPSHOT_INTERVAL_S=0 \
+    -e WAGON_WAL_SYNC=always \
+    "$IMAGE" --seed /etc/wagon/seed/demo.json >/dev/null
 ok "container started"
 
 wait_http() {
@@ -177,7 +177,7 @@ if wait_http; then ok "the container answers /healthz on the published port"
 else bad "the container answers /healthz on the published port"; exit 1; fi
 
 VAL="$(docker exec "$CONTAINER" id -u 2>/dev/null || echo UNKNOWN)"
-ckv "the kausd process runs as a non-root uid (65532)" 'v.strip() == "65532"'
+ckv "the wagond process runs as a non-root uid (65532)" 'v.strip() == "65532"'
 
 VAL="$(docker inspect -f '{{.Config.User}}' "$CONTAINER")"
 ckv "the container is configured with a non-root user" 'v.split(":")[0] not in ("", "root", "0")'
@@ -229,7 +229,7 @@ post /v1/indices/products/_search '{"query":{"type":"match_all"},"size":0,"aggs"
 ckj "aggregations work through the container" 'd["aggs"]["brands"]["value"] >= 2'
 
 get /metrics
-ckj "/metrics is exposed from the container" '"kaus_http_requests_total" in text'
+ckj "/metrics is exposed from the container" '"wagon_http_requests_total" in text'
 
 # Write something that is NOT in the seed, so the restart check below proves
 # recovery rather than re-seeding.

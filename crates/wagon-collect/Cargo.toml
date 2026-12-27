@@ -1,0 +1,24 @@
+[package]
+name = "wagon-collect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Collectors: top-k, collapse with inner hits, aggregations, cursors."
+
+[dependencies]
+ahash.workspace = true
+wagon-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tantivy.workspace = true
+wagon-schema.workspace = true
+wagon-expr.workspace = true
+wagon-index.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

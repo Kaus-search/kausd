@@ -1,6 +1,6 @@
 # FAQ
 
-Short answers. The README covers [when not to use Kaus](../README.md#is-kaus-for-you)
+Short answers. The README covers [when not to use Wagon](../README.md#is-wagon-for-you)
 and [what is not built yet](../FEATURES.md#not-implemented);
 [FEATURES.md](../FEATURES.md) is the complete inventory.
 
@@ -51,17 +51,17 @@ Three things to know before you write one:
 
 ### Why is my BM25 score different from OpenSearch?
 
-Because **Kaus computes IDF globally over one full copy, and a sharded engine
+Because **Wagon computes IDF globally over one full copy, and a sharded engine
 computes it per shard.** In OpenSearch a term's inverse document frequency is
 derived from the documents in the shard that answered, so the same document can
-score differently depending on where it landed. Kaus has one copy of everything, so
+score differently depending on where it landed. Wagon has one copy of everything, so
 there is one IDF.
 
 Rank order between the two is close. **Absolute scores are not.**
 
 The practical consequence: anything that tiers results by absolute score — a
 `min_score` cutoff, a relevance threshold in a client, `if (score > 4.2)` — needs
-re-tuning against Kaus's own distribution. Logic that uses only rank order is
+re-tuning against Wagon's own distribution. Logic that uses only rank order is
 unaffected.
 
 This is a design consequence, not a bug, and it is the first thing to check when a
@@ -69,7 +69,7 @@ migrated query looks wrong. See
 [docs/opensearch.md](opensearch.md#migrating-an-index) and
 [docs/adr/0001-single-machine-full-copy.md](adr/0001-single-machine-full-copy.md).
 
-Two smaller sources of difference: `filter` clauses in Kaus score **exactly zero**
+Two smaller sources of difference: `filter` clauses in Wagon score **exactly zero**
 (they are wrapped in a zero-boost constant-score query), and `script_filter`
 matches score **0.0** rather than the inner query's score.
 
@@ -111,7 +111,7 @@ The Helm chart deploys it (`replication.enabled`), and so does the operator. See
 
 ```bash
 curl -XPUT localhost:8080/v1/_snapshot/backups \
-  -d '{"type":"s3","settings":{"bucket":"my-bucket","base_path":"kaus"}}'
+  -d '{"type":"s3","settings":{"bucket":"my-bucket","base_path":"wagon"}}'
 ```
 
 Credentials come from the environment, the way every other AWS client reads them.
@@ -126,7 +126,7 @@ curl -XPOST localhost:8080/v1/_snapshot/backups/nightly/_restore \
 ```
 
 One call restores across the cluster -- the node you ask passes it to the nodes
-the backup's own placement names. There is no `kausctl restore`; the call above is
+the backup's own placement names. There is no `wagonctl restore`; the call above is
 the whole interface.
 
 It will not restore **over** an index that already exists, and says so. Swapping the
@@ -137,7 +137,7 @@ another name and move the alias, or delete the index and restore -- and you can 
 the state at each point.
 
 Backing up the volume also works -- a crash-consistent snapshot is fine, because the
-data directory is exactly what kausd recovers from after an unclean stop, and
+data directory is exactly what wagond recovers from after an unclean stop, and
 recovery is the normal boot path rather than an exceptional one.
 
 ---
@@ -145,7 +145,7 @@ recovery is the normal boot path rather than an exceptional one.
 ### Is it production-ready?
 
 No. One author, no production users, and **everything is permitted until you
-configure otherwise** -- an unconfigured kausd authenticates nobody, so every
+configure otherwise** -- an unconfigured wagond authenticates nobody, so every
 endpoint, index deletion included, is open to anything that can reach the port. It
 says so loudly at startup, which is the only reason that default is defensible.
 

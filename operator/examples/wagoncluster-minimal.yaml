@@ -1,0 +1,41 @@
+# The smallest thing that works: one full copy, with a local write-ahead log.
+# `version` is the wagond image tag, and it has to name a published release.
+# The namespace this example lives in. It is here so the file applies to an
+# empty cluster on its own: before 1.6.7 every example set
+# `metadata.namespace: search`, nothing created it, and the first command the
+# docs told you to run answered
+#   Error from server (NotFound): namespaces "search" not found
+# Applying a namespace that already exists is a no-op, so this is safe to
+# re-run and safe to apply alongside the other examples.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: search
+---
+apiVersion: wagon.sh/v1alpha1
+kind: WagonCluster
+metadata:
+  name: demo
+  namespace: search
+spec:
+  replicas: 1
+  image: ghcr.io/wagondb/wagond
+  version: "1.7.0"
+  storage:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+    limits:
+      memory: 4Gi
+  config:
+    commitIntervalMs: 1000
+    snapshotIntervalS: 300
+    walSync: interval
+    logLevel: info
+    logFormat: json
+  snapshot:
+    enabled: true
+    intervalSeconds: 300
+    retain: 3

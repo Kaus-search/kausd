@@ -75,7 +75,7 @@ cat <<'NEXT'
 
 Now try stopping a node:
 
-    docker stop kaus-c
+    docker stop wagon-c
 
 A search routed to a tenant on A or B still answers -- its shard is alive and
 it never needed C. One routed to a tenant on C, and any unrouted search, fails
@@ -83,6 +83,6 @@ and says so rather than quietly returning fewer results. That is the honest
 answer, because there is no replica of that shard here. Give a shard two nodes
 in `shard_nodes` and the story changes.
 
-    docker start kaus-c
+    docker start wagon-c
 
 NEXT

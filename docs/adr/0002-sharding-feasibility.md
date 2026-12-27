@@ -48,7 +48,7 @@ produce N different answers for the same document. Tantivy 0.26 has a hook for t
 `Searcher::search_with_statistics_provider` takes a `Bm25StatisticsProvider`, so each
 shard can be scored against the summed statistics of all of them.
 
-`crates/kaus-index/tests/global_idf.rs` builds 4,000 documents as one index and again as
+`crates/wagon-index/tests/global_idf.rs` builds 4,000 documents as one index and again as
 four shards, and asserts the sharded scores match the unsharded ones to 1e-4. They do.
 The same test asserts that shards scoring alone do *not* match, so it cannot pass by
 accident: with the provider removed the top hit scores 6.97 against 7.70, about 9.5% out.
@@ -58,21 +58,21 @@ Aggregations merge too. `DistributedAggregationCollector` and
 
 ## The guarantee it breaks
 
-Kaus advertises **exact** cardinality, and that is the one aggregation that does not
+Wagon advertises **exact** cardinality, and that is the one aggregation that does not
 merge for free. Distinct counts from separate shards cannot be added — the same value
 may appear in several — so merging means either shipping the distinct values themselves
 between shards, which is exact but costs memory proportional to cardinality, or
 switching to the approximate sketch a distributed engine normally uses, which gives up
 the guarantee.
 
-This is a product decision, not an implementation detail. Sharding Kaus while keeping
+This is a product decision, not an implementation detail. Sharding Wagon while keeping
 exact cardinality means paying for it in memory on every cardinality aggregation; the
 cheap path quietly turns an exact number into an estimate, which is precisely the
 difference the README sells.
 
 ## Decision
 
-ADR 0001 stands: Kaus is unsharded today, and the README says so plainly. This ADR
+ADR 0001 stands: Wagon is unsharded today, and the README says so plainly. This ADR
 records that the hardest unknown — scoring — has been settled in sharding's favour by
 test, that aggregation merging is available upstream, and that exact cardinality is the
 guarantee that has to be explicitly decided before any of it is built.

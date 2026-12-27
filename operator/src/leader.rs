@@ -362,12 +362,12 @@ mod tests {
 
     #[test]
     fn identity_distinguishes_two_runs_of_the_same_pod() {
-        let first = Election::identity_for("kaus-operator-abc", at(1_000));
-        let second = Election::identity_for("kaus-operator-abc", at(2_000));
+        let first = Election::identity_for("wagon-operator-abc", at(1_000));
+        let second = Election::identity_for("wagon-operator-abc", at(2_000));
         assert_ne!(
             first, second,
             "a restarted pod must not be mistaken for the holder it replaced"
         );
-        assert!(first.starts_with("kaus-operator-abc_"));
+        assert!(first.starts_with("wagon-operator-abc_"));
     }
 }

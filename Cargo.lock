@@ -1448,321 +1448,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kaus-analysis"
-version = "1.7.0"
-dependencies = [
- "kaus-core",
- "proptest",
- "serde",
- "serde_json",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
- "unicode-segmentation",
-]
-
-[[package]]
-name = "kaus-api"
-version = "1.7.0"
-dependencies = [
- "axum",
- "base64 0.22.1",
- "bytes",
- "futures",
- "kaus-analysis",
- "kaus-auth",
- "kaus-collect",
- "kaus-core",
- "kaus-counters",
- "kaus-docstore",
- "kaus-es",
- "kaus-expr",
- "kaus-index",
- "kaus-ingest",
- "kaus-query",
- "kaus-schema",
- "kaus-snapshot",
- "metrics",
- "metrics-exporter-prometheus",
- "parking_lot",
- "proptest",
- "reqwest 0.12.28",
- "rskafka",
- "serde",
- "serde_json",
- "sha2",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "unicode-segmentation",
- "uuid",
-]
-
-[[package]]
-name = "kaus-auth"
-version = "1.7.0"
-dependencies = [
- "arc-swap",
- "argon2",
- "base64 0.22.1",
- "parking_lot",
- "percent-encoding",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "subtle",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "kaus-cli"
-version = "1.7.0"
-dependencies = [
- "anyhow",
- "clap",
- "kaus-core",
- "kaus-schema",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "kaus-collect"
-version = "1.7.0"
-dependencies = [
- "ahash",
- "kaus-core",
- "kaus-expr",
- "kaus-index",
- "kaus-schema",
- "parking_lot",
- "proptest",
- "serde",
- "serde_json",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "kaus-core"
-version = "1.7.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kaus-counters"
-version = "1.7.0"
-dependencies = [
- "ahash",
- "arc-swap",
- "bincode",
- "kaus-core",
- "parking_lot",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "kaus-docstore"
-version = "1.7.0"
-dependencies = [
- "ahash",
- "bincode",
- "kaus-core",
- "parking_lot",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tikv-jemalloc-ctl",
- "tikv-jemallocator",
- "tracing",
- "zstd",
-]
-
-[[package]]
-name = "kaus-es"
-version = "1.7.0"
-dependencies = [
- "kaus-core",
- "kaus-expr",
- "kaus-painless",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "kaus-expr"
-version = "1.7.0"
-dependencies = [
- "kaus-core",
- "proptest",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "kaus-index"
-version = "1.7.0"
-dependencies = [
- "arc-swap",
- "bincode",
- "kaus-analysis",
- "kaus-core",
- "kaus-schema",
- "parking_lot",
- "proptest",
- "serde",
- "serde_json",
- "tantivy",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "kaus-ingest"
-version = "1.7.0"
-dependencies = [
- "kaus-core",
- "kaus-counters",
- "kaus-index",
- "kaus-query",
- "parking_lot",
- "rskafka",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "kaus-painless"
-version = "1.7.0"
-dependencies = [
- "kaus-core",
-]
-
-[[package]]
-name = "kaus-parity"
-version = "1.7.0"
-dependencies = [
- "anyhow",
- "clap",
- "kaus-core",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "kaus-query"
-version = "1.7.0"
-dependencies = [
- "kaus-analysis",
- "kaus-core",
- "kaus-counters",
- "kaus-expr",
- "kaus-index",
- "kaus-schema",
- "levenshtein_automata",
- "proptest",
- "roaring",
- "serde",
- "serde_json",
- "tantivy",
- "tantivy-fst",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "kaus-schema"
-version = "1.7.0"
-dependencies = [
- "kaus-analysis",
- "kaus-core",
- "proptest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "kaus-server"
-version = "1.7.0"
-dependencies = [
- "anyhow",
- "axum",
- "axum-server",
- "base64 0.22.1",
- "bytes",
- "clap",
- "kaus-api",
- "kaus-auth",
- "kaus-core",
- "kaus-index",
- "kaus-ingest",
- "metrics",
- "metrics-exporter-prometheus",
- "reqwest 0.12.28",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "tempfile",
- "tikv-jemallocator",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "kaus-snapshot"
-version = "1.7.0"
-dependencies = [
- "bytes",
- "futures",
- "kaus-core",
- "kaus-counters",
- "kaus-ingest",
- "object_store",
- "parking_lot",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3767,6 +3452,321 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wagon-analysis"
+version = "1.7.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "unicode-segmentation",
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-api"
+version = "1.7.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "parking_lot",
+ "proptest",
+ "reqwest 0.12.28",
+ "rskafka",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "unicode-segmentation",
+ "uuid",
+ "wagon-analysis",
+ "wagon-auth",
+ "wagon-collect",
+ "wagon-core",
+ "wagon-counters",
+ "wagon-docstore",
+ "wagon-es",
+ "wagon-expr",
+ "wagon-index",
+ "wagon-ingest",
+ "wagon-query",
+ "wagon-schema",
+ "wagon-snapshot",
+]
+
+[[package]]
+name = "wagon-auth"
+version = "1.7.0"
+dependencies = [
+ "arc-swap",
+ "argon2",
+ "base64 0.22.1",
+ "parking_lot",
+ "percent-encoding",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "wagon-cli"
+version = "1.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wagon-core",
+ "wagon-schema",
+]
+
+[[package]]
+name = "wagon-collect"
+version = "1.7.0"
+dependencies = [
+ "ahash",
+ "parking_lot",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wagon-core",
+ "wagon-expr",
+ "wagon-index",
+ "wagon-schema",
+]
+
+[[package]]
+name = "wagon-core"
+version = "1.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "wagon-counters"
+version = "1.7.0"
+dependencies = [
+ "ahash",
+ "arc-swap",
+ "bincode",
+ "parking_lot",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-docstore"
+version = "1.7.0"
+dependencies = [
+ "ahash",
+ "bincode",
+ "parking_lot",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
+ "tracing",
+ "wagon-core",
+ "zstd",
+]
+
+[[package]]
+name = "wagon-es"
+version = "1.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wagon-core",
+ "wagon-expr",
+ "wagon-painless",
+]
+
+[[package]]
+name = "wagon-expr"
+version = "1.7.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-index"
+version = "1.7.0"
+dependencies = [
+ "arc-swap",
+ "bincode",
+ "parking_lot",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wagon-analysis",
+ "wagon-core",
+ "wagon-schema",
+]
+
+[[package]]
+name = "wagon-ingest"
+version = "1.7.0"
+dependencies = [
+ "parking_lot",
+ "rskafka",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wagon-core",
+ "wagon-counters",
+ "wagon-index",
+ "wagon-query",
+]
+
+[[package]]
+name = "wagon-painless"
+version = "1.7.0"
+dependencies = [
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-parity"
+version = "1.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-query"
+version = "1.7.0"
+dependencies = [
+ "levenshtein_automata",
+ "proptest",
+ "roaring",
+ "serde",
+ "serde_json",
+ "tantivy",
+ "tantivy-fst",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wagon-analysis",
+ "wagon-core",
+ "wagon-counters",
+ "wagon-expr",
+ "wagon-index",
+ "wagon-schema",
+]
+
+[[package]]
+name = "wagon-schema"
+version = "1.7.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "wagon-analysis",
+ "wagon-core",
+]
+
+[[package]]
+name = "wagon-server"
+version = "1.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "axum-server",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "reqwest 0.12.28",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tikv-jemallocator",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "wagon-api",
+ "wagon-auth",
+ "wagon-core",
+ "wagon-index",
+ "wagon-ingest",
+]
+
+[[package]]
+name = "wagon-snapshot"
+version = "1.7.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "object_store",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "wagon-core",
+ "wagon-counters",
+ "wagon-ingest",
+]
 
 [[package]]
 name = "wait-timeout"

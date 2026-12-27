@@ -1,6 +1,6 @@
-# Permissions for the Kaus operator.
+# Permissions for the Wagon operator.
 #
-# The scope is deliberately narrow: the operator reads KausClusters, writes
+# The scope is deliberately narrow: the operator reads WagonClusters, writes
 # exactly four kinds of object, holds one Lease, reads Pods and writes Events.
 # It reads Secrets for exactly one purpose — the CA bundle named by
 # `spec.tls.caSecret` — never writes to a Pod and never needs node-level
@@ -9,7 +9,7 @@
 # ClusterRoleBinding below for a RoleBinding in that namespace (the CRD itself
 # is still cluster-scoped and needs the first rule).
 #
-# It does make HTTP requests directly to the kausd pods, on port 8080, to
+# It does make HTTP requests directly to the wagond pods, on port 8080, to
 # apply `spec.indices` and to ask for a snapshot before a rollout. That is
 # network reachability, not RBAC: a NetworkPolicy in the managed namespace has
 # to allow it, and nothing here will tell you if it does not except an
@@ -20,17 +20,17 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kaus-operator
+  name: wagon-operator
   labels:
-    app.kubernetes.io/name: kaus-operator
-    app.kubernetes.io/part-of: kaus
+    app.kubernetes.io/name: wagon-operator
+    app.kubernetes.io/part-of: wagon
 rules:
   # The custom resource itself.
-  - apiGroups: ["kaus.sh"]
-    resources: ["kausclusters"]
+  - apiGroups: ["wagon.sh"]
+    resources: ["wagonclusters"]
     verbs: ["get", "list", "watch"]
-  - apiGroups: ["kaus.sh"]
-    resources: ["kausclusters/status"]
+  - apiGroups: ["wagon.sh"]
+    resources: ["wagonclusters/status"]
     verbs: ["get", "patch", "update"]
 
   # Pods, read only, for failover (`spec.failover.enabled`). This is the
@@ -43,7 +43,7 @@ rules:
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
 
-  # Events on the KausCluster. A promotion changes which node accepts
+  # Events on the WagonCluster. A promotion changes which node accepts
   # writes, and an operator that does that silently is one nobody can debug
   # at 3am. `patch` as well as `create`: the recorder folds a repeated event
   # into one object with a count rather than writing it again.
@@ -59,7 +59,7 @@ rules:
     resources: ["services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
 
-  # Secrets, read only, and for one thing: the CA bundle a KausCluster names
+  # Secrets, read only, and for one thing: the CA bundle a WagonCluster names
   # in `spec.tls.caSecret`, so the operator can verify the certificate its
   # pods serve. `config.extraEnv` is a map of strings and cannot reference a
   # Secret, which is why the CRD has a field for it and why this rule exists.
@@ -69,17 +69,17 @@ rules:
   #
   #   * it is `get` and `list`/`watch`, not any write verb. The operator
   #     never creates, edits or deletes a Secret;
-  #   * it is only ever read when a KausCluster asks for it by name, and only
+  #   * it is only ever read when a WagonCluster asks for it by name, and only
   #     when its pods actually serve TLS;
   #   * a cluster that keeps its CA in a ConfigMap (`spec.tls.caConfigMap`)
   #     needs none of this — the ConfigMap grant above already covers it, and
-  #     a CA certificate is public anyway. If your KausClusters do that, you
+  #     a CA certificate is public anyway. If your WagonClusters do that, you
   #     can delete this rule.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
 
-  # Leader election. One Lease, named `kaus-operator`, in the operator's own
+  # Leader election. One Lease, named `wagon-operator`, in the operator's own
   # namespace. It is in the ClusterRole rather than a Role because the rest of
   # the operator's permissions are, and splitting it would mean two bindings
   # to keep in step; `resourceNames` keeps the grant to the single object it
@@ -91,32 +91,32 @@ rules:
     verbs: ["create"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
-    resourceNames: ["kaus-operator"]
+    resourceNames: ["wagon-operator"]
     verbs: ["get", "update", "patch"]
 
   # Deliberately absent:
   #   - delete on anything. Owner references let the garbage collector remove
-  #     children when a KausCluster goes away; the operator never deletes a
+  #     children when a WagonCluster goes away; the operator never deletes a
   #     PersistentVolumeClaim, which is the one object whose loss is not
   #     recoverable from the other replicas in a single-node v0.1 deployment.
   #   - persistentvolumeclaims. The StatefulSet controller creates them from the
   #     volumeClaimTemplate; the operator has no business touching them.
   #   - nodes, and any write verb on secrets.
-  #   - any write verb on pods. Failover changes which kausd node leads a
+  #   - any write verb on pods. Failover changes which wagond node leads a
   #     shard; it never deletes, evicts or patches a pod to get there.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kaus-operator
+  name: wagon-operator
   labels:
-    app.kubernetes.io/name: kaus-operator
-    app.kubernetes.io/part-of: kaus
+    app.kubernetes.io/name: wagon-operator
+    app.kubernetes.io/part-of: wagon
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kaus-operator
+  name: wagon-operator
 subjects:
   - kind: ServiceAccount
-    name: kaus-operator
-    namespace: kaus-system
+    name: wagon-operator
+    namespace: wagon-system

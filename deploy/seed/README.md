@@ -1,11 +1,11 @@
 # Demo seed corpus
 
-`demo.json` is the corpus `docker compose up` loads via `kausd --seed`, so that
+`demo.json` is the corpus `docker compose up` loads via `wagond --seed`, so that
 a fresh container is a working engine rather than an empty one.
 
 ## Format
 
-One JSON object, matching `Seed` in `crates/kaus-server/src/seed.rs`:
+One JSON object, matching `Seed` in `crates/wagon-server/src/seed.rs`:
 
 ```json
 {
@@ -15,7 +15,7 @@ One JSON object, matching `Seed` in `crates/kaus-server/src/seed.rs`:
 }
 ```
 
-`IndexSchema`, `Document` and `CounterOp` are the real `kaus-core` types, so
+`IndexSchema`, `Document` and `CounterOp` are the real `wagon-core` types, so
 this file is validated by the same code that serves the API — a typo is a
 startup error, not a silently ignored key. Writes go through the normal path,
 so the seed lands in the WAL and survives a restart. Counters are applied after

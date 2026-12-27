@@ -124,7 +124,7 @@ async function drawLibrary(node, ctx, editor, run) {
   const groups = buildExamples(info.schema, samples);
 
   clear(node);
-  node.append(el('p', { class: 'panel-note tiny', html: 'Every entry is the real AST from <code>kaus_core::query::Query</code>, aimed at this index\'s fields.' }));
+  node.append(el('p', { class: 'panel-note tiny', html: 'Every entry is the real AST from <code>wagon_core::query::Query</code>, aimed at this index\'s fields.' }));
   for (const group of groups) {
     const buttons = group.items.map((item) => el('button', {
       class: 'chip',
