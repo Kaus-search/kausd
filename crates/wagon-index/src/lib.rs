@@ -171,7 +171,9 @@ struct Inner {
     /// `&mut`. A plain mutex here would serialise every write for the sake of
     /// commit alone, which is what used to hold indexing to one core's worth
     /// of work however many were free.
-    writer: RwLock<IndexWriter<TantivyDocument>>,
+    ///
+    /// `None` once the index is closed. See [`WagonIndex::close`].
+    writer: RwLock<Option<IndexWriter<TantivyDocument>>>,
     tantivy_reader: tantivy::IndexReader,
     /// The analyzers this index was opened with. An index that defines
     /// analyzers of its own has its own set, so a query has to be compiled
@@ -333,7 +335,7 @@ impl WagonIndex {
             schema,
             fields,
             index,
-            writer: RwLock::new(writer),
+            writer: RwLock::new(Some(writer)),
             tantivy_reader,
             tokenizers,
             current,
@@ -480,6 +482,7 @@ impl WagonIndex {
     ) -> Result<()> {
         let td = convert::doc_to_tantivy(&self.inner.fields, doc, version, source)?;
         let writer = self.inner.writer.read();
+        let writer = writer.as_ref().ok_or_else(closed)?;
         if replaces_existing {
             writer.delete_term(self.inner.fields.id_term(&doc.id));
         }
@@ -541,6 +544,7 @@ impl WagonIndex {
 
     pub fn delete_doc(&self, id: &DocId) -> Result<()> {
         let writer = self.inner.writer.read();
+        let writer = writer.as_ref().ok_or_else(closed)?;
         writer.delete_term(self.inner.fields.id_term(id));
         self.inner.pending_shard(id).lock().insert(id.clone(), None);
         self.inner.pending.fetch_add(1, Ordering::Release);
@@ -554,6 +558,7 @@ impl WagonIndex {
     /// earlier in the same commit window may still see the old document.
     pub fn delete_by_query(&self, query: Box<dyn tantivy::query::Query>) -> Result<()> {
         let writer = self.inner.writer.read();
+        let writer = writer.as_ref().ok_or_else(closed)?;
         writer.delete_query(query).map_err(tv)?;
         self.inner.pending.fetch_add(1, Ordering::Release);
         Ok(())
@@ -595,6 +600,24 @@ impl WagonIndex {
             return Ok(());
         }
         self.commit()
+    }
+
+    /// Stop writing, and let go of the directory.
+    ///
+    /// Tantivy allows a directory one writer, and the writer goes on working
+    /// after the last commit: merges run in the background, and create files.
+    /// So a directory can be opened again, or removed, only once the writer
+    /// is gone and its merges have finished. Dropping this index does the
+    /// first and not the second, and only when the last search or scroll
+    /// still holding it lets go. This does both, now.
+    ///
+    /// Readers already taken go on working. Uncommitted writes are lost.
+    pub fn close(&self) -> Result<()> {
+        let writer = self.inner.writer.write().take();
+        match writer {
+            Some(writer) => writer.wait_merging_threads().map_err(tv),
+            None => Ok(()),
+        }
     }
 
     /// Current reader. Cheap: clones an Arc.
@@ -696,6 +719,7 @@ impl Inner {
         // The exclusive side of the writer lock covers the counter reset too, so
         // a write racing with a commit is never counted as committed.
         let mut writer = self.writer.write();
+        let writer = writer.as_mut().ok_or_else(closed)?;
         writer.commit().map_err(tv)?;
         self.pending.store(0, Ordering::Release);
         for shard in self.pending_docs.iter() {
@@ -882,6 +906,16 @@ impl IndexReader {
         SegmentFastFields::open(&self.inner.fields, reader)
     }
 
+    /// The id of every document `query` matches, in no particular order.
+    pub fn matching_ids(&self, query: &dyn tantivy::query::Query) -> Result<Vec<DocId>> {
+        self.searcher()
+            .search(query, &tantivy::collector::DocSetCollector)
+            .map_err(tv)?
+            .into_iter()
+            .map(|address| Ok(self.document_at(address)?.id))
+            .collect()
+    }
+
     /// Address of the document with this id, as of this reader.
     pub fn doc_address(&self, id: &str) -> Result<Option<DocAddress>> {
         let query = TermQuery::new(self.inner.fields.id_term(id), IndexRecordOption::Basic);
@@ -933,14 +967,31 @@ impl IndexReader {
         let Some(address) = self.doc_address(id)? else {
             return Ok(None);
         };
+        self.rebuildable_at(address).map(Some)
+    }
+
+    /// Same, by address.
+    pub fn rebuildable_at(&self, address: DocAddress) -> Result<Rebuildable> {
         let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
         let version = convert::version_of(&self.inner.fields, &td);
         let source = convert::source_of(&self.inner.fields, &td);
-        Ok(Some((
+        Ok((
             convert::tantivy_to_doc(&self.inner.fields, &td)?,
             version,
             source,
-        )))
+        ))
+    }
+
+    /// The address of every live document.
+    pub fn addresses(&self) -> impl Iterator<Item = DocAddress> + '_ {
+        self.segment_readers()
+            .iter()
+            .enumerate()
+            .flat_map(|(ord, segment)| {
+                segment
+                    .doc_ids_alive()
+                    .map(move |doc| DocAddress::new(ord as u32, doc))
+            })
     }
 
     /// Same, by address: the collector path, which already has one.
@@ -948,6 +999,11 @@ impl IndexReader {
         let td: TantivyDocument = self.inner.searcher.doc(address).map_err(tv)?;
         convert::tantivy_to_doc(&self.inner.fields, &td)
     }
+}
+
+/// What a write to an index that has been closed is told.
+fn closed() -> WagonError {
+    WagonError::Internal("this index has been closed".into())
 }
 
 fn tv(e: tantivy::TantivyError) -> WagonError {

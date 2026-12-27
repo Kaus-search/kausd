@@ -67,6 +67,12 @@ fn open_new(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // A new file, not the old one emptied: when an index is closed and opened
+    // again, a search that began before is still reading bodies out of it.
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
     OpenOptions::new()
         .read(true)
         .write(true)

@@ -57,7 +57,7 @@ impl SchemaRegistry {
     /// index silently missing is worse than not starting.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        wagon_core::fsutil::create_dir_all(&dir)?;
         let registry = SchemaRegistry {
             dir: Some(dir),
             schemas: RwLock::new(BTreeMap::new()),
@@ -182,6 +182,9 @@ impl SchemaRegistry {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
+            if let Some(dir) = path.parent() {
+                wagon_core::fsutil::sync_dir(dir);
+            }
         }
         tracing::info!(index = %name, "index schema deleted");
         Ok(schema)
@@ -201,10 +204,9 @@ impl SchemaRegistry {
         };
         let body = serde_json::to_vec_pretty(schema)
             .map_err(|e| WagonError::Internal(format!("serialising schema: {e}")))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, &body)?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
+        // This file is the index, as far as the next start is concerned.
+        // Without it the documents are all on the disk and belong to nothing.
+        wagon_core::fsutil::atomic_write(&path, &body)
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, Arc<IndexSchema>>> {

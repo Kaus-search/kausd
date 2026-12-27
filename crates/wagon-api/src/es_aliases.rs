@@ -46,8 +46,12 @@ impl Aliases {
         let path = data_dir.map(|d| d.join("aliases.json"));
         let state = path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Stored>(&b).ok())
+            .and_then(|p| {
+                wagon_core::fsutil::read_json::<Stored>(p).unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "starting without any aliases");
+                    None
+                })
+            })
             .unwrap_or_default();
         Aliases {
             state: RwLock::new(state),
@@ -220,14 +224,8 @@ impl Aliases {
         };
         let body = serde_json::to_vec_pretty(state)
             .map_err(|e| WagonError::Internal(format!("cannot write aliases: {e}")))?;
-        // Written beside the target and renamed, so a crash mid-write leaves the
-        // previous mapping rather than half of this one.
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &body)
-            .map_err(|e| WagonError::Internal(format!("cannot write {}: {e}", tmp.display())))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| WagonError::Internal(format!("cannot rename {}: {e}", tmp.display())))?;
-        Ok(())
+        wagon_core::fsutil::atomic_write(path, &body)
+            .map_err(|e| WagonError::Internal(format!("cannot write {}: {e}", path.display())))
     }
 }
 

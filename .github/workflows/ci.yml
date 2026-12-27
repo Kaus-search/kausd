@@ -63,6 +63,11 @@ jobs:
         run: cargo build --release --bin wagond --bin wagonctl
       - name: scripts/verify.sh
         run: ./scripts/verify.sh --no-build
+      # A killed process loses nothing it wrote, so the tests above cannot see
+      # a missing fsync. This keeps only what was synced. The seed is fixed: a
+      # red build should be about the change in it.
+      - name: a power cut loses nothing that was promised
+        run: python3 scripts/power-cut/run.py --rounds 3 --seed 1
       # The worked examples are documentation that makes a promise. Run them,
       # so one that stops working fails the build rather than the reader.
       - name: the worked examples still work

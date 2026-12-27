@@ -212,7 +212,7 @@ impl MemEngine {
 
     /// Apply one op to the stores. Shared by the live write path and replay, so
     /// a replayed log produces byte-identical state.
-    fn apply_op(&self, st: &IndexState, op: &WriteOp) -> Result<(Option<Version>, bool)> {
+    fn apply_op(&self, st: &IndexState, op: &WriteOp, ts: i64) -> Result<(Option<Version>, bool)> {
         match op {
             WriteOp::Index { doc, if_version } => {
                 // The document store first, because it is the store that can
@@ -297,7 +297,7 @@ impl MemEngine {
                         counters: counters.as_ref(),
                         counter_defaults: &st.counter_defaults,
                         params: &params,
-                        now_ms: now_ms(),
+                        now_ms: ts,
                         exprs: self.exprs.as_ref(),
                     };
                     let mut v = Vec::new();
@@ -619,7 +619,7 @@ impl Engine for MemEngine {
         // Append first: the log is the source of truth, and the offset it hands
         // back is what `?refresh=wait_for` waits on.
         let offset = self.log.append(&mut event)?;
-        let (version, created) = self.apply_op(&st, &event.op)?;
+        let (version, created) = self.apply_op(&st, &event.op, event.ts)?;
         st.applied.store(offset + 1, Ordering::SeqCst);
         self.maybe_commit(&st);
         Ok(WriteAck {
@@ -631,7 +631,7 @@ impl Engine for MemEngine {
 
     fn replay(&self, event: &WriteEvent) -> Result<()> {
         let st = self.state(&event.index)?;
-        self.apply_op(&st, &event.op)?;
+        self.apply_op(&st, &event.op, event.ts)?;
         st.applied.store(event.offset + 1, Ordering::SeqCst);
         Ok(())
     }

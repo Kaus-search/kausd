@@ -174,10 +174,9 @@ the two mistakes that preceded them.
 
 ### What is still one shard
 
-Adding a field rebuilds the index into a staging directory and swaps it over the
-live one, and on a sharded index that directory holds every shard. Doing it
-properly means rebuilding each shard and swapping them together, with a
-half-finished swap recoverable on boot. Until then it refuses, and says so.
+Adding a field rebuilds the index and publishes the result as the shard's newest
+snapshot. On a sharded index that is one snapshot per shard. Doing it properly
+means publishing them together, with a half-finished set recoverable on boot. Until then it refuses, and says so.
 
 ### Across machines
 

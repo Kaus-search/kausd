@@ -47,6 +47,11 @@ one of them -- a write acknowledged and then lost.
 the request. A copy that had the document but had not committed it would
 answer a failover search exactly as though the write had never arrived.
 
+**A copy that is promoted keeps all of it**: documents, versions and counters.
+It snapshots what it holds before it records itself as the leader, because none
+of that is in its own log. In the bucket mode it first fetches the newest
+generation, and refuses the promotion if the bucket cannot be read.
+
 ## What it does not promise
 
 **A node never promotes itself.** If the node leading a shard goes away,

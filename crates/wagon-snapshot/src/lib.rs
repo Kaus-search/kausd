@@ -99,6 +99,9 @@ use wagon_ingest::{fsutil, ApplyGate, IndexSink};
 pub use store::{LocalDirStore, SnapshotStore, CHECKPOINT_FILE, STAGING_PREFIX};
 
 const MANIFEST_FILE: &str = "MANIFEST.json";
+/// What the fields of the index in this snapshot mean. In every backup, and in
+/// a local snapshot only when the index in it was rebuilt under a new schema.
+pub const SCHEMA_FILE: &str = "schema.json";
 const FORMAT_VERSION: u32 = 1;
 
 /// The live, in-use directory of each store. These are **scratch**: a boot
@@ -235,7 +238,7 @@ impl LocalSnapshotter {
     /// staging directory left by an interrupted snapshot.
     pub fn prune(&self) -> Result<usize> {
         let _swept = self.backend.clean_staging()?;
-        let ids = self.backend.list()?;
+        let ids = self.oldest_first()?;
         if ids.len() <= self.retain {
             return Ok(0);
         }
@@ -269,6 +272,111 @@ impl LocalSnapshotter {
         }
     }
 
+    /// Take a snapshot of a rebuilt index in place of the live one, with the
+    /// counters and documents as they are, and `schema` beside it.
+    ///
+    /// Publishing it is one rename, so a crash leaves the old index or the new
+    /// one. The schema is in the snapshot because the index cannot be opened
+    /// without it, and the two must not be able to come apart.
+    pub fn snapshot_rebuilt(
+        &self,
+        index: &dyn IndexSink,
+        schema: &wagon_core::IndexSchema,
+    ) -> Result<String> {
+        self.take(&Checkpoint::default(), index, Some(schema))
+    }
+
+    /// What the newest snapshot covers, and the schema it carries, if any.
+    pub fn newest(&self) -> Result<Option<(Checkpoint, Option<wagon_core::IndexSchema>)>> {
+        let Some(id) = self.oldest_first()?.pop() else {
+            return Ok(None);
+        };
+        let schema = match self.backend.local_path(&id) {
+            Some(dir) if dir.join(SCHEMA_FILE).exists() => {
+                let bytes = std::fs::read(dir.join(SCHEMA_FILE))?;
+                Some(serde_json::from_slice(&bytes).map_err(|e| {
+                    WagonError::Storage(format!("snapshot {id}: unreadable schema: {e}"))
+                })?)
+            }
+            _ => None,
+        };
+        Ok(Some((self.checkpoint_of(&id)?, schema)))
+    }
+
+    fn take(
+        &self,
+        checkpoint: &Checkpoint,
+        index: &dyn IndexSink,
+        schema: Option<&wagon_core::IndexSchema>,
+    ) -> Result<String> {
+        let _serialised = self.taking.lock();
+
+        self.backend.clean_staging()?;
+        let seq = self.next_seq()?;
+        let id = format!("snap-{seq:020}-{:013}", wagon_ingest::now_ms());
+        let staging = self.backend.staging_dir(&id)?;
+
+        let built = (|| -> Result<Checkpoint> {
+            let cp = self.freeze_into(&staging, checkpoint, index)?;
+            fsutil::atomic_write(
+                &staging.join(MANIFEST_FILE),
+                &serde_json::to_vec_pretty(&Manifest {
+                    format_version: FORMAT_VERSION,
+                    id: id.clone(),
+                    taken_at: cp.taken_at,
+                    dirs: vec!["index".into(), "counters".into(), "docs".into()],
+                })
+                .map_err(|e| WagonError::Internal(e.to_string()))?,
+            )?;
+            if let Some(schema) = schema {
+                fsutil::atomic_write(
+                    &staging.join(SCHEMA_FILE),
+                    &serde_json::to_vec_pretty(schema)
+                        .map_err(|e| WagonError::Internal(e.to_string()))?,
+                )?;
+            }
+            // Written last inside the staging directory, mirroring the rule the
+            // object-storage backend will have to follow explicitly: the
+            // checkpoint is what marks a snapshot complete.
+            fsutil::atomic_write(
+                &staging.join(CHECKPOINT_FILE),
+                &serde_json::to_vec_pretty(&cp).map_err(|e| WagonError::Internal(e.to_string()))?,
+            )?;
+            Ok(cp)
+        })();
+
+        let cp = match built {
+            Ok(cp) => cp,
+            Err(e) => {
+                // Leave nothing half-built behind; the previous snapshot is
+                // untouched either way because we never wrote outside staging.
+                let _ = self.backend.clean_staging();
+                return Err(e);
+            }
+        };
+
+        self.backend.publish(&id, &staging)?;
+
+        // Only now is the log below this offset disposable. Marking it before
+        // the publish would let the writer release WAL segments covered by a
+        // snapshot that does not exist yet.
+        let stores = self.stores()?;
+        for gate in &stores.gates {
+            if let Some(offset) = cp.offsets.get(gate.source()) {
+                gate.set_durable(*offset);
+            }
+        }
+        *self.last.lock() = Some(cp.clone());
+
+        self.taken.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            id = %id, offsets = ?cp.offsets, backend = %self.backend.describe(),
+            "snapshot published"
+        );
+        self.prune()?;
+        Ok(id)
+    }
+
     fn stores(&self) -> Result<&SnapshotStores> {
         self.stores.as_ref().ok_or_else(|| {
             WagonError::Internal(
@@ -276,6 +384,20 @@ impl LocalSnapshotter {
                     .into(),
             )
         })
+    }
+
+    /// Every snapshot here, in the order they were made.
+    ///
+    /// The ids this type gives out sort that way. Anything else in the
+    /// directory was put there, by restoring a backup or by fetching what a
+    /// leader published, before this node took a snapshot of its own on top of
+    /// it. Sorted by name alone, a backup called `weekly` is newer than every
+    /// `snap-...` that follows it: each restart would go back to the backup,
+    /// and each prune would delete the snapshots since.
+    fn oldest_first(&self) -> Result<Vec<String>> {
+        let mut ids = self.backend.list()?;
+        ids.sort_by_key(|id| parse_seq(id).is_some());
+        Ok(ids)
     }
 
     /// Next sequence number, one past the highest already published. Sequence
@@ -293,7 +415,12 @@ impl LocalSnapshotter {
     }
 
     /// Steps 1-3 of the module docs: everything that happens under the gate.
-    fn freeze_into(&self, staging: &Path, caller: &Checkpoint) -> Result<Checkpoint> {
+    fn freeze_into(
+        &self,
+        staging: &Path,
+        caller: &Checkpoint,
+        index: &dyn IndexSink,
+    ) -> Result<Checkpoint> {
         let stores = self.stores()?;
         let index_dir = staging.join("index");
         let counters_dir = staging.join("counters");
@@ -312,8 +439,8 @@ impl LocalSnapshotter {
         //     capture an index older than the offsets we are about to record.
         //     After that the three stores can be written in any order, because
         //     nothing can change while the gates are held.
-        stores.index.commit()?;
-        stores.index.persist(&index_dir)?;
+        index.commit()?;
+        index.persist(&index_dir)?;
         stores.counters.persist(&counters_dir)?;
         // Skipped when the document store is a cache over the index: the
         // index is in this same snapshot and carries every document's body
@@ -366,66 +493,9 @@ impl Snapshotter for LocalSnapshotter {
     ///
     /// Returns the snapshot id.
     fn snapshot(&self, checkpoint: &Checkpoint) -> Result<String> {
-        let _serialised = self.taking.lock();
-        self.stores()?; // fail before creating anything
-
-        self.backend.clean_staging()?;
-        let seq = self.next_seq()?;
-        let id = format!("snap-{seq:020}-{:013}", wagon_ingest::now_ms());
-        let staging = self.backend.staging_dir(&id)?;
-
-        let built = (|| -> Result<Checkpoint> {
-            let cp = self.freeze_into(&staging, checkpoint)?;
-            fsutil::atomic_write(
-                &staging.join(MANIFEST_FILE),
-                &serde_json::to_vec_pretty(&Manifest {
-                    format_version: FORMAT_VERSION,
-                    id: id.clone(),
-                    taken_at: cp.taken_at,
-                    dirs: vec!["index".into(), "counters".into(), "docs".into()],
-                })
-                .map_err(|e| WagonError::Internal(e.to_string()))?,
-            )?;
-            // Written last inside the staging directory, mirroring the rule the
-            // object-storage backend will have to follow explicitly: the
-            // checkpoint is what marks a snapshot complete.
-            fsutil::atomic_write(
-                &staging.join(CHECKPOINT_FILE),
-                &serde_json::to_vec_pretty(&cp).map_err(|e| WagonError::Internal(e.to_string()))?,
-            )?;
-            Ok(cp)
-        })();
-
-        let cp = match built {
-            Ok(cp) => cp,
-            Err(e) => {
-                // Leave nothing half-built behind; the previous snapshot is
-                // untouched either way because we never wrote outside staging.
-                let _ = self.backend.clean_staging();
-                return Err(e);
-            }
-        };
-
-        self.backend.publish(&id, &staging)?;
-
-        // Only now is the log below this offset disposable. Marking it before
-        // the publish would let the writer release WAL segments covered by a
-        // snapshot that does not exist yet.
-        let stores = self.stores()?;
-        for gate in &stores.gates {
-            if let Some(offset) = cp.offsets.get(gate.source()) {
-                gate.set_durable(*offset);
-            }
-        }
-        *self.last.lock() = Some(cp.clone());
-
-        self.taken.fetch_add(1, Ordering::Relaxed);
-        tracing::info!(
-            id = %id, offsets = ?cp.offsets, backend = %self.backend.describe(),
-            "snapshot published"
-        );
-        self.prune()?;
-        Ok(id)
+        // Fails before creating anything when there is nothing to snapshot.
+        let index = self.stores()?.index.clone();
+        self.take(checkpoint, index.as_ref(), None)
     }
 
     /// Restore the newest snapshot over the live store directories and return
@@ -440,7 +510,7 @@ impl Snapshotter for LocalSnapshotter {
     /// `Ok(None)` means there is no snapshot: a cold start, which replays the
     /// whole log from offset 0.
     fn restore_latest(&self) -> Result<Option<Checkpoint>> {
-        let Some(id) = self.backend.list()?.pop() else {
+        let Some(id) = self.oldest_first()?.pop() else {
             tracing::info!("no snapshot to restore; starting from an empty index");
             return Ok(None);
         };
@@ -487,7 +557,7 @@ impl Snapshotter for LocalSnapshotter {
     }
 
     fn list(&self) -> Result<Vec<String>> {
-        self.backend.list()
+        self.oldest_first()
     }
 }
 

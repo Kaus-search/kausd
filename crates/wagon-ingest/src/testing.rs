@@ -205,10 +205,10 @@ impl IndexSink for RecordingIndex {
         Ok(())
     }
 
-    fn delete_by_query(&self, _query: &Query) -> Result<()> {
+    fn delete_by_query(&self, _query: &Query, _now_ms: i64) -> Result<Vec<DocId>> {
         let mut log = self.log.lock();
         log.calls += 1;
-        Ok(())
+        Ok(Vec::new())
     }
 
     fn commit(&self) -> Result<()> {

@@ -10,6 +10,7 @@ pub mod doc;
 pub mod error;
 pub mod event;
 pub mod former_name;
+pub mod fsutil;
 pub mod limits;
 pub mod query;
 pub mod schema;
