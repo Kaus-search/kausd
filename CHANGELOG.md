@@ -44,6 +44,10 @@ write.
 
 **Otherwise:**
 
+- A snapshot copied the index directory while merges went on changing it. Now
+  and then it failed with "No such file or directory", and it could name a
+  segment it did not hold, which nobody would see before restoring it. It now
+  takes the files of one commit and nothing else.
 - An on-demand snapshot or backup of a sharded index released log that other
   shards still needed.
 - A restored backup whose name sorts after `snap-`, such as `weekly`, came back

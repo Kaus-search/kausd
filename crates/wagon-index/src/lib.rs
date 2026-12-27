@@ -17,7 +17,7 @@
 //! its whole life, whatever the writer does meanwhile.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -25,6 +25,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use parking_lot::{Condvar, Mutex, RwLock};
 use tantivy::collector::TopDocs;
+use tantivy::directory::{Directory, META_LOCK};
 use tantivy::query::TermQuery;
 use tantivy::schema::{IndexRecordOption, TantivyDocument};
 use tantivy::tokenizer::TokenizerManager;
@@ -162,6 +163,7 @@ pub struct WagonIndex {
 }
 
 struct Inner {
+    dir: PathBuf,
     schema: Arc<IndexSchema>,
     fields: Arc<FieldMap>,
     index: Index,
@@ -332,6 +334,7 @@ impl WagonIndex {
         });
 
         let inner = Arc::new(Inner {
+            dir: dir.to_path_buf(),
             schema,
             fields,
             index,
@@ -600,6 +603,57 @@ impl WagonIndex {
             return Ok(());
         }
         self.commit()
+    }
+
+    /// Commit, and put a copy of the committed index in `dir`.
+    ///
+    /// Copying the directory as it is listed would not do. Merges go on in the
+    /// background whoever else holds still, and each one replaces `meta.json`
+    /// and deletes segments: a file could be gone between being listed and
+    /// being copied, and, silently, `meta.json` could be copied after a merge
+    /// whose new segment was not there yet when the directory was listed.
+    pub fn persist(&self, dir: &Path) -> Result<()> {
+        self.commit()?;
+        std::fs::create_dir_all(dir)?;
+        let index = &self.inner.index;
+        // While these are held, the garbage collector leaves the segments they
+        // name alone. The lock is what it takes to decide, so it cannot be
+        // between reading the names and holding them.
+        let metas = {
+            let _lock = index
+                .directory()
+                .acquire_lock(&META_LOCK)
+                .map_err(|e| WagonError::Storage(format!("locking the index: {e}")))?;
+            index.load_metas().map_err(tv)?
+        };
+        let mut managed = vec![PathBuf::from("meta.json")];
+        for segment in &metas.segments {
+            for file in segment.list_files() {
+                // Named whether or not the segment has any deletes.
+                if segment.delete_opstamp().is_none()
+                    && file.extension().is_some_and(|ext| ext == "del")
+                {
+                    continue;
+                }
+                link_or_copy(&self.inner.dir.join(&file), &dir.join(&file))?;
+                managed.push(file);
+            }
+            let Some(graphs) = &self.inner.graphs else {
+                continue;
+            };
+            for graph in graphs.files_of(&segment.id().uuid_string()) {
+                match link_or_copy(&graph, &dir.join(graph.file_name().unwrap_or_default())) {
+                    // Swept after a merge, and it only makes a search faster.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    other => other?,
+                }
+            }
+        }
+        // Tantivy deletes only what is listed here, so a file left out would
+        // stay for as long as the restored index does.
+        std::fs::write(dir.join(".managed.json"), serde_json::to_vec(&managed)?)?;
+        std::fs::write(dir.join("meta.json"), serde_json::to_vec_pretty(&metas)?)?;
+        Ok(())
     }
 
     /// Stop writing, and let go of the directory.
@@ -1004,6 +1058,15 @@ impl IndexReader {
 /// What a write to an index that has been closed is told.
 fn closed() -> WagonError {
     WagonError::Internal("this index has been closed".into())
+}
+
+/// A segment's files are written once, so a link is as good as a copy, and a
+/// snapshot then costs only what changed since the last one.
+fn link_or_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
 }
 
 fn tv(e: tantivy::TantivyError) -> WagonError {

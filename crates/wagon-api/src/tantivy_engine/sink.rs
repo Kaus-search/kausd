@@ -49,13 +49,9 @@ pub struct EngineSink {
 }
 
 impl EngineSink {
-    pub fn new(
-        index: Arc<WagonIndex>,
-        dir: impl Into<std::path::PathBuf>,
-        docs: Arc<MemDocStore>,
-    ) -> Self {
+    pub fn new(index: Arc<WagonIndex>, docs: Arc<MemDocStore>) -> Self {
         EngineSink {
-            inner: WagonIndexSink::new(index, dir),
+            inner: WagonIndexSink::new(index),
             docs,
             replaying: std::sync::atomic::AtomicBool::new(true),
         }

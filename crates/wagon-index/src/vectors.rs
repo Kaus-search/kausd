@@ -308,6 +308,18 @@ impl VectorGraphs {
         }
     }
 
+    /// The finished graph files of one segment.
+    pub(crate) fn files_of(&self, segment: &str) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        entries
+            .map(|entry| entry.path())
+            .filter(|path| {
+                let name = path.file_name().and_then(|n| n.to_str());
+                name.and_then(segment_of) == Some(segment)
+            })
+            .collect()
+    }
+
     /// Where a segment's graph for a field lives.
     ///
     /// The field name goes in unescaped, which is safe for two reasons worth

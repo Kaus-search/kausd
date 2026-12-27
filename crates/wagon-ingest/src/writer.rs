@@ -145,21 +145,13 @@ pub trait IndexSink: Send + Sync {
 }
 
 /// Adapter from the trait above onto `wagon_index::WagonIndex`.
-///
-/// `dir` is the directory the index was opened on; `persist` copies it, which is
-/// safe only after a commit because Tantivy's segment files are immutable once
-/// written and `meta.json` is replaced atomically.
 pub struct WagonIndexSink {
     index: Arc<wagon_index::WagonIndex>,
-    dir: std::path::PathBuf,
 }
 
 impl WagonIndexSink {
-    pub fn new(index: Arc<wagon_index::WagonIndex>, dir: impl Into<std::path::PathBuf>) -> Self {
-        WagonIndexSink {
-            index,
-            dir: dir.into(),
-        }
+    pub fn new(index: Arc<wagon_index::WagonIndex>) -> Self {
+        WagonIndexSink { index }
     }
 
     pub fn index(&self) -> &Arc<wagon_index::WagonIndex> {
@@ -236,9 +228,7 @@ impl IndexSink for WagonIndexSink {
     }
 
     fn persist(&self, dir: &Path) -> Result<()> {
-        self.index.commit()?;
-        std::fs::create_dir_all(dir)?;
-        crate::fsutil::link_or_copy_dir_all(&self.dir, dir)
+        self.index.persist(dir)
     }
 }
 
