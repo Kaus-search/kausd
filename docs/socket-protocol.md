@@ -236,7 +236,9 @@ already answered stay answered; anything still outstanding will not be.
 When `wagond` is shutting down:
 
 1. The listener stops accepting. New connections are refused by the kernel.
-2. Requests already read are finished and their answers are written.
+2. Requests already read are finished and their answers are written. A
+   connection that is not done after 30 seconds, because its client does not
+   read, is closed.
 3. Every open connection gets a `kind = 2` frame with status 503 saying the
    node is going away, and is then closed.
 

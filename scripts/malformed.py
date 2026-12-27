@@ -6,6 +6,9 @@ removed, renamed or repeated, or is cut short. What it is answered does not
 matter as long as it is an answer: a 5xx, a connection closed without one, a
 panic in the log, or a server that is gone is a bug here and not in the request.
 
+One in four goes over the socket transport, where some have their frame spoiled
+as well. docs/socket-protocol.md says what a frame is.
+
     cargo build -p wagon-server        # a debug build also checks arithmetic
     python3 scripts/malformed.py                        # 30 seconds
     python3 scripts/malformed.py --seconds 600 --seed 7
@@ -17,6 +20,8 @@ import json
 import random
 import re
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -150,6 +155,39 @@ def spoil(rng, value):
     return copy.deepcopy(rng.choice(ODD))
 
 
+def a_frame(rng, method, path, body):
+    """The request as the socket transport has it, and whether it is a good one."""
+    def text(s):
+        return struct.pack(">H", len(s)) + s
+
+    body = (body or "").encode()
+    parts = [b"\x01\x00", struct.pack(">Q", 7), text(method.encode()), text(path.encode("utf8", "replace")),
+             struct.pack(">H", 1), text(b"content-type"), text(b"application/json"), struct.pack(">I", len(body)), body]
+    if rng.random() < 0.7:
+        payload = b"".join(parts)
+        return struct.pack(">I", len(payload)) + payload, True
+    at = rng.randrange(len(parts))
+    odd = bytes(rng.randrange(256) for _ in range(rng.choice([1, 2, 4, 9])))
+    parts[at] = rng.choice([b"", odd, parts[at] + odd, odd + parts[at], parts[at][:-1], b"\xff" * len(parts[at])])
+    payload = b"".join(parts)
+    length = rng.choice([len(payload)] * 3 + [0, 1, len(payload) - 1, len(payload) + 9, 2**26, 2**26 + 1, 2**32 - 1])
+    return struct.pack(">I", max(length, 0)) + payload, False
+
+
+def frames(data):
+    """The kind, id, status and body of each frame in `data`, all of which are whole."""
+    while data:
+        size, _, kind, one, status, headers = struct.unpack_from(">IBBQHH", data)
+        at = 18
+        for _ in range(headers * 2):
+            at += 2 + struct.unpack_from(">H", data, at)[0]
+        length, = struct.unpack_from(">I", data, at)
+        if at + 4 + length != size + 4 or len(data) < size + 4:
+            raise ValueError(f"a frame of {size} bytes has {length} from {at + 4} on")
+        yield kind, one, status, data[at + 4:at + 4 + length]
+        data = data[size + 4:]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--binary", type=Path, default=ROOT / "target/debug/wagond")
@@ -158,9 +196,10 @@ def main():
     args = p.parse_args()
     rng = random.Random(args.seed)
     top = Path(tempfile.mkdtemp(prefix="malformed-"))
-    port = free_ports(1)[0]
+    port, framed = free_ports(2)
     log = open(top / "log", "wb")
-    server = subprocess.Popen([str(args.binary), "--data-dir", str(top / "data"), "--addr", f"127.0.0.1:{port}"],
+    server = subprocess.Popen([str(args.binary), "--data-dir", str(top / "data"), "--addr", f"127.0.0.1:{port}",
+                               "--socket-addr", f"127.0.0.1:{framed}"],
                               stdout=log, stderr=log)
 
     def call(method, path, body=None):
@@ -171,6 +210,16 @@ def main():
             return answer.status, answer.read().decode("utf8", "replace")
         finally:
             connection.close()
+
+    def send(frame, good):
+        with socket.create_connection(("127.0.0.1", framed), timeout=30) as connection:
+            connection.sendall(frame)
+            connection.shutdown(socket.SHUT_WR)
+            data = b"".join(iter(lambda: connection.recv(1 << 16), b""))
+        answers = list(frames(data))
+        if good and [a[:2] for a in answers] != [(1, 7)]:
+            raise ValueError(f"a good frame got {answers}")
+        return max((a[2] for a in answers), default=400), str(answers)
 
     def fill():
         call("PUT", "/t", json.dumps(FIELDS))
@@ -204,8 +253,11 @@ def main():
                 path += ("&" if "?" in path else "?") + rng.choice(ODD_PARAMETERS)
             sent += 1
             try:
-                status, answer = call(method, path, text)
-            except (OSError, http.client.HTTPException) as e:
+                if rng.random() < 0.25:
+                    status, answer = send(*a_frame(rng, method, path, text))
+                else:
+                    status, answer = call(method, path, text)
+            except (OSError, ValueError, struct.error, http.client.HTTPException) as e:
                 status, answer = "no answer", repr(e)
             if status == "no answer" or status >= 500:
                 kind = f"{status} " + re.sub(r"\d+", "#", answer)[:120]

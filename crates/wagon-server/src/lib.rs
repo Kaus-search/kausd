@@ -239,6 +239,8 @@ pub struct Running {
     timers: Vec<JoinHandle<()>>,
     replicas: Arc<wagon_api::replicate::Replicas>,
     grace: Duration,
+    /// How long requests have to finish once the listeners have closed.
+    pub close_within: Duration,
 }
 
 impl Running {
@@ -389,7 +391,10 @@ pub async fn start(cfg: Config) -> Result<Running> {
             let shutdown = handle.clone();
             tokio::spawn(async move {
                 let _ = rx.await;
-                shutdown.graceful_shutdown(Some(grace));
+                // How long to wait is `Running::shutdown`'s to say. With a
+                // limit of its own here, and that the grace that has passed
+                // by now, requests were cut off in the middle.
+                shutdown.graceful_shutdown(None);
             });
             let server = tokio::spawn(async move {
                 axum_server::from_tcp(listener)
@@ -459,6 +464,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         timers,
         replicas,
         grace,
+        close_within: wagon_api::socket::CLOSE_WITHIN,
     })
 }
 
@@ -600,19 +606,29 @@ impl Running {
         }
 
         // Both listeners stop accepting at the same moment, and both let
-        // what they already took finish. The socket one is awaited first
-        // only because it is the one that can still be mid-request after
-        // its listener closes.
-        if let Some(socket) = self.socket {
-            socket.shutdown().await;
-        }
-
+        // what they already took finish.
         let _ = self.shutdown.send(());
-        match self.server.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::error!(error = %e, "server exited with an error"),
-            Err(e) => tracing::error!(error = %e, "server task failed"),
-        }
+        let mut server = self.server;
+        let served = async {
+            // A client that sends half a request, or does not read its answer,
+            // never finishes. Waiting for it is waiting to be killed, without
+            // the commit and the snapshot below.
+            match tokio::time::timeout(self.close_within, &mut server).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => tracing::error!(error = %e, "server exited with an error"),
+                Ok(Err(e)) => tracing::error!(error = %e, "server task failed"),
+                Err(_) => {
+                    tracing::warn!("connections did not finish in time; leaving them");
+                    server.abort();
+                }
+            }
+        };
+        let framed = async {
+            if let Some(socket) = self.socket {
+                socket.shutdown().await;
+            }
+        };
+        tokio::join!(served, framed);
         for t in self.timers {
             t.abort();
         }

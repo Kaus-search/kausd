@@ -312,3 +312,30 @@ async fn a_client_ca_bundle_that_is_not_a_certificate_stops_the_server_starting(
     };
     assert!(format!("{e:#}").contains("no CERTIFICATE block"), "{e:#}");
 }
+
+/// With TLS the grace that had already passed was the limit as well, so what
+/// was running when the listener closed was cut off without an answer.
+#[tokio::test]
+async fn a_shutdown_lets_a_request_over_tls_finish() {
+    let pki = Pki::new();
+    let dir = tempfile::tempdir().unwrap();
+    let running = serve(dir.path(), &pki, None, None).await;
+    let client = client(&pki, None);
+    let url = format!("https://127.0.0.1:{}/v1/indices/t", running.addr.port());
+    let schema = serde_json::json!({"commit_interval_ms": 1500, "fields": [
+        {"name": "id", "type": "keyword"}, {"name": "title", "type": "text"}]});
+    let made = client.put(&url).json(&schema).send().await.unwrap();
+    assert_eq!(made.status(), 201);
+
+    // Answered when the next commit comes.
+    let doc = serde_json::json!({"id": "1", "title": "red"});
+    let write = client
+        .post(format!("{url}/_doc?refresh=wait_for"))
+        .json(&doc);
+    let write = tokio::spawn(write.send());
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!write.is_finished(), "nothing was left to be cut off");
+    running.shutdown().await.unwrap();
+    let answer = write.await.unwrap().expect("the request was cut off");
+    assert_eq!(answer.status(), 201);
+}

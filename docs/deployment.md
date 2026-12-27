@@ -357,8 +357,9 @@ terminationGracePeriodSeconds: 120   # final commit and snapshot
 
 The two drain settings stack: the `preStop` sleep delays SIGTERM so endpoint
 removal propagates, and `shutdownGraceMs` keeps serving after it so anything
-still pointing at the pod sees `/readyz` go red. Then the grace period gives
-the writer time to finish an in-flight commit and write a final snapshot.
+still pointing at the pod sees `/readyz` go red. Then the listeners close, and
+requests that are running have up to 30 seconds to finish. What is left of the
+grace period gives the writer time to finish an in-flight commit and write a final snapshot.
 
 Too short a grace period is **not data loss** — the WAL is already on disk, and
 the replica replays on the way back up. It just makes the next start slower.
