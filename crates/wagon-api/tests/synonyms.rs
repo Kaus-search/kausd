@@ -130,6 +130,8 @@ impl Fixture {
             operator: None,
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         })
     }
 }
@@ -190,6 +192,7 @@ fn a_phrase_does_not_expand_through_the_engine_either() {
             text: "notebook case".into(),
             slop: 0,
             boost: None,
+            options: Default::default(),
         }),
         ["2"],
         "a quoted phrase means its words"

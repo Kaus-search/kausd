@@ -390,6 +390,8 @@ fn matching(field: &str, text: &str) -> Query {
         operator: None,
         fuzziness: None,
         boost: None,
+        minimum_should_match: None,
+        options: Default::default(),
     }
 }
 
@@ -635,6 +637,8 @@ fn match_operator_and_versus_or() {
         operator: Some("and".into()),
         fuzziness: None,
         boost: None,
+        minimum_should_match: None,
+        options: Default::default(),
     };
     assert!(f.ids(&and).is_empty());
 
@@ -644,6 +648,8 @@ fn match_operator_and_versus_or() {
         operator: Some("AND".into()),
         fuzziness: None,
         boost: None,
+        minimum_should_match: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&and_both), ids(&["1", "2"]));
 }
@@ -658,6 +664,8 @@ fn bad_operator_is_a_query_error() {
             operator: Some("xor".into()),
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         })
         .unwrap_err();
     assert!(matches!(err, WagonError::Query(_)), "{err:?}");
@@ -682,6 +690,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&should), ids(&["1", "2", "4"]));
 
@@ -691,6 +703,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: Some(0.3),
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&dismax), ids(&["1", "2", "4"]));
 
@@ -710,6 +726,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&keyword_side), ids(&["4"]));
 
@@ -723,6 +743,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     let boosted = Query::MultiMatch {
         fields: vec![FieldBoost {
@@ -733,6 +757,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     assert!((f.score_of(&boosted, "1") - f.score_of(&plain, "1") * 4.0).abs() < 1e-4);
 
@@ -745,6 +773,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
         operator: None,
         fuzziness: None,
         tie_breaker: Some(5.0),
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     // One field short-circuits before the tie-breaker check; two do not.
     let bad_two = match bad {
@@ -769,6 +801,10 @@ fn multi_match_combines_fields_with_and_without_a_tie_breaker() {
             operator,
             fuzziness,
             tie_breaker,
+            minimum_should_match: None,
+            kind: Default::default(),
+            slop: 0,
+            options: Default::default(),
         },
         _ => unreachable!(),
     };
@@ -783,6 +819,7 @@ fn phrase_respects_order_and_slop() {
         text: "quick brown".into(),
         slop: 0,
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&exact), ids(&["1", "2"]));
 
@@ -791,6 +828,7 @@ fn phrase_respects_order_and_slop() {
         text: "quick fox".into(),
         slop: 0,
         boost: None,
+        options: Default::default(),
     };
     assert!(f.ids(&gapped).is_empty());
 
@@ -799,6 +837,7 @@ fn phrase_respects_order_and_slop() {
         text: "quick fox".into(),
         slop: 2,
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&slopped), ids(&["1"]));
 
@@ -808,6 +847,7 @@ fn phrase_respects_order_and_slop() {
         text: "lazy".into(),
         slop: 0,
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&single), ids(&["3"]));
 
@@ -818,6 +858,7 @@ fn phrase_respects_order_and_slop() {
         text: "Alpha".into(),
         slop: 0,
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&keyword), ids(&["1"]));
 
@@ -827,6 +868,7 @@ fn phrase_respects_order_and_slop() {
         text: "quick brown".into(),
         slop: 0,
         boost: None,
+        options: Default::default(),
     };
     assert!(matches!(
         f.compile(&unpositioned),
@@ -836,6 +878,7 @@ fn phrase_respects_order_and_slop() {
         field: "nopos".into(),
         text: "quick bro".into(),
         boost: None,
+        options: Default::default(),
     };
     assert!(matches!(
         f.compile(&unpositioned_prefix),
@@ -850,6 +893,7 @@ fn phrase_prefix_on_a_plain_text_field() {
         field: "title".into(),
         text: "quick bro".into(),
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&typed), ids(&["1", "2"]));
 
@@ -858,6 +902,7 @@ fn phrase_prefix_on_a_plain_text_field() {
         field: "title".into(),
         text: "boo".into(),
         boost: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&first_word), ids(&["4", "5", "6"]));
 
@@ -866,6 +911,7 @@ fn phrase_prefix_on_a_plain_text_field() {
         field: "title".into(),
         text: "quack bro".into(),
         boost: None,
+        options: Default::default(),
     };
     assert!(f.ids(&wrong).is_empty());
 }
@@ -877,6 +923,7 @@ fn phrase_prefix_routes_through_the_search_as_you_type_subfields() {
         field: "sayt".into(),
         text: text.into(),
         boost: None,
+        options: Default::default(),
     };
 
     // One token: the whole query is a prefix, matched against `._prefix`.
@@ -1131,6 +1178,7 @@ fn fuzziness_tiers_by_term_length() {
         value: value.into(),
         fuzziness: auto,
         transpositions: None,
+        prefix_length: 0,
     };
 
     // 4 characters: 0 edits, so a typo finds nothing even though "book" exists.
@@ -1164,6 +1212,7 @@ fn fuzziness_tiers_by_term_length() {
         value: "bo0k".into(),
         fuzziness: Some(Fuzziness::Exact(1)),
         transpositions: None,
+        prefix_length: 0,
     };
     assert_eq!(f.ids(&forced), ids(&["5"]));
 
@@ -1173,6 +1222,7 @@ fn fuzziness_tiers_by_term_length() {
         value: "10".into(),
         fuzziness: None,
         transpositions: None,
+        prefix_length: 0,
     };
     assert!(matches!(f.compile(&numeric), Err(WagonError::Query(_))));
 }
@@ -1187,6 +1237,8 @@ fn match_applies_fuzziness_per_token() {
         operator: None,
         fuzziness: Some(Fuzziness::default()),
         boost: None,
+        minimum_should_match: None,
+        options: Default::default(),
     };
     assert_eq!(f.ids(&query), ids(&["1", "2", "4"]));
 }
@@ -1391,6 +1443,10 @@ fn a_wildcard_field_expands_against_the_schema() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     let spelled_out = Query::MultiMatch {
         fields: ["title", "nopos", "sayt"]
@@ -1404,6 +1460,10 @@ fn a_wildcard_field_expands_against_the_schema() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     let mut a = f.ids(&pattern);
     let mut b = f.ids(&spelled_out);
@@ -1428,6 +1488,10 @@ fn a_wildcard_matching_no_field_is_an_error() {
         operator: None,
         fuzziness: None,
         tie_breaker: None,
+        minimum_should_match: None,
+        kind: Default::default(),
+        slop: 0,
+        options: Default::default(),
     };
     let err = f.compile(&query).expect_err("should not have compiled");
     let msg = err.to_string();
@@ -1641,6 +1705,8 @@ fn every_variant_compiles_and_runs() {
             operator: None,
             fuzziness: None,
             boost: Some(2.0),
+            minimum_should_match: None,
+            options: Default::default(),
         },
         Query::MultiMatch {
             fields: vec![FieldBoost {
@@ -1651,22 +1717,29 @@ fn every_variant_compiles_and_runs() {
             operator: None,
             fuzziness: None,
             tie_breaker: Some(0.2),
+            minimum_should_match: None,
+            kind: Default::default(),
+            slop: 0,
+            options: Default::default(),
         },
         Query::Phrase {
             field: "title".into(),
             text: "quick brown".into(),
             slop: 1,
             boost: None,
+            options: Default::default(),
         },
         Query::PhrasePrefix {
             field: "title".into(),
             text: "quick bro".into(),
             boost: None,
+            options: Default::default(),
         },
         Query::PhrasePrefix {
             field: "sayt".into(),
             text: "quick bro".into(),
             boost: None,
+            options: Default::default(),
         },
         Query::Prefix {
             field: "tag".into(),
@@ -1678,6 +1751,7 @@ fn every_variant_compiles_and_runs() {
             value: "booking".into(),
             fuzziness: None,
             transpositions: Some(false),
+            prefix_length: 0,
         },
         Query::Regexp {
             field: "tag".into(),
@@ -1779,6 +1853,8 @@ mod highlighting {
             operator: None,
             fuzziness: None,
             boost: None,
+            minimum_should_match: None,
+            options: Default::default(),
         }
     }
 

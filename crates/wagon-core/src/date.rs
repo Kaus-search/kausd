@@ -18,65 +18,145 @@ fn bad(msg: impl Into<String>) -> WagonError {
     WagonError::Query(msg.into())
 }
 
-/// `YYYY-MM-DD`, optionally `THH:MM[:SS[.sss]]`, optionally `Z`.
-///
-/// Offsets other than `Z` are refused rather than ignored: reading `+05:30` as
-/// UTC would move the instant by five and a half hours and look like it worked.
+/// How much of an instant was written out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precision {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Milli,
+}
+
+/// An ISO 8601 date or date-time, as written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsoInstant {
+    /// The first millisecond it covers, on the clock it was written for.
+    pub local_ms: i64,
+    /// How far that clock is ahead of UTC, where the text says.
+    pub offset_ms: Option<i64>,
+    precision: Precision,
+}
+
+impl IsoInstant {
+    /// The last millisecond it covers: `2024-01-31` ends a millisecond before
+    /// February begins, and `2024` a millisecond before 2025 does.
+    pub fn local_end_ms(&self) -> i64 {
+        let at = self.local_ms;
+        let next = match self.precision {
+            Precision::Year => add_months(at, 12),
+            Precision::Month => add_months(at, 1),
+            Precision::Day => at + MS_DAY,
+            Precision::Hour => at + 3_600_000,
+            Precision::Minute => at + 60_000,
+            Precision::Second => at + 1000,
+            Precision::Milli => at + 1,
+        };
+        next - 1
+    }
+}
+
+/// Epoch milliseconds for `YYYY-MM-DD`, optionally `THH:MM[:SS[.sss]]`, and
+/// optionally `Z` or an offset such as `+05:30`. UTC where it does not say.
 pub fn parse_iso_millis(s: &str) -> Result<i64> {
+    let at = parse_iso(s)?;
+    Ok(at.local_ms - at.offset_ms.unwrap_or(0))
+}
+
+/// Read an instant and keep what [`parse_iso_millis`] has no use for.
+pub fn parse_iso(s: &str) -> Result<IsoInstant> {
     let s = s.trim();
     let (date, rest) = s.split_once(['T', ' ']).unwrap_or((s, ""));
     let mut parts = date.split('-');
     let y: i64 = num(parts.next(), "year", s)?;
-    let mo: i64 = parts
-        .next()
-        .map(|p| num(Some(p), "month", s))
-        .transpose()?
-        .unwrap_or(1);
-    let d: i64 = parts
-        .next()
-        .map(|p| num(Some(p), "day", s))
-        .transpose()?
-        .unwrap_or(1);
+    let mo = parts.next().map(|p| num(Some(p), "month", s)).transpose()?;
+    let d = parts.next().map(|p| num(Some(p), "day", s)).transpose()?;
     if parts.next().is_some() {
         return Err(bad(format!("cannot read {s:?} as a date")));
     }
-
-    let rest = rest.trim_end_matches('Z');
-    if rest.contains('+') || rest.matches('-').count() > 0 {
-        return Err(bad(format!(
-            "{s:?} carries a time zone offset. Wagon dates are UTC epoch \
-             milliseconds; convert the value before sending it"
-        )));
-    }
-    let mut t = rest.split(':');
-    let h: i64 = t
-        .next()
-        .filter(|p| !p.is_empty())
-        .map(|p| num(Some(p), "hour", s))
-        .transpose()?
-        .unwrap_or(0);
-    let mi: i64 = t
-        .next()
-        .map(|p| num(Some(p), "minute", s))
-        .transpose()?
-        .unwrap_or(0);
-    let (sec, milli) = match t.next() {
-        Some(p) => match p.split_once('.') {
-            Some((whole, frac)) => {
-                let frac: String = frac.chars().take(3).collect();
-                let scale = 10i64.pow(3 - frac.len() as u32);
-                (
-                    num(Some(whole), "second", s)?,
-                    num(Some(&frac), "millisecond", s)? * scale,
-                )
-            }
-            None => (num(Some(p), "second", s)?, 0),
-        },
-        None => (0, 0),
+    let mut precision = match (mo, d) {
+        (None, _) => Precision::Year,
+        (_, None) => Precision::Month,
+        _ => Precision::Day,
     };
+    let (mo, d) = (mo.unwrap_or(1), d.unwrap_or(1));
+
+    let (time, offset_ms) = match rest.find(['Z', '+', '-']) {
+        None => (rest, None),
+        Some(at) => {
+            let (time, zone) = rest.split_at(at);
+            let offset = parse_offset(zone)
+                .ok_or_else(|| bad(format!("cannot read the time zone {zone:?} in {s:?}")))?;
+            (time, Some(offset))
+        }
+    };
+    let mut t = time.trim().split(':');
+    let (mut h, mut mi, mut sec, mut milli) = (0, 0, 0, 0);
+    if let Some(p) = t.next().filter(|p| !p.is_empty()) {
+        h = num(Some(p), "hour", s)?;
+        precision = Precision::Hour;
+    }
+    if let Some(p) = t.next() {
+        mi = num(Some(p), "minute", s)?;
+        precision = Precision::Minute;
+    }
+    if let Some(p) = t.next() {
+        let (whole, frac) = p.split_once('.').map_or((p, None), |(w, f)| (w, Some(f)));
+        sec = num(Some(whole), "second", s)?;
+        precision = Precision::Second;
+        if let Some(frac) = frac {
+            let frac: String = frac.chars().take(3).collect();
+            let scale = 10i64.pow(3 - frac.chars().count() as u32);
+            milli = num(Some(&frac), "millisecond", s)? * scale;
+            precision = Precision::Milli;
+        }
+    }
+    if t.next().is_some() {
+        return Err(bad(format!("cannot read {s:?} as a date")));
+    }
+    // Arithmetic would take 31 February and hand back 2 March. A leap second
+    // is let through, as the first moment of the minute after it.
+    if !(1..=12).contains(&mo)
+        || !(1..=days_in_month(y, mo)).contains(&d)
+        || !(0..=24).contains(&h)
+        || !(0..60).contains(&mi)
+        || !(0..=60).contains(&sec)
+    {
+        return Err(bad(format!("{s:?} is not a date that exists")));
+    }
 
     let days = days_from_civil(y, mo, d);
-    Ok(((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + milli)
+    Ok(IsoInstant {
+        local_ms: ((days * 24 + h) * 60 + mi) * 60_000 + sec * 1000 + milli,
+        offset_ms,
+        precision,
+    })
+}
+
+/// `Z`, `+05`, `+0530` or `-05:30`, in milliseconds ahead of UTC.
+pub fn parse_offset(zone: &str) -> Option<i64> {
+    let zone = zone.trim();
+    if zone == "Z" {
+        return Some(0);
+    }
+    let (sign, rest) = match zone.split_at_checked(1)? {
+        ("+", rest) => (1, rest),
+        ("-", rest) => (-1, rest),
+        _ => return None,
+    };
+    let (h, m) = match rest.split_once(':') {
+        Some(parts) => parts,
+        None if rest.len() == 4 => rest.split_at_checked(2)?,
+        None => (rest, "00"),
+    };
+    let two = |s: &str| {
+        let digits = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| s.parse::<i64>().ok()).flatten()
+    };
+    let (h, m) = (two(h)?, two(m)?);
+    (h <= 18 && m < 60).then_some(sign * (h * 60 + m) * 60_000)
 }
 
 fn num(part: Option<&str>, what: &str, whole: &str) -> Result<i64> {

@@ -3,10 +3,11 @@
 use std::ops::Bound;
 
 use tantivy::query::{
-    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, ExistsQuery, FuzzyTermQuery, Occur,
-    Query as TQuery, RangeQuery, RegexQuery, TermQuery,
+    AllQuery, BooleanQuery, ConstScoreQuery, EmptyQuery, ExistsQuery, Occur, Query as TQuery,
+    RangeQuery, RegexQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Term};
+use tantivy::DateTime;
 use wagon_core::query::Query;
 use wagon_core::schema::{FieldDef, FieldType};
 use wagon_core::{Result, Value, WagonError};
@@ -14,14 +15,14 @@ use wagon_expr::Expr;
 
 use wagon_index::SubField;
 
-use crate::coerce::term_for;
+use crate::coerce::{term_for, to_millis};
 use crate::ctx::QueryCtx;
 use crate::patterns::{check_pattern_len, prefix_to_regex, wildcard_to_regex};
 use crate::script::{ScriptQuery, ScriptRuntime};
 use crate::terms_bitmap::{TermsBitmapQuery, TERMS_BITMAP_THRESHOLD};
 use crate::text::{
     apply_boost, compile_match, compile_match_bool_prefix, compile_multi_match, compile_phrase,
-    compile_phrase_prefix,
+    compile_phrase_prefix, Words,
 };
 
 /// Compile a Wagon query into a Tantivy query against one index.
@@ -119,40 +120,52 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
             operator,
             fuzziness,
             boost,
-        } => compile_match(
-            ctx,
-            field,
-            text,
-            operator.as_deref(),
-            fuzziness.as_ref(),
-            *boost,
-        ),
+            minimum_should_match,
+            options,
+        } => {
+            let words = Words {
+                operator: operator.as_deref(),
+                fuzziness: fuzziness.as_ref(),
+                minimum: minimum_should_match.as_ref(),
+                options,
+            };
+            compile_match(ctx, field, text, &words, *boost)
+        }
 
         Query::MultiMatch {
             fields,
             text,
+            kind,
+            slop,
             operator,
             fuzziness,
             tie_breaker,
-        } => compile_multi_match(
-            ctx,
-            fields,
-            text,
-            operator.as_deref(),
-            fuzziness.as_ref(),
-            *tie_breaker,
-        ),
+            minimum_should_match,
+            options,
+        } => {
+            let words = Words {
+                operator: operator.as_deref(),
+                fuzziness: fuzziness.as_ref(),
+                minimum: minimum_should_match.as_ref(),
+                options,
+            };
+            compile_multi_match(ctx, fields, text, *kind, *slop, &words, *tie_breaker)
+        }
 
         Query::Phrase {
             field,
             text,
             slop,
             boost,
-        } => compile_phrase(ctx, field, text, *slop, *boost),
+            options,
+        } => compile_phrase(ctx, field, text, *slop, options, *boost),
 
-        Query::PhrasePrefix { field, text, boost } => {
-            compile_phrase_prefix(ctx, field, text, *boost)
-        }
+        Query::PhrasePrefix {
+            field,
+            text,
+            boost,
+            options,
+        } => compile_phrase_prefix(ctx, field, text, options, *boost),
         Query::MatchBoolPrefix {
             field,
             text,
@@ -160,15 +173,16 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
             fuzziness,
             minimum_should_match,
             boost,
-        } => compile_match_bool_prefix(
-            ctx,
-            field,
-            text,
-            operator.as_deref(),
-            fuzziness.as_ref(),
-            *minimum_should_match,
-            *boost,
-        ),
+            options,
+        } => {
+            let words = Words {
+                operator: operator.as_deref(),
+                fuzziness: fuzziness.as_ref(),
+                minimum: minimum_should_match.as_ref(),
+                options,
+            };
+            compile_match_bool_prefix(ctx, field, text, &words, *boost)
+        }
         Query::DisMax {
             queries,
             tie_breaker,
@@ -207,7 +221,15 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
             value,
             fuzziness,
             transpositions,
-        } => compile_fuzzy(ctx, field, value, fuzziness.as_ref(), *transpositions),
+            prefix_length,
+        } => compile_fuzzy(
+            ctx,
+            field,
+            value,
+            fuzziness.as_ref(),
+            *transpositions,
+            *prefix_length,
+        ),
 
         Query::Regexp {
             field,
@@ -364,14 +386,24 @@ fn compile_range(
             "range on {field} sets both lte and lt"
         )));
     }
+    // The inverted index holds dates to the second and the column to the
+    // millisecond. A range over a fast field reads the column, and a bound cut
+    // to the second would leave out the last second of a day.
+    let bound = |v: &Value| match def.ftype {
+        FieldType::Date if def.fast => Ok(Term::from_field_date(
+            handle,
+            DateTime::from_timestamp_millis(to_millis(v)?),
+        )),
+        _ => term_for(handle, def, v),
+    };
     let lower = match (gte, gt) {
-        (Some(v), _) => Bound::Included(term_for(handle, def, v)?),
-        (_, Some(v)) => Bound::Excluded(term_for(handle, def, v)?),
+        (Some(v), _) => Bound::Included(bound(v)?),
+        (_, Some(v)) => Bound::Excluded(bound(v)?),
         _ => Bound::Unbounded,
     };
     let upper = match (lte, lt) {
-        (Some(v), _) => Bound::Included(term_for(handle, def, v)?),
-        (_, Some(v)) => Bound::Excluded(term_for(handle, def, v)?),
+        (Some(v), _) => Bound::Included(bound(v)?),
+        (_, Some(v)) => Bound::Excluded(bound(v)?),
         _ => Bound::Unbounded,
     };
     if matches!(lower, Bound::Unbounded) && matches!(upper, Bound::Unbounded) {
@@ -411,6 +443,7 @@ fn compile_fuzzy(
     value: &str,
     fuzziness: Option<&wagon_core::query::Fuzziness>,
     transpositions: Option<bool>,
+    prefix_length: u32,
 ) -> Result<Box<dyn TQuery>> {
     let (handle, def) = ctx.resolve(field)?;
     if !matches!(
@@ -427,15 +460,17 @@ fn compile_fuzzy(
     // 2 at or above. Counted in characters, not bytes, so Indic scripts tier the
     // same way Latin ones do.
     let distance = fuzziness.distance_for(value.chars().count());
-    let term = Term::from_field_text(handle, value);
     if distance == 0 {
+        let term = Term::from_field_text(handle, value);
         return Ok(Box::new(TermQuery::new(term, record_option(def))));
     }
-    Ok(Box::new(FuzzyTermQuery::new(
-        term,
+    Ok(crate::fuzzy::fuzzy_term(
+        handle,
+        value,
         distance,
         transpositions.unwrap_or(true),
-    )))
+        prefix_length,
+    ))
 }
 
 /// Which physical field a pattern query should run against.

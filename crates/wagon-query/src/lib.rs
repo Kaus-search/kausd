@@ -34,6 +34,7 @@
 mod coerce;
 mod compile;
 mod ctx;
+mod fuzzy;
 pub mod highlight;
 pub mod knn;
 mod patterns;

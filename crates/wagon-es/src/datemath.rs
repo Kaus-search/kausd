@@ -14,8 +14,9 @@
 //! silently moves a range by an hour, so the bound is passed in rather than
 //! assumed.
 //!
-//! Everything is UTC, which is also what Elasticsearch does unless a time zone
-//! is given, so there is no daylight saving to get wrong.
+//! Everything is UTC unless a `time_zone` is given, which is also what
+//! Elasticsearch does. Only fixed offsets are taken, so there is no daylight
+//! saving to get wrong.
 
 use wagon_core::date::{add_months, civil_from_days};
 use wagon_core::{Result, WagonError};
@@ -36,18 +37,27 @@ pub enum Bound {
 /// does, and what stops two bounds of the same range disagreeing about when
 /// "now" was.
 pub fn resolve(expr: &str, now_ms: i64, bound: Bound) -> Result<i64> {
+    resolve_in(expr, now_ms, bound, 0)
+}
+
+/// The same, on a clock `offset_ms` ahead of UTC.
+///
+/// The offset says which clock a date without a zone of its own was written
+/// for, and where a day rounded with `/d` starts. `now` is an instant and is
+/// the same one everywhere.
+pub fn resolve_in(expr: &str, now_ms: i64, bound: Bound, offset_ms: i64) -> Result<i64> {
     let expr = expr.trim();
 
     // `<anchor>||<math>`, or a bare anchor, or `now<math>`.
-    let (anchor, math) = match expr.split_once("||") {
-        Some((a, m)) => (parse_anchor(a)?, m),
+    let (local, math) = match expr.split_once("||") {
+        Some((a, m)) => (anchor(a, Bound::Lower, offset_ms)?, m),
         None => match expr.strip_prefix("now") {
-            Some(rest) => (now_ms, rest),
-            None => (parse_anchor(expr)?, ""),
+            Some(rest) => (now_ms + offset_ms, rest),
+            None => (anchor(expr, bound, offset_ms)?, ""),
         },
     };
 
-    apply(anchor, math, bound, expr)
+    Ok(apply(local, math, bound, expr)? - offset_ms)
 }
 
 /// True when a value looks like date math rather than a plain instant.
@@ -56,16 +66,32 @@ pub fn looks_like_math(s: &str) -> bool {
     t.starts_with("now") || t.contains("||")
 }
 
-/// An anchor: epoch milliseconds, or an ISO 8601 date or date-time.
-fn parse_anchor(s: &str) -> Result<i64> {
+/// An anchor: epoch milliseconds, or an ISO 8601 date or date-time. On the
+/// clock `offset_ms` ahead of UTC.
+///
+/// A date that leaves something out is all of what it names, so the upper end
+/// of a range takes its last millisecond: `"lte": "2024-01-31"` includes the
+/// 31st, and `"gt": "2024-01-31"` starts after it.
+fn anchor(s: &str, bound: Bound, offset_ms: i64) -> Result<i64> {
     let s = s.trim();
     if s.is_empty() {
         return Err(bad("a date expression needs an anchor"));
     }
-    if let Ok(ms) = s.parse::<i64>() {
-        return Ok(ms);
+    // Four digits are a year, as Elasticsearch's default format has it. Read
+    // as milliseconds they would be two seconds into 1970.
+    let year = s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit());
+    if let (false, Ok(ms)) = (year, s.parse::<i64>()) {
+        return Ok(ms + offset_ms);
     }
-    wagon_core::date::parse_iso_millis(s)
+    let at = wagon_core::date::parse_iso(s)?;
+    let local = match bound {
+        Bound::Lower => at.local_ms,
+        Bound::Upper => at.local_end_ms(),
+    };
+    Ok(match at.offset_ms {
+        Some(own) => local - own + offset_ms,
+        None => local,
+    })
 }
 
 /// Apply `+3d`, `-1M`, `/h` and so on, in order.

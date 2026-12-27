@@ -591,8 +591,8 @@ pub fn build(schema: &IndexSchema, probes: &Probes) -> (Vec<Case>, Vec<(String, 
                                    "type": "best_fields", "tie_breaker": 0.3}}),
             Some(
                 "Wagon always uses dis-max when `tie_breaker` is set; OpenSearch's default \
-                 multi_match type is `best_fields`, which is dis-max, so these line up — but \
-                 OpenSearch's other multi_match types have no Wagon counterpart.",
+                 multi_match type is `best_fields`, which is dis-max, so these line up. \
+                 Its other types are `kind` here.",
             ),
         );
     }

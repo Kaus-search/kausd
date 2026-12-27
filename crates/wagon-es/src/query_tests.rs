@@ -1,5 +1,6 @@
 use super::query::translate_query;
 use serde_json::json;
+use wagon_core::query::MinimumShouldMatch;
 use wagon_core::query::{Fuzziness, Query};
 
 fn t(v: serde_json::Value) -> Query {
@@ -92,6 +93,7 @@ fn match_carries_its_options() {
             operator,
             fuzziness,
             boost,
+            ..
         } => {
             assert_eq!(field, "title");
             assert_eq!(text, "hello world");
@@ -156,7 +158,7 @@ fn match_bool_prefix_becomes_its_own_query() {
             assert_eq!(field, "name");
             assert_eq!(text, "jo smi");
             assert_eq!(operator.as_deref(), Some("and"));
-            assert_eq!(minimum_should_match, Some(2));
+            assert_eq!(minimum_should_match, Some(MinimumShouldMatch::Count(2)));
         }
         other => panic!("{other:?}"),
     }
@@ -274,6 +276,7 @@ fn a_percentage_minimum_should_match_is_resolved_exactly() {
                 minimum_should_match,
                 ..
             } => minimum_should_match,
+            Query::MatchNone => Some(-1),
             other => panic!("{other:?}"),
         }
     };
@@ -281,15 +284,19 @@ fn a_percentage_minimum_should_match_is_resolved_exactly() {
     // Two, not three: Elasticsearch rounds down.
     assert_eq!(three(json!("75%")), Some(2));
     assert_eq!(three(json!("50%")), Some(1));
-    assert_eq!(three(json!("33%")), Some(0));
+    // None of them, which leaves the default: one has to match all the same.
+    assert_eq!(three(json!("33%")), None);
     // A negative percentage means "all but this share".
     assert_eq!(three(json!("-33%")), Some(3));
     assert_eq!(three(json!("-50%")), Some(2));
     // A negative count means "all but this many".
     assert_eq!(three(json!(-1)), Some(2));
-    // And a plain count is itself, clamped to what there is.
+    // A plain count is itself, and more than there are cannot be met.
     assert_eq!(three(json!(2)), Some(2));
-    assert_eq!(three(json!(9)), Some(3));
+    assert_eq!(three(json!(9)), Some(-1));
+    // Conditions: all of up to two, three quarters of up to nine.
+    assert_eq!(three(json!("2<75% 9<-3")), Some(2));
+    assert_eq!(three(json!("3 < 1")), Some(3));
 }
 
 #[test]
@@ -317,25 +324,22 @@ fn boosting_demotes_rather_than_excludes() {
         "negative": {"term": {"b": 2}},
         "negative_boost": 0.2
     }}));
-    match q {
-        Query::Bool {
-            must,
-            should,
-            minimum_should_match,
-            ..
-        } => {
-            assert_eq!(must.len(), 1);
-            assert_eq!(should.len(), 1);
-            // The negative must not be required, or it would exclude documents
-            // instead of demoting them.
-            assert_eq!(minimum_should_match, Some(0));
-            match &should[0] {
-                Query::Boost { boost, .. } => assert_eq!(*boost, 0.2),
-                other => panic!("{other:?}"),
-            }
+    let Query::Bool { should, must, .. } = q else {
+        panic!("{q:?}")
+    };
+    assert!(must.is_empty());
+    // One without the negative, and one with it at a fraction of the score.
+    match &should[..] {
+        [Query::Bool { must_not, .. }, Query::Boost { query, boost }] => {
+            assert_eq!((must_not.len(), *boost), (1, 0.2));
+            assert!(matches!(&**query, Query::Bool { filter, .. } if filter.len() == 1));
         }
         other => panic!("{other:?}"),
     }
+    let msg = refused(json!({"boosting": {
+        "positive": {"match_all": {}}, "negative": {"match_all": {}}
+    }}));
+    assert!(msg.contains("negative_boost"), "{msg}");
 }
 
 #[test]
@@ -376,7 +380,7 @@ fn function_score_finds_a_script_in_its_functions() {
         "boost_mode": "replace"
     }}));
     match q {
-        Query::ScriptScore { expr, .. } => assert_eq!(expr, "score() * 2"),
+        Query::ScriptScore { expr, .. } => assert_eq!(expr, "((score() * 2))"),
         other => panic!("{other:?}"),
     }
 }
@@ -387,7 +391,7 @@ fn function_score_finds_a_script_in_its_functions() {
 #[test]
 fn a_function_score_with_nothing_in_it_is_refused() {
     let msg = refused(json!({"function_score": {"query": {"match_all": {}}}}));
-    assert!(msg.contains("no `script`"), "{msg}");
+    assert!(msg.contains("no `script_score`"), "{msg}");
     assert!(
         msg.contains("`weight`"),
         "it should list what it takes: {msg}"
@@ -492,7 +496,10 @@ fn a_geo_clause_says_what_is_missing() {
 const NOW: i64 = 1_781_613_296_789;
 
 fn at(v: serde_json::Value) -> Query {
-    let ctx = super::query::Ctx { now_ms: NOW };
+    let ctx = super::query::Ctx {
+        now_ms: NOW,
+        ..Default::default()
+    };
     super::query::translate_query_at(&v, &ctx)
         .unwrap_or_else(|e| panic!("{v} should translate: {e}"))
 }
@@ -562,7 +569,10 @@ fn a_literal_value_is_not_mistaken_for_date_math() {
 fn bad_date_math_is_refused_by_name() {
     let err = super::query::translate_query_at(
         &json!({"range": {"at": {"gte": "now-3q"}}}),
-        &super::query::Ctx { now_ms: NOW },
+        &super::query::Ctx {
+            now_ms: NOW,
+            ..Default::default()
+        },
     )
     .unwrap_err()
     .to_string();
@@ -833,4 +843,189 @@ fn knn_carries_num_candidates_through() {
         "knn": {"field": "emb", "query_vector": [1.0, 0.0], "num_candidates": "wide"}
     }))
     .contains("num_candidates"));
+}
+
+/// Every setting a clause does not have is an error that names it. Each of
+/// these used to be answered as if the setting had not been sent.
+#[test]
+fn a_setting_a_clause_does_not_have_is_refused() {
+    for (body, named) in [
+        (
+            json!({"match": {"t": {"query": "a", "operater": "and"}}}),
+            "operater",
+        ),
+        (
+            json!({"match_phrase": {"t": {"query": "a b", "slpo": 2}}}),
+            "slpo",
+        ),
+        (
+            json!({"match_phrase_prefix": {"t": {"query": "a b", "slop": 2}}}),
+            "slop",
+        ),
+        (
+            json!({"match_bool_prefix": {"t": {"query": "a", "slop": 2}}}),
+            "slop",
+        ),
+        (
+            json!({"multi_match": {"query": "a", "fields": ["t"], "tpye": "phrase"}}),
+            "tpye",
+        ),
+        (
+            json!({"term": {"t": {"value": "a", "fuzziness": 1}}}),
+            "fuzziness",
+        ),
+        (json!({"range": {"n": {"gte": 1, "lse": 2}}}), "lse"),
+        (
+            json!({"range": {"n": {"gte": 1, "relation": "within"}}}),
+            "relation",
+        ),
+        (
+            json!({"range": {"d": {"gte": "01/02/2024", "format": "dd/MM/yyyy"}}}),
+            "dd/MM/yyyy",
+        ),
+        (
+            json!({"range": {"d": {"gte": "2024-01-01", "time_zone": "Asia/Kolkata"}}}),
+            "Asia/Kolkata",
+        ),
+        (json!({"exists": {"field": "t", "x": 1}}), "`x`"),
+        (json!({"ids": {"values": ["1"], "x": 1}}), "`x`"),
+        (json!({"prefix": {"t": {"value": "a", "x": 1}}}), "`x`"),
+        (json!({"wildcard": {"t": {"value": "a*", "x": 1}}}), "`x`"),
+        (json!({"regexp": {"t": {"value": "a.", "x": 1}}}), "`x`"),
+        (json!({"fuzzy": {"t": {"value": "a", "x": 1}}}), "`x`"),
+        (json!({"terms": {"t": ["a"], "u": ["b"]}}), "`u`"),
+        (
+            json!({"match": {"t": {"query": "a", "fuzziness": 3}}}),
+            "fuzziness",
+        ),
+        (
+            json!({"match": {"t": {"query": "a", "fuzziness": "AUTO:9,2"}}}),
+            "fuzziness",
+        ),
+        (
+            json!({"match": {"t": {"query": "a", "zero_terms_query": "some"}}}),
+            "zero_terms_query",
+        ),
+        (
+            json!({"rank_feature": {"field": "n", "saturation": {}}}),
+            "pivot",
+        ),
+        (
+            json!({"function_score": {"weight": 2, "max_bost": 1}}),
+            "max_bost",
+        ),
+        (
+            json!({"function_score": {"functions": [{"weight": 2, "gauss": {}}]}}),
+            "gauss",
+        ),
+        (
+            json!({"function_score": {"functions": [{"weight": 2}], "weight": 3}}),
+            "beside",
+        ),
+    ] {
+        let msg = refused(body);
+        assert!(msg.contains(named), "{named}: {msg}");
+    }
+}
+
+/// `_name` starts with an underscore and so sorts before any field, which made
+/// it the field.
+#[test]
+fn a_named_terms_clause_keeps_its_field() {
+    match t(json!({"terms": {"_name": "mine", "tag": ["a"]}})) {
+        Query::Terms { field, .. } => assert_eq!(field, "tag"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn fuzziness_takes_the_tiers_it_is_given() {
+    let of = |f: serde_json::Value| match t(json!({"fuzzy": {"t": {"value": "a", "fuzziness": f}}}))
+    {
+        Query::Fuzzy { fuzziness, .. } => fuzziness.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(of(json!("AUTO:3,6")), Fuzziness::Auto { low: 3, high: 6 });
+    assert_eq!(of(json!("auto")), Fuzziness::default());
+    assert_eq!(of(json!("2")), Fuzziness::Exact(2));
+    assert_eq!(of(json!(1.0)), Fuzziness::Exact(1));
+}
+
+/// The bounds of a range on a date field, in milliseconds.
+fn date_bounds(clause: serde_json::Value) -> [Option<i64>; 4] {
+    let ctx = super::query::Ctx {
+        now_ms: NOW,
+        dates: vec!["at".into()],
+    };
+    let ms = |v: Option<wagon_core::Value>| v.map(|v| v.as_i64().expect("milliseconds"));
+    match super::query::translate_query_at(&clause, &ctx) {
+        Ok(Query::Range {
+            gte, gt, lte, lt, ..
+        }) => [ms(gte), ms(gt), ms(lte), ms(lt)],
+        other => panic!("{clause}: {other:?}"),
+    }
+}
+
+/// `"lte": "2024-01-31"` stopped at the first millisecond of the 31st, and so
+/// left the day out.
+#[test]
+fn a_date_that_leaves_something_out_is_all_of_what_it_names() {
+    let at = |s| wagon_core::date::parse_iso_millis(s).unwrap();
+    let range = |bounds: serde_json::Value| date_bounds(json!({"range": {"at": bounds}}));
+    let day = [at("2024-01-31"), at("2024-02-01")];
+    assert_eq!(
+        range(json!({"gte": "2024-01-31", "lte": "2024-01-31"})),
+        [Some(day[0]), None, Some(day[1] - 1), None]
+    );
+    assert_eq!(
+        range(json!({"gt": "2024-01", "lt": "2024"})),
+        [None, Some(day[1] - 1), None, Some(at("2024-01-01"))]
+    );
+    // Written out in full, it is that millisecond.
+    assert_eq!(
+        range(json!({"lte": "2024-01-31T00:00:00.000Z"}))[2],
+        Some(day[0])
+    );
+    assert_eq!(
+        date_bounds(json!({"term": {"at": "2024-01-31"}})),
+        [Some(day[0]), None, Some(day[1] - 1), None]
+    );
+    // On a field that is not a date, it is ten characters.
+    match t(json!({"range": {"code": {"lte": "2024-01-31"}}})) {
+        Query::Range { lte, .. } => assert_eq!(lte, Some(json!("2024-01-31").into())),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_time_zone_moves_dates_that_have_none_of_their_own() {
+    let range = |bounds: serde_json::Value| date_bounds(json!({"range": {"at": bounds}}));
+    let at = |s| wagon_core::date::parse_iso_millis(s).unwrap();
+    assert_eq!(
+        range(json!({
+            "gte": "2024-01-31", "lte": "2024-01-31T10:00:00.000Z", "time_zone": "+05:30"
+        })),
+        [
+            Some(at("2024-01-30T18:30")),
+            None,
+            Some(at("2024-01-31T10:00")),
+            None
+        ]
+    );
+    // `now` is the same instant everywhere; the day it falls in is not.
+    assert_eq!(
+        range(json!({"gte": "now", "time_zone": "+05:30"}))[0],
+        Some(NOW)
+    );
+    let midnight = range(json!({"gte": "now/d", "time_zone": "+05:30"}))[0].unwrap();
+    assert_eq!((midnight + 19_800_000) % 86_400_000, 0);
+    assert!(midnight <= NOW && NOW - midnight < 86_400_000);
+    assert_eq!(
+        range(json!({"gte": 1_700_000_000, "format": "epoch_second"}))[0],
+        Some(1_700_000_000_000)
+    );
+    assert_eq!(
+        range(json!({"from": "2024-01-31", "to": "2024-02-01", "include_upper": false})),
+        [Some(at("2024-01-31")), None, None, Some(at("2024-02-01"))]
+    );
 }

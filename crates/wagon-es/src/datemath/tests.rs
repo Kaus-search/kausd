@@ -113,10 +113,35 @@ fn iso_anchors_in_their_usual_spellings() {
 }
 
 #[test]
-fn a_time_zone_offset_is_refused_rather_than_read_as_utc() {
+fn a_time_zone_offset_is_honoured() {
     // Reading `+05:30` as UTC would move the instant and look like it worked.
-    let msg = refused("2026-01-01T00:00:00+05:30");
-    assert!(msg.contains("time zone"), "{msg}");
+    let noon = lo("2026-01-01T12:00:00Z");
+    for same in [
+        "2026-01-01T17:30:00+05:30",
+        "2026-01-01T17:30:00+0530",
+        "2026-01-01T04:00:00.000-08",
+        "2026-01-01T12:00:00+00:00",
+    ] {
+        assert_eq!(lo(same), noon, "{same}");
+    }
+    for bad in ["2026-01-01T12:00:00+5", "2026-01-01T12:00:00+25:00"] {
+        assert!(refused(bad).contains("time zone"), "{bad}");
+    }
+}
+
+#[test]
+fn a_date_that_does_not_exist_is_refused() {
+    for bad in [
+        "2026-02-30",
+        "2026-13-01",
+        "2026-00-01",
+        "2026-01-01T25:00",
+        "2026-01-01T00:61",
+        "2026-01-01T00:00:00:00",
+    ] {
+        refused(bad);
+    }
+    assert_eq!(lo("2024-02-29"), lo("2024-02-28") + DAY);
 }
 
 /// A month is not a fixed number of milliseconds, and the day is clamped.

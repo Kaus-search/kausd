@@ -65,6 +65,26 @@ pub fn unknown_search_keys(body: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Where a query gives one of its clauses a `_name`.
+///
+/// Elasticsearch answers which of the named clauses each hit matched, under
+/// `matched_queries`. Wagon does not, and a caller that reads it would take
+/// its absence for "none of them".
+pub fn named_clauses(body: &Value) -> Vec<String> {
+    fn named(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => o.iter().any(|(k, v)| k == "_name" || named(v)),
+            Value::Array(items) => items.iter().any(named),
+            _ => false,
+        }
+    }
+    ["query", "post_filter"]
+        .iter()
+        .filter(|key| body.get(**key).is_some_and(named))
+        .map(|key| format!("{key}._name"))
+        .collect()
+}
+
 pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<SearchRequest> {
     let empty = Value::Object(Default::default());
     let body = if body.is_null() { &empty } else { body };
@@ -893,115 +913,122 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
     }
 }
 
-/// Wrap one value back into the `{name: value}` shape a function has.
-fn json_object(name: &str, value: &Value) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert(name.to_string(), value.clone());
-    Value::Object(map)
-}
-
 /// `function_score` and `script_score`, which both end up as a Wagon expression.
 pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
+    let is_function_score = kind == "function_score";
+    // A function may be written straight into a `function_score` that has only
+    // the one.
+    let one = ["script_score", "field_value_factor", "weight"];
+    let known: &[&str] = if is_function_score {
+        &[
+            "query",
+            "functions",
+            "script_score",
+            "field_value_factor",
+            "weight",
+            "score_mode",
+            "boost_mode",
+            "max_boost",
+            "min_score",
+            "boost",
+            "_name",
+        ]
+    } else {
+        &["query", "script", "min_score", "boost", "_name"]
+    };
+    crate::query::only_keys(kind, body, known)?;
+
     let inner = match body.get("query") {
         Some(q) => translate_query_at(q, ctx)?,
         None => Query::MatchAll,
     };
+    let number = |key: &str| match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .map(Some)
+            .ok_or_else(|| bad(format!("`{key}` must be a number, found {v}"))),
+    };
 
-    // `script_score` nests the script directly; `function_score` may hold one
-    // `script_score` function, or a list of functions.
-    let script = body
-        .get("script")
-        .or_else(|| body.get("script_score").and_then(|s| s.get("script")))
-        .or_else(|| {
-            body.get("functions")
-                .and_then(Value::as_array)
-                .and_then(|fs| fs.first())
-                .and_then(|f| f.get("script_score"))
-                .and_then(|s| s.get("script"))
-        });
-
-    let expr = match script {
-        Some(script) => {
-            let source = script
-                .get("source")
-                .or_else(|| script.get("inline"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad(format!("`{kind}` script needs a `source`")))?;
-
-            let lang = script
-                .get("lang")
-                .and_then(Value::as_str)
-                .unwrap_or("painless");
-            match lang {
-                "painless" => wagon_painless::compile_to_expr(source)?,
-                // `kaus` is what this was called up to 1.7.
-                "expression" | "wagon" | "kaus" => source.to_string(),
-                other => {
+    let (expr, mode) = if is_function_score {
+        let functions = match body.get("functions") {
+            Some(Value::Array(list)) => {
+                if let Some(beside) = one.iter().find(|k| body.get(**k).is_some()) {
                     return Err(bad(format!(
-                        "script language `{other}` is not supported; Wagon takes \
-                         `painless` or its own `wagon` expressions"
-                    )))
+                        "`function_score` has `functions` and `{beside}` beside them; put it in \
+                         the list"
+                    )));
                 }
+                list.clone()
             }
+            Some(other) => return Err(bad(format!("`functions` must be a list, found {other}"))),
+            None => {
+                let single: serde_json::Map<String, Value> = one
+                    .iter()
+                    .filter_map(|k| Some((k.to_string(), body.get(*k)?.clone())))
+                    .collect();
+                if single.is_empty() {
+                    return Err(bad(format!(
+                        "`{kind}` says nothing about a score: it has no `functions`, no \
+                         `script_score`, no `field_value_factor` and no `weight`"
+                    )));
+                }
+                vec![Value::Object(single)]
+            }
+        };
+        let score_mode = body
+            .get("score_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("multiply");
+        let mut expr = crate::functions::functions_to_expr(&functions, score_mode, ctx)?;
+        // A cap on what the functions are worth, before the query's score
+        // joins them.
+        if let Some(cap) = number("max_boost")? {
+            expr = format!("min({expr}, {cap:?})");
         }
-        // No script, but `weight` and `field_value_factor` say just as much
-        // about a score, and both are ordinary arithmetic over values the
-        // document holds -- which is exactly what Wagon scores with.
-        None => {
-            let functions = body
-                .get("functions")
-                .and_then(Value::as_array)
-                .cloned()
-                // A single unwrapped function is also legal.
-                .or_else(|| {
-                    body.get("field_value_factor")
-                        .map(|f| vec![json_object("field_value_factor", f)])
-                })
-                .or_else(|| body.get("weight").map(|w| vec![json_object("weight", w)]))
-                .ok_or_else(|| {
-                    bad(format!(
-                        "`{kind}` says nothing about a score: it has no `script`, \
-                         no `functions`, no `field_value_factor` and no `weight`"
-                    ))
-                })?;
-            let score_mode = body
-                .get("score_mode")
-                .and_then(Value::as_str)
-                .unwrap_or("multiply");
-            crate::functions::functions_to_expr(&functions, score_mode)?
-        }
-    };
-
-    // Elasticsearch's default for `function_score` is to multiply the query's
-    // score by the functions' result; `script_score` replaces it. Taking the
-    // wrong default would quietly throw away the text relevance the query
-    // computed, or quietly keep it when it was meant to be replaced.
-    let default_mode = if kind == "function_score" {
-        wagon_core::query::ScoreMode::Multiply
+        // Multiplying is Elasticsearch's default, where a `script_score`
+        // replaces. Taking the wrong one would quietly throw away the text
+        // relevance the query computed, or quietly keep it when it was meant
+        // to be replaced.
+        let mode = match body.get("boost_mode").and_then(Value::as_str) {
+            None | Some("multiply") => ScoreMode::Multiply,
+            Some("replace") => ScoreMode::Replace,
+            Some("sum") => ScoreMode::Sum,
+            Some("min") => ScoreMode::Min,
+            Some("max") => ScoreMode::Max,
+            Some("avg") => {
+                expr = format!("((score() + {expr}) / 2.0)");
+                ScoreMode::Replace
+            }
+            Some(other) => {
+                return Err(bad(format!(
+                    "boost_mode `{other}` is not one of multiply, replace, sum, avg, min and max"
+                )))
+            }
+        };
+        (expr, mode)
     } else {
-        wagon_core::query::ScoreMode::Replace
-    };
-    let mode = match body.get("boost_mode").and_then(Value::as_str) {
-        None => default_mode,
-        Some("replace") => wagon_core::query::ScoreMode::Replace,
-        Some("multiply") => wagon_core::query::ScoreMode::Multiply,
-        Some("sum") => wagon_core::query::ScoreMode::Sum,
-        Some(other) => {
-            return Err(bad(format!(
-                "boost_mode `{other}` is not implemented; Wagon has replace, \
-                 multiply and sum"
-            )))
-        }
+        let script = body
+            .get("script")
+            .ok_or_else(|| bad(format!("`{kind}` needs a `script`")))?;
+        (
+            crate::functions::script_to_expr(kind, script)?,
+            ScoreMode::Replace,
+        )
     };
 
-    Ok(Query::ScriptScore {
+    let q = Query::ScriptScore {
         query: Box::new(inner),
         expr,
         mode,
-        min_score: body
-            .get("min_score")
-            .and_then(Value::as_f64)
-            .map(|f| f as f32),
+        min_score: number("min_score")?.map(|f| f as f32),
+    };
+    Ok(match number("boost")? {
+        Some(boost) if boost != 1.0 => Query::Boost {
+            query: Box::new(q),
+            boost: boost as f32,
+        },
+        _ => q,
     })
 }
 
@@ -1029,29 +1056,11 @@ fn calendar_unit(name: &str, v: &Value) -> Result<wagon_core::date::CalendarUnit
 ///
 /// A named zone is refused and not looked up: most have two offsets, and
 /// using either for the whole range would shift half of the buckets.
-fn fixed_offset(tz: &str) -> Result<i64> {
+pub(crate) fn fixed_offset(tz: &str) -> Result<i64> {
     if matches!(tz, "UTC" | "Z" | "GMT" | "Etc/UTC") {
         return Ok(0);
     }
-    let parse = || -> Option<i64> {
-        let (sign, rest) = match tz.split_at_checked(1)? {
-            ("+", rest) => (1, rest),
-            ("-", rest) => (-1, rest),
-            _ => return None,
-        };
-        let (h, m) = match rest.split_once(':') {
-            Some(parts) => parts,
-            None if rest.len() == 4 => rest.split_at_checked(2)?,
-            None => (rest, "00"),
-        };
-        let two = |s: &str| {
-            let digits = s.len() == 2 && s.bytes().all(|b| b.is_ascii_digit());
-            digits.then(|| s.parse::<i64>().ok()).flatten()
-        };
-        let (h, m) = (two(h)?, two(m)?);
-        (h <= 18 && m < 60).then_some(sign * (h * 60 + m) * 60_000)
-    };
-    parse().ok_or_else(|| {
+    wagon_core::date::parse_offset(tz).ok_or_else(|| {
         bad(format!(
             "`time_zone` {tz:?} is not supported: Wagon takes `UTC` or a fixed offset such \
              as \"+05:30\", and carries no table of when a named zone changes its clocks"

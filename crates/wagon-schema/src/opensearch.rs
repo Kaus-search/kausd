@@ -71,6 +71,18 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
     let mut unsupported = Vec::new();
     let mut approximations = Vec::new();
 
+    let settings = body.get("settings").map(index_settings);
+    if let Some(similarity) = settings.as_ref().and_then(|s| {
+        s.get("similarity")
+            .or_else(|| s.get("index")?.get("similarity"))
+    }) {
+        approximations.push(Unsupported {
+            field: "settings.index.similarity".into(),
+            source_type: similarity.to_string(),
+            reason: SIMILARITY_IS_FIXED.into(),
+        });
+    }
+
     for (key, spec) in properties {
         walk(
             key,
@@ -246,6 +258,90 @@ fn locate_mappings(body: &Value) -> Result<&serde_json::Map<String, Value>, Stri
     Err("could not find a `mappings` object in the body".to_string())
 }
 
+const SIMILARITY_IS_FIXED: &str =
+    "text is scored with BM25 at k1 = 1.2 and b = 0.75, and nothing changes that per index or \
+     per field. The same documents match; their order may differ";
+
+/// What a field's mapping says that is not carried over, and what follows.
+///
+/// Everything a mapping may hold is either read by [`walk`], listed as making
+/// no difference to an answer, or reported. A setting dropped in silence shows
+/// up later, as documents that a query should have found.
+fn unread_settings(path: &str, spec: &Value, approximations: &mut Vec<Unsupported>) {
+    const READ: &[&str] = &[
+        "type",
+        "properties",
+        "fields",
+        "index",
+        "doc_values",
+        "analyzer",
+        "search_analyzer",
+        "format",
+        "dims",
+        "dimension",
+        "index_options",
+    ];
+    // How something is held or how long building it takes, or a limit that
+    // Wagon does not have.
+    const NO_DIFFERENCE: &[&str] = &[
+        "store",
+        "norms",
+        "fielddata",
+        "fielddata_frequency_filter",
+        "eager_global_ordinals",
+        "term_vector",
+        "index_prefixes",
+        "index_phrases",
+        "position_increment_gap",
+        "max_shingle_size",
+        "meta",
+        "ignore_above",
+        "scaling_factor",
+        "split_queries_on_whitespace",
+        "enabled",
+        "dynamic",
+        "locale",
+    ];
+    let Some(obj) = spec.as_object() else {
+        return;
+    };
+    let is_vector = matches!(
+        spec.get("type").and_then(Value::as_str),
+        Some("dense_vector" | "knn_vector")
+    );
+    for (key, value) in obj {
+        if READ.contains(&key.as_str()) || NO_DIFFERENCE.contains(&key.as_str()) {
+            continue;
+        }
+        let reason = match key.as_str() {
+            "similarity" if is_vector => continue,
+            "similarity" => SIMILARITY_IS_FIXED.to_string(),
+            // The defaults, spelled out.
+            "coerce" if value.as_bool() == Some(true) => continue,
+            "ignore_malformed" if value.as_bool() == Some(false) => continue,
+            "null_value" if value.is_null() => continue,
+            "copy_to" => format!(
+                "nothing is copied, so a query on the target does not find what is in `{path}`. \
+                 Search the fields together with a `multi_match` of type `cross_fields`, or send \
+                 the target's value in the document"
+            ),
+            "normalizer" => "values are indexed as they are sent, so a query has to match their \
+                             case. Change them before sending, or use a `text` field"
+                .to_string(),
+            "null_value" => format!(
+                "a null is not indexed as {value}, so a query for {value} does not find the \
+                 documents that have none"
+            ),
+            _ => format!("`{key}` is not read, and has no effect here"),
+        };
+        approximations.push(Unsupported {
+            field: path.to_string(),
+            source_type: format!("`{key}`: {value}"),
+            reason,
+        });
+    }
+}
+
 fn walk(
     path: &str,
     spec: &Value,
@@ -332,6 +428,8 @@ fn walk(
         });
         return;
     };
+
+    unread_settings(path, spec, approximations);
 
     let indexed = spec.get("index").and_then(Value::as_bool).unwrap_or(true);
     // `doc_values` is what makes a field sortable and aggregatable in OpenSearch;

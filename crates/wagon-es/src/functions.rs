@@ -18,81 +18,183 @@
 //! cannot answer, and those are refused by name rather than approximated.
 
 use serde_json::Value;
+use wagon_core::query::Query;
 use wagon_core::{Result, WagonError};
+
+use crate::query::{only_keys, translate_query_at, Ctx};
+
+/// One function: what it is worth, and to which documents.
+struct Function {
+    /// `None` where it applies to every document.
+    when: Option<String>,
+    value: String,
+    /// What it counts for in an average.
+    weight: f64,
+}
 
 /// Build one scoring expression from a `functions` array.
 ///
 /// `score_mode` says how the functions combine with each other; the caller
 /// handles `boost_mode`, which says how the result combines with the query.
-pub fn functions_to_expr(functions: &[Value], score_mode: &str) -> Result<String> {
+///
+/// A function whose filter a document does not pass takes no part in the
+/// combination, and a document that passes none of them gets 1 whatever the
+/// mode: its score is left alone.
+pub fn functions_to_expr(functions: &[Value], score_mode: &str, ctx: &Ctx) -> Result<String> {
     if functions.is_empty() {
         return Err(bad("`function_score` has an empty `functions` list"));
     }
+    let functions = functions
+        .iter()
+        .map(|f| one_function(f, ctx))
+        .collect::<Result<Vec<_>>>()?;
 
-    // What a filtered function contributes where its filter does not match: the
-    // value that leaves the combination unchanged.
-    let (joiner, identity) = match score_mode {
-        "multiply" => (" * ", "1.0"),
-        "sum" => (" + ", "0.0"),
-        "first" => (" * ", "1.0"),
+    // Each function's value, or `neutral` where it does not apply.
+    let joined = |neutral: &str, with: &str| {
+        functions
+            .iter()
+            .map(|f| match &f.when {
+                Some(cond) => format!("(({cond}) ? {} : {neutral})", f.value),
+                None => f.value.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(with)
+    };
+    // Only where some function applies, and 1 elsewhere.
+    let conditions: Option<Vec<&str>> = functions.iter().map(|f| f.when.as_deref()).collect();
+    let where_any = |combined: String| match &conditions {
+        None => combined,
+        Some(all) => format!("(({}) ? {combined} : 1.0)", all.join(" || ")),
+    };
+
+    Ok(match score_mode {
+        "multiply" => format!("({})", joined("1.0", " * ")),
+        "sum" => where_any(format!("({})", joined("0.0", " + "))),
+        "avg" => {
+            let weights: Vec<String> = functions
+                .iter()
+                .map(|f| match &f.when {
+                    Some(cond) => format!("(({cond}) ? {} : 0.0)", fmt(f.weight)),
+                    None => fmt(f.weight),
+                })
+                .collect();
+            let weights = weights.join(" + ");
+            // Weights that add up to nothing leave the score alone as well.
+            format!(
+                "((({weights}) == 0.0) ? 1.0 : (({}) / ({weights})))",
+                joined("0.0", " + ")
+            )
+        }
+        // The first whose filter passes, which is not the first in the list.
+        "first" => functions
+            .iter()
+            .rev()
+            .fold("1.0".to_string(), |rest, f| match &f.when {
+                Some(cond) => format!("(({cond}) ? {} : {rest})", f.value),
+                None => format!("({})", f.value),
+            }),
+        "max" => where_any(format!("max({}, {LOWEST})", joined(LOWEST, ", "))),
+        "min" => where_any(format!("min({}, {HIGHEST})", joined(HIGHEST, ", "))),
         other => {
             return Err(bad(format!(
-                "score_mode `{other}` is not implemented; Wagon combines functions \
-                 with `multiply` or `sum`"
+                "score_mode `{other}` is not one of multiply, sum, avg, first, max and min"
             )))
         }
-    };
-
-    // `first` means the first function whose filter matches, which is not the
-    // same as combining them.
-    let functions = if score_mode == "first" {
-        &functions[..1]
-    } else {
-        functions
-    };
-
-    let parts: Result<Vec<String>> = functions
-        .iter()
-        .map(|f| one_function(f, identity))
-        .collect();
-    Ok(format!("({})", parts?.join(joiner)))
+    })
 }
 
-fn one_function(f: &Value, identity: &str) -> Result<String> {
-    let weight = f.get("weight").and_then(Value::as_f64);
+/// Beyond any score, which is an `f32`. They stand for "does not apply" where
+/// the best of several is taken.
+const LOWEST: &str = "-1.0e39";
+const HIGHEST: &str = "1.0e39";
 
-    let value = if let Some(fvf) = f.get("field_value_factor") {
-        let expr = field_value_factor(fvf)?;
-        match weight {
-            Some(w) => format!("(({expr}) * {})", fmt(w)),
-            None => expr,
-        }
-    } else if let Some(w) = weight {
-        fmt(w)
-    } else {
-        let named: Vec<&str> = f
-            .as_object()
-            .map(|o| o.keys().map(String::as_str).collect())
-            .unwrap_or_default();
+fn one_function(f: &Value, ctx: &Ctx) -> Result<Function> {
+    let known = ["filter", "weight", "field_value_factor", "script_score"];
+    if let Some(key) = f
+        .as_object()
+        .and_then(|o| o.keys().find(|k| !known.contains(&k.as_str())))
+    {
         return Err(bad(format!(
-            "this `function_score` function has neither a `weight` nor a \
-             `field_value_factor`, and so says nothing about a score. It carries \
-             {named:?}; Wagon implements `weight`, `field_value_factor` and \
-             `script_score`"
+            "`function_score` has no function `{key}` here; Wagon implements `weight`, \
+             `field_value_factor` and `script_score`"
         )));
+    }
+    let weight = match f.get("weight") {
+        None | Some(Value::Null) => None,
+        Some(w) => Some(
+            w.as_f64()
+                .ok_or_else(|| bad(format!("`weight` must be a number, found {w}")))?,
+        ),
     };
+    let own =
+        match (f.get("field_value_factor"), f.get("script_score")) {
+            (Some(_), Some(_)) => return Err(bad(
+                "a `function_score` function is one of `field_value_factor` and `script_score`, \
+                 not both",
+            )),
+            (Some(fvf), None) => Some(field_value_factor(fvf)?),
+            (None, Some(script)) => {
+                only_keys("script_score", script, &["script"])?;
+                let script = script
+                    .get("script")
+                    .ok_or_else(|| bad("`script_score` needs a `script`"))?;
+                Some(format!("({})", script_to_expr("script_score", script)?))
+            }
+            (None, None) => None,
+        };
+    let value =
+        match (own, weight) {
+            (Some(expr), Some(w)) => format!("(({expr}) * {})", fmt(w)),
+            (Some(expr), None) => expr,
+            (None, Some(w)) => fmt(w),
+            (None, None) => return Err(bad(
+                "this `function_score` function says nothing about a score: it has no `weight`, \
+                 no `field_value_factor` and no `script_score`",
+            )),
+        };
+    Ok(Function {
+        when: match f.get("filter") {
+            None | Some(Value::Null) => None,
+            Some(filter) => match filter_to_expr(filter, ctx)?.as_str() {
+                "true" => None,
+                cond => Some(cond.to_string()),
+            },
+        },
+        value,
+        weight: weight.unwrap_or(1.0),
+    })
+}
 
-    match f.get("filter") {
-        Some(filter) => {
-            let cond = filter_to_expr(filter)?;
-            Ok(format!("(({cond}) ? {value} : {identity})"))
-        }
-        None => Ok(value),
+/// A `script` as a Wagon expression.
+pub(crate) fn script_to_expr(kind: &str, script: &Value) -> Result<String> {
+    let source = script
+        .get("source")
+        .or_else(|| script.get("inline"))
+        .or(Some(script))
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad(format!("`{kind}` script needs a `source`")))?;
+    let lang = script
+        .get("lang")
+        .and_then(Value::as_str)
+        .unwrap_or("painless");
+    match lang {
+        "painless" => wagon_painless::compile_to_expr(source),
+        // `kaus` is what this was called up to 1.7.
+        "expression" | "wagon" | "kaus" => Ok(source.to_string()),
+        other => Err(bad(format!(
+            "script language `{other}` is not supported; Wagon takes \
+             `painless` or its own `wagon` expressions"
+        ))),
     }
 }
 
 /// `field_value_factor`: rank by a number in the document.
 fn field_value_factor(spec: &Value) -> Result<String> {
+    only_keys(
+        "field_value_factor",
+        spec,
+        &["field", "factor", "modifier", "missing"],
+    )?;
     let field = spec
         .get("field")
         .and_then(Value::as_str)
@@ -137,125 +239,129 @@ fn field_value_factor(spec: &Value) -> Result<String> {
 }
 
 /// A filter as a predicate over the values a document holds.
-pub fn filter_to_expr(filter: &Value) -> Result<String> {
+///
+/// Read by the same code as a query, so that every option means here what it
+/// means there, and is refused here if it is refused there.
+pub fn filter_to_expr(filter: &Value, ctx: &Ctx) -> Result<String> {
     // A list of filters means all of them, the same as a `bool` with that list
     // as its `filter`. Clients write it both ways.
     if let Value::Array(items) = filter {
         if items.is_empty() {
             return Err(bad("a `filter` list is empty, so it says nothing"));
         }
-        let parts: Result<Vec<String>> = items.iter().map(filter_to_expr).collect();
+        let parts: Result<Vec<String>> = items.iter().map(|f| filter_to_expr(f, ctx)).collect();
         return Ok(format!("({})", parts?.join(" && ")));
     }
-    let obj = filter
-        .as_object()
-        .ok_or_else(|| bad("a `filter` must be an object or a list of them"))?;
-    let (kind, body) = obj
-        .iter()
-        .next()
-        .ok_or_else(|| bad("a `filter` must name a query"))?;
+    let query = translate_query_at(filter, ctx)?;
+    predicate(&query)
+}
 
-    match kind.as_str() {
-        "match_all" => Ok("true".into()),
-        "match_none" => Ok("false".into()),
-        "term" => {
-            let (field, v) = single(body, "term")?;
-            Ok(format!("(field({field:?}) == {})", literal(&v)?))
-        }
-        "terms" => {
-            let (field, v) = single(body, "terms")?;
-            let items = v
-                .as_array()
-                .ok_or_else(|| bad("`terms` needs an array of values"))?;
-            let listed: Result<Vec<String>> = items.iter().map(literal).collect();
-            Ok(format!(
-                "contains([{}], field({field:?}))",
+fn predicate(q: &Query) -> Result<String> {
+    let kind = match q {
+        Query::MatchAll => return Ok("true".into()),
+        Query::MatchNone => return Ok("false".into()),
+        // `any` and `intersects` and not `==`: a field may hold several
+        // values, and one of them is enough.
+        Query::Term {
+            field,
+            value,
+            case_insensitive: false,
+        } => return Ok(format!("any(field({field:?}), {})", literal(value)?)),
+        Query::Terms { field, values } => {
+            let listed: Result<Vec<String>> = values.iter().map(literal).collect();
+            return Ok(format!(
+                "intersects(field({field:?}), [{}])",
                 listed?.join(", ")
-            ))
+            ));
         }
-        "range" => {
-            let (field, v) = single(body, "range")?;
+        Query::Range {
+            field,
+            gte,
+            gt,
+            lte,
+            lt,
+        } => {
             let mut parts = Vec::new();
-            for (key, op) in [("gte", ">="), ("gt", ">"), ("lte", "<="), ("lt", "<")] {
-                if let Some(bound) = v.get(key) {
+            for (bound, op) in [(gte, ">="), (gt, ">"), (lte, "<="), (lt, "<")] {
+                if let Some(bound) = bound {
                     parts.push(format!("field({field:?}) {op} {}", literal(bound)?));
                 }
             }
             if parts.is_empty() {
                 return Err(bad(format!("`range` on `{field}` has no bounds")));
             }
-            Ok(format!("({})", parts.join(" && ")))
+            return Ok(format!("({})", parts.join(" && ")));
         }
-        "exists" => {
-            let field = body
-                .get("field")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("`exists` needs a `field`"))?;
-            Ok(format!("(size(field({field:?})) > 0)"))
-        }
-        "bool" => {
+        Query::Exists { field } => return Ok(format!("(size(field({field:?})) > 0)")),
+        // Neither changes what matches.
+        Query::Boost { query, .. } | Query::ConstScore { query, .. } => return predicate(query),
+        Query::Bool {
+            must,
+            should,
+            filter,
+            must_not,
+            minimum_should_match,
+        } => {
             let mut parts = Vec::new();
-            for key in ["must", "filter"] {
-                for c in clause_list(body.get(key)) {
-                    parts.push(filter_to_expr(c)?);
-                }
+            for c in must.iter().chain(filter) {
+                parts.push(predicate(c)?);
             }
-            for c in clause_list(body.get("must_not")) {
-                parts.push(format!("!({})", filter_to_expr(c)?));
+            for c in must_not {
+                parts.push(format!("!({})", predicate(c)?));
             }
-            let shoulds: Result<Vec<String>> = clause_list(body.get("should"))
-                .into_iter()
-                .map(filter_to_expr)
-                .collect();
-            let shoulds = shoulds?;
+            // Beside something that has to match, `should` only adds to a
+            // score, and a filter has none.
+            let optional = !(must.is_empty() && filter.is_empty());
+            let required = minimum_should_match.unwrap_or(i32::from(!optional));
+            let shoulds = should.iter().map(predicate).collect::<Result<Vec<_>>>()?;
             if !shoulds.is_empty() {
-                parts.push(format!("({})", shoulds.join(" || ")));
+                match (required, optional) {
+                    (..=0, true) => {}
+                    (..=1, _) => parts.push(format!("({})", shoulds.join(" || "))),
+                    (n, _) => {
+                        let met: Vec<String> =
+                            shoulds.iter().map(|c| format!("(({c}) ? 1 : 0)")).collect();
+                        parts.push(format!("(({}) >= {n})", met.join(" + ")));
+                    }
+                }
             }
             if parts.is_empty() {
                 return Err(bad("a `bool` filter has no clauses"));
             }
-            Ok(format!("({})", parts.join(" && ")))
+            return Ok(format!("({})", parts.join(" && ")));
         }
-        other => Err(bad(format!(
-            "`{other}` cannot be used as a `function_score` filter. Wagon scores \
-             with expressions over the values a document holds, and `{other}` \
-             asks which documents *match*, which an expression cannot answer. \
-             Move it into the `query` instead, where it is a query like any other"
-        ))),
-    }
-}
-
-fn clause_list(v: Option<&Value>) -> Vec<&Value> {
-    match v {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(items)) => items.iter().collect(),
-        Some(one) => vec![one],
-    }
-}
-
-fn single(body: &Value, kind: &str) -> Result<(String, Value)> {
-    let obj = body
-        .as_object()
-        .ok_or_else(|| bad(format!("`{kind}` must name a field")))?;
-    let (field, v) = obj
-        .iter()
-        .next()
-        .ok_or_else(|| bad(format!("`{kind}` names no field")))?;
-    // `{"term": {"f": {"value": 1}}}` is the long spelling.
-    let v = match v.get("value") {
-        Some(inner) => inner.clone(),
-        None => v.clone(),
+        Query::Term { .. } => "term` with `case_insensitive",
+        Query::Match { .. } => "match",
+        Query::MultiMatch { .. } => "multi_match",
+        Query::Phrase { .. } => "match_phrase",
+        Query::PhrasePrefix { .. } => "match_phrase_prefix",
+        Query::MatchBoolPrefix { .. } => "match_bool_prefix",
+        Query::DisMax { .. } => "dis_max",
+        Query::Prefix { .. } => "prefix",
+        Query::Fuzzy { .. } => "fuzzy",
+        Query::Regexp { .. } => "regexp",
+        Query::Wildcard { .. } => "wildcard",
+        Query::Knn { .. } => "knn",
+        Query::ScriptScore { .. } | Query::ScriptFilter { .. } => "script_score",
     };
-    Ok((field.clone(), v))
+    Err(bad(format!(
+        "`{kind}` cannot be used as a `function_score` filter. Wagon scores \
+         with expressions over the values a document holds, and `{kind}` \
+         asks which documents *match*, which an expression cannot answer. \
+         Move it into the `query` instead, where it is a query like any other"
+    )))
 }
 
-fn literal(v: &Value) -> Result<String> {
+fn literal(v: &wagon_core::Value) -> Result<String> {
+    use wagon_core::Value as V;
     Ok(match v {
-        Value::String(s) => format!("{s:?}"),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => "null".into(),
-        other => return Err(bad(format!("{other} is not a value a filter can test"))),
+        V::Str(s) => format!("{s:?}"),
+        V::I64(n) => n.to_string(),
+        V::U64(n) => n.to_string(),
+        V::F64(n) => fmt(*n),
+        V::Bool(b) => b.to_string(),
+        V::Null => "null".into(),
+        other => return Err(bad(format!("{other:?} is not a value a filter can test"))),
     })
 }
 

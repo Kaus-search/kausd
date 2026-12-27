@@ -123,6 +123,8 @@ fn query_one_slice(engine: &TantivyEngine, owner: &str, rounds: usize) -> f64 {
                 operator: None,
                 fuzziness: None,
                 boost: None,
+                minimum_should_match: None,
+                options: Default::default(),
             }],
             filter: vec![Query::Term {
                 field: "owner".into(),

@@ -140,6 +140,8 @@ fn a_sharded_index_returns_what_an_unsharded_one_returns() {
                 operator: None,
                 fuzziness: None,
                 boost: None,
+                minimum_should_match: None,
+                options: Default::default(),
             },
         ] {
             assert_eq!(
@@ -601,6 +603,8 @@ fn scores(engine: &TantivyEngine) -> Vec<f32> {
         operator: Default::default(),
         fuzziness: None,
         boost: None,
+        minimum_should_match: None,
+        options: Default::default(),
     };
     engine
         .search(&req, None)
