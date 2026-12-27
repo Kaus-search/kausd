@@ -41,7 +41,7 @@ pub mod hnsw;
 mod update;
 pub mod vectors;
 
-pub use convert::owned_to_value;
+pub use convert::{instant, owned_to_value};
 pub use durability::{discard_if_unsynced, unsynced_marker, Durability};
 pub use fastfields::{FastColumn, SegmentFastFields};
 pub use fields::{FieldMap, MappedField, SubField, ValueKind};

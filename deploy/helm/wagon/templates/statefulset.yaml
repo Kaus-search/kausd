@@ -244,8 +244,11 @@ spec:
   volumeClaimTemplates:
     - metadata:
         name: data
+        # Only what never changes. Kubernetes refuses any change to a volume
+        # claim template, and with the chart's version in here that was every
+        # `helm upgrade` to a new one.
         labels:
-          {{- include "wagon.labels" . | nindent 10 }}
+          {{- include "wagon.selectorLabels" . | nindent 10 }}
         {{- with .Values.persistence.annotations }}
         annotations:
           {{- toYaml . | nindent 10 }}

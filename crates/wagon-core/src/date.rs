@@ -18,6 +18,11 @@ fn bad(msg: impl Into<String>) -> WagonError {
     WagonError::Query(msg.into())
 }
 
+/// How far from 1970 an instant may be, either way: a quarter of a million
+/// years, as in JavaScript. Far enough for anyone, and near enough that
+/// arithmetic on two of them cannot overflow.
+pub const FARTHEST_MS: i64 = 8_640_000_000_000_000;
+
 /// How much of an instant was written out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Precision {
@@ -115,6 +120,9 @@ pub fn parse_iso(s: &str) -> Result<IsoInstant> {
     }
     if t.next().is_some() {
         return Err(bad(format!("cannot read {s:?} as a date")));
+    }
+    if y.abs() > FARTHEST_MS / (366 * MS_DAY) {
+        return Err(bad(format!("the year in {s:?} is out of range")));
     }
     // Arithmetic would take 31 February and hand back 2 March. A leap second
     // is let through, as the first moment of the minute after it.
@@ -302,10 +310,12 @@ impl Buckets {
             (Some(_), ms) if ms != 0 => Err(WagonError::BadRequest(
                 "a date_histogram takes `interval_ms` or `calendar`, not both".into(),
             )),
-            _ if self.offset_ms.abs() > MS_DAY => Err(WagonError::BadRequest(format!(
-                "a date_histogram's offset is at most a day, and this one is {}ms",
-                self.offset_ms
-            ))),
+            _ if self.offset_ms.unsigned_abs() > MS_DAY as u64 => {
+                Err(WagonError::BadRequest(format!(
+                    "a date_histogram's offset is at most a day, and this one is {}ms",
+                    self.offset_ms
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -316,28 +326,52 @@ impl Buckets {
         // Shifted so that a local midnight looks like a UTC one, and back.
         let local = ms.saturating_add(self.offset_ms);
         let start = match self.calendar {
-            Some(unit) => unit.start(local),
+            // A histogram may be over any number, and the calendar does not
+            // reach as far as the largest of them.
+            Some(unit) => unit.start(local.clamp(-FARTHEST_MS, FARTHEST_MS)),
             // Towards negative infinity, not towards zero: Rust's `/`
             // truncates, which would put a timestamp before 1970 in the bucket
             // above the one it belongs to.
-            None => local.div_euclid(self.interval_ms) * self.interval_ms,
+            None => local
+                .div_euclid(self.interval_ms)
+                .saturating_mul(self.interval_ms),
         };
-        start - self.offset_ms
+        start.saturating_sub(self.offset_ms)
     }
 
     /// The start of the bucket after the one starting at `start`.
     pub fn next(&self, start: i64) -> i64 {
-        match self.calendar {
-            Some(unit) => unit.next(start + self.offset_ms) - self.offset_ms,
-            None => start + self.interval_ms,
-        }
+        let local = start.saturating_add(self.offset_ms);
+        let next = match self.calendar {
+            Some(unit) => unit.next(local.clamp(-FARTHEST_MS, FARTHEST_MS)),
+            // Counted from zero and not from `start`, which is not on a
+            // boundary where the boundary itself was out of range.
+            None => local
+                .div_euclid(self.interval_ms)
+                .saturating_add(1)
+                .saturating_mul(self.interval_ms),
+        };
+        next.saturating_sub(self.offset_ms)
+    }
+
+    /// Every bucket from the one starting at `first` to the one starting at
+    /// `last`.
+    pub fn between(self, first: i64, last: i64) -> impl Iterator<Item = i64> {
+        std::iter::successors(Some(first), move |at| {
+            // At the end of the range there is no next one, and `next` stands
+            // still.
+            Some(self.next(*at)).filter(|next| next > at)
+        })
+        .take_while(move |at| *at <= last)
     }
 
     /// No fewer buckets than there are from `first` to `last`. Exact unless
     /// the unit is a month or longer.
     pub fn at_most_between(&self, first: i64, last: i64) -> usize {
         let width = self.calendar.map_or(self.interval_ms, |u| u.shortest());
-        ((last - first) / width).saturating_add(1).max(0) as usize
+        (last.saturating_sub(first) / width)
+            .saturating_add(1)
+            .max(0) as usize
     }
 }
 
@@ -365,6 +399,60 @@ mod tests {
             assert_eq!(unit.start(at(instant)), at(start), "{unit:?} {instant}");
             assert_eq!(unit.next(at(start)), at(next), "{unit:?} after {start}");
         }
+    }
+
+    #[test]
+    fn a_histogram_over_the_largest_numbers_ends() {
+        let ends = [i64::MIN, i64::MIN + 1, -1, 0, 1, i64::MAX - 1, i64::MAX];
+        for interval_ms in [1 << 62, i64::MAX] {
+            for offset_ms in [0, -MS_DAY, MS_DAY] {
+                let b = Buckets {
+                    interval_ms,
+                    calendar: None,
+                    offset_ms,
+                };
+                b.check().unwrap();
+                let mut starts = ends.map(|v| b.start(v)).to_vec();
+                starts.dedup();
+                assert!(starts.is_sorted());
+                let (first, last) = (starts[0], starts[starts.len() - 1]);
+                let all: Vec<i64> = b.between(first, last).take(100).collect();
+                assert!(all.len() <= 6, "{interval_ms} {offset_ms}: {all:?}");
+                assert!(
+                    starts.iter().all(|s| all.contains(s)),
+                    "{interval_ms} {offset_ms}: {starts:?} {all:?}"
+                );
+            }
+        }
+        let one = Buckets {
+            interval_ms: 1,
+            calendar: None,
+            offset_ms: 0,
+        };
+        assert_eq!(one.between(i64::MAX - 1, i64::MAX).take(9).count(), 2);
+        for unit in [CalendarUnit::Minute, CalendarUnit::Week, CalendarUnit::Year] {
+            let b = Buckets {
+                interval_ms: 0,
+                calendar: Some(unit),
+                offset_ms: MS_DAY,
+            };
+            for v in ends {
+                assert!(b.next(b.start(v)) > b.start(v), "{unit:?} {v}");
+            }
+            b.at_most_between(b.start(i64::MIN), b.start(i64::MAX));
+        }
+        let far = Buckets {
+            interval_ms: 1,
+            calendar: None,
+            offset_ms: i64::MIN,
+        };
+        assert!(far.check().is_err());
+    }
+
+    #[test]
+    fn a_year_out_of_range_is_refused() {
+        assert!(parse_iso_millis("9999-12-31").is_ok());
+        assert!(parse_iso_millis("9999999999999-01-01").is_err());
     }
 
     #[test]

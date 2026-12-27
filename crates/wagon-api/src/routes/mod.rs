@@ -355,12 +355,27 @@ pub fn router(state: AppState) -> Router {
             },
             crate::guard::guard,
         ))
+        // A bug in a handler is that request's 500, and not a connection that
+        // closes with no answer.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(panicked))
         .layer(middleware::from_fn(obs::track))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
 // ---------------------------------------------------------------- helpers ---
+
+fn panicked(why: Box<dyn std::any::Any + Send>) -> axum::response::Response {
+    let why = why
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| why.downcast_ref::<&str>().copied())
+        .unwrap_or("no reason given");
+    ApiError(WagonError::Internal(format!(
+        "this request panicked: {why}"
+    )))
+    .into_response()
+}
 
 /// Run engine work off the async runtime. The engine is synchronous and may
 /// block on a lock, a commit or `wait_for_offset`.

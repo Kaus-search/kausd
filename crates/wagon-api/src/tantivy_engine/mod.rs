@@ -45,10 +45,11 @@ use crate::engine::{
     StagedCopy, StoredDoc, WriteAck,
 };
 use crate::object_replication::Following;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tantivy::collector::Count;
 use tantivy::tokenizer::TokenizerManager;
@@ -1006,7 +1007,7 @@ pub struct TantivyEngine {
     leadership: RwLock<Leadership>,
     /// The publish and poll loops, when replication goes through a bucket.
     /// Held so that dropping the engine stops them.
-    replication_tickers: std::sync::Mutex<Vec<crate::object_replication::Ticker>>,
+    replication_tickers: parking_lot::Mutex<Vec<crate::object_replication::Ticker>>,
     schemas: SchemaRegistry,
     indices: RwLock<BTreeMap<String, Arc<Shards>>>,
     tokenizers: TokenizerManager,
@@ -1074,7 +1075,7 @@ impl TantivyEngine {
 
         let engine = TantivyEngine {
             tokenizers: wagon_index::default_tokenizers(),
-            replication_tickers: std::sync::Mutex::new(Vec::new()),
+            replication_tickers: parking_lot::Mutex::new(Vec::new()),
             leadership: RwLock::new(Leadership {
                 role: opts.role,
                 epoch: opts.epoch.clone(),
@@ -1098,11 +1099,7 @@ impl TantivyEngine {
         for schema in engine.schemas.all() {
             let schema = engine.adopt_rebuilt(&schema)?;
             let ctx = engine.open_shards(schema.clone(), &mut recovered)?;
-            engine
-                .indices
-                .write()
-                .expect("indices lock")
-                .insert(schema.name.clone(), ctx);
+            engine.indices.write().insert(schema.name.clone(), ctx);
             recovered.indices += 1;
         }
         tracing::info!(
@@ -1112,7 +1109,7 @@ impl TantivyEngine {
             replayed = recovered.replayed,
             "recovery complete"
         );
-        *engine.recovered.lock().expect("recovered lock") = recovered;
+        *engine.recovered.lock() = recovered;
 
         // A leader on a shared log claims a fresh epoch before it serves
         // anything.
@@ -1139,7 +1136,7 @@ impl TantivyEngine {
     }
 
     pub fn recovered(&self) -> Recovered {
-        self.recovered.lock().expect("recovered lock").clone()
+        self.recovered.lock().clone()
     }
 
     pub fn set_ready(&self, ready: bool) {
@@ -1151,13 +1148,7 @@ impl TantivyEngine {
     pub fn commit_tick(&self) {
         // By index rather than by shard, because the release at the end has to
         // see every shard of an index at once.
-        let indices: Vec<Arc<Shards>> = self
-            .indices
-            .read()
-            .expect("indices lock")
-            .values()
-            .cloned()
-            .collect();
+        let indices: Vec<Arc<Shards>> = self.indices.read().values().cloned().collect();
         for shards in indices {
             // Being rebuilt or closed, either of which commits what matters.
             let Some(open) = shards.open.try_read() else {
@@ -1229,13 +1220,7 @@ impl TantivyEngine {
         // Once per log. Every shard of an index names the same ones, and
         // syncing a file sixteen times because sixteen shards share it is
         // fifteen syscalls for nothing.
-        let indices: Vec<Arc<Shards>> = self
-            .indices
-            .read()
-            .expect("indices lock")
-            .values()
-            .cloned()
-            .collect();
+        let indices: Vec<Arc<Shards>> = self.indices.read().values().cloned().collect();
         for shards in indices {
             let Some(ctx) = shards.all().into_iter().next() else {
                 continue;
@@ -1253,7 +1238,7 @@ impl TantivyEngine {
     /// replaying a whole interval of it.
     pub fn shutdown(&self) {
         for ctx in self.all() {
-            let scheduler = ctx.scheduler.lock().expect("scheduler lock").take();
+            let scheduler = ctx.scheduler.lock().take();
             if let Some(s) = scheduler {
                 if let Err(e) = s.shutdown(Some(ctx.snapshotter.as_ref())) {
                     tracing::error!(index = %ctx.name, error = %e, "final snapshot failed");
@@ -1278,7 +1263,6 @@ impl TantivyEngine {
     fn all(&self) -> Vec<Arc<IndexCtx>> {
         self.indices
             .read()
-            .expect("indices lock")
             .values()
             .flat_map(|s| s.all().to_vec())
             .collect()
@@ -1292,7 +1276,7 @@ impl TantivyEngine {
             // it cannot finish between the look and the wait.
             let mut reopening = None;
             loop {
-                let open = self.indices.read().expect("indices lock");
+                let open = self.indices.read();
                 if let Some(shards) = open.get(index) {
                     return Ok(shards.clone());
                 }
@@ -1348,8 +1332,8 @@ impl TantivyEngine {
     fn close(&self, shards: &Shards, open: &mut bool) -> Result<()> {
         *open = false;
         for part in shards.all() {
-            drop(part.scheduler.lock().expect("scheduler lock").take());
-            part.follower.lock().expect("follower lock").clear();
+            drop(part.scheduler.lock().take());
+            part.follower.lock().clear();
             part.index.close()?;
             for stream in &part.streams {
                 stream.shared.log.sync()?;
@@ -1381,7 +1365,7 @@ impl TantivyEngine {
         // One read, held across the stamping below: a promotion landing between
         // the guard and the stamp would write a leader's event under the old
         // follower's epoch, which every applier would then fence.
-        let leadership = self.leadership.read().expect("leadership lock").clone();
+        let leadership = self.leadership.read().clone();
         if leadership.role == Role::Follower {
             return Err(follower_refusal());
         }
@@ -1410,7 +1394,7 @@ impl TantivyEngine {
                     .remove(0)
             }
         };
-        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let guard = stream.shared.write_lock.lock();
         let mut batch = stream.shared.log.batch();
         // No siblings: an unsharded index is the only writer on its log, so
         // nothing here has to be told where the log reached.
@@ -1435,7 +1419,7 @@ impl TantivyEngine {
         run: Vec<(usize, WriteOp)>,
         out: &mut [Result<WriteAck>],
     ) {
-        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let guard = stream.shared.write_lock.lock();
         let mut batch = stream.shared.log.batch();
         let mut span = BatchSpan::default();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
@@ -1509,7 +1493,7 @@ impl TantivyEngine {
             return;
         };
 
-        let guard = shared.write_lock.lock().expect("write lock");
+        let guard = shared.write_lock.lock();
         let mut batch = shared.log.batch();
         let mut applied: Vec<usize> = Vec::with_capacity(run.len());
         let mut span = BatchSpan::default();
@@ -1568,7 +1552,7 @@ impl TantivyEngine {
         let _guards: Vec<_> = ctx
             .streams
             .iter()
-            .map(|s| s.shared.write_lock.lock().expect("write lock"))
+            .map(|s| s.shared.write_lock.lock())
             .collect();
         let mut batches: Vec<_> = ctx.streams.iter().map(|s| s.shared.log.batch()).collect();
         // One per stream, because each stream has its own batch and so its
@@ -1673,7 +1657,7 @@ impl TantivyEngine {
     /// comes from all.
     fn apply_to_every(&self, shards: &Arc<Shards>, op: &WriteOp) -> Result<WriteAck> {
         shards.require_whole_index("an operation that cannot be placed on one shard")?;
-        let leadership = self.leadership.read().expect("leadership lock").clone();
+        let leadership = self.leadership.read().clone();
         if leadership.role == Role::Follower {
             return Err(follower_refusal());
         }
@@ -1699,7 +1683,7 @@ impl TantivyEngine {
                 .map(|p| p.streams[stream].writer.clone())
                 .collect();
             let shared = first.streams[stream].shared.clone();
-            let guard = shared.write_lock.lock().expect("write lock");
+            let guard = shared.write_lock.lock();
             let mut batch = shared.log.batch();
             let mut span = BatchSpan::default();
             for part in &parts {
@@ -1789,7 +1773,7 @@ impl TantivyEngine {
         let streams = first.streams.len();
         let mut results: Vec<Option<Result<WriteAck>>> = (0..ops.len()).map(|_| None).collect();
 
-        let leadership = self.leadership.read().expect("leadership lock").clone();
+        let leadership = self.leadership.read().clone();
         if leadership.role == Role::Follower {
             return ops.iter().map(|_| Err(follower_refusal())).collect();
         }
@@ -1853,7 +1837,7 @@ impl TantivyEngine {
     }
 
     fn apply_many_to(&self, ctx: &Arc<IndexCtx>, ops: Vec<WriteOp>) -> Vec<Result<WriteAck>> {
-        let leadership = self.leadership.read().expect("leadership lock").clone();
+        let leadership = self.leadership.read().clone();
         if leadership.role == Role::Follower {
             return ops.iter().map(|_| Err(follower_refusal())).collect();
         }
@@ -1910,7 +1894,7 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
         let Some(release) = &shared.release else {
             continue;
         };
-        let mut source = release.lock().expect("release lock");
+        let mut source = release.lock();
         // Every led shard's writer, so the minimum is over all of them. A
         // shard whose stream is missing would make this unsound, so take the
         // whole set or none. A replica's writer is left out on purpose: it
@@ -2135,7 +2119,7 @@ fn stamp_and_apply(
 impl TantivyEngine {
     /// What this node currently is.
     pub fn leadership(&self) -> Leadership {
-        self.leadership.read().expect("leadership lock").clone()
+        self.leadership.read().clone()
     }
 
     /// Take leadership of every index on this node.
@@ -2196,10 +2180,10 @@ impl TantivyEngine {
         // both applying the log and appending to it would hand its own writer
         // two sources for one offset space.
         for ctx in self.all() {
-            ctx.follower.lock().expect("follower lock").clear();
+            ctx.follower.lock().clear();
         }
 
-        *self.leadership.write().expect("leadership lock") = next.clone();
+        *self.leadership.write() = next.clone();
         tracing::warn!(
             at = next.epoch.at,
             by = %next.epoch.by,
@@ -2235,10 +2219,10 @@ impl TantivyEngine {
             // re-promotion look like a first one.
             epoch: self.leadership().epoch,
         };
-        *self.leadership.write().expect("leadership lock") = next.clone();
+        *self.leadership.write() = next.clone();
 
         for ctx in self.all() {
-            let mut slot = ctx.follower.lock().expect("follower lock");
+            let mut slot = ctx.follower.lock();
             if slot.is_empty() {
                 *slot = ctx
                     .streams
@@ -2483,8 +2467,8 @@ impl TantivyEngine {
     /// here whose leader changes is snapshotted before the change is written
     /// down: that is what the new role starts from, now and after a crash.
     fn change_placement(&self, index: &str, mut next: IndexSchema) -> Result<()> {
-        let _fetching = self.fetching.lock().expect("fetching lock");
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _fetching = self.fetching.lock();
+        let _changing = self.schema_change.lock();
         // A generation the old leader published and this node has not fetched
         // would be missing from what it leads with, and every other reader of
         // the bucket already has it.
@@ -2501,12 +2485,7 @@ impl TantivyEngine {
         // `next` was made from the schema as it was before the lock, and
         // fields may have been added since.
         next.fields = self.schemas.get(index)?.fields.clone();
-        let shards = self
-            .indices
-            .read()
-            .expect("indices lock")
-            .get(index)
-            .cloned();
+        let shards = self.indices.read().get(index).cloned();
         let Some(shards) = shards else {
             // The last attempt closed it and did not get it open again.
             self.schemas.put(next.clone())?;
@@ -2531,7 +2510,7 @@ impl TantivyEngine {
                     // This snapshot has to stay the newest. One taken on the
                     // schedule after it would not say where in this node's
                     // own logs to go on from.
-                    drop(ctx.scheduler.lock().expect("scheduler lock").take());
+                    drop(ctx.scheduler.lock().take());
                     ctx.snapshot_for_a_new_leader()?;
                 } else {
                     ctx.keep_across_a_reopen()?;
@@ -2561,19 +2540,13 @@ impl TantivyEngine {
     ///
     /// [`change_placement`]: Self::change_placement
     fn undo_placement(&self, index: &str, before: &IndexSchema) {
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         let mut before = before.clone();
         if let Ok(now) = self.schemas.get(index) {
             before.fields = now.fields.clone();
         }
         let unchanged = self.schemas.get(index).is_ok_and(|now| *now == before);
-        if unchanged
-            && self
-                .indices
-                .read()
-                .expect("indices lock")
-                .contains_key(index)
-        {
+        if unchanged && self.indices.read().contains_key(index) {
             return;
         }
         if let Err(e) = self.schemas.put(before.clone()) {
@@ -2593,12 +2566,7 @@ impl TantivyEngine {
     /// is changing. Taking the old `Arc` out of the map and dropping it
     /// before opening anything is what makes the second open possible.
     fn reopen_under(&self, index: &str, schema: IndexSchema) -> Result<()> {
-        let previous = self
-            .indices
-            .read()
-            .expect("indices lock")
-            .get(index)
-            .cloned();
+        let previous = self.indices.read().get(index).cloned();
         match previous {
             Some(shards) => {
                 let mut open = shards.open.write();
@@ -2621,7 +2589,7 @@ impl TantivyEngine {
         // Said before the index leaves the map, so that a request finds the
         // one or the other and never concludes that there is no such index.
         self.reopening.lock().insert(index.to_string(), None);
-        self.indices.write().expect("indices lock").remove(index);
+        self.indices.write().remove(index);
         let closed = self.close(shards, open);
         closed
             .and_then(|()| self.open_again(index, schema))
@@ -2633,10 +2601,7 @@ impl TantivyEngine {
         let shards = self
             .open_shards(schema, &mut Recovered::default())
             .inspect_err(|e| self.reopen_failed(index, e))?;
-        self.indices
-            .write()
-            .expect("indices lock")
-            .insert(index.to_string(), shards);
+        self.indices.write().insert(index.to_string(), shards);
         self.reopening.lock().remove(index);
         self.reopened.notify_all();
         Ok(())
@@ -2659,8 +2624,8 @@ impl TantivyEngine {
         // Stopped here and not only when the index is closed: neither may
         // touch the stores or publish a snapshot of the old index while the
         // new one is being made from them.
-        drop(ctx.scheduler.lock().expect("scheduler lock").take());
-        ctx.follower.lock().expect("follower lock").clear();
+        drop(ctx.scheduler.lock().take());
+        ctx.follower.lock().clear();
 
         let scratch = ctx.dir.with_file_name(format!("{index}{REBUILD_SUFFIX}"));
         wagon_core::fsutil::remove_dir_all(&scratch)?;
@@ -2967,7 +2932,7 @@ impl TantivyEngine {
             let Some(engine) = puller.upgrade() else {
                 return;
             };
-            let _fetching = engine.fetching.lock().expect("fetching lock");
+            let _fetching = engine.fetching.lock();
             let moved = match engine.fetch_generations() {
                 Ok(moved) => moved,
                 Err(e) => {
@@ -2975,7 +2940,7 @@ impl TantivyEngine {
                     return;
                 }
             };
-            let _changing = engine.schema_change.lock().expect("schema change lock");
+            let _changing = engine.schema_change.lock();
             if let Err(e) = engine.open_fetched(moved) {
                 tracing::error!(error = %e,
                     "could not open the generation just fetched; it stays on \
@@ -2983,17 +2948,12 @@ impl TantivyEngine {
             }
         });
 
-        *self.replication_tickers.lock().expect("ticker lock") = vec![publish, pull];
+        *self.replication_tickers.lock() = vec![publish, pull];
     }
 
     /// Every index's shards, for the loops above.
     fn all_shards(&self) -> Vec<Arc<Shards>> {
-        self.indices
-            .read()
-            .expect("indices lock")
-            .values()
-            .cloned()
-            .collect()
+        self.indices.read().values().cloned().collect()
     }
 
     fn snapshotter(&self, shard_dir: &Path) -> Result<LocalSnapshotter> {
@@ -4149,17 +4109,11 @@ impl Engine for TantivyEngine {
     }
 
     fn list_indices(&self) -> Result<Vec<String>> {
-        Ok(self
-            .indices
-            .read()
-            .expect("indices lock")
-            .keys()
-            .cloned()
-            .collect())
+        Ok(self.indices.read().keys().cloned().collect())
     }
 
     fn create_index(&self, mut schema: IndexSchema) -> Result<Created> {
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         if let Some(existing) = self.schemas.try_get(&schema.name) {
             schema.placement_version = existing.placement_version;
             return if *existing == schema {
@@ -4192,10 +4146,7 @@ impl Engine for TantivyEngine {
             // A backup or a moved shard was put here to be opened.
             led.begin_lineage(led.snapshotter.list()?.is_empty())?;
         }
-        self.indices
-            .write()
-            .expect("indices lock")
-            .insert(stored.name.clone(), ctx);
+        self.indices.write().insert(stored.name.clone(), ctx);
         Ok(Created::Yes)
     }
 
@@ -4212,7 +4163,7 @@ impl Engine for TantivyEngine {
     fn add_fields(&self, index: &str, fields: Vec<wagon_core::schema::FieldDef>) -> Result<()> {
         // One at a time, each starting from the schema the last one left.
         // Many documents can arrive together carrying the same new field.
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         // Still one shard only: every shard would have to be rebuilt, and all
         // of them published together or not at all.
         let shards = self.shards(index)?;
@@ -4263,7 +4214,7 @@ impl Engine for TantivyEngine {
         from_node: &str,
         fields: Vec<wagon_core::schema::FieldDef>,
     ) -> Result<()> {
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         let shards = self.shards(index)?;
         let ctx = shards.sole("following the fields of an index")?;
         if !ctx.follows_peer() || shards.primary_of(0) != Some(from_node) {
@@ -4320,11 +4271,11 @@ impl Engine for TantivyEngine {
     }
 
     fn delete_index(&self, index: &str) -> Result<()> {
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         if self.schemas.try_get(index).is_none() {
             return Err(WagonError::IndexNotFound(index.to_string()));
         }
-        let shards = self.indices.write().expect("indices lock").remove(index);
+        let shards = self.indices.write().remove(index);
         self.reopening.lock().remove(index);
         self.reopened.notify_all();
         if let Some(shards) = &shards {
@@ -4411,7 +4362,7 @@ impl Engine for TantivyEngine {
                 Some(i) => &ctx.streams[i],
                 None => &ctx.streams[0],
             };
-            let _guard = stream.shared.write_lock.lock().expect("write lock");
+            let _guard = stream.shared.write_lock.lock();
             stream.writer.apply(event)?;
             Ok(())
         })
@@ -4846,7 +4797,7 @@ impl Engine for TantivyEngine {
         lineage: Option<&Lineage>,
         staged: &std::path::Path,
     ) -> Result<()> {
-        let _changing = self.schema_change.lock().expect("schema change lock");
+        let _changing = self.schema_change.lock();
         // The leader's offsets are under the leader's own names for its logs.
         // Here they are the offsets of a log that belongs to that node.
         let path = staged.join(wagon_snapshot::CHECKPOINT_FILE);
@@ -4883,7 +4834,7 @@ impl Engine for TantivyEngine {
             }
         }
         // Or its next snapshot, of what is being replaced, would be newer.
-        drop(ctx.scheduler.lock().expect("scheduler lock").take());
+        drop(ctx.scheduler.lock().take());
         // The name after the contents. The other way round, a crash between
         // the two would leave the old contents under the new name, and
         // nothing would replace them.
@@ -5039,7 +4990,7 @@ impl Engine for TantivyEngine {
             )));
         }
         if current.shard_nodes == incoming.shard_nodes {
-            let _changing = self.schema_change.lock().expect("schema change lock");
+            let _changing = self.schema_change.lock();
             let mut now = IndexSchema::clone(&*self.schemas.get(index)?);
             if now.shard_nodes == incoming.shard_nodes
                 && incoming.placement_version > now.placement_version
@@ -5165,12 +5116,7 @@ impl Engine for TantivyEngine {
             )));
         }
 
-        let epoch = self
-            .leadership
-            .read()
-            .expect("leadership lock")
-            .epoch
-            .clone();
+        let epoch = self.leadership.read().epoch.clone();
         for p in &mut out.promoted {
             p.epoch = epoch.clone();
         }
@@ -6195,7 +6141,7 @@ mod fencing_tests {
         let shards = engine.shards("t").expect("shards");
         let ctx = shards.at(0).expect("shard 0");
         let stream = &ctx.streams[0];
-        let guard = stream.shared.write_lock.lock().expect("write lock");
+        let guard = stream.shared.write_lock.lock();
         let mut event = WriteEvent {
             offset: 0,
             index: ctx.name.clone(),
@@ -6343,7 +6289,7 @@ mod fencing_tests {
         let shards = engine.shards("t").expect("shards");
         let parts = shards.led();
         let shared = parts[0].streams[0].shared.clone();
-        let guard = shared.write_lock.lock().expect("write lock");
+        let guard = shared.write_lock.lock();
         let mut start = None;
         let mut end = 0;
         for (n, part) in parts.iter().enumerate() {

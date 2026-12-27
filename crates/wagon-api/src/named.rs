@@ -5,10 +5,10 @@
 //! the server is running, which is the point: ranking changes ship by
 //! re-registering a template, not by releasing every client.
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::RwLock;
 use wagon_core::search::SearchRequest;
 use wagon_core::{Result, Value, WagonError};
 
@@ -69,7 +69,7 @@ impl NamedQueries {
         validate(&q)?;
         // Held until the file is written: two registrations at once would
         // otherwise write it together, or the older of them last.
-        let mut queries = self.inner.write().expect("named queries lock");
+        let mut queries = self.inner.write();
         queries.insert(q.name.clone(), q);
         self.persist(&queries)
     }
@@ -77,7 +77,6 @@ impl NamedQueries {
     pub fn get(&self, name: &str) -> Result<NamedQuery> {
         self.inner
             .read()
-            .expect("named queries lock")
             .get(name)
             .cloned()
             // Not `DocNotFound`: both are 404s, but a client that cannot tell
@@ -87,16 +86,11 @@ impl NamedQueries {
     }
 
     pub fn list(&self) -> Vec<NamedQuery> {
-        self.inner
-            .read()
-            .expect("named queries lock")
-            .values()
-            .cloned()
-            .collect()
+        self.inner.read().values().cloned().collect()
     }
 
     pub fn delete(&self, name: &str) -> Result<bool> {
-        let mut queries = self.inner.write().expect("named queries lock");
+        let mut queries = self.inner.write();
         let removed = queries.remove(name).is_some();
         self.persist(&queries)?;
         Ok(removed)

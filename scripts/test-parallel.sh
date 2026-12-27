@@ -45,10 +45,13 @@ for line in sys.stdin:
     if m.get("profile", {}).get("test") and m.get("executable"):
         print(m["executable"])
 ' > "$OUT/bins"
+built=${PIPESTATUS[0]}
 
 COUNT=$(wc -l < "$OUT/bins" | tr -d " ")
-if [ "$COUNT" -eq 0 ]; then
-  echo "no test binaries; did the build fail?" >&2
+# Not only when there are none: a build that stops half way, on an error or a
+# full disk, leaves some, and running those alone would report a pass.
+if [ "$built" -ne 0 ] || [ "$COUNT" -eq 0 ]; then
+  echo "the tests did not all build" >&2
   cargo test "$@" --no-run
   exit 1
 fi

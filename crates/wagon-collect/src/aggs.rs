@@ -1194,9 +1194,7 @@ fn histogram_keys(
              return only the buckets that hold something"
         )));
     }
-    Ok(std::iter::successors(Some(first), |at| Some(cut.next(*at)))
-        .take_while(|at| *at <= last)
-        .collect())
+    Ok(cut.between(first, last).collect())
 }
 
 /// Refuse to answer from buckets that stopped being opened part way.

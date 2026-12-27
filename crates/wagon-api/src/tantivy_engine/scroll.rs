@@ -13,9 +13,9 @@
 //! cost OpenSearch pays too: a held reader keeps its segments on disk until the
 //! scroll ends or expires, so scrolls are capped and time-limited.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wagon_core::{Result, SearchRequest, WagonError};
@@ -86,7 +86,7 @@ impl Scrolls {
         total: usize,
         ttl: Duration,
     ) -> Result<String> {
-        let mut live = self.live.lock().expect("scroll lock");
+        let mut live = self.live.lock();
         drop_expired(&mut live);
         if live.len() >= MAX_LIVE_SCROLLS {
             return Err(WagonError::BadRequest(format!(
@@ -114,7 +114,7 @@ impl Scrolls {
     /// requests cannot walk one scroll at the same time and land on the same
     /// page; the second is told the scroll is not there.
     pub fn check_out(&self, id: &str) -> Result<Scroll> {
-        let mut live = self.live.lock().expect("scroll lock");
+        let mut live = self.live.lock();
         drop_expired(&mut live);
         live.remove(id).ok_or_else(|| {
             WagonError::BadRequest(format!(
@@ -126,19 +126,19 @@ impl Scrolls {
 
     /// Put a scroll back after a page, with its position moved on.
     pub fn check_in(&self, id: &str, scroll: Scroll) {
-        let mut live = self.live.lock().expect("scroll lock");
+        let mut live = self.live.lock();
         live.insert(id.to_string(), scroll);
     }
 
     /// Forget a scroll. True if one was there to forget.
     pub fn clear(&self, id: &str) -> bool {
-        let mut live = self.live.lock().expect("scroll lock");
+        let mut live = self.live.lock();
         live.remove(id).is_some()
     }
 
     /// Forget every scroll. Returns how many there were.
     pub fn clear_all(&self) -> usize {
-        let mut live = self.live.lock().expect("scroll lock");
+        let mut live = self.live.lock();
         let n = live.len();
         live.clear();
         n

@@ -930,10 +930,15 @@ pub fn aggregate(
                 grouped.keys().next(),
                 grouped.keys().next_back(),
             ) {
-                let mut at = first;
-                while at <= last {
+                let n = cut.at_most_between(first, last);
+                let limit = wagon_core::limits::Limits::default().max_agg_buckets;
+                if n > limit {
+                    return Err(WagonError::TooCostly(format!(
+                        "date_histogram would fill {n} buckets, over the limit of {limit}"
+                    )));
+                }
+                for at in cut.between(first, last) {
                     grouped.entry(at).or_default();
-                    at = cut.next(at);
                 }
             }
             let mut buckets = Vec::new();

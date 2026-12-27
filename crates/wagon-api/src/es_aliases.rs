@@ -11,9 +11,9 @@
 //! The mapping is small, changes rarely, and is read on nearly every request, so
 //! it lives in memory behind a lock and is written through to one JSON file.
 
+use parking_lot::RwLock;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 
 use serde::{Deserialize, Serialize};
 use wagon_core::{Result, WagonError};
@@ -66,7 +66,7 @@ impl Aliases {
     /// cannot be written through, so that case is refused when it matters rather
     /// than silently picking one.
     pub fn resolve(&self, name: &str) -> Vec<String> {
-        let state = self.state.read().expect("aliases lock");
+        let state = self.state.read();
         match state.aliases.get(name) {
             Some(targets) if !targets.is_empty() => targets.clone(),
             _ => vec![name.to_string()],
@@ -101,7 +101,7 @@ impl Aliases {
     /// restarts could still carry one, and answering with an index that is not
     /// in the alias would send writes somewhere nothing reads.
     pub fn write_index(&self, alias: &str) -> Option<String> {
-        let state = self.state.read().expect("aliases lock");
+        let state = self.state.read();
         let marked = state.write_indices.get(alias)?;
         let targets = state.aliases.get(alias)?;
         targets.iter().find(|t| *t == marked).cloned()
@@ -109,31 +109,22 @@ impl Aliases {
 
     /// Every alias's write index.
     pub fn write_indices(&self) -> BTreeMap<String, String> {
-        self.state
-            .read()
-            .expect("aliases lock")
-            .write_indices
-            .clone()
+        self.state.read().write_indices.clone()
     }
 
     pub fn is_alias(&self, name: &str) -> bool {
-        self.state
-            .read()
-            .expect("aliases lock")
-            .aliases
-            .contains_key(name)
+        self.state.read().aliases.contains_key(name)
     }
 
     /// Every alias, with what it points at.
     pub fn all(&self) -> BTreeMap<String, Vec<String>> {
-        self.state.read().expect("aliases lock").aliases.clone()
+        self.state.read().aliases.clone()
     }
 
     /// The aliases that point at `index`.
     pub fn for_index(&self, index: &str) -> Vec<String> {
         self.state
             .read()
-            .expect("aliases lock")
             .aliases
             .iter()
             .filter(|(_, targets)| targets.iter().any(|t| t == index))
@@ -147,7 +138,7 @@ impl Aliases {
     /// removes the old target and adds the new one in a single call precisely so
     /// that no search can land in between and find nothing.
     pub fn apply(&self, actions: &[AliasAction]) -> Result<()> {
-        let mut state = self.state.write().expect("aliases lock");
+        let mut state = self.state.write();
         let mut next = state.clone();
         for action in actions {
             match action {

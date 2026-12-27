@@ -7,7 +7,6 @@ use tantivy::query::{
     RangeQuery, RegexQuery, TermQuery,
 };
 use tantivy::schema::{Field, IndexRecordOption, Term};
-use tantivy::DateTime;
 use wagon_core::query::Query;
 use wagon_core::schema::{FieldDef, FieldType};
 use wagon_core::{Result, Value, WagonError};
@@ -392,7 +391,7 @@ fn compile_range(
     let bound = |v: &Value| match def.ftype {
         FieldType::Date if def.fast => Ok(Term::from_field_date(
             handle,
-            DateTime::from_timestamp_millis(to_millis(v)?),
+            wagon_index::instant(to_millis(v)?),
         )),
         _ => term_for(handle, def, v),
     };
@@ -421,6 +420,10 @@ fn compile_range(
 /// to streaming the term dictionary, which is correct but costs a dictionary
 /// scan. A non-fast numeric field cannot answer the question at all.
 fn compile_exists(ctx: &QueryCtx, field: &str) -> Result<Box<dyn TQuery>> {
+    // Every document has one, and it is not under this name in the index.
+    if field == "_id" {
+        return Ok(Box::new(AllQuery));
+    }
     let mapped = ctx.mapped(field)?;
     if mapped.def.fast {
         return Ok(Box::new(ExistsQuery::new(field.to_string(), false)));

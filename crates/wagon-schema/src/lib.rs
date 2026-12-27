@@ -55,6 +55,7 @@ pub use sayt::{
     SAYT_SUBFIELD_ANALYZERS,
 };
 pub use validate::{
-    fast_fields, is_fast, is_search_as_you_type, require_fast, validate, validate_sort_key,
-    MAX_INDEX_NAME_LEN, MIN_COMMIT_INTERVAL_MS, SORT_EXPR, SORT_SCORE,
+    fast_fields, is_fast, is_search_as_you_type, require_fast, validate, validate_shard_count,
+    validate_sort_key, MAX_INDEX_NAME_LEN, MAX_SHARDS, MIN_COMMIT_INTERVAL_MS, SORT_EXPR,
+    SORT_SCORE,
 };

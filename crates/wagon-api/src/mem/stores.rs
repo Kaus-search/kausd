@@ -5,11 +5,11 @@
 //! implement, so swapping them in is a type substitution in
 //! [`crate::mem::IndexState`] and nothing else.
 
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
 use wagon_core::event::CounterOp;
 use wagon_core::store::{CounterStore, CounterView, DocStore};
 use wagon_core::{DocId, Result, Value, Version, WagonError};
@@ -45,7 +45,7 @@ impl MemCounters {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.read().expect("counters lock").len()
+        self.inner.read().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -53,11 +53,11 @@ impl MemCounters {
     }
 
     pub fn all(&self) -> CounterMap {
-        self.inner.read().expect("counters lock").clone()
+        self.inner.read().clone()
     }
 
     pub fn load(&self, map: CounterMap) {
-        *self.inner.write().expect("counters lock") = map;
+        *self.inner.write() = map;
     }
 }
 
@@ -106,7 +106,7 @@ fn apply_op(slot: &mut BTreeMap<String, CounterVal>, op: &CounterOp) {
 
 impl CounterStore for MemCounters {
     fn apply(&self, id: &DocId, ops: &[CounterOp]) -> Result<()> {
-        let mut g = self.inner.write().expect("counters lock");
+        let mut g = self.inner.write();
         let slot = g.entry(id.clone()).or_default();
         for op in ops {
             apply_op(slot, op);
@@ -117,7 +117,6 @@ impl CounterStore for MemCounters {
     fn get(&self, id: &DocId, name: &str) -> Value {
         self.inner
             .read()
-            .expect("counters lock")
             .get(id)
             .and_then(|m| m.get(name))
             .map(Value::from)
@@ -125,7 +124,7 @@ impl CounterStore for MemCounters {
     }
 
     fn has(&self, id: &DocId) -> bool {
-        self.inner.read().expect("counters lock").contains_key(id)
+        self.inner.read().contains_key(id)
     }
 
     fn all_for(&self, id: &DocId) -> BTreeMap<String, Value> {
@@ -134,26 +133,25 @@ impl CounterStore for MemCounters {
         // this, which is what makes the two engines agree.
         self.inner
             .read()
-            .expect("counters lock")
             .get(id)
             .map(|m| m.iter().map(|(k, v)| (k.clone(), Value::from(v))).collect())
             .unwrap_or_default()
     }
 
     fn remove(&self, id: &DocId) -> Result<()> {
-        self.inner.write().expect("counters lock").remove(id);
+        self.inner.write().remove(id);
         Ok(())
     }
 
     fn snapshot_view(&self) -> Box<dyn CounterView> {
         Box::new(FrozenCounters {
-            map: self.inner.read().expect("counters lock").clone(),
+            map: self.inner.read().clone(),
         })
     }
 
     fn persist(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec(&*self.inner.read().expect("counters lock"))
+        let bytes = serde_json::to_vec(&*self.inner.read())
             .map_err(|e| WagonError::Storage(e.to_string()))?;
         std::fs::write(dir.join("counters.json"), bytes)?;
         Ok(())
@@ -226,23 +224,23 @@ impl MemDocs {
     }
 
     pub fn all(&self) -> DocMap {
-        self.inner.read().expect("docs lock").clone()
+        self.inner.read().clone()
     }
 
     pub fn load(&self, map: DocMap) {
-        *self.inner.write().expect("docs lock") = map;
+        *self.inner.write() = map;
     }
 }
 
 impl DocStore for MemDocs {
     fn get(&self, id: &DocId) -> Result<Option<(Version, serde_json::Value)>> {
-        let out = self.inner.read().expect("docs lock").get(id).cloned();
+        let out = self.inner.read().get(id).cloned();
         self.record(out.is_some());
         Ok(out)
     }
 
     fn mget(&self, ids: &[DocId]) -> Result<Vec<Option<(Version, serde_json::Value)>>> {
-        let g = self.inner.read().expect("docs lock");
+        let g = self.inner.read();
         let out: Vec<_> = ids.iter().map(|id| g.get(id).cloned()).collect();
         for item in &out {
             self.record(item.is_some());
@@ -256,7 +254,7 @@ impl DocStore for MemDocs {
         value: serde_json::Value,
         if_version: Option<Version>,
     ) -> Result<Version> {
-        let mut g = self.inner.write().expect("docs lock");
+        let mut g = self.inner.write();
         let current = g.get(id).map(|(v, _)| *v);
         match (if_version, current) {
             (None, _) => {}
@@ -277,16 +275,16 @@ impl DocStore for MemDocs {
     }
 
     fn delete(&self, id: &DocId) -> Result<bool> {
-        Ok(self.inner.write().expect("docs lock").remove(id).is_some())
+        Ok(self.inner.write().remove(id).is_some())
     }
 
     fn count(&self) -> usize {
-        self.inner.read().expect("docs lock").len()
+        self.inner.read().len()
     }
 
     fn persist(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        let bytes = serde_json::to_vec(&*self.inner.read().expect("docs lock"))
+        let bytes = serde_json::to_vec(&*self.inner.read())
             .map_err(|e| WagonError::Storage(e.to_string()))?;
         std::fs::write(dir.join("docs.json"), bytes)?;
         Ok(())
