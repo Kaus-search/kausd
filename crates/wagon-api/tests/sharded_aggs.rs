@@ -66,6 +66,7 @@ fn corpus(shards: usize) -> Fixture {
             shards,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         })
         .expect("create index");
 

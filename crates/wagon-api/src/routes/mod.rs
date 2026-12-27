@@ -26,6 +26,7 @@ use crate::engine::Engine;
 use crate::error::{ApiError, ApiResult};
 use crate::named::NamedQueries;
 use crate::obs;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -37,6 +38,13 @@ use std::sync::Arc;
 use std::time::Duration;
 use tower_http::trace::TraceLayer;
 use wagon_core::{Result, WagonError};
+
+/// The largest request body that is read. OpenSearch's default, because bulk
+/// loaders are tuned to it.
+///
+/// The framework's own is 2 MB, which a bulk request of a few hundred ordinary
+/// documents is over.
+pub const MAX_BODY_BYTES: usize = 100 * 1024 * 1024;
 
 /// Everything a handler needs. Cheap to clone: three `Arc`s and two numbers.
 #[derive(Clone)]
@@ -58,6 +66,8 @@ pub struct AppState {
     /// Shard moves this node is part of, and the writes they are holding
     /// off. See [`crate::relocate`].
     pub relocations: Arc<crate::relocate::Relocations>,
+    /// What this node knows about the nodes holding other copies.
+    pub replicas: Arc<crate::replicate::Replicas>,
     pub metrics: Option<PrometheusHandle>,
     /// What one request is allowed to cost. See `wagon_core::limits`.
     pub limits: Arc<wagon_core::limits::Limits>,
@@ -85,6 +95,7 @@ impl AppState {
             aliases,
             templates,
             relocations: crate::relocate::Relocations::new(),
+            replicas: crate::replicate::Replicas::new(),
             metrics: obs::install(),
             default_timeout_ms: 5_000,
             wait_for_timeout_ms: 10_000,
@@ -160,7 +171,21 @@ pub fn router(state: AppState) -> Router {
         // taking these events is writing to it.
         .route(
             "/_internal/{index}/_replicate",
-            post(crate::replicate::receive),
+            post(crate::replicate::receive).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/_internal/{index}/_fields",
+            post(crate::replicate::receive_fields),
+        )
+        // The whole of a shard, for a copy its leader's log cannot bring up
+        // to date.
+        .route(
+            "/_internal/{index}/_copy/{shard}/{token}",
+            post(crate::replicate::receive_piece).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/_internal/{index}/_copy/{shard}/{token}/_install",
+            post(crate::replicate::install).layer(DefaultBodyLimit::disable()),
         )
         .route("/v1/indices/{index}/_analyze", post(read::analyze))
         .route("/v1/indices/{index}/_suggest", post(read::suggest))
@@ -317,6 +342,7 @@ pub fn router(state: AppState) -> Router {
         // Outside the handlers and inside the gate: a write is shipped to
         // the other copies before its response leaves, and only after the
         // caller has been shown to be allowed to make it.
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             crate::replicate::layer,

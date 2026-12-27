@@ -79,14 +79,16 @@ fn like(engine: &TantivyEngine, shard: usize, name: &str) {
 /// What the server does after every write: ask the copy where it is, and send
 /// it the log from there.
 fn ship(from: &TantivyEngine, name: &str, to: &TantivyEngine) {
-    let mut next = to.apply_replicated("t", name, STREAM, &[], false).unwrap();
+    let mut next = to
+        .apply_replicated("t", name, STREAM, &[], None, false)
+        .unwrap();
     loop {
         let events = from.log_batch("t", STREAM, next, 100).unwrap();
         if events.is_empty() {
             return;
         }
         next = to
-            .apply_replicated("t", name, STREAM, &events, true)
+            .apply_replicated("t", name, STREAM, &events, None, true)
             .unwrap();
     }
 }
@@ -163,6 +165,43 @@ fn a_copy_that_takes_over_has_everything_it_was_sent() {
     let b = open(left.path(), "b");
     assert_eq!(holds(&b, 0), expected);
     assert_eq!(holds(&b, 1).len(), 30);
+}
+
+/// Opening an index again opens all of it, and what a copy was sent since its
+/// last snapshot is in no log on this node.
+#[test]
+fn the_other_copies_keep_what_they_were_sent_when_one_changes() {
+    let led_by_a = IndexSchema {
+        shard_nodes: Some(placed([["a", "b"], ["a", "b"]])),
+        ..schema()
+    };
+    let node = |me: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), me);
+        engine.create_index(led_by_a.clone()).unwrap();
+        (engine, dir)
+    };
+    let ((a, _a), (b, _b)) = (node("a"), node("b"));
+    let write_and_ship = |name: &str| {
+        for shard in [0, 1] {
+            put(&a, shard, name, 1);
+            like(&a, shard, name);
+        }
+        ship(&a, "a", &b);
+        assert_eq!(holds(&b, 1), holds(&a, 1));
+    };
+
+    write_and_ship("first");
+    let copy = a.stage_copy("t", 0, "token").unwrap();
+    b.install_copy("t", 0, "a", copy.lineage.as_ref(), &copy.dir)
+        .unwrap();
+    assert_eq!(holds(&b, 0), holds(&a, 0), "the shard that was replaced");
+    assert_eq!(holds(&b, 1), holds(&a, 1), "the one that was not");
+
+    write_and_ship("second");
+    b.take_over_shards("t", Some(0)).unwrap();
+    assert_eq!(holds(&b, 0), holds(&a, 0), "the shard that was taken over");
+    assert_eq!(holds(&b, 1), holds(&a, 1), "the one that was not");
 }
 
 #[test]
@@ -243,30 +282,33 @@ fn a_leader_that_steps_down_keeps_what_it_wrote() {
 
 /// Followers of a bucket take the highest offset in it for the newest
 /// contents, whichever node's offset it is.
+/// A node that replicates through `bucket`, holding `schema`.
+fn bucket_node(bucket: &Path, me: &str, schema: IndexSchema) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repos = Repositories::load(dir.path()).unwrap();
+    let repo = json!({
+        "name": "shared", "type": "fs", "settings": {"location": bucket}
+    });
+    let repo = serde_json::from_value(repo).unwrap();
+    repos.repositories.insert("shared".into(), repo);
+    repos.save(dir.path()).unwrap();
+    let engine = TantivyEngine::open(EngineOptions {
+        object_replication: Some(ObjectReplication {
+            repo: "shared".into(),
+            publish_every: std::time::Duration::from_secs(3600),
+            poll_every: std::time::Duration::from_secs(3600),
+        }),
+        ..options(dir.path(), me)
+    })
+    .unwrap();
+    engine.create_index(schema).unwrap();
+    (engine, dir)
+}
+
 #[test]
 fn a_new_leader_publishes_generations_newer_than_the_last_ones() {
     let bucket = tempfile::tempdir().unwrap();
-    let start = |me: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        let mut repos = Repositories::load(dir.path()).unwrap();
-        let repo = json!({
-            "name": "shared", "type": "fs", "settings": {"location": bucket.path()}
-        });
-        let repo = serde_json::from_value(repo).unwrap();
-        repos.repositories.insert("shared".into(), repo);
-        repos.save(dir.path()).unwrap();
-        let engine = TantivyEngine::open(EngineOptions {
-            object_replication: Some(ObjectReplication {
-                repo: "shared".into(),
-                publish_every: std::time::Duration::from_secs(3600),
-                poll_every: std::time::Duration::from_secs(3600),
-            }),
-            ..options(dir.path(), me)
-        })
-        .unwrap();
-        engine.create_index(schema()).unwrap();
-        (engine, dir)
-    };
+    let start = |me: &str| bucket_node(bucket.path(), me, schema());
     let ((a, a_dir), (b, b_dir)) = (start("a"), start("b"));
     for i in 0..20 {
         put(&a, 0, &format!("{i:02}"), i);
@@ -287,4 +329,35 @@ fn a_new_leader_publishes_generations_newer_than_the_last_ones() {
     drop(a);
     let a = open(a_dir.path(), "a");
     assert_eq!(holds(&a, 0).len(), 21);
+}
+
+/// A generation written under fields the reader has not heard of used to close
+/// the index on that node, and it stayed closed.
+#[test]
+fn fields_added_by_the_leader_come_with_the_generation() {
+    let bucket = tempfile::tempdir().unwrap();
+    let one = IndexSchema {
+        shards: 1,
+        shard_nodes: Some(serde_json::from_value(json!([["a", "b"]])).unwrap()),
+        ..schema()
+    };
+    let start = |me: &str| bucket_node(bucket.path(), me, one.clone());
+    let ((a, _a), (b, _b)) = (start("a"), start("b"));
+    let field =
+        json!({"name": "colour", "type": "keyword", "stored": true, "indexed": true, "fast": true});
+    let field = serde_json::from_value(field).unwrap();
+    a.add_fields("t", vec![field]).unwrap();
+    write(
+        &a,
+        json!({"op": "index", "doc": {"id": "x", "colour": "red"}}),
+    );
+    a.publish_generations().unwrap();
+
+    b.take_over_shards("t", None).unwrap();
+    assert_eq!(
+        b.schema_of("t").unwrap().fields,
+        a.schema_of("t").unwrap().fields
+    );
+    let doc = b.doc_get("t", &"x".to_string()).unwrap().unwrap();
+    assert_eq!(doc.source["colour"], "red");
 }

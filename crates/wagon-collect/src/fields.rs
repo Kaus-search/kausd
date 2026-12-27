@@ -502,6 +502,7 @@ mod tests {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         };
         let fm = FieldMap::build(&schema).unwrap();
         let err = fast_slot(&fm, &schema, "slow").unwrap_err();
@@ -539,6 +540,7 @@ mod underscore_id_tests {
             shards: 1,
             routing_field: None,
             shard_nodes: Default::default(),
+            placement_version: 0,
         }
     }
 

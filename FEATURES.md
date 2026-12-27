@@ -887,8 +887,9 @@ What a copy promises (`crates/wagon-api/src/replicate.rs`,
 The protocol is not "here is the write" but "here is the log from where you
 are", and the copy answers with the offset it wants next. That one shape covers
 the steady state, a copy that missed a push while unreachable, and a copy that
-has just restarted. Nothing is persisted about a peer, so nothing about a peer
-can be stale.
+has just restarted. Where the leader's log no longer goes back far enough, or
+the copy is of an earlier history of the shard, the leader sends the whole
+shard instead.
 
 Caveats:
 
@@ -899,8 +900,12 @@ Caveats:
   would diverge; choosing between them safely needs agreement among a majority,
   and Wagon has no component that provides one.
 - A copy more than 4,096 events behind is not caught up by one write — an
-  unrelated client must not wait for a backlog. It stays behind, reads keep
-  going to the leader, and later writes move it along.
+  unrelated client must not wait for a backlog. The rest is sent in the
+  background, and reads keep going to the leader. With credentials on, that
+  starts with the next write to the index rather than on its own.
+- A node that was replaced while it was down steps down when it comes back and
+  can reach the others. If it cannot reach them it takes writes, and they are
+  dropped once it can.
 - A copy that cannot be reached is logged and skipped. The write is already
   durable on the leader, and failing it would throw away work the client has
   been told nothing about.
@@ -1297,13 +1302,16 @@ no second set of semantics. Frame format and limits:
 | `GET`, `PUT` | `/v1/_logging` | read or change the log filter at runtime |
 | `GET` | `/healthz`, `/readyz`, `/metrics`, `/openapi.yaml` | — |
 
-Four internal routes exist for one node to ask another and are not part of the
-API anyone should call: `/_internal/{index}/_term_stats` ,
+Some internal routes exist for one node to ask another and are not part of the
+API anyone should call: `/_internal/{index}/_term_stats`,
 `/_internal/{index}/_shard_search` and `/_internal/{index}/_suggest` during a
-search that spans nodes, and
-`/_internal/{index}/_replicate` for a leader handing its writes to the other
-copies. The index is in the path so that the ordinary authorization check
+search that spans nodes, `/_internal/{index}/_replicate` and
+`/_internal/{index}/_copy/...` for a leader handing its writes, or a whole
+shard, to the other copies, and `/_internal/{index}/_fields` for adding fields
+where the index is led. The index is in the path so that the ordinary authorization check
 applies to them too.
+
+A request body can be up to 100 MB. A larger one is refused with a 413.
 
 There is also an Elasticsearch-compatible surface at the root —
 `/{index}/_search`, `/{index}/_bulk`, `/{index}/_doc/{id}`, `/{index}/_mget`,

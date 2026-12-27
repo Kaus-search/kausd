@@ -59,6 +59,7 @@ fn split_schema(me: &str, other: &str) -> IndexSchema {
         commit_interval_ms: 10,
         shards: 4,
         routing_field: Some("tenant".into()),
+        placement_version: 0,
         shard_nodes: Some(ShardNodes::Single(vec![
             me.into(),
             me.into(),

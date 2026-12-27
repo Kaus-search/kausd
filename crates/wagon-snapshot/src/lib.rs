@@ -286,6 +286,19 @@ impl LocalSnapshotter {
         self.take(&Checkpoint::default(), index, Some(schema))
     }
 
+    /// Make a snapshot taken on another node this shard's newest.
+    pub fn adopt(&self, staged: &Path) -> Result<String> {
+        let _serialised = self.taking.lock();
+        self.backend.clean_staging()?;
+        let seq = self.next_seq()?;
+        let id = format!("snap-{seq:020}-{:013}", wagon_ingest::now_ms());
+        let staging = self.backend.staging_dir(&id)?;
+        wagon_ingest::fsutil::link_or_copy_dir_all(staged, &staging)?;
+        self.backend.publish(&id, &staging)?;
+        self.prune()?;
+        Ok(id)
+    }
+
     /// What the newest snapshot covers, and the schema it carries, if any.
     pub fn newest(&self) -> Result<Option<(Checkpoint, Option<wagon_core::IndexSchema>)>> {
         let Some(id) = self.oldest_first()?.pop() else {

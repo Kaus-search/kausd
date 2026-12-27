@@ -75,6 +75,7 @@ impl Fixture {
                 shards: 1,
                 routing_field: None,
                 shard_nodes: None,
+                placement_version: 0,
             })
             .expect("create index");
         Fixture { engine, _dir: dir }
@@ -307,6 +308,7 @@ fn the_added_field_survives_a_restart() {
                 shards: 1,
                 routing_field: None,
                 shard_nodes: None,
+                placement_version: 0,
             })
             .expect("create");
         engine.add_fields("t", vec![keyword("tag")]).expect("add");

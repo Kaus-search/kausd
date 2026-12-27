@@ -237,6 +237,7 @@ pub struct Running {
     shutdown: tokio::sync::oneshot::Sender<()>,
     server: JoinHandle<std::io::Result<()>>,
     timers: Vec<JoinHandle<()>>,
+    replicas: Arc<wagon_api::replicate::Replicas>,
     grace: Duration,
 }
 
@@ -295,6 +296,8 @@ pub async fn start(cfg: Config) -> Result<Running> {
         .with_rate_limit(limiter)
         .with_limits(cfg.limits())
         .with_default_timeout_ms(cfg.search_timeout_ms);
+    let replicas = state.replicas.clone();
+    wagon_api::replicate::start(&state);
     let app = router(state);
     // Cloned, not rebuilt. The socket transport serves this very router --
     // the same guard, the same rate limiter, the same cost limits. A second
@@ -454,6 +457,7 @@ pub async fn start(cfg: Config) -> Result<Running> {
         shutdown: tx,
         server,
         timers,
+        replicas,
         grace,
     })
 }
@@ -612,6 +616,7 @@ impl Running {
         for t in self.timers {
             t.abort();
         }
+        self.replicas.stop();
 
         let engines = self.engines.clone();
         tokio::task::spawn_blocking(move || engines.finish())

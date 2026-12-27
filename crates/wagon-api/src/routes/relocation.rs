@@ -203,6 +203,7 @@ async fn orchestrate(
 
     let mut next = IndexSchema::clone(&schema);
     next.shard_nodes = Some(placement.clone());
+    next.placement_version += 1;
 
     let token = mint(&me);
 

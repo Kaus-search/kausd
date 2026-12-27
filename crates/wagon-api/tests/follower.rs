@@ -45,6 +45,7 @@ fn engine(role: Role) -> (TantivyEngine, tempfile::TempDir) {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         })
         .expect("create index");
     (engine, dir)
@@ -191,6 +192,7 @@ fn a_single_writer_keeps_its_writes_across_a_restart() {
                 shards: 1,
                 routing_field: None,
                 shard_nodes: None,
+                placement_version: 0,
             })
             .expect("create index");
         assert!(

@@ -68,6 +68,10 @@ jobs:
       # red build should be about the change in it.
       - name: a power cut loses nothing that was promised
         run: python3 scripts/power-cut/run.py --rounds 3 --seed 1
+      - name: losing nodes one after another loses nothing either
+        run: |
+          python3 scripts/failover.py --rounds 5 --seed 2 --streams 4
+          python3 scripts/failover.py --rounds 5 --seed 11 --shards 1
       # The worked examples are documentation that makes a promise. Run them,
       # so one that stops working fails the build rather than the reader.
       - name: the worked examples still work

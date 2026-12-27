@@ -49,6 +49,9 @@ impl Peers {
     pub fn new(node_id: String, request_timeout: Duration) -> Self {
         let http = reqwest::Client::builder()
             .timeout(request_timeout)
+            // Far more than two machines that can reach each other need. One
+            // that is switched off never answers, and a write waits for this.
+            .connect_timeout(Duration::from_secs(2))
             // A node talks to a handful of peers over and over, so the pool
             // matters more than it would for scattered traffic: without kept
             // connections every forwarded request pays a TCP handshake, which

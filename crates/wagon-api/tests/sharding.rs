@@ -58,6 +58,7 @@ fn schema(shards: usize, routing_field: Option<&str>) -> IndexSchema {
         shards,
         routing_field: routing_field.map(ToString::to_string),
         shard_nodes: None,
+        placement_version: 0,
     }
 }
 
