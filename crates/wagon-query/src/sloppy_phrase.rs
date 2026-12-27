@@ -360,7 +360,13 @@ impl SloppyPhraseScorer {
             while !aligned {
                 aligned = true;
                 for p in self.postings.iter_mut() {
-                    let d = p.seek(target);
+                    // Another posting list may have been ahead already, and one is
+                    // not asked to go back.
+                    let d = if p.doc() < target {
+                        p.seek(target)
+                    } else {
+                        p.doc()
+                    };
                     if d == TERMINATED {
                         self.doc = TERMINATED;
                         return TERMINATED;

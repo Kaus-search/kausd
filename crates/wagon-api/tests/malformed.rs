@@ -159,3 +159,42 @@ async fn a_histogram_wider_than_its_numbers_is_answered() {
     let counts: Vec<_> = buckets.iter().map(|b| b["doc_count"].as_u64()).collect();
     assert_eq!(counts, [Some(1), Some(1), Some(1)], "{body}");
 }
+
+/// Not malformed at all, but no debug build could answer these: a clause was
+/// asked about a document that comes before its first match.
+#[tokio::test]
+async fn a_clause_that_starts_after_the_document_is_no_failure() {
+    let (app, _dir) = app();
+    index(&app, &[]).await;
+    // Every one holds the words of the phrases, and only every other one holds
+    // the phrases.
+    for i in 0..20 {
+        let t = ["fox big quick", "quick big red fox"][i % 2];
+        let (status, body) = call(&app, "PUT", &format!("/t/_doc/{i}"), json!({"t": t})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = call(&app, "POST", "/t/_refresh", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let words = |text: &str| json!({"type": "match", "field": "t", "text": text});
+    let late = [
+        json!({"type": "phrase", "field": "t", "text": "quick big"}),
+        json!({"type": "phrase", "field": "t", "text": "quick red", "slop": 1}),
+        json!({"type": "phrase_prefix", "field": "t", "text": "quick bi"}),
+        json!({"type": "bool", "must": [words("quick"), words("red")]}),
+    ];
+    for clause in late {
+        let not = json!({"query": {"type": "bool", "must_not": [clause.clone()]}});
+        let (status, body) = call(&app, "POST", "/v1/indices/t/_search", not).await;
+        assert_eq!(status, StatusCode::OK, "{clause}: {body}");
+        assert_eq!(body["total"], 10, "{clause}: {body}");
+
+        let either = json!({"type": "bool", "should": [words("fox"), clause]});
+        for (query, matched) in [(either, true), (clause, false)] {
+            let asked = json!({"id": "0", "query": query});
+            let (status, body) = call(&app, "POST", "/v1/indices/t/_explain", asked).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {body}");
+            assert_eq!(body["matched"], matched, "{query}: {body}");
+        }
+    }
+}

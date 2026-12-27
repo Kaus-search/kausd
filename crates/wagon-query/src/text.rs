@@ -18,6 +18,7 @@ use wagon_core::{Result, WagonError};
 use wagon_index::{MappedField, SubField};
 
 use crate::ctx::{has_positions, QueryCtx};
+use crate::guarded::clause;
 use crate::patterns::prefix_to_regex;
 
 /// One analysed query token: its text and the position the analyzer gave it.
@@ -157,16 +158,21 @@ impl Words<'_> {
         }
         if occur == Occur::Should && minimum <= 1 {
             // Flat, so that the fastest disjunction there is can be used.
-            let flat = words.into_iter().flatten().map(|q| (occur, q)).collect();
+            let flat = words
+                .into_iter()
+                .flatten()
+                .map(|q| (occur, clause(q)))
+                .collect();
             return Ok(Box::new(BooleanQuery::new(flat)));
         }
         let clauses = words
             .drain(..)
             .map(|mut same| match same.len() {
-                1 => (occur, same.remove(0)),
+                1 => (occur, clause(same.remove(0))),
                 _ => (
                     occur,
-                    Box::new(BooleanQuery::union(same)) as Box<dyn TQuery>,
+                    Box::new(BooleanQuery::union(same.into_iter().map(clause).collect()))
+                        as Box<dyn TQuery>,
                 ),
             })
             .collect();
@@ -410,6 +416,7 @@ fn best_or_sum(mut queries: Vec<Box<dyn TQuery>>, tie_breaker: Option<f32>) -> B
     if queries.len() == 1 {
         return queries.pop().expect("length checked");
     }
+    let queries = queries.into_iter().map(clause).collect();
     match tie_breaker {
         Some(tb) => Box::new(DisjunctionMaxQuery::with_tie_breaker(queries, tb)),
         None => Box::new(BooleanQuery::union(queries)),
