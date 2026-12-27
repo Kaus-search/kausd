@@ -35,6 +35,7 @@ mod coerce;
 mod compile;
 mod ctx;
 mod fuzzy;
+mod guarded;
 pub mod highlight;
 pub mod knn;
 mod patterns;
@@ -49,6 +50,7 @@ mod tests;
 
 pub use compile::compile;
 pub use ctx::{Counters, QueryCtx};
+pub use guarded::explain;
 pub use highlight::DEFAULT_FRAGMENT_SIZE;
 // Field resolution is owned by wagon-index; re-exported so callers of `compile`
 // need only one import.

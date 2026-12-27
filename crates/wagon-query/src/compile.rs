@@ -16,6 +16,7 @@ use wagon_index::SubField;
 
 use crate::coerce::{term_for, to_millis};
 use crate::ctx::QueryCtx;
+use crate::guarded::{clause, excluded};
 use crate::patterns::{check_pattern_len, prefix_to_regex, wildcard_to_regex};
 use crate::script::{ScriptQuery, ScriptRuntime};
 use crate::terms_bitmap::{TermsBitmapQuery, TERMS_BITMAP_THRESHOLD};
@@ -189,7 +190,7 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
         } => {
             let compiled = queries
                 .iter()
-                .map(|q| compile(q, ctx))
+                .map(|q| compile(q, ctx).map(clause))
                 .collect::<Result<Vec<_>>>()?;
             if compiled.is_empty() {
                 return Ok(Box::new(tantivy::query::EmptyQuery));
@@ -557,10 +558,10 @@ fn compile_bool(
         clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(inner, 0.0))));
     }
     for q in should {
-        clauses.push((Occur::Should, compile(q, ctx)?));
+        clauses.push((Occur::Should, clause(compile(q, ctx)?)));
     }
     for q in must_not {
-        clauses.push((Occur::MustNot, compile(q, ctx)?));
+        clauses.push((Occur::MustNot, excluded(compile(q, ctx)?)));
     }
     // A bool made only of must_not clauses needs something positive to subtract
     // from, otherwise there is nothing to iterate.

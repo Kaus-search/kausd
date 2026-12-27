@@ -5492,14 +5492,15 @@ impl Engine for TantivyEngine {
         let qctx = self.query_ctx(&reader, counters, &req.params, now_ms());
         let compiled = wagon_query::compile(&req.query, &qctx)?;
 
-        let (matched, score, details) = match compiled.explain(reader.searcher(), address) {
-            Ok(explanation) => (
-                true,
-                explanation.value(),
-                serde_json::to_value(&explanation).unwrap_or(serde_json::Value::Null),
-            ),
-            Err(e) => (false, 0.0, serde_json::json!({ "reason": e.to_string() })),
-        };
+        let (matched, score, details) =
+            match wagon_query::explain(compiled.as_ref(), reader.searcher(), address) {
+                Ok(explanation) => (
+                    true,
+                    explanation.value(),
+                    serde_json::to_value(&explanation).unwrap_or(serde_json::Value::Null),
+                ),
+                Err(e) => (false, 0.0, serde_json::json!({ "reason": e.to_string() })),
+            };
         Ok(ExplainResponse {
             id: req.id.clone(),
             matched,
