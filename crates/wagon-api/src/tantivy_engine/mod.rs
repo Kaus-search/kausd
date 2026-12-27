@@ -2606,7 +2606,7 @@ impl TantivyEngine {
                 })?;
             count += 1;
         }
-        let sink = EngineSink::new(index.clone(), scratch, ctx.docs.clone());
+        let sink = EngineSink::new(index.clone(), ctx.docs.clone());
         ctx.snapshotter.snapshot_rebuilt(&sink, schema)?;
         index.close()?;
         let _ = std::fs::remove_file(wagon_index::unsynced_marker(scratch));
@@ -3075,7 +3075,7 @@ impl TantivyEngine {
             let shared = shared_log.clone();
             let log = &shared.log;
 
-            let sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
+            let sink = Arc::new(EngineSink::new(index.clone(), docs.clone()));
             let writer = Arc::new(Writer::new(
                 WriterConfig {
                     index_name: name.clone(),
@@ -3159,7 +3159,7 @@ impl TantivyEngine {
         // one of them describes what a snapshot must persist. The gates are
         // all of them, because a snapshot is only consistent while every
         // writer is held between events.
-        let snapshot_sink = Arc::new(EngineSink::new(index.clone(), &live.index, docs.clone()));
+        let snapshot_sink = Arc::new(EngineSink::new(index.clone(), docs.clone()));
         let snapshotter = Arc::new(snapshotter.with_stores(SnapshotStores {
             index: snapshot_sink,
             counters: counters.clone(),
