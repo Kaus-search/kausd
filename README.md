@@ -1,4 +1,7 @@
-<img src="site/img/wagon-lockup.png" alt="Wagon" width="150">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/img/wagon-lockup-dark.svg">
+  <img src="site/img/wagon-lockup-light.svg" alt="Wagon" width="260">
+</picture>
 
 # Wagon
 
