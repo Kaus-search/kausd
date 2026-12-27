@@ -1,6 +1,6 @@
 //! The operator's own `/healthz`, `/readyz` and `/metrics`.
 //!
-//! The managed kausd pods have had probes from the start — `/readyz` for
+//! The managed wagond pods have had probes from the start — `/readyz` for
 //! readiness and startup, `/healthz` for liveness, see `resources.rs`. The
 //! operator itself had none, because it served no HTTP at all: if its
 //! reconcile loop wedged, nothing noticed. This is the small listener that
@@ -72,69 +72,69 @@ impl Metrics {
 
         counter(
             &mut out,
-            "kaus_operator_reconcile_total",
+            "wagon_operator_reconcile_total",
             "Reconcile passes that finished, successfully or not.",
             g(&self.reconcile_total),
         );
         counter(
             &mut out,
-            "kaus_operator_reconcile_errors_total",
+            "wagon_operator_reconcile_errors_total",
             "Reconcile passes that returned an error.",
             g(&self.reconcile_errors_total),
         );
         counter(
             &mut out,
-            "kaus_operator_reconcile_duration_ms_total",
+            "wagon_operator_reconcile_duration_ms_total",
             "Milliseconds spent in reconcile. Divide by reconcile_total for the mean.",
             g(&self.reconcile_duration_ms_total),
         );
         counter(
             &mut out,
-            "kaus_operator_index_applied_total",
+            "wagon_operator_index_applied_total",
             "Declared index schemas sent to a replica and accepted.",
             g(&self.index_applied_total),
         );
         counter(
             &mut out,
-            "kaus_operator_index_created_total",
+            "wagon_operator_index_created_total",
             "Indices that did not exist and now do.",
             g(&self.index_created_total),
         );
         counter(
             &mut out,
-            "kaus_operator_index_refused_total",
-            "Declared index schemas kausd refused, nearly always a 409 against a \
+            "wagon_operator_index_refused_total",
+            "Declared index schemas wagond refused, nearly always a 409 against a \
              different live schema. These do not resolve on their own.",
             g(&self.index_refused_total),
         );
         counter(
             &mut out,
-            "kaus_operator_snapshot_triggered_total",
+            "wagon_operator_snapshot_triggered_total",
             "Snapshots the operator asked a replica to take before a rollout.",
             g(&self.snapshot_triggered_total),
         );
         counter(
             &mut out,
-            "kaus_operator_snapshot_failed_total",
+            "wagon_operator_snapshot_failed_total",
             "Snapshot requests that failed. A rollout goes ahead regardless.",
             g(&self.snapshot_failed_total),
         );
         counter(
             &mut out,
-            "kaus_operator_failover_promoted_total",
+            "wagon_operator_failover_promoted_total",
             "Shards whose leadership the operator moved to a live copy.",
             g(&self.failover_promoted_total),
         );
         counter(
             &mut out,
-            "kaus_operator_failover_refused_total",
-            "Promotions kausd refused or that could not be attempted. A 409 means kausd \
+            "wagon_operator_failover_refused_total",
+            "Promotions wagond refused or that could not be attempted. A 409 means wagond \
              can still reach the leader the operator believed was gone.",
             g(&self.failover_refused_total),
         );
         counter(
             &mut out,
-            "kaus_operator_failover_blocked_total",
+            "wagon_operator_failover_blocked_total",
             "Passes where failover was enabled and the operator deliberately did nothing \
              because it could not establish the facts. A rising count means nobody is \
              reading the Failover condition.",
@@ -142,13 +142,13 @@ impl Metrics {
         );
         gauge(
             &mut out,
-            "kaus_operator_leader",
+            "wagon_operator_leader",
             "1 if this replica holds the leader-election Lease.",
             b(&self.leader),
         );
         gauge(
             &mut out,
-            "kaus_operator_up",
+            "wagon_operator_up",
             "1 once the controller has started.",
             b(&self.started),
         );
@@ -236,7 +236,7 @@ fn route(path: &str, metrics: &Metrics) -> Response<Full<Bytes>> {
         // standby replica that is contending correctly is doing its job, and
         // reporting it NotReady for the lifetime of the deployment would make
         // a healthy pair look half-broken. Which one is working is in the
-        // body and in `kaus_operator_leader`.
+        // body and in `wagon_operator_leader`.
         "/readyz" => {
             let started = metrics.started.load(Ordering::Relaxed);
             let leader = metrics.leader.load(Ordering::Relaxed);
@@ -281,7 +281,7 @@ fn json(status: StatusCode, body: String) -> Response<Full<Bytes>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kausd::Node;
+    use crate::wagond::Node;
 
     #[test]
     fn metrics_render_as_prometheus_text() {
@@ -291,11 +291,11 @@ mod tests {
         m.leader.store(true, Ordering::Relaxed);
 
         let text = m.render();
-        assert!(text.contains("# TYPE kaus_operator_reconcile_total counter"));
-        assert!(text.contains("\nkaus_operator_reconcile_total 3\n"));
-        assert!(text.contains("\nkaus_operator_index_refused_total 1\n"));
-        assert!(text.contains("# TYPE kaus_operator_leader gauge"));
-        assert!(text.contains("\nkaus_operator_leader 1\n"));
+        assert!(text.contains("# TYPE wagon_operator_reconcile_total counter"));
+        assert!(text.contains("\nwagon_operator_reconcile_total 3\n"));
+        assert!(text.contains("\nwagon_operator_index_refused_total 1\n"));
+        assert!(text.contains("# TYPE wagon_operator_leader gauge"));
+        assert!(text.contains("\nwagon_operator_leader 1\n"));
         // Every line is either a comment or `name value`. A stray newline in
         // a HELP string would break a scrape, and HELP strings get edited.
         for line in text.lines() {

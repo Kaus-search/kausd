@@ -1,4 +1,4 @@
-# Three kausd nodes, one index, four shards spread across them.
+# Three wagond nodes, one index, four shards spread across them.
 #
 #     docker compose up -d && ./setup.sh
 #
@@ -10,9 +10,9 @@
 #
 # What makes a cluster a cluster here is two settings and nothing else:
 #
-#   KAUS_NODE_ID   what this node calls itself. The names in an index's
+#   WAGON_NODE_ID   what this node calls itself. The names in an index's
 #                  `shard_nodes` are matched against it.
-#   KAUS_PEERS     where the others are. Every node named by an index's
+#   WAGON_PEERS     where the others are. Every node named by an index's
 #                  placement must appear, and that is checked when the index
 #                  opens rather than at the first request that needs it --
 #                  a placement pointing at a node nobody configured is a
@@ -24,70 +24,70 @@
 # thing than Elasticsearch's cluster state, and it is why a node can start
 # alone and be useful.
 
-name: kaus-cluster
+name: wagon-cluster
 
 x-node: &node
   build:
     context: ../..
     dockerfile: Dockerfile
-  image: kaus:dev
+  image: wagon:dev
   restart: unless-stopped
   environment: &env
-    KAUS_DATA_DIR: /var/lib/kaus
-    KAUS_ADDR: 0.0.0.0:8080
-    KAUS_LOG_FORMAT: json
+    WAGON_DATA_DIR: /var/lib/wagon
+    WAGON_ADDR: 0.0.0.0:8080
+    WAGON_LOG_FORMAT: json
   healthcheck:
-    test: ["CMD", "/usr/local/bin/kausd", "--version"]
+    test: ["CMD", "/usr/local/bin/wagond", "--version"]
     interval: 5s
     timeout: 3s
     retries: 10
     start_period: 5s
 
 services:
-  kaus-a:
+  wagon-a:
     <<: *node
-    container_name: kaus-a
+    container_name: wagon-a
     environment:
       <<: *env
-      KAUS_NODE_ID: a
-      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      WAGON_NODE_ID: a
+      # The *other* nodes, not all of them. wagond refuses a peer list naming
       # itself, because nothing filters the local node out of a fan-out and
       # it would end up sending itself the writes it already owns.
-      KAUS_PEERS: "b=http://kaus-b:8080,c=http://kaus-c:8080"
+      WAGON_PEERS: "b=http://wagon-b:8080,c=http://wagon-c:8080"
     ports:
       - "8080:8080"
     volumes:
-      - data-a:/var/lib/kaus
+      - data-a:/var/lib/wagon
 
-  kaus-b:
+  wagon-b:
     <<: *node
-    container_name: kaus-b
+    container_name: wagon-b
     environment:
       <<: *env
-      KAUS_NODE_ID: b
-      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      WAGON_NODE_ID: b
+      # The *other* nodes, not all of them. wagond refuses a peer list naming
       # itself, because nothing filters the local node out of a fan-out and
       # it would end up sending itself the writes it already owns.
-      KAUS_PEERS: "a=http://kaus-a:8080,c=http://kaus-c:8080"
+      WAGON_PEERS: "a=http://wagon-a:8080,c=http://wagon-c:8080"
     ports:
       - "8081:8080"
     volumes:
-      - data-b:/var/lib/kaus
+      - data-b:/var/lib/wagon
 
-  kaus-c:
+  wagon-c:
     <<: *node
-    container_name: kaus-c
+    container_name: wagon-c
     environment:
       <<: *env
-      KAUS_NODE_ID: c
-      # The *other* nodes, not all of them. kausd refuses a peer list naming
+      WAGON_NODE_ID: c
+      # The *other* nodes, not all of them. wagond refuses a peer list naming
       # itself, because nothing filters the local node out of a fan-out and
       # it would end up sending itself the writes it already owns.
-      KAUS_PEERS: "a=http://kaus-a:8080,b=http://kaus-b:8080"
+      WAGON_PEERS: "a=http://wagon-a:8080,b=http://wagon-b:8080"
     ports:
       - "8082:8080"
     volumes:
-      - data-c:/var/lib/kaus
+      - data-c:/var/lib/wagon
 
 volumes:
   data-a:

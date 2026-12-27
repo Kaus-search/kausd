@@ -3,10 +3,10 @@
 #     docker compose -f docker-compose.yml -f docker-compose.build.yml up --build
 
 services:
-  kausd:
+  wagond:
     build:
       context: .
       # Mid-refactor, when Cargo.lock has not caught up with the crate
       # manifests, add:  args: { CARGO_LOCKED: "" }
       dockerfile: Dockerfile
-    image: kaus:dev
+    image: wagon:dev

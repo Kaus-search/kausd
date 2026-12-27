@@ -1,17 +1,17 @@
-//! `kaus-operator` — a Kubernetes operator for Kaus.
+//! `wagon-operator` — a Kubernetes operator for Wagon.
 //!
-//! Run it in-cluster to reconcile `KausCluster` resources, or run it with
+//! Run it in-cluster to reconcile `WagonCluster` resources, or run it with
 //! `--emit-crd` to print the CustomResourceDefinition to stdout (which is how
 //! `operator/crds/` is generated — see `make-crd` in the README).
 
 mod controller;
 mod crd;
 mod failover;
-mod kausd;
 mod leader;
 mod observe;
 mod resources;
 mod tls;
+mod wagond;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,49 +23,53 @@ use tracing_subscriber::{prelude::*, EnvFilter};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "kaus-operator",
+    name = "wagon-operator",
     version,
-    about = "Kubernetes operator for Kaus: reconciles KausCluster into a StatefulSet, Services and a ConfigMap."
+    about = "Kubernetes operator for Wagon: reconciles WagonCluster into a StatefulSet, Services and a ConfigMap."
 )]
 struct Args {
-    /// Print the KausCluster CRD as YAML to stdout and exit. Does not talk to a
+    /// Print the WagonCluster CRD as YAML to stdout and exit. Does not talk to a
     /// cluster.
     #[arg(long)]
     emit_crd: bool,
 
     /// Watch a single namespace. Omit to watch the whole cluster, which needs
     /// the ClusterRole in operator/deploy/rbac.yaml.
-    #[arg(long, env = "KAUS_OPERATOR_NAMESPACE")]
+    #[arg(long, env = "WAGON_OPERATOR_NAMESPACE")]
     namespace: Option<String>,
 
     /// `text` or `json`.
-    #[arg(long, env = "KAUS_OPERATOR_LOG_FORMAT", default_value = "json")]
+    #[arg(long, env = "WAGON_OPERATOR_LOG_FORMAT", default_value = "json")]
     log_format: String,
 
-    /// Tracing filter, e.g. `info` or `kaus_operator=debug,kube=info`.
-    #[arg(long, env = "KAUS_OPERATOR_LOG_LEVEL", default_value = "info")]
+    /// Tracing filter, e.g. `info` or `wagon_operator=debug,kube=info`.
+    #[arg(long, env = "WAGON_OPERATOR_LOG_LEVEL", default_value = "info")]
     log_level: String,
 
     /// Address for the operator's own `/healthz`, `/readyz` and `/metrics`.
-    #[arg(long, env = "KAUS_OPERATOR_PROBE_ADDR", default_value = "0.0.0.0:9090")]
+    #[arg(
+        long,
+        env = "WAGON_OPERATOR_PROBE_ADDR",
+        default_value = "0.0.0.0:9090"
+    )]
     probe_addr: SocketAddr,
 
     /// Skip leader election. Only for running against a cluster from a laptop,
     /// where taking the production lease would stop the real operator working.
-    #[arg(long, env = "KAUS_OPERATOR_NO_LEADER_ELECTION")]
+    #[arg(long, env = "WAGON_OPERATOR_NO_LEADER_ELECTION")]
     no_leader_election: bool,
 
     /// Name of the Lease used for leader election.
     #[arg(
         long,
-        env = "KAUS_OPERATOR_LEASE_NAME",
-        default_value = "kaus-operator"
+        env = "WAGON_OPERATOR_LEASE_NAME",
+        default_value = "wagon-operator"
     )]
     lease_name: String,
 
     /// Namespace holding that Lease. Defaults to the operator's own namespace,
     /// which in-cluster comes from the ServiceAccount token.
-    #[arg(long, env = "KAUS_OPERATOR_LEASE_NAMESPACE")]
+    #[arg(long, env = "WAGON_OPERATOR_LEASE_NAMESPACE")]
     lease_namespace: Option<String>,
 
     /// This replica's name in the Lease. In-cluster, set it from the downward
@@ -74,8 +78,35 @@ struct Args {
     pod_name: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Read `KAUS_OPERATOR_*`, from a manifest written before the rename, under
+/// the current names. Returns the ones used.
+fn adopt_old_env() -> Vec<String> {
+    let old: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k.starts_with("KAUS_OPERATOR_"))
+        .collect();
+    let mut used = Vec::new();
+    for (name, value) in old {
+        let current = name.replacen("KAUS_", "WAGON_", 1);
+        if std::env::var_os(&current).is_none() {
+            std::env::set_var(current, value);
+            used.push(name);
+        }
+    }
+    used
+}
+
+fn main() -> Result<()> {
+    // Before the runtime exists, because it starts threads, and changing the
+    // environment is only sound while there is one.
+    let old_env = adopt_old_env();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(start(&old_env))
+}
+
+async fn start(old_env: &[String]) -> Result<()> {
     let args = Args::parse();
 
     if args.emit_crd {
@@ -86,6 +117,12 @@ async fn main() -> Result<()> {
     }
 
     init_tracing(&args)?;
+    if !old_env.is_empty() {
+        tracing::warn!(
+            "reading {} under the old name; KAUS_OPERATOR_* is WAGON_OPERATOR_* now",
+            old_env.join(", ")
+        );
+    }
 
     let metrics = observe::Metrics::new();
 
@@ -154,7 +191,7 @@ async fn acquire_lease(
         .pod_name
         .clone()
         .or_else(|| std::env::var("HOSTNAME").ok())
-        .unwrap_or_else(|| "kaus-operator".to_string());
+        .unwrap_or_else(|| "wagon-operator".to_string());
     let identity = leader::Election::identity_for(&pod_name, k8s_openapi::jiff::Timestamp::now());
 
     let election = leader::Election::new(client, &namespace, &args.lease_name, identity);

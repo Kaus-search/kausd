@@ -16,10 +16,10 @@ Two environment variables, and nothing else:
 
 | | |
 |---|---|
-| `KAUS_NODE_ID` | what this node calls itself |
-| `KAUS_PEERS` | `a=http://kaus-a:8080,b=...` — where the others are |
+| `WAGON_NODE_ID` | what this node calls itself |
+| `WAGON_PEERS` | `a=http://wagon-a:8080,b=...` — where the others are |
 
-Each node lists **the others, not itself**. `kausd` refuses a peer list naming
+Each node lists **the others, not itself**. `wagond` refuses a peer list naming
 its own id, and says why: nothing filters the local node out of a fan-out, so
 it would end up sending itself the writes it already owns.
 
@@ -32,7 +32,7 @@ split brain to reason about, no minimum master nodes to get wrong, and a node
 that starts alone is immediately useful. For a cluster that changes shape
 often, the [Helm chart](../../deploy/) templates all of this from one value.
 
-A placement naming a node that `KAUS_PEERS` does not mention is refused **when
+A placement naming a node that `WAGON_PEERS` does not mention is refused **when
 the index opens**, not at the first request that needs it. A typo there is a
 deployment mistake, and boot is a cheaper place to find it than traffic.
 
@@ -75,7 +75,7 @@ what it needs to be alive.
 **Stop a node.**
 
 ```bash
-docker stop kaus-c
+docker stop wagon-c
 ```
 
 A search **routed** to a tenant on `a` or `b` still answers, because its shard
@@ -90,7 +90,7 @@ comes back marked `timed_out`. Give a shard two nodes in `shard_nodes` and it
 survives instead of either.
 
 ```bash
-docker start kaus-c
+docker start wagon-c
 ```
 
 It rejoins by starting. There is nothing to re-add it to.
@@ -99,4 +99,4 @@ It rejoins by starting. There is nothing to re-add it to.
 
 Replication, authentication, TLS and snapshots. Each has its own section in
 [docs/deployment.md](../../docs/deployment.md), and all of them want a
-`kausd` behind something, which is more than an example should assume.
+`wagond` behind something, which is more than an example should assume.

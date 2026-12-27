@@ -1,4 +1,4 @@
-# Running Kaus at scale: what happened
+# Running Wagon at scale: what happened
 
 One machine, one index, written to without pause. Azure `Standard_D32ds_v5`:
 32 vCPU, 125 GB RAM, 1.2 TB NVMe. December 2026, against 1.5.0.
@@ -166,4 +166,4 @@ current. The query shapes used above are in the table; the corpus is
 `ts` (epoch millis), `body` (40 words of a fixed vocabulary).
 
 Note that dates are epoch milliseconds. An ISO 8601 string is rejected, and
-index creation says so in `kaus_notes`.
+index creation says so in `wagon_notes`.

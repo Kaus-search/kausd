@@ -27,12 +27,12 @@ except ImportError:
 
 # In dependency order: each needs everything above it to exist first.
 EXPECTED = [
-    ("CustomResourceDefinition", "kausclusters.kaus.sh"),
-    ("Namespace", "kaus-system"),
-    ("ServiceAccount", "kaus-operator"),
-    ("ClusterRole", "kaus-operator"),
-    ("ClusterRoleBinding", "kaus-operator"),
-    ("Deployment", "kaus-operator"),
+    ("CustomResourceDefinition", "wagonclusters.wagon.sh"),
+    ("Namespace", "wagon-system"),
+    ("ServiceAccount", "wagon-operator"),
+    ("ClusterRole", "wagon-operator"),
+    ("ClusterRoleBinding", "wagon-operator"),
+    ("Deployment", "wagon-operator"),
 ]
 
 

@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
-# scripts/verify.sh — prove that Kaus actually does what the README says.
+# scripts/verify.sh — prove that Wagon actually does what the README says.
 #
-# Builds `kausd` and `kausctl`, boots a real server on its own port against its
+# Builds `wagond` and `wagonctl`, boots a real server on its own port against its
 # own throwaway data directory, and exercises every feature over HTTP. One
 # PASS/FAIL line per check; a non-zero exit if any of them failed.
 #
 #   scripts/verify.sh              build, then verify
 #   scripts/verify.sh --no-build   use binaries already built
-#   KAUSD=/path/to/kausd KAUSCTL=/path/to/kausctl scripts/verify.sh --no-build
+#   WAGOND=/path/to/wagond WAGONCTL=/path/to/wagonctl scripts/verify.sh --no-build
 #
 # Deterministic: fixed corpus, fixed port chosen from the ephemeral range,
 # fixed cursor secret, no reliance on wall-clock ordering. It cleans up after
@@ -40,20 +40,20 @@ for tool in curl python3; do
 done
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/target}"
-KAUSD="${KAUSD:-$TARGET_DIR/release/kausd}"
-KAUSCTL="${KAUSCTL:-$TARGET_DIR/release/kausctl}"
+WAGOND="${WAGOND:-$TARGET_DIR/release/wagond}"
+WAGONCTL="${WAGONCTL:-$TARGET_DIR/release/wagonctl}"
 
 if [ "$BUILD" = 1 ]; then
-    echo "building kausd and kausctl (release)..."
-    cargo build --release --bin kausd --bin kausctl
+    echo "building wagond and wagonctl (release)..."
+    cargo build --release --bin wagond --bin wagonctl
 fi
-[ -x "$KAUSD" ]   || { echo "no kausd at $KAUSD (build first, or set KAUSD)" >&2; exit 2; }
-[ -x "$KAUSCTL" ] || { echo "no kausctl at $KAUSCTL (build first, or set KAUSCTL)" >&2; exit 2; }
+[ -x "$WAGOND" ]   || { echo "no wagond at $WAGOND (build first, or set WAGOND)" >&2; exit 2; }
+[ -x "$WAGONCTL" ] || { echo "no wagonctl at $WAGONCTL (build first, or set WAGONCTL)" >&2; exit 2; }
 
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/kaus-verify.XXXXXX")"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/wagon-verify.XXXXXX")"
 DATA="$TMP/data"
 BODY="$TMP/body"
-LOG="$TMP/kausd.log"
+LOG="$TMP/wagond.log"
 mkdir -p "$DATA"
 
 PORT="$(python3 -c 'import socket
@@ -76,8 +76,8 @@ cleanup() {
     fi
     # Keep the log when something went wrong; it is the only forensic trail.
     if [ "$code" != 0 ] && [ -f "$LOG" ]; then
-        cp "$LOG" "${TMPDIR:-/tmp}/kaus-verify-failed.log" 2>/dev/null || true
-        echo "server log kept at ${TMPDIR:-/tmp}/kaus-verify-failed.log"
+        cp "$LOG" "${TMPDIR:-/tmp}/wagon-verify-failed.log" 2>/dev/null || true
+        echo "server log kept at ${TMPDIR:-/tmp}/wagon-verify-failed.log"
     fi
     rm -rf "$TMP"
 }
@@ -159,13 +159,13 @@ search() { api POST "/v1/indices/posts/_search" "$1"; }
 
 start_server() {
     local grace="${1:-0}"
-    "$KAUSD" \
+    "$WAGOND" \
         --data-dir "$DATA" \
         --addr "127.0.0.1:$PORT" \
         --commit-interval-ms 200 \
         --snapshot-interval-s 0 \
         --wal-sync always \
-        --cursor-secret kaus-verify-fixed-secret \
+        --cursor-secret wagon-verify-fixed-secret \
         --shutdown-grace-ms "$grace" \
         --log-format json \
         --log-level info \
@@ -179,14 +179,14 @@ wait_for_http() {
     while [ "$i" -lt 240 ]; do
         if curl -fsS -o /dev/null "$BASE/healthz" 2>/dev/null; then return 0; fi
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-            echo "kausd exited during startup; last log lines:" >&2
+            echo "wagond exited during startup; last log lines:" >&2
             tail -n 30 "$LOG" >&2
             return 1
         fi
         sleep 0.25
         i=$((i + 1))
     done
-    echo "kausd never answered /healthz on $BASE" >&2
+    echo "wagond never answered /healthz on $BASE" >&2
     tail -n 30 "$LOG" >&2
     return 1
 }
@@ -205,8 +205,8 @@ sigterm_server() {
     SERVER_PID=""
 }
 
-printf '\033[1mKaus end-to-end verification\033[0m\n'
-printf 'kausd:    %s\n' "$KAUSD"
+printf '\033[1mWagon end-to-end verification\033[0m\n'
+printf 'wagond:   %s\n' "$WAGOND"
 printf 'data dir: %s\n' "$DATA"
 printf 'address:  %s\n' "$BASE"
 
@@ -258,11 +258,11 @@ api GET /v1/indices
 ck "GET /v1/indices lists posts" 'status == 200 and "posts" in d["indices"]'
 
 # What a client reads to decide what it may send. `GET /` also answers, but
-# as Elasticsearch: its version.number is the API generation Kaus implements,
-# not Kaus's own version.
+# as Elasticsearch: its version.number is the API generation Wagon implements,
+# not Wagon's own version.
 api GET /v1
 ck "GET /v1 names the server, its version and the API generation" \
-   'status == 200 and d["name"] == "kaus" and d["api"] == "v1" and len(d["version"]) > 0'
+   'status == 200 and d["name"] == "wagon" and d["api"] == "v1" and len(d["version"]) > 0'
 
 # ===========================================================================
 # 3. Bulk load the demo corpus
@@ -656,7 +656,7 @@ api GET "/v1/indices/posts/_doc/d2"
 # event rewrites the doc-store record, so the stored version ends up one ahead
 # of the version the write reported. A client that feeds its own write's
 # version back as the next precondition gets a spurious 409 every time.
-# crates/kaus-api/src/routes/write.rs, `index_doc`, the `if_version` branch.
+# crates/wagon-api/src/routes/write.rs, `index_doc`, the `if_version` branch.
 ck "the version a CAS write reports is the version that is stored" \
    "status == 200 and d['version'] == $CAS_REPORTED"
 printf '        note: if the line above is FAIL, it is the known `if_version` double-write\n'
@@ -846,8 +846,8 @@ section "16. /metrics"
 
 api GET /metrics
 ck "/metrics is served as Prometheus text" 'status == 200 and "# TYPE" in text'
-for metric in kaus_http_requests_total kaus_http_request_duration_seconds \
-              kaus_writes_total kaus_searches_total kaus_search_duration_seconds; do
+for metric in wagon_http_requests_total wagon_http_request_duration_seconds \
+              wagon_writes_total wagon_searches_total wagon_search_duration_seconds; do
     ck "/metrics exposes $metric" "'$metric' in text"
 done
 ck "/metrics labels requests by matched route, not concrete path" \
@@ -867,7 +867,7 @@ api GET /v1/indices/posts
 OFFSET_BEFORE="$(python3 -c 'import json;print(json.load(open("'"$BODY"'"))["stats"]["last_offset"])')"
 
 sigterm_server
-ck "kausd exited cleanly on SIGTERM" "True"
+ck "wagond exited cleanly on SIGTERM" "True"
 VAL="$(grep -c '\"message\":\"stopped\"' "$LOG" || true)"
 ckv "the shutdown path ran to completion" 'int(v) >= 1'
 
@@ -1009,66 +1009,66 @@ api POST /v1/indices/posts/_count '{}'
 ck "the probe documents were removed again" 'status == 200 and d["count"] == 60'
 
 # ===========================================================================
-# 19. kausctl
+# 19. wagonctl
 # ===========================================================================
-section "19. kausctl against the running server"
+section "19. wagonctl against the running server"
 
-ctl() { "$KAUSCTL" --addr "$BASE" "$@" > "$TMP/ctl.out" 2> "$TMP/ctl.err"; }
-ctlj() { "$KAUSCTL" --addr "$BASE" --json "$@" > "$BODY" 2> "$TMP/ctl.err"; STATUS=200; }
+ctl() { "$WAGONCTL" --addr "$BASE" "$@" > "$TMP/ctl.out" 2> "$TMP/ctl.err"; }
+ctlj() { "$WAGONCTL" --addr "$BASE" --json "$@" > "$BODY" 2> "$TMP/ctl.err"; STATUS=200; }
 
 if ctl health; then VAL="$(cat "$TMP/ctl.out")"; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl health reports live and ready" '"ok" in v and "ready: yes" in v'
+ckv "wagonctl health reports live and ready" '"ok" in v and "ready: yes" in v'
 
 if ctl index list; then VAL="$(cat "$TMP/ctl.out")"; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl index list names the index" '"posts" in v'
+ckv "wagonctl index list names the index" '"posts" in v'
 
 if ctl index get posts; then VAL="$(cat "$TMP/ctl.out")"; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl index get shows the document count" '"60 docs" in v'
-ckv "kausctl index get lists the counters" '"likes" in v and "liked_by" in v'
+ckv "wagonctl index get shows the document count" '"60 docs" in v'
+ckv "wagonctl index get lists the counters" '"likes" in v and "liked_by" in v'
 
 if ctl doc get posts p1; then VAL="$(cat "$TMP/ctl.out")"; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl doc get prints the source" '"Anita Sharma" in v'
+ckv "wagonctl doc get prints the source" '"Anita Sharma" in v'
 
 ctlj search posts '{"query":{"type":"term","field":"language","value":"en"},"size":2}'
-ck "kausctl search --json returns the server's SearchResponse" \
+ck "wagonctl search --json returns the server's SearchResponse" \
    'status == 200 and d["total"] == 10 and len(d["hits"]) == 2'
 
 ctlj count posts '{"query":{"type":"match_all"}}'
-ck "kausctl count --json returns the count" 'status == 200 and d["count"] == 60'
+ck "wagonctl count --json returns the count" 'status == 200 and d["count"] == 60'
 
 ctlj analyze posts 'తెలుగు భాష' --field body
-ck "kausctl analyze --json tokenises Telugu correctly" \
+ck "wagonctl analyze --json tokenises Telugu correctly" \
    'status == 200 and [t["token"] for t in d["tokens"]] == ["తెలుగు","భాష"]'
 
 ctlj query list
-ck "kausctl query list shows the registered feed" \
+ck "wagonctl query list shows the registered feed" \
    'status == 200 and "home_feed" in [q["name"] for q in d["queries"]]'
 
 ctlj query run home_feed
-ck "kausctl query run executes a named template" 'status == 200 and d["total"] == 60'
+ck "wagonctl query run executes a named template" 'status == 200 and d["total"] == 60'
 
 ctlj snapshot
-ck "kausctl snapshot takes a snapshot" 'status == 200 and "snap-" in d["snapshot"]'
+ck "wagonctl snapshot takes a snapshot" 'status == 200 and "snap-" in d["snapshot"]'
 
-printf '{"id":"ctl1","title":"from kausctl","body":"b","author_id":"a9","author_name":"n","tags":["x"],"language":"en","created_at":1796000000000,"published":true}\n' > "$TMP/ctl-doc.json"
+printf '{"id":"ctl1","title":"from wagonctl","body":"b","author_id":"a9","author_name":"n","tags":["x"],"language":"en","created_at":1796000000000,"published":true}\n' > "$TMP/ctl-doc.json"
 if ctl doc put posts "$TMP/ctl-doc.json" --refresh; then VAL=ok; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl doc put writes a document" 'v == "ok"'
+ckv "wagonctl doc put writes a document" 'v == "ok"'
 api GET "/v1/indices/posts/_doc/ctl1"
-ck "the document kausctl wrote is readable over HTTP" 'status == 200 and d["source"]["title"] == "from kausctl"'
+ck "the document wagonctl wrote is readable over HTTP" 'status == 200 and d["source"]["title"] == "from wagonctl"'
 if ctl doc delete posts ctl1 --refresh; then VAL=ok; else VAL="EXITED NON-ZERO: $(cat "$TMP/ctl.err")"; fi
-ckv "kausctl doc delete removes it" 'v == "ok"'
+ckv "wagonctl doc delete removes it" 'v == "ok"'
 
-printf '{"op":"index","doc":{"id":"ctlb1","title":"bulk via kausctl","body":"b","author_id":"a9","author_name":"n","tags":["x"],"language":"en","created_at":1796000000000,"published":true}}\n' > "$TMP/ctl-bulk.ndjson"
+printf '{"op":"index","doc":{"id":"ctlb1","title":"bulk via wagonctl","body":"b","author_id":"a9","author_name":"n","tags":["x"],"language":"en","created_at":1796000000000,"published":true}}\n' > "$TMP/ctl-bulk.ndjson"
 ctlj bulk posts "$TMP/ctl-bulk.ndjson" --refresh
-ck "kausctl bulk applies an NDJSON file" 'status == 200 and d["errors"] is False and len(d["items"]) == 1'
+ck "wagonctl bulk applies an NDJSON file" 'status == 200 and d["errors"] is False and len(d["items"]) == 1'
 api DELETE "/v1/indices/posts/_doc/ctlb1?refresh=true"
 
-if "$KAUSCTL" --addr "$BASE" doc get posts no-such-doc > "$TMP/ctl.out" 2> "$TMP/ctl.err"; then
+if "$WAGONCTL" --addr "$BASE" doc get posts no-such-doc > "$TMP/ctl.out" 2> "$TMP/ctl.err"; then
     VAL="exit 0"
 else
     VAL="exit nonzero"
 fi
-ckv "kausctl exits non-zero when the server returns an error" 'v == "exit nonzero"'
+ckv "wagonctl exits non-zero when the server returns an error" 'v == "exit nonzero"'
 
 # ===========================================================================
 # 20. Error paths

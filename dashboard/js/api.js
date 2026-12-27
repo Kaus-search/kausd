@@ -1,6 +1,6 @@
-// The Kaus HTTP API, as the dashboard uses it.
+// The Wagon HTTP API, as the dashboard uses it.
 //
-// Same origin: the dashboard is served by `kausd` itself, so there is no base
+// Same origin: the dashboard is served by `wagond` itself, so there is no base
 // URL to configure and no CORS. Every call reports to the status bar, and every
 // failure carries the engine's `{"error":{"type","message"}}` body verbatim.
 

@@ -1,6 +1,6 @@
 // Ranking playground: edit the expression, run it, watch the order change.
 //
-// Scoring in Kaus is configuration, not a plugin — an expression compiled once
+// Scoring in Wagon is configuration, not a plugin — an expression compiled once
 // and evaluated per document over fast fields, counters and request params. So
 // the useful thing a dashboard can do is show the *difference* an edit makes:
 // the previous run is kept as the baseline and every hit is shown with where it

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive a running kausd with an official client, unmodified.
+"""Drive a running wagond with an official client, unmodified.
 
     pip install opensearch-py        # or 'elasticsearch<8'
     python3 scripts/check-clients.py http://localhost:8080

@@ -2,13 +2,13 @@
 
 **Status:** superseded by the sharding work in 0.2 · **Date:** 2026-12-11
 
-> **Superseded.** Kaus shards. An index can be declared with `shards` and a
+> **Superseded.** Wagon shards. An index can be declared with `shards` and a
 > `routing_field`, its shards can be placed across nodes with `shard_nodes`,
 > each shard can have copies, a search without a routing key is scattered
 > and merged with collection statistics summed across shards, and leadership
 > of a shard can be moved. What this ADR predicted sharding would cost was
 > broadly right -- the routing layer, the merging, the placement-dependent
-> statistics all had to be built -- and the one cost it names that Kaus
+> statistics all had to be built -- and the one cost it names that Wagon
 > still does not pay is consensus: who leads a shard is recorded in the
 > schema and changed by an explicit call, not agreed among nodes. See
 > [sharding.md](../sharding.md), [replication.md](../replication.md) and
@@ -20,7 +20,7 @@
 
 ## Context
 
-Kaus targets workloads where the entire dataset is tens of gigabytes. Sharding exists
+Wagon targets workloads where the entire dataset is tens of gigabytes. Sharding exists
 to let a dataset exceed one machine and to parallelise work across many. Neither
 applies here. Sharding costs: a routing layer, cluster membership and consensus,
 rebalancing, cross-shard query merging, and per-shard statistics that make scoring
@@ -30,7 +30,7 @@ dependent on data placement.
 
 Every replica holds a full copy of every index, built by independently replaying one
 ordered write log. There is no sharding, no routing, no leader election and no
-consensus protocol in Kaus.
+consensus protocol in Wagon.
 
 ## Consequences
 

@@ -1,8 +1,8 @@
-# Query cookbook: Kaus and OpenSearch side by side
+# Query cookbook: Wagon and OpenSearch side by side
 
-Every pair on this page is a case the parity suite runs against both engines on every change, so what is written here is what is actually executed. It is generated — edit `crates/kaus-parity/src/suite.rs`, not this file.
+Every pair on this page is a case the parity suite runs against both engines on every change, so what is written here is what is actually executed. It is generated — edit `crates/wagon-parity/src/suite.rs`, not this file.
 
-The Kaus body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes to `POST /{index}/_search`. Kaus also speaks the OpenSearch body on its compatibility routes; see [opensearch.md](opensearch.md).
+The Wagon body goes to `POST /v1/indices/{index}/_search`. The OpenSearch body goes to `POST /{index}/_search`. Wagon also speaks the OpenSearch body on its compatibility routes; see [opensearch.md](opensearch.md).
 
 60 cases across 23 shapes.
 
@@ -41,11 +41,11 @@ How many distinct values, approximately.
 
 ### `agg_cardinality`
 
-> Kaus's cardinality is exact by construction. OpenSearch's is a HyperLogLog++ estimate that happens to be exact below its precision threshold (40 000 by default). Agreement here is not evidence that it agrees at high cardinality.
+> Wagon's cardinality is exact by construction. OpenSearch's is a HyperLogLog++ estimate that happens to be exact below its precision threshold (40 000 by default). Agreement here is not evidence that it agrees at high cardinality.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -88,7 +88,7 @@ Aggregations restricted to a subset, in one pass.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -152,7 +152,7 @@ Counts per bucket you define.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -219,7 +219,7 @@ min, max, sum, count, average over a numeric field.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -258,7 +258,7 @@ The aggregation result must match exactly.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -301,7 +301,7 @@ Counts per distinct value. The faceting shape.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -342,7 +342,7 @@ The aggregation result must match exactly.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -383,7 +383,7 @@ The aggregation result must match exactly.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -432,7 +432,7 @@ How many values, exactly.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -471,7 +471,7 @@ The aggregation result must match exactly.
 
 The aggregation result must match exactly.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -514,7 +514,7 @@ Several conditions combined. The workhorse.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -626,9 +626,9 @@ Both engines must return the same documents and the same total; order is not com
 
 ### `bool_should_msm_1`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -697,9 +697,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `bool_should_msm_2`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -768,9 +768,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `bool_must_with_filter`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -855,7 +855,7 @@ One row per group, with the best of each.
 
 Compared on the sequence of group keys, not on which document each engine picked to represent a group.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -899,11 +899,11 @@ Compared on the sequence of group keys, not on which document each engine picked
 
 ### `collapse_inner_hits`
 
-> Inner hits themselves are not compared: Kaus returns them inline on the hit, OpenSearch returns them under a named `inner_hits` block with its own total. Only the group sequence is compared.
+> Inner hits themselves are not compared: Wagon returns them inline on the hit, OpenSearch returns them under a named `inner_hits` block with its own total. Only the group sequence is compared.
 
 Compared on the sequence of group keys, not on which document each engine picked to represent a group.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -954,9 +954,9 @@ Compared on the sequence of group keys, not on which document each engine picked
 
 ### `const_score`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1007,7 +1007,7 @@ The field has a value at all.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1079,7 +1079,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1151,7 +1151,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1225,11 +1225,11 @@ Tolerates a typo. Expensive; reach for it last.
 
 ### `fuzzy_term_en`
 
-> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Kaus: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
+> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Wagon: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1273,9 +1273,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 > DELIBERATE MISMATCH, kept so the divergence is measured rather than assumed: each engine's own AUTO tiering, which is not the same tiering. A migration that relies on AUTO fuzziness will change behaviour.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1318,11 +1318,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `fuzzy_term_te`
 
-> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Kaus: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
+> Edit distance is pinned to 1 on both sides. The `AUTO` tiers differ between the engines (Wagon: 0 below 5 characters, 1 below 10, 2 at or above; OpenSearch: 0 below 3, 1 below 6, 2 at or above), so comparing AUTO against AUTO would compare two different queries — see the `fuzzy_auto_tiers` case.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1366,9 +1366,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 > DELIBERATE MISMATCH, kept so the divergence is measured rather than assumed: each engine's own AUTO tiering, which is not the same tiering. A migration that relies on AUTO fuzziness will change behaviour.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1415,9 +1415,9 @@ Analysed text search over one field.
 
 ### `match_en`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1455,9 +1455,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_hi`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1495,9 +1495,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_kn`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1535,9 +1535,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_ml`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1575,9 +1575,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_ta`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1615,9 +1615,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_te`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1655,9 +1655,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_operator_or`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1697,9 +1697,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_operator_and`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1739,9 +1739,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_fuzzy_en`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1781,9 +1781,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `match_fuzzy_te`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1827,9 +1827,9 @@ The same text across several fields, with per-field weights.
 
 ### `multi_match_boosted`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1878,11 +1878,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `multi_match_tie_breaker`
 
-> Kaus always uses dis-max when `tie_breaker` is set; OpenSearch's default multi_match type is `best_fields`, which is dis-max, so these line up — but OpenSearch's other multi_match types have no Kaus counterpart.
+> Wagon always uses dis-max when `tie_breaker` is set; OpenSearch's default multi_match type is `best_fields`, which is dis-max, so these line up — but OpenSearch's other multi_match types have no Wagon counterpart.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1940,7 +1940,7 @@ Pages. Deep pages cost more on both engines; a cursor does not.
 
 Both engines must return the same documents in the same order.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -1994,7 +1994,7 @@ Both engines must return the same documents in the same order.
 
 Both engines must return the same documents in the same order.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2050,9 +2050,9 @@ Words adjacent and in order.
 
 ### `phrase_en`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2090,11 +2090,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_slop_en`
 
-> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Kaus prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Kaus) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Kaus's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Kaus scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
+> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Wagon prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Wagon) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Wagon's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Wagon scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2134,9 +2134,9 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_te`
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2174,11 +2174,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_slop_te`
 
-> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Kaus prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Kaus) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Kaus's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Kaus scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
+> KNOWN DIVERGENCE in ranking, not in matching. For a phrase of two DIFFERENT tokens the two engines match exactly the same documents at every slop — the totals in the table above agree — but they order them differently, because Wagon prices a sloppy match more cheaply than Lucene does. Reduced to a six-document index holding `alpha beta`, `alpha x beta`, `alpha x y beta`, `alpha x y z beta` and `beta alpha`, and querying `"alpha beta"` at slop 3, the scores are: exact 0.1797 on both; gap of one 0.1574 (Wagon) against 0.1038 (OpenSearch); gap of two 0.1400 against 0.0654; gap of three 0.1261 against 0.0444. Two things follow. Wagon's penalty for distance is far gentler than Lucene's `1/(1 + distance)`, so a loose match stays near an exact one. And Wagon scores the TRANSPOSED `beta alpha` at 0.1797 — identical to the exact phrase, and above every gapped match — where OpenSearch charges the transposition and scores it 0.0947, below the gap of one. A user who sorts by relevance will see a different page 1 for any sloppy phrase. Measured, not gated.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2218,11 +2218,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_slop_repeated_term_en`
 
-> KNOWN DIVERGENCE, and a Kaus bug rather than a design choice. For a phrase whose terms are the same token repeated, Kaus matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Kaus matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
+> KNOWN DIVERGENCE, and a Wagon bug rather than a design choice. For a phrase whose terms are the same token repeated, Wagon matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Wagon matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2262,11 +2262,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_slop_repeated_term_te`
 
-> KNOWN DIVERGENCE, and a Kaus bug rather than a design choice. For a phrase whose terms are the same token repeated, Kaus matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Kaus matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
+> KNOWN DIVERGENCE, and a Wagon bug rather than a design choice. For a phrase whose terms are the same token repeated, Wagon matches any document holding two occurrences at any distance once `slop` is non-zero, ignoring the slop value; OpenSearch honours it. Reduced to a five-document index: querying `"aa aa"` at slop 1, OpenSearch matches `aa aa` and `aa x aa` and not `aa x y aa`, while Wagon matches all three and `aa x y z aa` besides. A phrase of two different tokens behaves identically on both engines at every slop tested.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2308,11 +2308,11 @@ Scored. Rank agreement is reported; absolute scores differ by design and are not
 
 ### `phrase_prefix_title`
 
-> Kaus's `search_as_you_type` field indexes shingles and an edge-ngram subfield and the query uses them; OpenSearch runs `match_phrase_prefix` over the plain analysed field. Both are search-as-you-type; the term expansion differs, and OpenSearch caps it at `max_expansions` (50 by default) while Kaus does not.
+> Wagon's `search_as_you_type` field indexes shingles and an edge-ngram subfield and the query uses them; OpenSearch runs `match_phrase_prefix` over the plain analysed field. Both are search-as-you-type; the term expansion differs, and OpenSearch caps it at `max_expansions` (50 by default) while Wagon does not.
 
-Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Kaus computes IDF over its one copy of the corpus, OpenSearch per shard.
+Scored. Rank agreement is reported; absolute scores differ by design and are not compared -- Wagon computes IDF over its one copy of the corpus, OpenSearch per shard.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2356,7 +2356,7 @@ Type-ahead, and anything else that completes a partial token.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2429,11 +2429,11 @@ Both engines must return the same documents and the same total; order is not com
 
 ### `prefix_keyword_case_insensitive`
 
-> Kaus indexes a folded subfield for a `lowercase` keyword and matches the pattern against it; OpenSearch folds the pattern at query time against the verbatim keyword. Same intent, different mechanism.
+> Wagon indexes a folded subfield for a `lowercase` keyword and matches the pattern against it; OpenSearch folds the pattern at query time against the verbatim keyword. Same intent, different mechanism.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2514,7 +2514,7 @@ Numeric or date windows.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2591,7 +2591,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2668,7 +2668,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2745,7 +2745,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -2887,7 +2887,7 @@ score by:
 Why it is not the default: a fast field is a second, columnar copy of the
 value. Elasticsearch turns `doc_values` on for every numeric and keyword and
 most indices never read them, which is disk and merge time spent on nothing.
-Kaus makes you say so. The cost of that choice is this error, which is why
+Wagon makes you say so. The cost of that choice is this error, which is why
 it names the field, the flag and the three things it unlocks.
 
 ## `stored` and `indexed`, and what each one costs you
@@ -2958,7 +2958,7 @@ for `"analyzer"` without making an old index unreadable.
 
 Both engines must return the same documents in the same order.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3023,11 +3023,11 @@ Both engines must return the same documents in the same order.
 
 ### `sort_missing_last`
 
-> Both are told explicitly where missing values go. The DEFAULTS differ: Kaus sorts a missing value as the smallest possible (first ascending, last descending), OpenSearch defaults to `_last` whichever way the sort runs. A migration that never set `missing` will see a different page 1.
+> Both are told explicitly where missing values go. The DEFAULTS differ: Wagon sorts a missing value as the smallest possible (first ascending, last descending), OpenSearch defaults to `_last` whichever way the sort runs. A migration that never set `missing` will see a different page 1.
 
 Both engines must return the same documents in the same order.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3104,7 +3104,7 @@ silent wrong answer the flag exists to avoid.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3177,7 +3177,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3250,7 +3250,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3327,7 +3327,7 @@ Any of several exact values. One request instead of a loop.
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3408,7 +3408,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3483,7 +3483,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {
@@ -3558,7 +3558,7 @@ Both engines must return the same documents and the same total; order is not com
 
 Both engines must return the same documents and the same total; order is not compared.
 
-**Kaus**
+**Wagon**
 
 ```json
 {

@@ -1,5 +1,5 @@
 name: Feature request
-description: Something Kaus should be able to do and cannot
+description: Something Wagon should be able to do and cannot
 labels: ["enhancement"]
 body:
   - type: markdown

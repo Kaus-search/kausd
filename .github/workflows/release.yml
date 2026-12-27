@@ -103,21 +103,21 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: build kausd and kausctl
-        run: cargo build --release --locked --target ${{ matrix.target }} -p kaus-server -p kaus-cli
+      - name: build wagond and wagonctl
+        run: cargo build --release --locked --target ${{ matrix.target }} -p wagon-server -p wagon-cli
 
       # Run what we are about to ship, on the machine that built it. A
       # binary that cannot print its own version is not one to publish.
       - name: it runs
-        run: ./target/${{ matrix.target }}/release/kausd --version
+        run: ./target/${{ matrix.target }}/release/wagond --version
 
       - name: package
         run: |
           set -euo pipefail
-          name="kaus-${{ needs.check-version.outputs.version }}-${{ matrix.target }}"
+          name="wagon-${{ needs.check-version.outputs.version }}-${{ matrix.target }}"
           mkdir -p "dist/$name"
-          cp target/${{ matrix.target }}/release/kausd "dist/$name/"
-          cp target/${{ matrix.target }}/release/kausctl "dist/$name/"
+          cp target/${{ matrix.target }}/release/wagond "dist/$name/"
+          cp target/${{ matrix.target }}/release/wagonctl "dist/$name/"
           cp README.md LICENSE CHANGELOG.md "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           # A checksum per file, so they can be concatenated into one list
@@ -158,19 +158,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: kausd
+          - image: wagond
             context: .
             platform: linux/amd64
             runner: ubuntu-latest
-          - image: kausd
+          - image: wagond
             context: .
             platform: linux/arm64
             runner: ubuntu-24.04-arm
-          - image: kaus-operator
+          - image: wagon-operator
             context: operator
             platform: linux/amd64
             runner: ubuntu-latest
-          - image: kaus-operator
+          - image: wagon-operator
             context: operator
             platform: linux/arm64
             runner: ubuntu-24.04-arm
@@ -222,7 +222,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [kausd, kaus-operator]
+        image: [wagond, wagon-operator]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -312,34 +312,34 @@ jobs:
 
       # The example the quick start tells people to apply, pinned to this
       # release. Before 1.6.7 the site named only the operator, so a reader
-      # installed the controller, saw no Service and no KausCluster, and
+      # installed the controller, saw no Service and no WagonCluster, and
       # concluded the install had failed (#49). The next step needs a
-      # KausCluster, and it should be one whose `version` matches the
+      # WagonCluster, and it should be one whose `version` matches the
       # operator they just installed rather than whatever main says today.
-      - name: kauscluster-minimal.yaml, the example the quick start applies
+      - name: wagoncluster-minimal.yaml, the example the quick start applies
         run: |
           set -euo pipefail
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
-          python3 scripts/check-examples.py operator/examples/kauscluster-minimal.yaml
-          cp operator/examples/kauscluster-minimal.yaml dist/kauscluster-minimal.yaml
+          python3 scripts/check-examples.py operator/examples/wagoncluster-minimal.yaml
+          cp operator/examples/wagoncluster-minimal.yaml dist/wagoncluster-minimal.yaml
 
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
-          name: Kaus ${{ needs.check-version.outputs.version }}
+          name: Wagon ${{ needs.check-version.outputs.version }}
           body: |
             ## Install
 
             **Docker**
 
             ```bash
-            docker run -p 8080:8080 ghcr.io/${{ needs.check-version.outputs.owner }}/kausd:${{ needs.check-version.outputs.version }}
+            docker run -p 8080:8080 ghcr.io/${{ needs.check-version.outputs.owner }}/wagond:${{ needs.check-version.outputs.version }}
             ```
 
             **Binary** — pick your platform below, then:
 
             ```bash
-            tar xzf kaus-*.tar.gz && ./kaus-*/kausd --data-dir ./data
+            tar xzf wagon-*.tar.gz && ./wagon-*/wagond --data-dir ./data
             ```
 
             Verify what you downloaded against `SHA256SUMS`.

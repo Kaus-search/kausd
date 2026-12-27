@@ -1,0 +1,26 @@
+[package]
+name = "wagon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "wagonctl: index administration and inspection."
+
+[[bin]]
+name = "wagonctl"
+path = "src/main.rs"
+
+[dependencies]
+wagon-schema.workspace = true
+wagon-core.workspace = true
+clap = { workspace = true, features = ["env"] }
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+# Only for the helper tests: read_input has a real-file branch, and a real
+# file is the only way to exercise it.
+tempfile.workspace = true

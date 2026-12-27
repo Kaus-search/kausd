@@ -26,7 +26,7 @@ RELEASE = ROOT / ".github" / "workflows" / "release.yml"
 
 # Assets the quick start must link by name. Keeping this list short and
 # explicit is the point: it is what stops the check passing vacuously.
-REQUIRED = ("operator.yaml", "kauscluster-minimal.yaml")
+REQUIRED = ("operator.yaml", "wagoncluster-minimal.yaml")
 
 
 def version() -> str:
@@ -94,7 +94,7 @@ def main() -> int:
 
     # The per-platform tarballs come out of the build matrix, not a named
     # step, so accept anything shaped like one for the version being built.
-    tarball = re.compile(rf"^kaus-{re.escape(v)}-[a-z0-9_]+-[a-z0-9-]+\.tar\.gz$")
+    tarball = re.compile(rf"^wagon-{re.escape(v)}-[a-z0-9_]+-[a-z0-9-]+\.tar\.gz$")
 
     missing = []
     for name in sorted(linked):
@@ -109,7 +109,7 @@ def main() -> int:
         print("The site tells people to download these, and the release does "
               "not publish them:")
         for name in missing:
-            print(f"  https://github.com/Kaus-search/kausd/releases/latest/"
+            print(f"  https://github.com/wagondb/wagondb/releases/latest/"
                   f"download/{name}")
         print()
         print("Either build the asset in .github/workflows/release.yml, or "

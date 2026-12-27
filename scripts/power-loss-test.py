@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pull the power out from under a node and see whether it kept its word.
 
-Every crash test in this repository kills kausd with SIGKILL. That proves
+Every crash test in this repository kills wagond with SIGKILL. That proves
 recovery from process death and nothing more: the process dies, the kernel
 keeps the page cache, and anything written but not yet fsynced is still
 handed to the next reader by the operating system. A power loss is the
@@ -19,9 +19,9 @@ were in flight when the power went may be lost -- that is allowed, nobody
 was told they succeeded. A write that was acknowledged and is then missing
 is a broken promise, and this script fails if it finds one.
 
-    python3 scripts/power-loss-test.py --resource-group rg-kaus-test --vm kaus1
+    python3 scripts/power-loss-test.py --resource-group rg-wagon-test --vm wagon1
 
-Needs: the Azure CLI, logged in, and a kausd already running on that VM
+Needs: the Azure CLI, logged in, and a wagond already running on that VM
 with --wal-sync always.
 """
 import argparse
@@ -77,7 +77,7 @@ def main():
     print(f"{BOLD}target{OFF} {args.vm} at {base}")
 
     if not wait_until_up(base, 60):
-        sys.exit(f"{RED}no kausd answering at {base}{OFF}")
+        sys.exit(f"{RED}no wagond answering at {base}{OFF}")
 
     try:
         call(base, "PUT", f"/v1/indices/{args.index}", {
@@ -115,8 +115,8 @@ def main():
     print(f"   booted after {time.time() - t0:.0f}s")
 
     if not wait_until_up(base, 300):
-        sys.exit(f"{RED}kausd did not come back at {base} -- recovery failed{OFF}")
-    print("   kausd answering again")
+        sys.exit(f"{RED}wagond did not come back at {base} -- recovery failed{OFF}")
+    print("   wagond answering again")
 
     print(f"\n{BOLD}4. is every acknowledged document still there?{OFF}")
     # A network timeout is not a missing document, and reporting it as one

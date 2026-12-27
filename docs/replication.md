@@ -1,6 +1,6 @@
 # Replication
 
-A shard with one copy is a shard you lose with the node. Kaus lets an index
+A shard with one copy is a shard you lose with the node. Wagon lets an index
 name several nodes per shard: the first leads it, the rest follow.
 
 ```json
@@ -31,7 +31,7 @@ The node leading a shard ships the write to the others *before* answering the
 client, so losing it immediately afterwards does not lose the write. This is
 what Elasticsearch promises too, and it costs the same round trip.
 
-**A read is answered by the leader while it is up.** Kaus does not spread
+**A read is answered by the leader while it is up.** Wagon does not spread
 reads over copies: a replica is a moment behind, and reading from one would
 let a search miss a write that had already been acknowledged. A copy is used
 when the leader does not answer, and then the search says so if anything was
@@ -55,7 +55,7 @@ until something outside the cluster says who leads it now. That is
 deliberate. A replica that started accepting writes because it could not
 reach the leader would be a second leader, and two leaders diverge;
 choosing between them safely needs agreement among a majority of nodes,
-and Kaus has no component that provides one. Refusing a write is
+and Wagon has no component that provides one. Refusing a write is
 recoverable; silently splitting an index is not.
 
 What exists instead is a promotion that something with a wider view can
@@ -79,7 +79,7 @@ is cheaper and far more trustworthy than implementing a consensus protocol
 inside a search engine. See `operator/README.md`.
 
 So: automatic failover under Kubernetes, a deliberate API call everywhere
-else. Outside Kubernetes, Kaus has no automatic failover, and that is a
+else. Outside Kubernetes, Wagon has no automatic failover, and that is a
 real limitation rather than a thing we are about to add.
 
 **A demoted leader's unacknowledged writes are not reconciled.** A write
@@ -90,7 +90,7 @@ leader has never heard of it. Nothing detects or repairs this. The remedy
 is the blunt one: delete that shard's data and let it be rebuilt from a
 backup. The window is small -- replication is synchronous, so an
 acknowledged write is on every copy -- but it is not zero, and OpenSearch
-closes it with sequence numbers and a resync that Kaus does not have.
+closes it with sequence numbers and a resync that Wagon does not have.
 
 So a two-node mirrored cluster survives a node loss for reads and for writes
 to the surviving node's own shards. It does not survive one for writes to the
@@ -124,7 +124,7 @@ been told nothing about.
 
 Each copy multiplies the write work and the disk. A write is acknowledged
 only once the copies have it, so write latency includes the slowest
-reachable copy. Searches do not get faster with more copies, because Kaus
+reachable copy. Searches do not get faster with more copies, because Wagon
 reads from the leader.
 
 A copy applies each document by deleting its id first, where a leader does
@@ -200,7 +200,7 @@ until something outside the cluster says who leads it now. That is
 deliberate. A replica that started accepting writes because it could not
 reach the leader would be a second leader, and two leaders diverge;
 choosing between them safely needs agreement among a majority of nodes,
-and Kaus has no component that provides one. Refusing a write is
+and Wagon has no component that provides one. Refusing a write is
 recoverable; silently splitting an index is not.
 
 What exists instead is a promotion that something with a wider view can
@@ -224,7 +224,7 @@ is cheaper and far more trustworthy than implementing a consensus protocol
 inside a search engine. See `operator/README.md`.
 
 So: automatic failover under Kubernetes, a deliberate API call everywhere
-else. Outside Kubernetes, Kaus has no automatic failover, and that is a
+else. Outside Kubernetes, Wagon has no automatic failover, and that is a
 real limitation rather than a thing we are about to add.
 
 **A demoted leader's unacknowledged writes are not reconciled.** A write
@@ -235,7 +235,7 @@ leader has never heard of it. Nothing detects or repairs this. The remedy
 is the blunt one: delete that shard's data and let it be rebuilt from a
 backup. The window is small -- replication is synchronous, so an
 acknowledged write is on every copy -- but it is not zero, and OpenSearch
-closes it with sequence numbers and a resync that Kaus does not have.
+closes it with sequence numbers and a resync that Wagon does not have.
 
 So a two-node mirrored cluster survives a node loss for reads and for writes
 to the surviving node's own shards. It does not survive one for writes to the
@@ -269,7 +269,7 @@ been told nothing about.
 
 Each copy multiplies the write work and the disk. A write is acknowledged
 only once the copies have it, so write latency includes the slowest
-reachable copy. Searches do not get faster with more copies, because Kaus
+reachable copy. Searches do not get faster with more copies, because Wagon
 reads from the leader.
 
 A copy applies each document by deleting its id first, where a leader does

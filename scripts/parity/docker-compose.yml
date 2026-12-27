@@ -1,4 +1,4 @@
-# OpenSearch for the kaus-parity differential harness.
+# OpenSearch for the wagon-parity differential harness.
 #
 # Single node, security plugin disabled, demo config not installed. This is a
 # local benchmark rig on a laptop, not a deployment: do not copy it anywhere
@@ -11,21 +11,21 @@
 services:
   opensearch-parity:
     image: opensearchproject/opensearch:2.17.1
-    container_name: kaus-parity-opensearch
+    container_name: wagon-parity-opensearch
     environment:
-      - cluster.name=kaus-parity
-      - node.name=kaus-parity-node
+      - cluster.name=wagon-parity
+      - node.name=wagon-parity-node
       - discovery.type=single-node
       # The harness creates its index with 1 shard and 0 replicas so BM25 IDF is
-      # computed over one shard, as close to Kaus's global IDF as a sharded
+      # computed over one shard, as close to Wagon's global IDF as a sharded
       # engine gets. See docs/benchmarks.md.
       # Heap. The default suits a laptop; a machine with room for a corpus
       # worth measuring needs more, or the comparison is against an OpenSearch
-      # that was starved on purpose. Set KAUS_PARITY_OS_HEAP (e.g. 31g -- stay
+      # that was starved on purpose. Set WAGON_PARITY_OS_HEAP (e.g. 31g -- stay
       # at or under 31g, past which the JVM drops compressed object pointers
       # and the heap gets less useful, not more). Whatever is left over is page
       # cache, which is where Lucene wants most of the machine anyway.
-      - "OPENSEARCH_JAVA_OPTS=-Xms${KAUS_PARITY_OS_HEAP:-2g} -Xmx${KAUS_PARITY_OS_HEAP:-2g}"
+      - "OPENSEARCH_JAVA_OPTS=-Xms${WAGON_PARITY_OS_HEAP:-2g} -Xmx${WAGON_PARITY_OS_HEAP:-2g}"
       - DISABLE_INSTALL_DEMO_CONFIG=true
       - DISABLE_SECURITY_PLUGIN=true
     ulimits:

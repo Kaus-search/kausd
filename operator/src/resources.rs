@@ -1,4 +1,4 @@
-//! Builders that turn a `KausCluster` spec into the Kubernetes objects the
+//! Builders that turn a `WagonCluster` spec into the Kubernetes objects the
 //! operator owns: a ConfigMap, two Services and a StatefulSet.
 //!
 //! Everything built here is deterministic — the same spec always renders the
@@ -23,30 +23,30 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{LabelSelector, ObjectMeta, 
 use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use kube::{Resource, ResourceExt};
 
-use crate::crd::KausCluster;
+use crate::crd::WagonCluster;
 
 /// Field manager used for every server-side apply the operator performs.
-pub const FIELD_MANAGER: &str = "kaus-operator";
+pub const FIELD_MANAGER: &str = "wagon-operator";
 
-/// Mount point for the data directory. Matches the image's `KAUS_DATA_DIR`
+/// Mount point for the data directory. Matches the image's `WAGON_DATA_DIR`
 /// default and the `VOLUME` declared in the Dockerfile.
-pub const DATA_DIR: &str = "/var/lib/kaus";
+pub const DATA_DIR: &str = "/var/lib/wagon";
 
 /// Where the rendered ConfigMap lands.
-pub const CONFIG_DIR: &str = "/etc/kaus";
+pub const CONFIG_DIR: &str = "/etc/wagon";
 
 /// Where `spec.tls.certSecret` is mounted, when there is one.
 ///
 /// A sibling of [`CONFIG_DIR`] and deliberately not a subdirectory of it:
 /// nesting one volume inside another works, until the order the kubelet
 /// mounts them in stops being the order you assumed, and then it is an
-/// empty directory and a kausd that will not start.
-pub const TLS_DIR: &str = "/etc/kaus-tls";
+/// empty directory and a wagond that will not start.
+pub const TLS_DIR: &str = "/etc/wagon-tls";
 
 /// Volume (and volume-mount) name for that Secret.
 const TLS_VOLUME: &str = "tls";
 
-/// The one port kausd listens on: HTTP API, `/healthz`, `/readyz`, `/metrics`.
+/// The one port wagond listens on: HTTP API, `/healthz`, `/readyz`, `/metrics`.
 pub const HTTP_PORT: i32 = 8080;
 
 /// Long enough for the writer to finish an in-flight commit and write a final
@@ -55,32 +55,32 @@ pub const HTTP_PORT: i32 = 8080;
 /// just takes longer to become ready.
 pub const TERMINATION_GRACE_SECONDS: i64 = 120;
 
-/// Give kausd this long to finish restoring a snapshot and replaying the WAL
+/// Give wagond this long to finish restoring a snapshot and replaying the WAL
 /// before Kubernetes gives up on it: 60 x 10s.
 pub const STARTUP_FAILURE_THRESHOLD: i32 = 60;
 
-pub fn name(cluster: &KausCluster) -> String {
+pub fn name(cluster: &WagonCluster) -> String {
     cluster.name_any()
 }
 
-pub fn headless_service_name(cluster: &KausCluster) -> String {
+pub fn headless_service_name(cluster: &WagonCluster) -> String {
     format!("{}-headless", name(cluster))
 }
 
-pub fn config_map_name(cluster: &KausCluster) -> String {
+pub fn config_map_name(cluster: &WagonCluster) -> String {
     format!("{}-config", name(cluster))
 }
 
 /// Labels on every generated object. `app.kubernetes.io/*` is the standard set;
 /// the selector below uses only the stable subset.
-pub fn labels(cluster: &KausCluster) -> BTreeMap<String, String> {
+pub fn labels(cluster: &WagonCluster) -> BTreeMap<String, String> {
     let mut l = BTreeMap::new();
-    l.insert("app.kubernetes.io/name".into(), "kaus".into());
+    l.insert("app.kubernetes.io/name".into(), "wagon".into());
     l.insert("app.kubernetes.io/instance".into(), name(cluster));
     l.insert("app.kubernetes.io/component".into(), "search".into());
     l.insert(
         "app.kubernetes.io/managed-by".into(),
-        "kaus-operator".into(),
+        "wagon-operator".into(),
     );
     l.insert(
         "app.kubernetes.io/version".into(),
@@ -95,14 +95,14 @@ pub fn labels(cluster: &KausCluster) -> BTreeMap<String, String> {
 /// Labels used in selectors. Must never include anything that changes on an
 /// upgrade — a StatefulSet's `.spec.selector` is immutable, so putting the
 /// version in here would make every version bump need a delete-and-recreate.
-pub fn selector_labels(cluster: &KausCluster) -> BTreeMap<String, String> {
+pub fn selector_labels(cluster: &WagonCluster) -> BTreeMap<String, String> {
     let mut l = BTreeMap::new();
-    l.insert("app.kubernetes.io/name".into(), "kaus".into());
+    l.insert("app.kubernetes.io/name".into(), "wagon".into());
     l.insert("app.kubernetes.io/instance".into(), name(cluster));
     l
 }
 
-fn owner_reference(cluster: &KausCluster) -> Vec<OwnerReference> {
+fn owner_reference(cluster: &WagonCluster) -> Vec<OwnerReference> {
     // `controller_owner_ref` returns None only when the object has no uid,
     // which cannot happen for an object read back from the API server.
     cluster
@@ -111,7 +111,7 @@ fn owner_reference(cluster: &KausCluster) -> Vec<OwnerReference> {
         .unwrap_or_default()
 }
 
-fn meta(cluster: &KausCluster, object_name: String) -> ObjectMeta {
+fn meta(cluster: &WagonCluster, object_name: String) -> ObjectMeta {
     ObjectMeta {
         name: Some(object_name),
         namespace: cluster.namespace(),
@@ -121,13 +121,13 @@ fn meta(cluster: &KausCluster, object_name: String) -> ObjectMeta {
     }
 }
 
-/// `KAUS_*` environment for the container, derived from the spec.
+/// `WAGON_*` environment for the container, derived from the spec.
 ///
 /// These are set as explicit `env` entries rather than `envFrom` a ConfigMap on
 /// purpose: a change to an `env` value changes the pod template and therefore
 /// triggers a rolling update, whereas a ConfigMap edit behind `envFrom` would
 /// silently do nothing until something else restarted the pods.
-pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
+pub fn env(cluster: &WagonCluster) -> Vec<EnvVar> {
     let cfg = &cluster.spec.config;
     let snapshot_interval = if cluster.spec.snapshot.enabled {
         cluster
@@ -136,30 +136,36 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
             .interval_seconds
             .unwrap_or(cfg.snapshot_interval_s)
     } else {
-        // kausd reads 0 as "no periodic snapshots"; it still takes one on a
+        // wagond reads 0 as "no periodic snapshots"; it still takes one on a
         // clean shutdown. There is no separate on/off flag, so this is how
         // `snapshot.enabled: false` is expressed.
         0
     };
 
     let mut vars = vec![
-        ev("KAUS_DATA_DIR", DATA_DIR),
-        ev("KAUS_ADDR", &format!("0.0.0.0:{HTTP_PORT}")),
+        ev("WAGON_DATA_DIR", DATA_DIR),
+        ev("WAGON_ADDR", &format!("0.0.0.0:{HTTP_PORT}")),
         ev(
-            "KAUS_COMMIT_INTERVAL_MS",
+            "WAGON_COMMIT_INTERVAL_MS",
             &cfg.commit_interval_ms.to_string(),
         ),
-        ev("KAUS_SNAPSHOT_INTERVAL_S", &snapshot_interval.to_string()),
-        ev("KAUS_WAL_SYNC", cfg.wal_sync.as_str()),
-        ev("KAUS_LOG_FORMAT", cfg.log_format.as_str()),
-        ev("KAUS_LOG_LEVEL", &cfg.log_level),
-        ev("KAUS_SEARCH_TIMEOUT_MS", &cfg.search_timeout_ms.to_string()),
-        ev("KAUS_SHUTDOWN_GRACE_MS", &cfg.shutdown_grace_ms.to_string()),
+        ev("WAGON_SNAPSHOT_INTERVAL_S", &snapshot_interval.to_string()),
+        ev("WAGON_WAL_SYNC", cfg.wal_sync.as_str()),
+        ev("WAGON_LOG_FORMAT", cfg.log_format.as_str()),
+        ev("WAGON_LOG_LEVEL", &cfg.log_level),
+        ev(
+            "WAGON_SEARCH_TIMEOUT_MS",
+            &cfg.search_timeout_ms.to_string(),
+        ),
+        ev(
+            "WAGON_SHUTDOWN_GRACE_MS",
+            &cfg.shutdown_grace_ms.to_string(),
+        ),
     ];
     let repl = &cluster.spec.replication;
     if repl.enabled {
-        vars.push(ev("KAUS_KAFKA_BROKERS", &repl.brokers.join(",")));
-        vars.push(ev("KAUS_KAFKA_TOPIC_PREFIX", &repl.topic_prefix));
+        vars.push(ev("WAGON_KAFKA_BROKERS", &repl.brokers.join(",")));
+        vars.push(ev("WAGON_KAFKA_TOPIC_PREFIX", &repl.topic_prefix));
     }
 
     // Where the other nodes are. An index whose `shard_nodes` names a node
@@ -172,30 +178,33 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
     // omitting it means upgrading the operator does not change the pod
     // template of every existing single-node deployment.
     //
-    // A `KAUS_PEERS` in `config.extraEnv` replaces this rather than being
+    // A `WAGON_PEERS` in `config.extraEnv` replaces this rather than being
     // appended after it. Two entries with one name in a container's `env`
     // is a thing Kubernetes permits and nothing defines; whoever wrote the
     // override should get their value, not a coin toss.
-    if cluster.spec.replicas > 1 && !cfg.extra_env.contains_key("KAUS_PEERS") {
-        vars.push(ev("KAUS_PEERS", &peers(cluster)));
+    if cluster.spec.replicas > 1 && !cfg.extra_env.contains_key("WAGON_PEERS") {
+        vars.push(ev("WAGON_PEERS", &peers(cluster)));
     }
 
     // Serving TLS. The Secret is mounted at `TLS_DIR` by `stateful_set`;
-    // these two variables are what tell kausd to use it, and they are what
+    // these two variables are what tell wagond to use it, and they are what
     // `serves_tls` and the probe scheme key off.
     //
     // Skipped per variable when `config.extraEnv` sets it, for the same
-    // reason `KAUS_PEERS` is: two entries with one name in a container's
+    // reason `WAGON_PEERS` is: two entries with one name in a container's
     // `env` is something Kubernetes permits and nothing defines, and the
     // person who wrote the override should get their value. The Secret is
     // still mounted either way, so an override that points somewhere inside
     // `TLS_DIR` is a supported thing to do.
     if let Some(cert) = &cluster.spec.tls.cert_secret {
-        if !cfg.extra_env.contains_key("KAUS_TLS_CERT") {
-            vars.push(ev("KAUS_TLS_CERT", &format!("{TLS_DIR}/{}", cert.cert_key)));
+        if !cfg.extra_env.contains_key("WAGON_TLS_CERT") {
+            vars.push(ev(
+                "WAGON_TLS_CERT",
+                &format!("{TLS_DIR}/{}", cert.cert_key),
+            ));
         }
-        if !cfg.extra_env.contains_key("KAUS_TLS_KEY") {
-            vars.push(ev("KAUS_TLS_KEY", &format!("{TLS_DIR}/{}", cert.key_key)));
+        if !cfg.extra_env.contains_key("WAGON_TLS_KEY") {
+            vars.push(ev("WAGON_TLS_KEY", &format!("{TLS_DIR}/{}", cert.key_key)));
         }
     }
 
@@ -218,7 +227,7 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
 ///
 /// # The id
 ///
-/// kausd's `--node-id` defaults to the hostname, which in a StatefulSet is
+/// wagond's `--node-id` defaults to the hostname, which in a StatefulSet is
 /// the pod name, and the operator does not override it. So the id here is
 /// the pod name, and the names in an index's `shard_nodes` are pod names
 /// too. One convention, nothing to keep in step.
@@ -229,7 +238,7 @@ pub fn env(cluster: &KausCluster) -> Vec<EnvVar> {
 /// with the wrong scheme fails every replication push with a protocol error
 /// rather than a connection one, which is the kind of thing that gets
 /// diagnosed as a network policy for a day.
-pub fn peers(cluster: &KausCluster) -> String {
+pub fn peers(cluster: &WagonCluster) -> String {
     let sts = name(cluster);
     let headless = headless_service_name(cluster);
     let namespace = cluster.namespace().unwrap_or_default();
@@ -246,7 +255,7 @@ pub fn peers(cluster: &KausCluster) -> String {
 
 /// Are the pods serving HTTPS?
 ///
-/// kausd serves TLS when it is given `--tls-cert` and `--tls-key`, and the
+/// wagond serves TLS when it is given `--tls-cert` and `--tls-key`, and the
 /// only way to give it those through this CRD is `config.extraEnv`. So this
 /// reads the one place the answer can be.
 ///
@@ -258,24 +267,24 @@ pub fn peers(cluster: &KausCluster) -> String {
 /// can be set inconsistently.
 ///
 /// Note what it reads, and what it does not. It reads `config.extraEnv`,
-/// which is what actually configures kausd. It deliberately does **not**
+/// which is what actually configures wagond. It deliberately does **not**
 /// read `spec.tls`: that field says what the *operator* should trust when
-/// the pods serve HTTPS, and a cluster that names a CA but never gives kausd
+/// the pods serve HTTPS, and a cluster that names a CA but never gives wagond
 /// a certificate is still a plain-HTTP cluster. Letting `spec.tls` flip this
 /// would make the probes and the peer URLs say `https` to a port serving
 /// cleartext.
-pub(crate) fn serves_tls(cluster: &KausCluster) -> bool {
+pub(crate) fn serves_tls(cluster: &WagonCluster) -> bool {
     let env = &cluster.spec.config.extra_env;
     cluster.spec.tls.cert_secret.is_some()
-        || env.contains_key("KAUS_TLS_CERT")
-        || env.contains_key("KAUS_TLS_KEY")
+        || env.contains_key("WAGON_TLS_CERT")
+        || env.contains_key("WAGON_TLS_KEY")
 }
 
-/// What the kausd container mounts.
+/// What the wagond container mounts.
 ///
 /// A function rather than a literal because `spec.tls.certSecret` adds a
 /// fourth entry; the three below are unconditional and unchanged.
-fn volume_mounts(cluster: &KausCluster) -> Vec<VolumeMount> {
+fn volume_mounts(cluster: &WagonCluster) -> Vec<VolumeMount> {
     let mut mounts = vec![
         VolumeMount {
             name: "data".to_string(),
@@ -307,7 +316,7 @@ fn volume_mounts(cluster: &KausCluster) -> Vec<VolumeMount> {
     mounts
 }
 
-fn volumes(cluster: &KausCluster) -> Vec<Volume> {
+fn volumes(cluster: &WagonCluster) -> Vec<Volume> {
     let mut volumes = vec![
         Volume {
             name: "config".to_string(),
@@ -330,7 +339,7 @@ fn volumes(cluster: &KausCluster) -> Vec<Volume> {
             secret: Some(SecretVolumeSource {
                 secret_name: Some(cert.name.clone()),
                 // 0400. The pod runs as 65532 with fsGroup 65532, so the
-                // file is readable by kausd and by nothing else. A private
+                // file is readable by wagond and by nothing else. A private
                 // key at the default 0644 is the kind of thing a cluster
                 // scanner flags and is right to.
                 default_mode: Some(0o400),
@@ -339,7 +348,7 @@ fn volumes(cluster: &KausCluster) -> Vec<Volume> {
                 // name here would quietly drop it.
                 items: None,
                 // The pod must not start without it. `optional: true` would
-                // give an empty directory and a kausd that fails to bind,
+                // give an empty directory and a wagond that fails to bind,
                 // which is a worse version of the same outcome.
                 optional: Some(false),
             }),
@@ -349,7 +358,7 @@ fn volumes(cluster: &KausCluster) -> Vec<Volume> {
     volumes
 }
 
-/// The command that works out a pod's role before starting kausd.
+/// The command that works out a pod's role before starting wagond.
 ///
 /// A StatefulSet gives every pod the same spec, so the role cannot be set per
 /// pod from here. The ordinal is in the pod's own hostname, which is stable
@@ -366,8 +375,8 @@ fn role_command() -> Vec<String> {
         "-c".to_string(),
         // `${HOSTNAME##*-}` is the ordinal. Replica 0 leads; everything else
         // follows and refuses writes.
-        "if [ \"${HOSTNAME##*-}\" != \"0\" ]; then export KAUS_FOLLOWER=true; fi\n\
-         exec /usr/local/bin/kausd"
+        "if [ \"${HOSTNAME##*-}\" != \"0\" ]; then export WAGON_FOLLOWER=true; fi\n\
+         exec /usr/local/bin/wagond"
             .to_string(),
     ]
 }
@@ -384,18 +393,18 @@ fn ev(k: &str, v: &str) -> EnvVar {
 /// any declared index schemas.
 ///
 /// The schemas are also applied to the running replicas over HTTP — see
-/// `kausd::reconcile_indices` — so this copy is not how an index comes to
+/// `wagond::reconcile_indices` — so this copy is not how an index comes to
 /// exist. It is here because the mounted file is what you can read out of a
 /// pod that will not start, which is exactly when you want to know what the
 /// operator thought the schema was.
-pub fn config_map(cluster: &KausCluster) -> ConfigMap {
+pub fn config_map(cluster: &WagonCluster) -> ConfigMap {
     let mut data = BTreeMap::new();
 
     let rendered: String = env(cluster)
         .iter()
         .map(|e| format!("{}={}\n", e.name, e.value.clone().unwrap_or_default()))
         .collect();
-    data.insert("kaus.env".to_string(), rendered);
+    data.insert("wagon.env".to_string(), rendered);
 
     data.insert(
         "snapshot.retain".to_string(),
@@ -433,7 +442,7 @@ pub fn config_hash(cm: &ConfigMap) -> String {
 /// snapshot and replaying the log is not ready, but you still want to be able
 /// to reach it by name — to read `/metrics` and watch replay progress, for
 /// instance.
-pub fn headless_service(cluster: &KausCluster) -> Service {
+pub fn headless_service(cluster: &WagonCluster) -> Service {
     Service {
         metadata: meta(cluster, headless_service_name(cluster)),
         spec: Some(ServiceSpec {
@@ -450,7 +459,7 @@ pub fn headless_service(cluster: &KausCluster) -> Service {
 /// Client-facing Service. Every replica holds a full copy, so any ready replica
 /// can answer any query and plain round-robin is correct. There is nothing to
 /// route by.
-pub fn client_service(cluster: &KausCluster) -> Service {
+pub fn client_service(cluster: &WagonCluster) -> Service {
     Service {
         metadata: meta(cluster, name(cluster)),
         spec: Some(ServiceSpec {
@@ -473,20 +482,20 @@ fn http_port() -> ServicePort {
     }
 }
 
-pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
+pub fn stateful_set(cluster: &WagonCluster, config_hash: &str) -> StatefulSet {
     let spec = &cluster.spec;
 
     let mut pod_labels = labels(cluster);
     pod_labels.extend(selector_labels(cluster));
 
     let mut pod_annotations = BTreeMap::new();
-    pod_annotations.insert("kaus.sh/config-hash".to_string(), config_hash.to_string());
+    pod_annotations.insert("wagon.sh/config-hash".to_string(), config_hash.to_string());
     pod_annotations.insert("prometheus.io/scrape".to_string(), "true".to_string());
     pod_annotations.insert("prometheus.io/port".to_string(), HTTP_PORT.to_string());
     pod_annotations.insert("prometheus.io/path".to_string(), "/metrics".to_string());
 
     let container = Container {
-        name: "kausd".to_string(),
+        name: "wagond".to_string(),
         image: Some(format!("{}:{}", spec.image, spec.version)),
         image_pull_policy: Some(
             spec.image_pull_policy
@@ -655,11 +664,11 @@ pub fn stateful_set(cluster: &KausCluster, config_hash: &str) -> StatefulSet {
     }
 }
 
-fn config_map_items(cluster: &KausCluster) -> Vec<KeyToPath> {
+fn config_map_items(cluster: &WagonCluster) -> Vec<KeyToPath> {
     let mut items = vec![
         KeyToPath {
-            key: "kaus.env".to_string(),
-            path: "kaus.env".to_string(),
+            key: "wagon.env".to_string(),
+            path: "wagon.env".to_string(),
             ..Default::default()
         },
         KeyToPath {
@@ -683,7 +692,7 @@ fn config_map_items(cluster: &KausCluster) -> Vec<KeyToPath> {
 /// There is no correctness argument here, only availability: every replica is a
 /// complete, self-sufficient copy, so two on one node is not *wrong*, it just
 /// means one node failure takes out two copies at once.
-fn anti_affinity(cluster: &KausCluster) -> Affinity {
+fn anti_affinity(cluster: &WagonCluster) -> Affinity {
     let term = PodAffinityTerm {
         label_selector: Some(LabelSelector {
             match_labels: Some(selector_labels(cluster)),
@@ -729,7 +738,7 @@ fn anti_affinity(cluster: &KausCluster) -> Affinity {
 /// certificate for either scheme, so a self-signed or cluster-CA certificate
 /// probes the same as a public one; that is Kubernetes' behaviour, not a
 /// choice made here.
-fn http_get(cluster: &KausCluster, path: &str) -> HTTPGetAction {
+fn http_get(cluster: &WagonCluster, path: &str) -> HTTPGetAction {
     HTTPGetAction {
         path: Some(path.to_string()),
         port: IntOrString::String("http".to_string()),
@@ -738,9 +747,9 @@ fn http_get(cluster: &KausCluster, path: &str) -> HTTPGetAction {
     }
 }
 
-/// ServiceAccount for the kausd pods. It needs no RBAC of its own: kausd does
+/// ServiceAccount for the wagond pods. It needs no RBAC of its own: wagond does
 /// not talk to the Kubernetes API.
-pub fn service_account(cluster: &KausCluster) -> k8s_openapi::api::core::v1::ServiceAccount {
+pub fn service_account(cluster: &WagonCluster) -> k8s_openapi::api::core::v1::ServiceAccount {
     k8s_openapi::api::core::v1::ServiceAccount {
         metadata: meta(cluster, name(cluster)),
         automount_service_account_token: Some(false),
@@ -751,14 +760,14 @@ pub fn service_account(cluster: &KausCluster) -> k8s_openapi::api::core::v1::Ser
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::{KausClusterSpec, SchedulingSpec, WalSync};
+    use crate::crd::{SchedulingSpec, WagonClusterSpec, WalSync};
 
-    fn cluster() -> KausCluster {
-        let mut c = KausCluster::new(
+    fn cluster() -> WagonCluster {
+        let mut c = WagonCluster::new(
             "demo",
-            KausClusterSpec {
+            WagonClusterSpec {
                 replicas: 3,
-                image: "ghcr.io/kaus-search/kausd".into(),
+                image: "ghcr.io/wagondb/wagond".into(),
                 version: "0.1.0".into(),
                 image_pull_policy: None,
                 replication: Default::default(),
@@ -839,10 +848,10 @@ mod tests {
             .into_iter()
             .map(|e| (e.name, e.value.unwrap_or_default()))
             .collect();
-        assert_eq!(vars["KAUS_COMMIT_INTERVAL_MS"], "250");
-        assert_eq!(vars["KAUS_WAL_SYNC"], "always");
-        assert_eq!(vars["KAUS_SNAPSHOT_INTERVAL_S"], "0");
-        assert_eq!(vars["KAUS_DATA_DIR"], DATA_DIR);
+        assert_eq!(vars["WAGON_COMMIT_INTERVAL_MS"], "250");
+        assert_eq!(vars["WAGON_WAL_SYNC"], "always");
+        assert_eq!(vars["WAGON_SNAPSHOT_INTERVAL_S"], "0");
+        assert_eq!(vars["WAGON_DATA_DIR"], DATA_DIR);
     }
 
     /// Without this, an index whose `shard_nodes` names another pod is
@@ -852,7 +861,7 @@ mod tests {
     fn every_pod_is_given_the_address_of_every_other() {
         let c = cluster(); // three replicas, namespace `search`
         assert_eq!(
-            env_map(&c)["KAUS_PEERS"],
+            env_map(&c)["WAGON_PEERS"],
             "demo-0=http://demo-0.demo-headless.search.svc:8080,\
              demo-1=http://demo-1.demo-headless.search.svc:8080,\
              demo-2=http://demo-2.demo-headless.search.svc:8080"
@@ -860,7 +869,7 @@ mod tests {
     }
 
     /// The ids have to be the names an index's `shard_nodes` uses, which are
-    /// pod names, because that is what kausd's `--node-id` defaults to.
+    /// pod names, because that is what wagond's `--node-id` defaults to.
     #[test]
     fn the_peer_ids_are_the_pod_names_the_placement_uses() {
         let c = cluster();
@@ -871,7 +880,7 @@ mod tests {
             assert!(
                 url.ends_with(&format!(
                     "{}:8080",
-                    crate::kausd::Node::pod(
+                    crate::wagond::Node::pod(
                         "demo",
                         ordinal as i32,
                         "demo-headless",
@@ -892,20 +901,23 @@ mod tests {
     fn a_single_replica_cluster_gets_no_peer_list_at_all() {
         let mut c = cluster();
         c.spec.replicas = 1;
-        assert!(!env_map(&c).contains_key("KAUS_PEERS"));
+        assert!(!env_map(&c).contains_key("WAGON_PEERS"));
     }
 
     #[test]
     fn a_user_supplied_peer_list_replaces_the_generated_one() {
         let mut c = cluster();
         c.spec.config.extra_env.insert(
-            "KAUS_PEERS".into(),
+            "WAGON_PEERS".into(),
             "demo-0=http://elsewhere:9200".to_string(),
         );
-        assert_eq!(env_map(&c)["KAUS_PEERS"], "demo-0=http://elsewhere:9200");
+        assert_eq!(env_map(&c)["WAGON_PEERS"], "demo-0=http://elsewhere:9200");
         // And exactly once: two entries with one name in a container's env
         // is undefined behaviour dressed as configuration.
-        assert_eq!(env(&c).iter().filter(|e| e.name == "KAUS_PEERS").count(), 1);
+        assert_eq!(
+            env(&c).iter().filter(|e| e.name == "WAGON_PEERS").count(),
+            1
+        );
     }
 
     #[test]
@@ -914,19 +926,19 @@ mod tests {
         c.spec
             .config
             .extra_env
-            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+            .insert("WAGON_TLS_CERT".into(), "/etc/tls/tls.crt".into());
         c.spec
             .config
             .extra_env
-            .insert("KAUS_TLS_KEY".into(), "/etc/tls/tls.key".into());
+            .insert("WAGON_TLS_KEY".into(), "/etc/tls/tls.key".into());
         assert!(peers(&c).starts_with("demo-0=https://"), "{}", peers(&c));
         assert!(!peers(&c).contains("http://"), "{}", peers(&c));
     }
 
-    fn with_cert_secret() -> KausCluster {
+    fn with_cert_secret() -> WagonCluster {
         let mut c = cluster();
         c.spec.tls.cert_secret = Some(crate::crd::ServingCertRef {
-            name: "kausd-tls".into(),
+            name: "wagond-tls".into(),
             cert_key: "tls.crt".into(),
             key_key: "tls.key".into(),
         });
@@ -935,15 +947,15 @@ mod tests {
 
     /// `spec.tls.certSecret` is the only way a certificate can get *into* a
     /// pod through this CRD, so it has to do all three things: mount the
-    /// Secret, point kausd at the files, and make everything that reads
+    /// Secret, point wagond at the files, and make everything that reads
     /// `serves_tls` agree that this cluster is now HTTPS.
     #[test]
     fn a_serving_cert_secret_is_mounted_and_pointed_at() {
         let c = with_cert_secret();
 
         let vars = env_map(&c);
-        assert_eq!(vars["KAUS_TLS_CERT"], "/etc/kaus-tls/tls.crt");
-        assert_eq!(vars["KAUS_TLS_KEY"], "/etc/kaus-tls/tls.key");
+        assert_eq!(vars["WAGON_TLS_CERT"], "/etc/wagon-tls/tls.crt");
+        assert_eq!(vars["WAGON_TLS_KEY"], "/etc/wagon-tls/tls.key");
         assert!(serves_tls(&c), "the pods serve TLS once there is a cert");
         assert!(peers(&c).contains("https://"), "{}", peers(&c));
 
@@ -956,7 +968,7 @@ mod tests {
             .find(|v| v.name == "tls")
             .expect("a tls volume");
         let secret = volume.secret.expect("from a Secret");
-        assert_eq!(secret.secret_name.as_deref(), Some("kausd-tls"));
+        assert_eq!(secret.secret_name.as_deref(), Some("wagond-tls"));
         assert_eq!(
             secret.optional,
             Some(false),
@@ -975,7 +987,7 @@ mod tests {
             .iter()
             .find(|m| m.name == "tls")
             .expect("a tls mount");
-        assert_eq!(mount.mount_path, "/etc/kaus-tls");
+        assert_eq!(mount.mount_path, "/etc/wagon-tls");
         assert_eq!(mount.read_only, Some(true));
         assert!(
             !mount.mount_path.starts_with(&format!("{CONFIG_DIR}/")),
@@ -994,7 +1006,7 @@ mod tests {
     }
 
     /// `config.extraEnv` is documented as applied last and winning. A path
-    /// override must not produce two `KAUS_TLS_CERT` entries, which is a
+    /// override must not produce two `WAGON_TLS_CERT` entries, which is a
     /// thing Kubernetes permits and nothing defines.
     #[test]
     fn an_extra_env_path_override_replaces_the_rendered_one() {
@@ -1002,27 +1014,27 @@ mod tests {
         c.spec
             .config
             .extra_env
-            .insert("KAUS_TLS_CERT".into(), "/etc/kaus-tls/chain.pem".into());
+            .insert("WAGON_TLS_CERT".into(), "/etc/wagon-tls/chain.pem".into());
 
         let names: Vec<_> = env(&c)
             .into_iter()
-            .filter(|e| e.name == "KAUS_TLS_CERT")
+            .filter(|e| e.name == "WAGON_TLS_CERT")
             .collect();
         assert_eq!(names.len(), 1, "exactly one entry: {names:?}");
-        assert_eq!(names[0].value.as_deref(), Some("/etc/kaus-tls/chain.pem"));
+        assert_eq!(names[0].value.as_deref(), Some("/etc/wagon-tls/chain.pem"));
         // The key was not overridden, so it still comes from the Secret.
-        assert_eq!(env_map(&c)["KAUS_TLS_KEY"], "/etc/kaus-tls/tls.key");
+        assert_eq!(env_map(&c)["WAGON_TLS_KEY"], "/etc/wagon-tls/tls.key");
     }
 
     /// A cluster that says nothing about TLS must render exactly what it
-    /// always did: three volume mounts, two volumes, no `KAUS_TLS_*`.
+    /// always did: three volume mounts, two volumes, no `WAGON_TLS_*`.
     #[test]
     fn a_cluster_without_tls_renders_no_tls_anything() {
         let c = cluster();
         assert!(!serves_tls(&c));
         let vars = env_map(&c);
-        assert!(!vars.contains_key("KAUS_TLS_CERT"));
-        assert!(!vars.contains_key("KAUS_TLS_KEY"));
+        assert!(!vars.contains_key("WAGON_TLS_CERT"));
+        assert!(!vars.contains_key("WAGON_TLS_KEY"));
 
         let sts = stateful_set(&c, "abc");
         let pod = sts.spec.unwrap().template.spec.unwrap();
@@ -1036,7 +1048,7 @@ mod tests {
     /// a setting that reads like it only concerns clients.
     #[test]
     fn probe_schemes_follow_whether_the_pods_serve_tls() {
-        fn schemes(c: &KausCluster) -> Vec<String> {
+        fn schemes(c: &WagonCluster) -> Vec<String> {
             let sts = stateful_set(c, "abc");
             let container = sts
                 .spec
@@ -1062,11 +1074,11 @@ mod tests {
         tls.spec
             .config
             .extra_env
-            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+            .insert("WAGON_TLS_CERT".into(), "/etc/tls/tls.crt".into());
         assert_eq!(schemes(&tls), vec!["HTTPS", "HTTPS", "HTTPS"]);
 
         // The key alone is enough: `serves_tls` is deliberately an `||`, so a
-        // half-written config probes as TLS rather than as plain HTTP. kausd
+        // half-written config probes as TLS rather than as plain HTTP. wagond
         // refuses to start with one of the two, and a probe that matched the
         // *missing* half would describe a server that never exists.
         let mut key_only = cluster();
@@ -1074,7 +1086,7 @@ mod tests {
             .spec
             .config
             .extra_env
-            .insert("KAUS_TLS_KEY".into(), "/etc/tls/tls.key".into());
+            .insert("WAGON_TLS_KEY".into(), "/etc/tls/tls.key".into());
         assert_eq!(schemes(&key_only), vec!["HTTPS", "HTTPS", "HTTPS"]);
     }
 
@@ -1091,7 +1103,7 @@ mod tests {
         let sts = stateful_set(&c, "abc");
         let owners = sts.metadata.owner_references.unwrap();
         assert_eq!(owners.len(), 1);
-        assert_eq!(owners[0].kind, "KausCluster");
+        assert_eq!(owners[0].kind, "WagonCluster");
         assert_eq!(owners[0].controller, Some(true));
     }
 
@@ -1142,7 +1154,7 @@ mod tests {
     }
 
     /// Environment of the single container, as a map.
-    fn env_map(c: &KausCluster) -> BTreeMap<String, String> {
+    fn env_map(c: &WagonCluster) -> BTreeMap<String, String> {
         env(c)
             .into_iter()
             .map(|e| (e.name, e.value.unwrap_or_default()))
@@ -1167,8 +1179,8 @@ mod tests {
             "a single-node cluster should run the image's own entrypoint"
         );
         let vars = env_map(&c);
-        assert!(!vars.contains_key("KAUS_KAFKA_BROKERS"));
-        assert!(!vars.contains_key("KAUS_KAFKA_TOPIC_PREFIX"));
+        assert!(!vars.contains_key("WAGON_KAFKA_BROKERS"));
+        assert!(!vars.contains_key("WAGON_KAFKA_TOPIC_PREFIX"));
     }
 
     #[test]
@@ -1179,11 +1191,11 @@ mod tests {
         c.spec.replication.topic_prefix = "shop".into();
 
         let vars = env_map(&c);
-        assert_eq!(vars["KAUS_KAFKA_BROKERS"], "a:9092,b:9092");
-        assert_eq!(vars["KAUS_KAFKA_TOPIC_PREFIX"], "shop");
+        assert_eq!(vars["WAGON_KAFKA_BROKERS"], "a:9092,b:9092");
+        assert_eq!(vars["WAGON_KAFKA_TOPIC_PREFIX"], "shop");
         // Not set here: it is worked out per pod from the ordinal, because a
         // StatefulSet gives every pod the same spec.
-        assert!(!vars.contains_key("KAUS_FOLLOWER"));
+        assert!(!vars.contains_key("WAGON_FOLLOWER"));
 
         let sts = stateful_set(&c, "abc");
         let container = &sts
@@ -1198,14 +1210,14 @@ mod tests {
         let cmd = container.command.as_ref().expect("a role-deriving command");
         let script = cmd.last().unwrap();
         assert!(script.contains("HOSTNAME##*-"), "{script}");
-        assert!(script.contains("KAUS_FOLLOWER=true"), "{script}");
+        assert!(script.contains("WAGON_FOLLOWER=true"), "{script}");
         assert!(
             script.contains("exec "),
             "must exec, or signals go to the shell: {script}"
         );
     }
 
-    // A KausCluster that never mentions scheduling -- which is the minimal
+    // A WagonCluster that never mentions scheduling -- which is the minimal
     // example, and most real ones -- used to reach the API server with
     // `topologyKey: ""`, because `SchedulingSpec` derived its `Default` and
     // the empty string became the CRD's structural default. The StatefulSet
@@ -1264,7 +1276,7 @@ mod tests {
         let blank_brokers = ReplicationSpec {
             enabled: true,
             brokers: vec!["  ".into()],
-            topic_prefix: "kaus".into(),
+            topic_prefix: "wagon".into(),
         };
         assert!(blank_brokers.problem(3).unwrap().contains("brokers"));
 
@@ -1278,7 +1290,7 @@ mod tests {
         let good = ReplicationSpec {
             enabled: true,
             brokers: vec!["a:9092".into()],
-            topic_prefix: "kaus".into(),
+            topic_prefix: "wagon".into(),
         };
         assert!(good.problem(3).is_none());
         // One replica with replication on is unusual but not wrong: it is a

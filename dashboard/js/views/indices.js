@@ -1,6 +1,6 @@
 // Indices: the declared schema, the stats, and the two lifecycle operations.
 //
-// Kaus has no dynamic mapping — a field whose type depends on whichever
+// Wagon has no dynamic mapping — a field whose type depends on whichever
 // document arrived first is an operational hazard — so creating an index means
 // handing it a schema.
 

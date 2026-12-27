@@ -25,12 +25,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> building kausd"
-(cd "$root" && cargo build --release --bin kausd 2>&1 | tail -1)
+echo "==> building wagond"
+(cd "$root" && cargo build --release --bin wagond 2>&1 | tail -1)
 
-echo "==> starting kausd on port $port"
-"$target/release/kausd" --data-dir "$dir" --addr "127.0.0.1:$port" \
-  --commit-interval-ms 200 > "$dir/kausd.log" 2>&1 &
+echo "==> starting wagond on port $port"
+"$target/release/wagond" --data-dir "$dir" --addr "127.0.0.1:$port" \
+  --commit-interval-ms 200 > "$dir/wagond.log" 2>&1 &
 pid=$!
 
 for _ in $(seq 1 60); do
@@ -38,7 +38,7 @@ for _ in $(seq 1 60); do
   sleep 1
 done
 curl -sf --max-time 2 "localhost:$port/healthz" > /dev/null 2>&1 || {
-  echo "kausd did not start:"; tail -20 "$dir/kausd.log"; exit 1; }
+  echo "wagond did not start:"; tail -20 "$dir/wagond.log"; exit 1; }
 
 echo "==> creating the index and loading the demo corpus"
 curl -sf -XPUT "localhost:$port/v1/indices/posts" \

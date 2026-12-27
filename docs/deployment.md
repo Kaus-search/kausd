@@ -1,4 +1,4 @@
-# Deploying Kaus
+# Deploying Wagon
 
 Three ways to run it — Docker, Helm, the operator — and, more importantly, what
 the thing you are running actually does when a pod dies, when you scale it, and
@@ -6,7 +6,7 @@ when you upgrade it.
 
 Read [the state model](#the-state-model) first. Every operational decision
 below follows from it, and most of the ways people get this wrong come from
-assuming Kaus behaves like a sharded engine.
+assuming Wagon behaves like a sharded engine.
 
 ---
 
@@ -14,7 +14,7 @@ assuming Kaus behaves like a sharded engine.
 
 This matters more than anything else on this page.
 
-**Implemented:** a kausd process whose writes go to an ordered log, are applied
+**Implemented:** a wagond process whose writes go to an ordered log, are applied
 to the Tantivy index, the counter store and the doc store, and are periodically
 snapshotted together with the log offset. On restart it restores the newest
 snapshot and replays the log from the saved offset. Beyond one process: an
@@ -28,7 +28,7 @@ with one call, and the API can require credentials and serve HTTPS itself.
   over to the copies and writes to that shard are refused until an operator
   changes the placement. Nothing decides *when* to promote, because choosing
   safely between two candidates needs agreement among a majority of nodes and
-  Kaus has no component that provides one. A refused write is recoverable; two
+  Wagon has no component that provides one. A refused write is recoverable; two
   nodes both believing they lead one shard is not.
 - **Rebalancing.** Placement is in the index's schema. Moving a shard to
   another node is an operator changing it, and nothing moves data on its own.
@@ -42,7 +42,7 @@ with one call, and the API can require credentials and serve HTTPS itself.
 - **Snapshot retention/pruning by the operator**, and in a repository.
   `spec.snapshot.retain` is recorded, not enforced. A repository's `retain` is
   refused outright, for the reasons under
-  [Backup and restore](#backup-and-restore). kausd's own
+  [Backup and restore](#backup-and-restore). wagond's own
   `--snapshot-retain` prunes the local snapshots and nothing else.
 - **Shard and placement awareness in the operator.** It renders a StatefulSet
   of interchangeable full copies. An index spread across named nodes is
@@ -117,7 +117,7 @@ built yourself.
 docker compose up
 ```
 
-That pulls the published image, starts one kausd on `http://localhost:8080` with a named
+That pulls the published image, starts one wagond on `http://localhost:8080` with a named
 volume, and loads the demo corpus in `deploy/seed/demo.json` via `--seed`, so
 you get a working engine rather than an empty one. To run your own checkout
 instead, add the file that builds it:
@@ -144,16 +144,16 @@ loading real data.
 
 ### The image
 
-`docker build -t kaus:dev .` produces a two-stage image: a pinned
+`docker build -t wagon:dev .` produces a two-stage image: a pinned
 `rust:1.100-bookworm` builder, and a `debian:bookworm-slim` runtime carrying
-only `kausd`, `kausctl`, `ca-certificates` and `curl`.
+only `wagond`, `wagonctl`, `ca-certificates` and `curl`.
 
 - runs as uid/gid **65532**, non-root, with no shell access needed;
-- `VOLUME /var/lib/kaus` for the data directory;
+- `VOLUME /var/lib/wagon` for the data directory;
 - `EXPOSE 8080`;
 - `HEALTHCHECK` on `/healthz` (not `/readyz` — Docker would otherwise mark a
   perfectly healthy, still-replaying container unhealthy);
-- `KAUS_*` defaults set so `docker run` needs no arguments.
+- `WAGON_*` defaults set so `docker run` needs no arguments.
 
 It is Debian-slim rather than distroless for exactly one reason: the
 `HEALTHCHECK` needs something that speaks HTTP, and `bookworm-slim` ships
@@ -167,40 +167,40 @@ lockfile rather than making that a habit.
 
 ### Configuration
 
-Every flag has a matching `KAUS_*` environment variable. The flag wins. The
-authoritative list is `crates/kaus-server/src/config.rs`, and `kausd --help`
+Every flag has a matching `WAGON_*` environment variable. The flag wins. The
+authoritative list is `crates/wagon-server/src/config.rs`, and `wagond --help`
 prints it; what follows is all of it, grouped, with what each one costs.
 
 #### The basics
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--data-dir` | `KAUS_DATA_DIR` | `./data` (image: `/var/lib/kaus`) | — |
-| `--addr` | `KAUS_ADDR` | `0.0.0.0:8080` | — |
-| `--socket-addr` | `KAUS_SOCKET_ADDR` | unset | a second listener on its own port speaking length-prefixed binary frames over one long-lived connection instead of one HTTP message per request, for a client issuing thousands of small searches a second. **Off unless set**, and HTTP is unaffected either way. It is the same router behind it, so authentication, rate limiting and the cost limits all apply unchanged — but it has **no TLS of its own**, so on an untrusted network it needs a tunnel `--tls-cert` would not have needed. [docs/socket-protocol.md](socket-protocol.md) |
-| `--socket-max-connections` | `KAUS_SOCKET_MAX_CONNECTIONS` | `1024` | socket connections held at once. Over it a connection is accepted only far enough to be told why it is closing, which is kinder than a reset the client has to guess at. The number you want is the number of client processes, not of requests: a client needing more throughput should pipeline on the connection it has |
-| `--socket-max-frame-bytes` | `KAUS_SOCKET_MAX_FRAME_BYTES` | `67108864` | largest socket frame read, so a cap on what a client can make the server allocate before it has proved anything about itself. A frame over it gets one error frame and the connection closes — the payload was never read, so the server no longer knows where the next frame begins |
-| `--log-format` | `KAUS_LOG_FORMAT` | `text` (image: `json`) | — |
-| `--log-level` | `KAUS_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter. It can also be changed at runtime through `PUT /v1/_logging` |
-| `--engine` | `KAUS_ENGINE` | `tantivy` | `mem` is the in-memory reference implementation: same HTTP surface, naive matcher, no Tantivy. It exists so the contract can be tested against two implementations and is not a deployment option |
-| `--shutdown-grace-ms` | `KAUS_SHUTDOWN_GRACE_MS` | `0` | keep serving this long after SIGTERM so the load balancer sees `/readyz` go red first |
+| `--data-dir` | `WAGON_DATA_DIR` | `./data` (image: `/var/lib/wagon`) | — |
+| `--addr` | `WAGON_ADDR` | `0.0.0.0:8080` | — |
+| `--socket-addr` | `WAGON_SOCKET_ADDR` | unset | a second listener on its own port speaking length-prefixed binary frames over one long-lived connection instead of one HTTP message per request, for a client issuing thousands of small searches a second. **Off unless set**, and HTTP is unaffected either way. It is the same router behind it, so authentication, rate limiting and the cost limits all apply unchanged — but it has **no TLS of its own**, so on an untrusted network it needs a tunnel `--tls-cert` would not have needed. [docs/socket-protocol.md](socket-protocol.md) |
+| `--socket-max-connections` | `WAGON_SOCKET_MAX_CONNECTIONS` | `1024` | socket connections held at once. Over it a connection is accepted only far enough to be told why it is closing, which is kinder than a reset the client has to guess at. The number you want is the number of client processes, not of requests: a client needing more throughput should pipeline on the connection it has |
+| `--socket-max-frame-bytes` | `WAGON_SOCKET_MAX_FRAME_BYTES` | `67108864` | largest socket frame read, so a cap on what a client can make the server allocate before it has proved anything about itself. A frame over it gets one error frame and the connection closes — the payload was never read, so the server no longer knows where the next frame begins |
+| `--log-format` | `WAGON_LOG_FORMAT` | `text` (image: `json`) | — |
+| `--log-level` | `WAGON_LOG_LEVEL` | `info` | accepts a full `RUST_LOG`-style filter. It can also be changed at runtime through `PUT /v1/_logging` |
+| `--engine` | `WAGON_ENGINE` | `tantivy` | `mem` is the in-memory reference implementation: same HTTP surface, naive matcher, no Tantivy. It exists so the contract can be tested against two implementations and is not a deployment option |
+| `--shutdown-grace-ms` | `WAGON_SHUTDOWN_GRACE_MS` | `0` | keep serving this long after SIGTERM so the load balancer sees `/readyz` go red first |
 
 #### Freshness, durability and indexing
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--commit-interval-ms` | `KAUS_COMMIT_INTERVAL_MS` | `1000` | a floor, not a promise &mdash; see below. Lower = fresher reads, more CPU and segment churn |
-| `--snapshot-interval-s` | `KAUS_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown — and disabling them also means the WAL is never released, because the log is retired at the last published snapshot's offset |
-| `--snapshot-retain` | `KAUS_SNAPSHOT_RETAIN` | `3` | snapshots kept per index locally. Older ones are pruned after each new one. It does **not** prune backups in a repository |
-| `--wal-sync` | `KAUS_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
-| `--index-sync` | `KAUS_INDEX_SYNC` | `every-commit` | `on-demand` takes the fsync out of a Tantivy commit, so committing costs sealing and nothing more. Safe — the live index directory is not recoverable state, it is replaced from the newest snapshot at boot or replayed into from offset zero — but it means **every restart discards and rebuilds the index**, cleanly shut down or not, and `discarded_unsynced` in the recovery log is then normal. Worth +25.9% at 16 shards on macOS and +4.2% on Linux; measure before you turn it on. A shard this node follows ignores it |
-| `--wal-segment-bytes` | `KAUS_WAL_SEGMENT_BYTES` | built-in | where the log rolls to a new segment. A checkpoint retires whole closed segments and never the active one, so this is also the floor on how much log an index holds however often it snapshots |
-| `--writer-threads` | `KAUS_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core. On a sharded index this is the budget for the whole index, divided between its shards |
-| `--writer-heap-mb` | `KAUS_WRITER_HEAP_MB` | `0` (= 128 MB) | the indexing buffer **per shard**, divided across that shard's threads — unlike `--writer-threads`, it is *not* divided between shards, so eight shards at 2048 MB hold 16 GB. Too small for the thread count is raised, not refused; over 4 GB a thread is refused when the index is created |
-| `--write-streams` | `KAUS_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data, and it is not available with `--kafka-brokers`, because a replicated index has one log. See [docs/throughput.md](throughput.md) |
-| `--search-threads` | `KAUS_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets the box's throughput come from answering many at once; higher cuts one query's latency at the expense of cores other queries would have used. `0` = one per core |
-| `--search-timeout-ms` | `KAUS_SEARCH_TIMEOUT_MS` | `5000` | deadline for a search that sets no `timeout_ms` |
-| `--cursor-secret` | `KAUS_CURSOR_SECRET` | unset | key that search cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors — and two nodes serving one index reject each other's |
+| `--commit-interval-ms` | `WAGON_COMMIT_INTERVAL_MS` | `1000` | a floor, not a promise &mdash; see below. Lower = fresher reads, more CPU and segment churn |
+| `--snapshot-interval-s` | `WAGON_SNAPSHOT_INTERVAL_S` | `300` | lower = faster restarts, more I/O. `0` disables periodic snapshots; one is still taken on clean shutdown — and disabling them also means the WAL is never released, because the log is retired at the last published snapshot's offset |
+| `--snapshot-retain` | `WAGON_SNAPSHOT_RETAIN` | `3` | snapshots kept per index locally. Older ones are pruned after each new one. It does **not** prune backups in a repository |
+| `--wal-sync` | `WAGON_WAL_SYNC` | `interval` | `always` = slowest, loses nothing. `never` = fastest, loses the tail on a hard kill |
+| `--index-sync` | `WAGON_INDEX_SYNC` | `every-commit` | `on-demand` takes the fsync out of a Tantivy commit, so committing costs sealing and nothing more. Safe — the live index directory is not recoverable state, it is replaced from the newest snapshot at boot or replayed into from offset zero — but it means **every restart discards and rebuilds the index**, cleanly shut down or not, and `discarded_unsynced` in the recovery log is then normal. Worth +25.9% at 16 shards on macOS and +4.2% on Linux; measure before you turn it on. A shard this node follows ignores it |
+| `--wal-segment-bytes` | `WAGON_WAL_SEGMENT_BYTES` | built-in | where the log rolls to a new segment. A checkpoint retires whole closed segments and never the active one, so this is also the floor on how much log an index holds however often it snapshots |
+| `--writer-threads` | `WAGON_WRITER_THREADS` | `2` | higher = more parallel indexing, but each thread seals a segment of its own at every commit, so more to merge. `0` = one per core. On a sharded index this is the budget for the whole index, divided between its shards |
+| `--writer-heap-mb` | `WAGON_WRITER_HEAP_MB` | `0` (= 128 MB) | the indexing buffer **per shard**, divided across that shard's threads — unlike `--writer-threads`, it is *not* divided between shards, so eight shards at 2048 MB hold 16 GB. Too small for the thread count is raised, not refused; over 4 GB a thread is refused when the index is created |
+| `--write-streams` | `WAGON_WRITE_STREAMS` | `1` | higher = writes stop queueing behind one lock. Part of the on-disk layout: it cannot be changed on an index that has data, and it is not available with `--kafka-brokers`, because a replicated index has one log. See [docs/throughput.md](throughput.md) |
+| `--search-threads` | `WAGON_SEARCH_THREADS` | `1` | threads one search may spread its segments across. `1` gives each query one core and lets the box's throughput come from answering many at once; higher cuts one query's latency at the expense of cores other queries would have used. `0` = one per core |
+| `--search-timeout-ms` | `WAGON_SEARCH_TIMEOUT_MS` | `5000` | deadline for a search that sets no `timeout_ms` |
+| `--cursor-secret` | `WAGON_CURSOR_SECRET` | unset | key that search cursors are signed with. Unset means a process-local key, so a restart invalidates outstanding cursors — and two nodes serving one index reject each other's |
 
 
 ### The commit interval is a floor
@@ -236,7 +236,7 @@ written against a measured 49% commit duty cycle, and taking that to 20% is
 worth about 1.6x. The collapse it was found in was 291x, and its cause turned
 out to be the bounded document store scanning a shard on every write past its
 cap --- fixed separately. See
-[#47](https://github.com/Kaus-search/kausd/issues/47) and
+[#47](https://github.com/wagondb/wagondb/issues/47) and
 [scale-testing.md](scale-testing.md).
 
 **What it costs you:** when commits are expensive, writes take longer to
@@ -252,50 +252,50 @@ still gets it.
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--node-id` | `KAUS_NODE_ID` | the hostname | this node's name. It says which shards of a distributed index this node holds — the ones whose entry in `shard_nodes` is this string — and breaks the tie between two nodes promoted at the same log offset. In a StatefulSet the hostname is the pod name, which differs between replicas and survives a restart, so the default is usually right; set it deliberately if it is not unique |
-| `--peer` | `KAUS_PEERS` | none | `--peer b=http://10.0.0.2:9200`, repeatable. Every node a distributed index names must be here, and that is checked when the index opens rather than at the first request that needs it: a placement pointing at a node nobody configured is a deployment mistake, and finding it at boot is cheaper than finding it in traffic |
-| `--kafka-brokers` | `KAUS_KAFKA_BROKERS` | unset | puts the write log on a shared broker instead of this machine's disk. Unset is standalone: durable, but not replicable this way, because a second node would have no way to see this one's writes |
-| `--kafka-topic-prefix` | `KAUS_KAFKA_TOPIC_PREFIX` | `kaus` | the topic for an index is `{prefix}.{index}`. Each must exist with **exactly one partition**: records in different partitions have no order relative to each other, and replicas would diverge without reporting anything |
-| `--follower` | `KAUS_FOLLOWER` | `false` | serve reads, follow the log, refuse writes. Not a degraded leader: exactly one node per index appends, however many are running. Needs `--kafka-brokers`, and saying otherwise is refused at startup |
+| `--node-id` | `WAGON_NODE_ID` | the hostname | this node's name. It says which shards of a distributed index this node holds — the ones whose entry in `shard_nodes` is this string — and breaks the tie between two nodes promoted at the same log offset. In a StatefulSet the hostname is the pod name, which differs between replicas and survives a restart, so the default is usually right; set it deliberately if it is not unique |
+| `--peer` | `WAGON_PEERS` | none | `--peer b=http://10.0.0.2:9200`, repeatable. Every node a distributed index names must be here, and that is checked when the index opens rather than at the first request that needs it: a placement pointing at a node nobody configured is a deployment mistake, and finding it at boot is cheaper than finding it in traffic |
+| `--kafka-brokers` | `WAGON_KAFKA_BROKERS` | unset | puts the write log on a shared broker instead of this machine's disk. Unset is standalone: durable, but not replicable this way, because a second node would have no way to see this one's writes |
+| `--kafka-topic-prefix` | `WAGON_KAFKA_TOPIC_PREFIX` | `wagon` | the topic for an index is `{prefix}.{index}`. Each must exist with **exactly one partition**: records in different partitions have no order relative to each other, and replicas would diverge without reporting anything |
+| `--follower` | `WAGON_FOLLOWER` | `false` | serve reads, follow the log, refuse writes. Not a degraded leader: exactly one node per index appends, however many are running. Needs `--kafka-brokers`, and saying otherwise is refused at startup |
 
 #### Who may call, and over what
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--auth-file` | `KAUS_AUTH_FILE` | unset | JSON file of users, API keys and roles. **Unset authenticates nobody and permits everything**, which is what a laptop wants and what no exposed port does. With it, every request needs credentials some role permits — except `/healthz` and `/readyz`, which answer either way, because a probe cannot present any and a 401 there takes the pod down. Build one with `kausd hash-password` and `kausd generate-api-key` |
-| `--anonymous-role` | `KAUS_ANONYMOUS_ROLES` | none | give unauthenticated requests this role, repeatable. The usual use is a read-only role for a dashboard that cannot hold a secret. Needs `--auth-file`: without one every request is already permitted everything, and naming a role here would read as a restriction and impose none |
-| `--tls-cert` | `KAUS_TLS_CERT` | unset | PEM certificate chain to serve HTTPS with. Needs `--tls-key` |
-| `--tls-key` | `KAUS_TLS_KEY` | unset | PEM private key, PKCS#8, PKCS#1 or SEC1. Both files are read and validated at startup, so a wrong path or a key that does not match the certificate stops the server rather than failing every connection later |
-| `--tls-client-ca` | `KAUS_TLS_CLIENT_CA` | unset | PEM bundle of the certificate authorities allowed to issue client certificates. Turns on mTLS: the handshake refuses a client whose certificate none of them signed. Needs `--tls-cert`. Unset, there is no client authentication, which is the default every earlier release had |
-| `--tls-client-auth` | `KAUS_TLS_CLIENT_AUTH` | `required` | `required`, or `optional` to verify a certificate when one is offered and still admit a client with none — for rolling mTLS out across a fleet. Only meaningful with `--tls-client-ca` |
-| `--audit-log` | `KAUS_AUDIT_LOG` | unset | write one JSON line per authorization decision to this file — principal, privilege, index, allow or deny, time — or to stdout with `-`. Its own sink, because the ordinary log's filter can be changed at runtime by a request. Costs about 6 µs a request. Needs `--auth-file` |
+| `--auth-file` | `WAGON_AUTH_FILE` | unset | JSON file of users, API keys and roles. **Unset authenticates nobody and permits everything**, which is what a laptop wants and what no exposed port does. With it, every request needs credentials some role permits — except `/healthz` and `/readyz`, which answer either way, because a probe cannot present any and a 401 there takes the pod down. Build one with `wagond hash-password` and `wagond generate-api-key` |
+| `--anonymous-role` | `WAGON_ANONYMOUS_ROLES` | none | give unauthenticated requests this role, repeatable. The usual use is a read-only role for a dashboard that cannot hold a secret. Needs `--auth-file`: without one every request is already permitted everything, and naming a role here would read as a restriction and impose none |
+| `--tls-cert` | `WAGON_TLS_CERT` | unset | PEM certificate chain to serve HTTPS with. Needs `--tls-key` |
+| `--tls-key` | `WAGON_TLS_KEY` | unset | PEM private key, PKCS#8, PKCS#1 or SEC1. Both files are read and validated at startup, so a wrong path or a key that does not match the certificate stops the server rather than failing every connection later |
+| `--tls-client-ca` | `WAGON_TLS_CLIENT_CA` | unset | PEM bundle of the certificate authorities allowed to issue client certificates. Turns on mTLS: the handshake refuses a client whose certificate none of them signed. Needs `--tls-cert`. Unset, there is no client authentication, which is the default every earlier release had |
+| `--tls-client-auth` | `WAGON_TLS_CLIENT_AUTH` | `required` | `required`, or `optional` to verify a certificate when one is offered and still admit a client with none — for rolling mTLS out across a fleet. Only meaningful with `--tls-client-ca` |
+| `--audit-log` | `WAGON_AUDIT_LOG` | unset | write one JSON line per authorization decision to this file — principal, privilege, index, allow or deny, time — or to stdout with `-`. Its own sink, because the ordinary log's filter can be changed at runtime by a request. Costs about 6 µs a request. Needs `--auth-file` |
 
 #### What one request may cost
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--rate-limit-rps` | `KAUS_RATE_LIMIT_RPS` | `0` | requests a second per caller. **`0` is off**, and is the default, because the right number depends entirely on the deployment and one that guessed wrong would turn a working cluster into one returning 429 after an upgrade. A caller is the authenticated user or API key, not the address — behind a load balancer every request arrives from one address. With no credentials file there are no identities and the address is used |
-| `--rate-limit-burst` | `KAUS_RATE_LIMIT_BURST` | one second's worth | how many requests a caller may make at once after being idle |
-| `--max-search-size` | `KAUS_MAX_SEARCH_SIZE` | `10000` | hits one search may return, and how far `from` may skip. Deep paging collects the whole prefix to throw it away; a cursor does not |
-| `--max-clauses` | `KAUS_MAX_CLAUSES` | `1024` | leaf clauses in one query. Lucene stops at the same number |
-| `--max-agg-buckets` | `KAUS_MAX_AGG_BUCKETS` | `65536` | buckets one set of aggregations may produce. Elasticsearch's number |
-| `--no-cost-limits` | `KAUS_NO_COST_LIMITS` | `false` | turn off **every** per-request cost limit, including the ones with no flag of their own — nesting depth, `terms` values, inner hits, pattern length, sort keys. For a single-tenant deployment that would rather have the query than the ceiling. The limits exist because the alternative to refusing an enormous request is an out-of-memory kill that takes every other request on the node with it |
+| `--rate-limit-rps` | `WAGON_RATE_LIMIT_RPS` | `0` | requests a second per caller. **`0` is off**, and is the default, because the right number depends entirely on the deployment and one that guessed wrong would turn a working cluster into one returning 429 after an upgrade. A caller is the authenticated user or API key, not the address — behind a load balancer every request arrives from one address. With no credentials file there are no identities and the address is used |
+| `--rate-limit-burst` | `WAGON_RATE_LIMIT_BURST` | one second's worth | how many requests a caller may make at once after being idle |
+| `--max-search-size` | `WAGON_MAX_SEARCH_SIZE` | `10000` | hits one search may return, and how far `from` may skip. Deep paging collects the whole prefix to throw it away; a cursor does not |
+| `--max-clauses` | `WAGON_MAX_CLAUSES` | `1024` | leaf clauses in one query. Lucene stops at the same number |
+| `--max-agg-buckets` | `WAGON_MAX_AGG_BUCKETS` | `65536` | buckets one set of aggregations may produce. Elasticsearch's number |
+| `--no-cost-limits` | `WAGON_NO_COST_LIMITS` | `false` | turn off **every** per-request cost limit, including the ones with no flag of their own — nesting depth, `terms` values, inner hits, pattern length, sort keys. For a single-tenant deployment that would rather have the query than the ceiling. The limits exist because the alternative to refusing an enormous request is an out-of-memory kill that takes every other request on the node with it |
 
 The three flags above cover the limits worth moving from the command line.
-The rest are in `crates/kaus-core/src/limits.rs`, with the reasoning for where
+The rest are in `crates/wagon-core/src/limits.rs`, with the reasoning for where
 each one sits.
 
 #### Demo and dashboard
 
 | Flag | Env | Default | What it costs you |
 |---|---|---|---|
-| `--seed` | `KAUS_SEED` | unset | a JSON corpus loaded at boot, so `docker run` gives a working demo |
-| `--seed-index` | `KAUS_SEED_INDEX` | unset | which index a bare-array seed file loads into. Not needed for a seed file that declares its own schemas, nor when exactly one index exists |
-| `--dashboard` | `KAUS_DASHBOARD` | `true` | serve the web dashboard at `/`. The API is unaffected either way: it stays under `/v1`, `/healthz`, `/readyz`, `/metrics` |
-| `--dashboard-dir` | `KAUS_DASHBOARD_DIR` | `./dashboard` | where its static assets are. A missing directory is not fatal: the server explains itself at `/` and keeps serving the API |
+| `--seed` | `WAGON_SEED` | unset | a JSON corpus loaded at boot, so `docker run` gives a working demo |
+| `--seed-index` | `WAGON_SEED_INDEX` | unset | which index a bare-array seed file loads into. Not needed for a seed file that declares its own schemas, nor when exactly one index exists |
+| `--dashboard` | `WAGON_DASHBOARD` | `true` | serve the web dashboard at `/`. The API is unaffected either way: it stays under `/v1`, `/healthz`, `/readyz`, `/metrics` |
+| `--dashboard-dir` | `WAGON_DASHBOARD_DIR` | `./dashboard` | where its static assets are. A missing directory is not fatal: the server explains itself at `/` and keeps serving the API |
 
-`kausd` also has two subcommands that do not start a server:
-`kausd hash-password` and `kausd generate-api-key`, for building a credentials
+`wagond` also has two subcommands that do not start a server:
+`wagond hash-password` and `wagond generate-api-key`, for building a credentials
 file. Both read the password from standard input rather than an argument,
 because an argument is visible in `ps` to every user on the machine and lands
 in the shell history.
@@ -305,18 +305,18 @@ in the shell history.
 ## Running with Helm
 
 ```sh
-helm install kaus deploy/helm/kaus \
+helm install wagon deploy/helm/wagon \
   --namespace search --create-namespace \
   --set persistence.size=100Gi \
   --set persistence.storageClass=gp3
 ```
 
-Chart at `deploy/helm/kaus`. `helm lint deploy/helm/kaus` and
-`helm template deploy/helm/kaus` before anything else.
+Chart at `deploy/helm/wagon`. `helm lint deploy/helm/wagon` and
+`helm template deploy/helm/wagon` before anything else.
 
 The image tag comes from the chart's `appVersion` unless you set
-`image.tag`, so a plain install runs the kausd the chart shipped with.
-`helm template deploy/helm/kaus | grep image:` tells you which one before
+`image.tag`, so a plain install runs the wagond the chart shipped with.
+`helm template deploy/helm/wagon | grep image:` tells you which one before
 you install it.
 
 
@@ -328,7 +328,7 @@ you install it.
 | Service (ClusterIP) | client-facing. Round-robin is correct — every ready replica holds everything |
 | Service (headless) | stable per-pod DNS, with `publishNotReadyAddresses: true` so you can reach a replaying replica's `/metrics` |
 | ConfigMap | the effective config, for humans, plus an optional seed corpus |
-| ServiceAccount | no RBAC, no token mounted. kausd never calls the Kubernetes API |
+| ServiceAccount | no RBAC, no token mounted. wagond never calls the Kubernetes API |
 | PodDisruptionBudget | only when replicas > 1 (see below) |
 | HorizontalPodAutoscaler | off by default (see below) |
 | ServiceMonitor | behind `metrics.serviceMonitor.enabled` |
@@ -367,7 +367,7 @@ the replica replays on the way back up. It just makes the next start slower.
 
 The chart creates one **only when replicas > 1**. At one replica,
 `minAvailable: 1` means no voluntary eviction can ever succeed, so every node
-drain hangs until a human notices and deletes the PDB. A single-replica Kaus
+drain hangs until a human notices and deletes the PDB. A single-replica Wagon
 has no availability to protect; pretending otherwise just breaks cluster
 maintenance.
 
@@ -418,23 +418,23 @@ install instructions and the list of what the operator does not do yet.
 Installing happens in two steps, and both are needed. The first installs the
 **controller** and nothing else — it creates no cluster, so on its own it
 leaves a healthy operator with nothing to reconcile and nothing you can call.
-The second applies a `KausCluster`, which is what makes the StatefulSet and
+The second applies a `WagonCluster`, which is what makes the StatefulSet and
 its two Services exist.
 
 From a published release:
 
 ```sh
-kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/operator.yaml
-kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/kauscluster-minimal.yaml
-kubectl -n search get kauscluster,sts,svc
+kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/wagoncluster-minimal.yaml
+kubectl -n search get wagoncluster,sts,svc
 ```
 
 Or from a clone, to run what is in your working tree:
 
 ```sh
 kubectl apply -k operator
-kubectl apply -f operator/examples/kauscluster-minimal.yaml
-kubectl -n search get kauscluster,sts,svc
+kubectl apply -f operator/examples/wagoncluster-minimal.yaml
+kubectl -n search get wagoncluster,sts,svc
 ```
 
 Each example carries its own `search` namespace, so there is nothing to
@@ -450,15 +450,15 @@ After the first command, the operator is running and the cluster is
 deliberately empty — this is not a failed install:
 
 ```console
-$ kubectl -n kaus-system get deploy
+$ kubectl -n wagon-system get deploy
 NAME            READY   UP-TO-DATE   AVAILABLE   AGE
-kaus-operator   2/2     2            2           10s
+wagon-operator  2/2     2            2           10s
 
-$ kubectl get kausclusters -A
+$ kubectl get wagonclusters -A
 No resources found
 
-$ kubectl get svc -n kaus-system
-No resources found in kaus-system namespace.
+$ kubectl get svc -n wagon-system
+No resources found in wagon-system namespace.
 ```
 
 That last line is the one that makes people think the install failed. It is
@@ -469,9 +469,9 @@ moment: the StatefulSet has to pull an image and pass a readiness probe
 before the phase changes.
 
 ```console
-$ kubectl -n search get kauscluster,sts,svc
-NAME                       DESIRED   READY   PHASE   AGE
-kauscluster.kaus.sh/demo   1         1       Ready   21s
+$ kubectl -n search get wagoncluster,sts,svc
+NAME                         DESIRED   READY   PHASE   AGE
+wagoncluster.wagon.sh/demo   1         1       Ready   21s
 
 NAME                    READY   AGE
 statefulset.apps/demo   1/1     20s
@@ -483,7 +483,7 @@ service/demo-headless   ClusterIP   None           <none>        8080/TCP   20s
 
 Two Services is correct: the ClusterIP one is what you send searches to, and
 the headless one gives each replica a stable DNS name so they can find each
-other. If the phase stays `Pending`, `kubectl -n search describe kauscluster
+other. If the phase stays `Pending`, `kubectl -n search describe wagoncluster
 demo` carries the conditions saying why, and the usual answer is that no
 PersistentVolume could be bound.
 
@@ -491,9 +491,9 @@ PersistentVolume could be bound.
 
 | | Helm | Operator |
 |---|---|---|
-| Install | `helm install` | CRD + Deployment, then a `KausCluster` per instance |
+| Install | `helm install` | CRD + Deployment, then a `WagonCluster` per instance |
 | Config drift | corrected on the next `helm upgrade` | corrected continuously, by server-side apply |
-| Status | `kubectl get sts` | `kubectl get kauscluster`, with phase and conditions |
+| Status | `kubectl get sts` | `kubectl get wagoncluster`, with phase and conditions |
 | Many instances | one release each | one CR each, one controller |
 | Maturity | ships every object the chart needs | no webhook or CEL validation, and no model of shards or placement — see its README |
 
@@ -554,9 +554,43 @@ Check the release notes for a snapshot format change before upgrading. A new
 binary that cannot read the old snapshot will replay the whole log instead, if
 it can read that — and if it cannot, you are restoring from backup.
 
+### Moving from Kaus
+
+Wagon was called Kaus, and `wagond` was `kausd`, up to 1.7.0. The formats on
+disk did not change, so this is a change of names and not a migration. Take a
+backup first all the same.
+
+**A binary.** Point `wagond` at the data directory you have. `KAUS_*` variables
+are still read, with a warning that lists them.
+
+**Docker.** The data directory in the image moved. Mount the same volume at the
+new path:
+
+```bash
+docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagondb/wagond:1.7.0
+```
+
+A server that finds data only at `/var/lib/kaus` exits and says so.
+
+**Helm.** Labels in a StatefulSet's selector cannot be edited, and the chart's
+name is one of them, so `helm upgrade` from the `kaus` chart fails. Register a
+[repository](#repositories-backups-and-restores), back up, install the `wagon`
+chart as a new release, and restore into it.
+
+**The operator.** `KausCluster` objects are invisible to it: the kind is
+`WagonCluster` in the group `wagon.sh`. Back up, create the `WagonCluster`,
+restore into it, and delete the old cluster once you have checked the new one.
+`KAUS_*` names in `config.extraEnv` are read as `WAGON_*`.
+
+**A shared Kafka log.** Topics are `{prefix}.{index}` and the default prefix
+changed with the name. Set `--kafka-topic-prefix kaus` (`topicPrefix: kaus` in
+a `WagonCluster`) to keep the topics you have.
+
+**Dashboards and alerts.** Every metric is `wagon_*` where it was `kaus_*`.
+
 ### A config value changes
 
-Both the chart and the operator render `KAUS_*` as explicit `env` entries and
+Both the chart and the operator render `WAGON_*` as explicit `env` entries and
 stamp a hash of the ConfigMap onto the pod template, so a config change rolls
 the pods. It is not possible to change the config and have it quietly not take
 effect until some unrelated restart.
@@ -566,7 +600,7 @@ effect until some unrelated restart.
 ## Backup and restore
 
 There are two things called a snapshot here and it is worth keeping them apart.
-A **snapshot** is kausd's own periodic checkpoint, written into the local data
+A **snapshot** is wagond's own periodic checkpoint, written into the local data
 directory, and it is what a restart replays from. A **backup** is a copy of one
 pushed into a registered repository, which may be a filesystem or an S3 bucket,
 and it is what survives the volume.
@@ -579,7 +613,7 @@ and it is what survives the volume.
 # GET /v1/_snapshot hands the registry's contents to anyone who may read it.
 curl -XPUT localhost:8080/v1/_snapshot/backups \
   -H 'content-type: application/json' \
-  -d '{"type":"s3","settings":{"bucket":"my-bucket","base_path":"kaus"}}'
+  -d '{"type":"s3","settings":{"bucket":"my-bucket","base_path":"wagon"}}'
 
 # Back every index up under a name.
 curl -XPUT localhost:8080/v1/_snapshot/backups/nightly-2026-12-14
@@ -611,7 +645,7 @@ Three things to know before you plan around this:
   rolling an index back is two steps — restore under another name and move the
   alias, or delete the index and restore — and you can see the state at each
   point.
-- **There is no `kausctl restore`.** Restoring is the HTTP call above.
+- **There is no `wagonctl restore`.** Restoring is the HTTP call above.
 - **Nothing prunes a repository**, and `retain` on one is refused rather than
   quietly ignored. Two things would have to be true for it to work, and they
   pull against each other: a backup's name is written by whoever took it, so
@@ -634,23 +668,23 @@ kubectl -n search apply -f - <<'EOF'
 apiVersion: snapshot.storage.k8s.io/v1
 kind: VolumeSnapshot
 metadata:
-  name: kaus-data-0-backup
+  name: wagon-data-0-backup
 spec:
   volumeSnapshotClassName: csi-snapshot-class
   source:
-    persistentVolumeClaimName: data-kaus-0
+    persistentVolumeClaimName: data-wagon-0
 EOF
 ```
 
 A crash-consistent volume snapshot is fine: the data directory is exactly what
-kausd recovers from after an unclean stop, and recovery is the normal path, not
+wagond recovers from after an unclean stop, and recovery is the normal path, not
 an exceptional one. For a clean snapshot, scale to zero first — it is a
 single-replica deployment anyway, so the outage is the same either way.
 
 ### Copying the data directory out
 
 ```sh
-kubectl -n search exec kaus-0 -- tar -cf - -C /var/lib/kaus . > kaus-backup.tar
+kubectl -n search exec wagon-0 -- tar -cf - -C /var/lib/wagon . > wagon-backup.tar
 ```
 
 This needs `tar` inside the image. The shipped runtime image has it (it is
@@ -662,10 +696,10 @@ there either.
 This is the path for getting a machine back, as opposed to getting an index
 back — for that, use the restore call above.
 
-1. Scale to zero: `kubectl -n search scale statefulset kaus --replicas=0`.
+1. Scale to zero: `kubectl -n search scale statefulset wagon --replicas=0`.
 2. Restore the PVC from the snapshot, or create a new PVC from it and name it
    `data-<statefulset>-0` so the StatefulSet adopts it.
-3. Scale back up. kausd restores the snapshot inside the data directory and
+3. Scale back up. wagond restores the snapshot inside the data directory and
    replays whatever WAL is there.
 4. Watch `/readyz` — it goes true when the replay finishes.
 
@@ -686,7 +720,7 @@ the same corpus, with the extrapolation rules and what they are worth.
 Three things from it that change how you deploy:
 
 - **Budget three to four times the index size for the data directory.** The
-  write-ahead log and the snapshot are most of a Kaus data directory, not the
+  write-ahead log and the snapshot are most of a Wagon data directory, not the
   inverted index.
 - **Writes to one index will not use a big machine.** One index tops out around
   four cores however many `--write-streams` you give it. Buy cores for query

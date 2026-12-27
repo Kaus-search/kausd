@@ -8,13 +8,13 @@
 //!    follow have less log to replay;
 //! 3. render the desired ConfigMap, Services, ServiceAccount and StatefulSet
 //!    from the spec;
-//! 4. server-side apply each of them, with the `KausCluster` as controller
+//! 4. server-side apply each of them, with the `WagonCluster` as controller
 //!    owner so deleting the CR garbage-collects the lot;
 //! 5. make the declared `spec.indices` exist on every serving replica;
-//! 6. write `status` on the `KausCluster`.
+//! 6. write `status` on the `WagonCluster`.
 //!
 //! What it deliberately does **not** do: anything resembling data movement.
-//! Scaling a Kaus cluster is `.spec.replicas` -> the StatefulSet's replica
+//! Scaling a Wagon cluster is `.spec.replicas` -> the StatefulSet's replica
 //! count and nothing else. A new replica restores the newest snapshot and
 //! replays the log from the saved offset; a removed replica is simply gone, and
 //! takes no data with it that the others do not already have. There is no
@@ -34,12 +34,12 @@ use kube::runtime::Controller;
 use kube::{Api, Client, Resource, ResourceExt};
 use tracing::{error, info, warn};
 
-use crate::crd::{CaBundleRef, KausCluster, KausClusterStatus, KausCondition, ShardLeadership};
+use crate::crd::{CaBundleRef, ShardLeadership, WagonCluster, WagonClusterStatus, WagonCondition};
 use crate::failover;
-use crate::kausd::{self, Node, Report};
 use crate::observe::Metrics;
 use crate::resources::{self, FIELD_MANAGER};
 use crate::tls::{CaBundle, Tls};
+use crate::wagond::{self, Node, Report};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -47,14 +47,14 @@ pub enum Error {
     Kube(#[from] kube::Error),
     #[error("serialising status: {0}")]
     Serde(#[from] serde_json::Error),
-    #[error("{0} has no namespace, but KausCluster is namespaced")]
+    #[error("{0} has no namespace, but WagonCluster is namespaced")]
     MissingNamespace(String),
 }
 
 pub struct Context {
     pub client: Client,
     pub metrics: Arc<Metrics>,
-    /// Publishes Events on the `KausCluster`. `None` only in tests, which
+    /// Publishes Events on the `WagonCluster`. `None` only in tests, which
     /// have no API server to publish to.
     pub recorder: Option<Recorder>,
 }
@@ -66,7 +66,7 @@ impl Context {
     /// a reconcile — least of all the reconcile that just changed which node
     /// leads a shard, where the change is the important part and the Event
     /// is the record of it.
-    async fn announce(&self, cluster: &KausCluster, event: Event) {
+    async fn announce(&self, cluster: &WagonCluster, event: Event) {
         let Some(recorder) = &self.recorder else {
             return;
         };
@@ -101,7 +101,7 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let client = Client::try_default().await?;
 
-    let clusters: Api<KausCluster> = match &namespace {
+    let clusters: Api<WagonCluster> = match &namespace {
         Some(ns) => Api::namespaced(client.clone(), ns),
         None => Api::all(client.clone()),
     };
@@ -110,8 +110,8 @@ pub async fn run(
     // a 404 that reads like a permissions problem.
     if let Err(e) = clusters.list(&Default::default()).await {
         anyhow::bail!(
-            "cannot list KausClusters (is the CRD installed? \
-             `kubectl apply -f operator/crds/kausclusters.kaus.sh.yaml`): {e}"
+            "cannot list WagonClusters (is the CRD installed? \
+             `kubectl apply -f operator/crds/wagonclusters.wagon.sh.yaml`): {e}"
         );
     }
 
@@ -121,7 +121,7 @@ pub async fn run(
 
     info!(
         scope = namespace.as_deref().unwrap_or("cluster-wide"),
-        "kaus-operator starting"
+        "wagon-operator starting"
     );
     metrics
         .started
@@ -131,7 +131,7 @@ pub async fn run(
         recorder: Some(Recorder::new(
             client.clone(),
             Reporter {
-                controller: "kaus-operator".into(),
+                controller: "wagon-operator".into(),
                 // Which replica acted. Two operators never act at once —
                 // the Lease sees to that — but they do take over from each
                 // other, and an Event that does not say which one wrote it
@@ -157,7 +157,7 @@ pub async fn run(
         })
         .await;
 
-    info!("kaus-operator stopped");
+    info!("wagon-operator stopped");
     Ok(())
 }
 
@@ -172,7 +172,7 @@ where
     }
 }
 
-async fn reconcile(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<Action, Error> {
+async fn reconcile(cluster: Arc<WagonCluster>, ctx: Arc<Context>) -> Result<Action, Error> {
     let started = std::time::Instant::now();
     let result = reconcile_once(cluster, ctx.clone()).await;
 
@@ -187,7 +187,7 @@ async fn reconcile(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<Actio
     result
 }
 
-async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<Action, Error> {
+async fn reconcile_once(cluster: Arc<WagonCluster>, ctx: Arc<Context>) -> Result<Action, Error> {
     let name = cluster.name_any();
     let ns = cluster
         .namespace()
@@ -225,14 +225,14 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
             .as_ref()
             .and_then(|s| s.last_snapshot.clone());
         let status = build_status(&cluster, live.as_ref(), &Report::default(), previous, None);
-        let cluster_api: Api<KausCluster> = Api::namespaced(ctx.client.clone(), &ns);
+        let cluster_api: Api<WagonCluster> = Api::namespaced(ctx.client.clone(), &ns);
         cluster_api
             .patch_status(
                 &name,
                 &pp,
                 &Patch::Apply(&serde_json::json!({
-                    "apiVersion": KausCluster::api_version(&()),
-                    "kind": KausCluster::kind(&()),
+                    "apiVersion": WagonCluster::api_version(&()),
+                    "kind": WagonCluster::kind(&()),
                     "status": status,
                 })),
             )
@@ -353,10 +353,10 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
         failover.as_ref(),
     );
 
-    let cluster_api: Api<KausCluster> = Api::namespaced(ctx.client.clone(), &ns);
+    let cluster_api: Api<WagonCluster> = Api::namespaced(ctx.client.clone(), &ns);
     let status_patch = serde_json::json!({
-        "apiVersion": KausCluster::api_version(&()),
-        "kind": KausCluster::kind(&()),
+        "apiVersion": WagonCluster::api_version(&()),
+        "kind": WagonCluster::kind(&()),
         "status": status,
     });
     cluster_api
@@ -392,7 +392,7 @@ async fn reconcile_once(cluster: Arc<KausCluster>, ctx: Arc<Context>) -> Result<
 /// requests that carry it out are `failover::run`, which takes all of that as
 /// arguments so it can be tested against a stub listener.
 async fn run_failover(
-    cluster: &KausCluster,
+    cluster: &WagonCluster,
     ns: &str,
     tls: Option<&Arc<Tls>>,
     ctx: &Context,
@@ -445,7 +445,7 @@ async fn run_failover(
 /// `Context::announce` — and must never be the reason a promotion is reported
 /// as having failed.
 async fn announce_failover(
-    cluster: &KausCluster,
+    cluster: &WagonCluster,
     report: failover::Report,
     ctx: &Context,
 ) -> failover::Report {
@@ -503,9 +503,9 @@ type Reach = Result<Option<Arc<Tls>>, String>;
 /// Read once per reconcile rather than cached: the CA in a Secret is a thing
 /// humans rotate, the read is one GET against the watch cache, and a cached
 /// trust store is a store that goes on trusting a CA somebody revoked.
-async fn tls_for(cluster: &KausCluster, ns: &str, ctx: &Context) -> Reach {
+async fn tls_for(cluster: &WagonCluster, ns: &str, ctx: &Context) -> Reach {
     // The pods decide whether there is TLS at all, and they decide it through
-    // the same `config.extraEnv` that configures kausd. `spec.tls` only says
+    // the same `config.extraEnv` that configures wagond. `spec.tls` only says
     // what to believe about a certificate once there is one.
     if !resources::serves_tls(cluster) {
         return Ok(None);
@@ -599,7 +599,7 @@ async fn ca_from_config_map(
 /// the way up, `status.replicas` lags the spec and the extra pods are not
 /// there yet; on the way down, it leads and the extra pods are on their way
 /// out. Either way the lower number is the set we can actually talk to.
-fn nodes(cluster: &KausCluster, live: Option<&StatefulSet>, tls: Option<&Arc<Tls>>) -> Vec<Node> {
+fn nodes(cluster: &WagonCluster, live: Option<&StatefulSet>, tls: Option<&Arc<Tls>>) -> Vec<Node> {
     let existing = live
         .and_then(|s| s.status.as_ref())
         .map(|st| st.replicas)
@@ -620,7 +620,7 @@ fn nodes(cluster: &KausCluster, live: Option<&StatefulSet>, tls: Option<&Arc<Tls
 }
 
 async fn apply_indices(
-    cluster: &KausCluster,
+    cluster: &WagonCluster,
     live: Option<&StatefulSet>,
     tls: Option<&Arc<Tls>>,
     ctx: &Context,
@@ -629,7 +629,7 @@ async fn apply_indices(
         return Report::default();
     }
     let nodes = nodes(cluster, live, tls);
-    let report = kausd::reconcile_indices(&cluster.spec.indices, &nodes).await;
+    let report = wagond::reconcile_indices(&cluster.spec.indices, &nodes).await;
 
     Metrics::incr(&ctx.metrics.index_applied_total, report.accepted as u64);
     Metrics::incr(
@@ -644,7 +644,7 @@ async fn apply_indices(
     for refusal in &report.refused {
         // Logged as well as conditioned: the condition says what is wrong
         // now, the log says when it started.
-        warn!(cluster = %cluster.name_any(), refusal, "kausd refused a declared index schema");
+        warn!(cluster = %cluster.name_any(), refusal, "wagond refused a declared index schema");
     }
     report
 }
@@ -653,9 +653,9 @@ async fn apply_indices(
 ///
 /// # Why here and not on a timer
 ///
-/// kausd takes its own periodic snapshots on `snapshotIntervalS`, and the
+/// wagond takes its own periodic snapshots on `snapshotIntervalS`, and the
 /// operator has no business running a second timer against the same
-/// mechanism. But there is one moment kausd's timer cannot know about and the
+/// mechanism. But there is one moment wagond's timer cannot know about and the
 /// operator can: the instant before the operator changes the pod template and
 /// every replica restarts. A restart costs a snapshot restore plus a replay
 /// of everything written since that snapshot, so taking one first is the
@@ -672,7 +672,7 @@ async fn apply_indices(
 /// # What `status.lastSnapshot` therefore means
 ///
 /// "The last snapshot the operator knows about", and no more than that. It is
-/// not the last snapshot taken: kausd's own periodic ones happen without the
+/// not the last snapshot taken: wagond's own periodic ones happen without the
 /// operator hearing about it, and there is no endpoint that reports the
 /// newest one. So a cluster that is snapshotting perfectly well every five
 /// minutes may show a `lastSnapshot` from last Tuesday, which was the last
@@ -680,7 +680,7 @@ async fn apply_indices(
 /// would be wrong. It is populated because an empty field that is documented
 /// as never populated is worse than a field with a narrow, stated meaning.
 async fn take_snapshot(
-    cluster: &KausCluster,
+    cluster: &WagonCluster,
     live: Option<&StatefulSet>,
     desired: &StatefulSet,
     tls: Option<&Arc<Tls>>,
@@ -753,7 +753,7 @@ fn config_hash_of(sts: &StatefulSet) -> Option<&String> {
         .as_ref()?
         .annotations
         .as_ref()?
-        .get("kaus.sh/config-hash")
+        .get("wagon.sh/config-hash")
 }
 
 fn image_of(sts: &StatefulSet) -> Option<&String> {
@@ -768,7 +768,7 @@ fn image_of(sts: &StatefulSet) -> Option<&String> {
         .as_ref()
 }
 
-/// kausd names a snapshot `snap-{seq:020}-{epoch_millis:013}`, so the id
+/// wagond names a snapshot `snap-{seq:020}-{epoch_millis:013}`, so the id
 /// carries the time the engine took it. Using that rather than our own clock
 /// means the recorded time is the snapshot's, not the time our response
 /// happened to arrive.
@@ -786,12 +786,12 @@ fn now() -> String {
 }
 
 fn build_status(
-    cluster: &KausCluster,
+    cluster: &WagonCluster,
     sts: Option<&StatefulSet>,
     report: &Report,
     last_snapshot: Option<String>,
     failover: Option<&failover::Report>,
-) -> KausClusterStatus {
+) -> WagonClusterStatus {
     let now = k8s_openapi::jiff::Timestamp::now().to_string();
     let desired = cluster.spec.replicas;
 
@@ -915,7 +915,7 @@ fn build_status(
         None => existing,
     };
 
-    KausClusterStatus {
+    WagonClusterStatus {
         replicas,
         ready_replicas: ready,
         phase: Some(phase.to_string()),
@@ -936,13 +936,13 @@ fn build_status(
 /// A shard with no live copy outranks everything: it is serving neither
 /// reads nor writes, and no promotion fixes it. Being blocked comes next,
 /// because it means the operator has stopped deciding and said why. A
-/// refusal is third: kausd declined, which usually means the leader is not
+/// refusal is third: wagond declined, which usually means the leader is not
 /// as gone as the operator thought.
 fn failover_condition(
     report: &failover::Report,
     now: &str,
     generation: Option<i64>,
-) -> KausCondition {
+) -> WagonCondition {
     let (status, reason, message) = if !report.stranded.is_empty() {
         (
             "False",
@@ -965,7 +965,7 @@ fn failover_condition(
             "False",
             "PromotionRefused",
             format!(
-                "kausd refused {} promotion(s): {}. A 409 means it can still reach the \
+                "wagond refused {} promotion(s): {}. A 409 means it can still reach the \
                  leader the operator believed was gone; the operator does not send force, \
                  because two nodes that both think they lead a shard is the one failure \
                  this design exists to prevent.",
@@ -1019,7 +1019,7 @@ fn indices_condition(
     report: &Report,
     now: &str,
     generation: Option<i64>,
-) -> Option<KausCondition> {
+) -> Option<WagonCondition> {
     if declared == 0 {
         return None;
     }
@@ -1031,8 +1031,8 @@ fn indices_condition(
             "False",
             "IndexSchemaConflict",
             format!(
-                "kausd refused {} of {declared} declared index schemas: {}. An index's \
-                 schema describes documents that are already written, so kausd will not \
+                "wagond refused {} of {declared} declared index schemas: {}. An index's \
+                 schema describes documents that are already written, so wagond will not \
                  change it in place and the operator will not delete and recreate the \
                  index to force it — that would destroy the data. Change the schema back, \
                  declare the new one under a different index name, or delete the index \
@@ -1096,8 +1096,8 @@ fn condition(
     message: &str,
     now: &str,
     generation: Option<i64>,
-) -> KausCondition {
-    KausCondition {
+) -> WagonCondition {
+    WagonCondition {
         type_: type_.to_string(),
         status: status.to_string(),
         reason: reason.to_string(),
@@ -1113,7 +1113,7 @@ fn condition(
 /// rejected. Neither is helped by hammering, and neither is helped by giving up
 /// — so: fixed, short-ish requeue, and log loudly enough that a permanently
 /// rejected spec is visible in the operator's logs.
-fn error_policy(cluster: Arc<KausCluster>, err: &Error, _ctx: Arc<Context>) -> Action {
+fn error_policy(cluster: Arc<WagonCluster>, err: &Error, _ctx: Arc<Context>) -> Action {
     warn!(
         cluster = %cluster.name_any(),
         error = %err,
@@ -1125,13 +1125,13 @@ fn error_policy(cluster: Arc<KausCluster>, err: &Error, _ctx: Arc<Context>) -> A
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::KausClusterSpec;
+    use crate::crd::WagonClusterSpec;
     use k8s_openapi::api::apps::v1::StatefulSetStatus;
 
-    fn cluster(replicas: i32) -> KausCluster {
-        let mut c = KausCluster::new(
+    fn cluster(replicas: i32) -> WagonCluster {
+        let mut c = WagonCluster::new(
             "demo",
-            KausClusterSpec {
+            WagonClusterSpec {
                 replicas,
                 ..serde_json::from_value(serde_json::json!({})).unwrap()
             },
@@ -1206,14 +1206,14 @@ mod tests {
         c.spec
             .config
             .extra_env
-            .insert("KAUS_NODE_ID".into(), "kaus".into());
+            .insert("WAGON_NODE_ID".into(), "wagon".into());
 
         let problem = c
             .spec
             .config
             .problem(c.spec.replicas)
             .expect("a spec that cannot work");
-        assert!(problem.contains("KAUS_NODE_ID"), "{problem}");
+        assert!(problem.contains("WAGON_NODE_ID"), "{problem}");
         assert!(problem.contains("pod name"), "{problem}");
 
         let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
@@ -1224,7 +1224,7 @@ mod tests {
             .expect("the reason has to reach kubectl describe");
         assert_eq!(cond.status, "False");
         assert_eq!(cond.reason, "InvalidConfigSpec");
-        assert!(cond.message.contains("KAUS_NODE_ID"), "{}", cond.message);
+        assert!(cond.message.contains("WAGON_NODE_ID"), "{}", cond.message);
     }
 
     /// One pod has nothing to duplicate. Refusing there would be the operator
@@ -1237,7 +1237,7 @@ mod tests {
         c.spec
             .config
             .extra_env
-            .insert("KAUS_NODE_ID".into(), "kaus".into());
+            .insert("WAGON_NODE_ID".into(), "wagon".into());
         assert!(c.spec.config.problem(1).is_none());
 
         let s = build_status(&c, Some(&sts_with(1, 1)), &Report::default(), None, None);
@@ -1258,7 +1258,7 @@ mod tests {
         c.spec
             .config
             .extra_env
-            .insert("KAUS_TLS_CERT".into(), "/etc/tls/tls.crt".into());
+            .insert("WAGON_TLS_CERT".into(), "/etc/tls/tls.crt".into());
         c.spec
             .config
             .extra_env
@@ -1305,7 +1305,7 @@ mod tests {
         let mut c = cluster(3);
         c.spec.replication.enabled = true;
         c.spec.replication.brokers = vec!["redpanda:9092".into()];
-        c.spec.replication.topic_prefix = "kaus".into();
+        c.spec.replication.topic_prefix = "wagon".into();
 
         let s = build_status(&c, Some(&sts_with(3, 3)), &Report::default(), None, None);
         let cond = s
@@ -1336,7 +1336,7 @@ mod tests {
 
     // ------------------------------------------------------------ indices ---
 
-    fn with_indices(replicas: i32, names: &[&str]) -> KausCluster {
+    fn with_indices(replicas: i32, names: &[&str]) -> WagonCluster {
         let mut c = cluster(replicas);
         c.spec.indices = names
             .iter()
@@ -1348,7 +1348,7 @@ mod tests {
         c
     }
 
-    fn indices_cond(s: &KausClusterStatus) -> Option<&KausCondition> {
+    fn indices_cond(s: &WagonClusterStatus) -> Option<&WagonCondition> {
         s.conditions.iter().find(|c| c.type_ == "IndicesReconciled")
     }
 
@@ -1384,7 +1384,7 @@ mod tests {
     }
 
     /// The one that matters. A 409 has to reach `kubectl describe` with
-    /// kausd's own words and with the reason the operator is not going to do
+    /// wagond's own words and with the reason the operator is not going to do
     /// anything about it — otherwise the only record is a log line in a pod
     /// nobody is tailing.
     #[test]
@@ -1492,7 +1492,7 @@ mod tests {
         }
     }
 
-    fn failover_cond(s: &KausClusterStatus) -> Option<&KausCondition> {
+    fn failover_cond(s: &WagonClusterStatus) -> Option<&WagonCondition> {
         s.conditions.iter().find(|c| c.type_ == "Failover")
     }
 
@@ -1551,7 +1551,7 @@ mod tests {
     #[test]
     fn the_leadership_table_survives_a_pass_that_promoted_nothing() {
         let mut c = cluster(3);
-        c.status = Some(KausClusterStatus {
+        c.status = Some(WagonClusterStatus {
             shard_leaders: vec![leadership(0, "demo-0", "demo-1")],
             ..Default::default()
         });
@@ -1635,7 +1635,7 @@ mod tests {
 
     // ----------------------------------------------------------- snapshot ---
 
-    fn sts_rendered(cluster: &KausCluster, hash: &str) -> StatefulSet {
+    fn sts_rendered(cluster: &WagonCluster, hash: &str) -> StatefulSet {
         resources::stateful_set(cluster, hash)
     }
 
@@ -1680,7 +1680,7 @@ mod tests {
     /// running.
     ///
     /// Note what this does *not* say any more. Scaling a multi-replica
-    /// cluster changes `KAUS_PEERS`, which changes the ConfigMap hash, which
+    /// cluster changes `WAGON_PEERS`, which changes the ConfigMap hash, which
     /// is stamped on the pod template — so in the real loop, where the hash
     /// is computed rather than passed in, scaling 3 -> 4 *is* a rollout and
     /// does snapshot first. That is required: a node with no address for
@@ -1696,7 +1696,7 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_time_comes_from_the_id_kausd_assigned() {
+    fn the_snapshot_time_comes_from_the_id_wagond_assigned() {
         let t = snapshot_time("snap-00000000000000000003-1765000000000").unwrap();
         assert!(t.starts_with("2025-12-06T"), "{t}");
     }

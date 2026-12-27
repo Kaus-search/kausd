@@ -1,6 +1,6 @@
 # Architecture
 
-How Kaus is put together, at three levels of detail. The short version is in the
+How Wagon is put together, at three levels of detail. The short version is in the
 [README](../README.md); this is the long one.
 
 ## High level
@@ -13,17 +13,17 @@ else writes.
 
 ```mermaid
 flowchart TB
-    C[clients] -->|HTTP| API[kaus-api<br/>routes · named queries · OpenAPI]
-    API -->|writes| WAL[(kaus-ingest<br/>write-ahead log<br/>CRC, segmented)]
+    C[clients] -->|HTTP| API[wagon-api<br/>routes · named queries · OpenAPI]
+    API -->|writes| WAL[(wagon-ingest<br/>write-ahead log<br/>CRC, segmented)]
     WAL --> W[single writer per index<br/>idempotent on replay]
     W --> IDX[(Tantivy index<br/>postings · fast fields)]
     W --> CNT[(counter store<br/>64 shards, in place)]
     W --> DOC[(doc store<br/>versioned, immediate)]
-    API -->|reads| R[kaus-collect<br/>top-k · collapse · aggs]
+    API -->|reads| R[wagon-collect<br/>top-k · collapse · aggs]
     R --> IDX
     R --> CNT
     API -->|get/mget| DOC
-    SNAP[kaus-snapshot] -.->|captures all three<br/>plus the log offset| IDX
+    SNAP[wagon-snapshot] -.->|captures all three<br/>plus the log offset| IDX
     SNAP -.-> CNT
     SNAP -.-> DOC
     DASH[dashboard] --> API
@@ -48,14 +48,14 @@ the document).
 ```
 POST /v1/indices/posts/_search
    │
-   ├─ kaus-api         parse SearchRequest, resolve the index, take ONE reader
+   ├─ wagon-api        parse SearchRequest, resolve the index, take ONE reader
    │                   (an Arc bump — the whole request sees one commit, whatever
    │                    the writer does meanwhile)
    │
-   ├─ kaus-query       Query AST ──► Tantivy query
-   │                   kaus-expr compiles script_score / script_filter / _expr ONCE
+   ├─ wagon-query      Query AST ──► Tantivy query
+   │                   wagon-expr compiles script_score / script_filter / _expr ONCE
    │
-   ├─ kaus-collect     per segment, in parallel only if --search-threads > 1:
+   ├─ wagon-collect    per segment, in parallel only if --search-threads > 1:
    │                     drive_segment ──► for each matching doc:
    │                       · sort key   → term ORDINAL (u64), not text
    │                       · tie-break  → id ORDINAL (u64), not text
@@ -143,7 +143,7 @@ them — `Bm25StatisticsProvider`, summed — so a term is weighed against the w
 corpus rather than against the sixteenth of it that one shard happens to hold.
 Without that, scores from different shards are computed on different scales and
 merging them orders the results wrongly; with it, sharded scores match unsharded
-ones to 1e-4 (`crates/kaus-index/tests/global_idf.rs`).
+ones to 1e-4 (`crates/wagon-index/tests/global_idf.rs`).
 
 Aggregations and sorted pages come from every shard too. Each shard hands back
 its aggregations before they are cut to `size`, so merging them is exact, and

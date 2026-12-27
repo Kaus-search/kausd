@@ -5,10 +5,10 @@ Issues and pull requests are welcome.
 ## Where to start
 
 If you want to help and do not have something specific in mind, the issues
-labelled [`good first issue`](https://github.com/Kaus-search/kausd/labels/good%20first%20issue)
+labelled [`good first issue`](https://github.com/wagondb/wagondb/labels/good%20first%20issue)
 are the ones with a known shape: each says what the problem is, where the
 code lives, and how you would know you had fixed it. The ones labelled
-[`help wanted`](https://github.com/Kaus-search/kausd/labels/help%20wanted)
+[`help wanted`](https://github.com/wagondb/wagondb/labels/help%20wanted)
 are larger and less decided.
 
 Three kinds of contribution are worth more here than their size suggests:
@@ -59,7 +59,7 @@ flag for running the binaries concurrently
 
 ```bash
 ./scripts/test-parallel.sh                 # 50s instead of 95s, same 1335 tests
-./scripts/test-parallel.sh -p kaus-query   # cargo arguments pass through
+./scripts/test-parallel.sh -p wagon-query  # cargo arguments pass through
 JOBS=4 ./scripts/test-parallel.sh          # fewer at once
 NO_DOCTESTS=1 ./scripts/test-parallel.sh   # skip the doctest pass
 ```
@@ -104,7 +104,7 @@ between machines. Both are real, and neither is what a 9-minute CI needs;
 `crate_universe` over 420 locked dependencies is a standing cost to weigh
 against whatever it buys.
 
-The operator is a **separate cargo workspace**, so `cargo build -p kaus-operator`
+The operator is a **separate cargo workspace**, so `cargo build -p wagon-operator`
 from the repository root will tell you no such package exists:
 
 ```bash
@@ -126,22 +126,22 @@ it is the script that catches what unit tests agree with each other about.
 ./scripts/verify.sh
 
 # Against binaries you already built.
-cargo build --release --bin kausd --bin kausctl
+cargo build --release --bin wagond --bin wagonctl
 ./scripts/verify.sh --no-build
 
 # Point it at binaries somewhere else.
-KAUSD=/usr/local/bin/kausd KAUSCTL=/usr/local/bin/kausctl ./scripts/verify.sh --no-build
+WAGOND=/usr/local/bin/wagond WAGONCTL=/usr/local/bin/wagonctl ./scripts/verify.sh --no-build
 ```
 
 It picks its own ephemeral port and its own directory under `$TMPDIR`, kills the
 server from an `EXIT`/`INT`/`TERM` trap, and cleans up after itself. Nothing it does
-touches `./data` or port 8080, so it is safe to run while you have a `kausd` up. On
-failure it keeps the server log at `$TMPDIR/kaus-verify-failed.log` and says so.
+touches `./data` or port 8080, so it is safe to run while you have a `wagond` up. On
+failure it keeps the server log at `$TMPDIR/wagon-verify-failed.log` and says so.
 
 ```bash
 # The same, against the container image.
 ./scripts/verify-docker.sh
-KAUS_IMAGE=kaus:dev ./scripts/verify-docker.sh --no-build
+WAGON_IMAGE=wagon:dev ./scripts/verify-docker.sh --no-build
 ```
 
 `verify-docker.sh` exits 0 with a `SKIP:` line when Docker is not reachable, so it
@@ -153,14 +153,14 @@ Three loops, fastest first. **Never report a number from a single run on a busy
 machine** — the interleaved A/B exists because the machine lies.
 
 ```bash
-# Kaus against an older Kaus, interleaved. The fast loop for optimisation work.
-cargo build --release --bin kausd --bin kaus-bench
-./target/release/kaus-bench --kausd-bin ./target/release/kausd \
-  --compare-bin /path/to/older/kausd --docs 50000 --reps 200
+# Wagon against an older Wagon, interleaved. The fast loop for optimisation work.
+cargo build --release --bin wagond --bin wagon-bench
+./target/release/wagon-bench --wagond-bin ./target/release/wagond \
+  --compare-bin /path/to/older/wagond --docs 50000 --reps 200
 
 # One shape, with a profiler attached. Profile before you optimise:
 # the guess has been wrong more than once, and it is written down each time.
-./target/release/kaus-bench --kausd-bin ./target/release/kausd \
+./target/release/wagon-bench --wagond-bin ./target/release/wagond \
   --only agg_terms_keyword --attach-secs 30 --reps 4000
 
 # The honest comparison, against OpenSearch in Docker. ~17 minutes.
@@ -173,7 +173,7 @@ The query cookbook is generated from that same suite, so it cannot drift from wh
 CI runs. Regenerate it when you add a case:
 
 ```bash
-cargo run -p kaus-parity --bin kaus-queries -- --out docs/queries.md
+cargo run -p wagon-parity --bin wagon-queries -- --out docs/queries.md
 ```
 
 ## Working on the dashboard
@@ -181,17 +181,17 @@ cargo run -p kaus-parity --bin kaus-queries -- --out docs/queries.md
 No build step: edit a file and reload the page.
 
 ```bash
-cargo run --release --bin kausd -- --data-dir /tmp/kaus --addr 127.0.0.1:8080
+cargo run --release --bin wagond -- --data-dir /tmp/wagon --addr 127.0.0.1:8080
 # edit dashboard/js/views/search.js, reload
 ```
 
 `scripts/dashboard-check.mjs` drives it in a real browser against a running
-`kausd`, and CI runs it. Its header says how.
+`wagond`, and CI runs it. Its header says how.
 
 ```
 dashboard/
   index.html            the shell: header, tabs, main, status bar
-  css/kaus.css          every colour as a `light-dark()` custom property
+  css/wagon.css         every colour as a `light-dark()` custom property
   js/app.js             theme, index picker, hash routing, status bar
   js/api.js             the HTTP client and the Prometheus text parser
   js/dom.js             element helpers, formatting, the JSON/expression highlighters
@@ -211,23 +211,23 @@ to the tab bar in `index.html`.
 
 ```
 crates/
-  kaus-core        shared types and traits — the contract between every crate
-  kaus-schema      schema definition, validation, registry
-  kaus-analysis    Unicode tokenisers, filters, analyzer registry
-  kaus-index       Tantivy wrapper: writer, commit cadence, atomic reader swap
-  kaus-counters    in-place counter store
-  kaus-docstore    versioned document store
-  kaus-expr        the expression language
-  kaus-query       query AST to Tantivy queries
-  kaus-collect     collectors, collapse, aggregations, cursors
-  kaus-ingest      write-ahead log, shared log, and the single writer
-  kaus-snapshot    consistent snapshot and restore
-  kaus-api         HTTP API and named queries
-  kaus-server      the kausd binary
-  kaus-cli         kausctl
-  kaus-parity      differential + benchmark harness, kaus-bench, kaus-queries
-operator/          Kubernetes operator (KausCluster CRD) — its own workspace
-deploy/helm/kaus/  Helm chart
+  wagon-core       shared types and traits — the contract between every crate
+  wagon-schema     schema definition, validation, registry
+  wagon-analysis   Unicode tokenisers, filters, analyzer registry
+  wagon-index      Tantivy wrapper: writer, commit cadence, atomic reader swap
+  wagon-counters   in-place counter store
+  wagon-docstore   versioned document store
+  wagon-expr       the expression language
+  wagon-query      query AST to Tantivy queries
+  wagon-collect    collectors, collapse, aggregations, cursors
+  wagon-ingest     write-ahead log, shared log, and the single writer
+  wagon-snapshot   consistent snapshot and restore
+  wagon-api        HTTP API and named queries
+  wagon-server     the wagond binary
+  wagon-cli        wagonctl
+  wagon-parity     differential + benchmark harness, wagon-bench, wagon-queries
+operator/          Kubernetes operator (WagonCluster CRD) — its own workspace
+deploy/helm/wagon/  Helm chart
 ```
 
 [`SPEC.md`](SPEC.md) is the source of truth for behaviour. If a change makes the

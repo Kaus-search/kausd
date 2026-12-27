@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 #
-# Kaus — production image for `kausd` (the server) and `kausctl` (the CLI).
+# Wagon — production image for `wagond` (the server) and `wagonctl` (the CLI).
 #
-#   docker build -t kaus:dev .
-#   docker run --rm -p 8080:8080 -v kaus-data:/var/lib/kaus kaus:dev
+#   docker build -t wagon:dev .
+#   docker run --rm -p 8080:8080 -v wagon-data:/var/lib/wagon wagon:dev
 #
 # Two stages: a full Rust toolchain to build, a minimal Debian to run. The
 # runtime stage carries no compiler, no cargo registry and no source.
@@ -37,30 +37,30 @@ ENV CARGO_TERM_COLOR=never \
 # whole point of this stage, which is to let the third-party dependency
 # graph cache independently of our own code.
 #
-# The cost is that the list rots. It did: `kaus-auth` was added and this was
+# The cost is that the list rots. It did: `wagon-auth` was added and this was
 # not, so every image build failed on a workspace member whose manifest was
 # missing. CI's "the Dockerfile lists every crate" step catches exactly this
 # and did catch it -- the failure was sitting in a red build nobody had
 # opened. Adding a crate means adding a line here.
 COPY Cargo.toml Cargo.lock ./
-COPY crates/kaus-analysis/Cargo.toml  crates/kaus-analysis/Cargo.toml
-COPY crates/kaus-api/Cargo.toml       crates/kaus-api/Cargo.toml
-COPY crates/kaus-auth/Cargo.toml      crates/kaus-auth/Cargo.toml
-COPY crates/kaus-cli/Cargo.toml       crates/kaus-cli/Cargo.toml
-COPY crates/kaus-collect/Cargo.toml   crates/kaus-collect/Cargo.toml
-COPY crates/kaus-core/Cargo.toml      crates/kaus-core/Cargo.toml
-COPY crates/kaus-counters/Cargo.toml  crates/kaus-counters/Cargo.toml
-COPY crates/kaus-docstore/Cargo.toml  crates/kaus-docstore/Cargo.toml
-COPY crates/kaus-es/Cargo.toml        crates/kaus-es/Cargo.toml
-COPY crates/kaus-expr/Cargo.toml      crates/kaus-expr/Cargo.toml
-COPY crates/kaus-index/Cargo.toml     crates/kaus-index/Cargo.toml
-COPY crates/kaus-ingest/Cargo.toml    crates/kaus-ingest/Cargo.toml
-COPY crates/kaus-painless/Cargo.toml  crates/kaus-painless/Cargo.toml
-COPY crates/kaus-parity/Cargo.toml    crates/kaus-parity/Cargo.toml
-COPY crates/kaus-query/Cargo.toml     crates/kaus-query/Cargo.toml
-COPY crates/kaus-schema/Cargo.toml    crates/kaus-schema/Cargo.toml
-COPY crates/kaus-server/Cargo.toml    crates/kaus-server/Cargo.toml
-COPY crates/kaus-snapshot/Cargo.toml  crates/kaus-snapshot/Cargo.toml
+COPY crates/wagon-analysis/Cargo.toml  crates/wagon-analysis/Cargo.toml
+COPY crates/wagon-api/Cargo.toml       crates/wagon-api/Cargo.toml
+COPY crates/wagon-auth/Cargo.toml      crates/wagon-auth/Cargo.toml
+COPY crates/wagon-cli/Cargo.toml       crates/wagon-cli/Cargo.toml
+COPY crates/wagon-collect/Cargo.toml   crates/wagon-collect/Cargo.toml
+COPY crates/wagon-core/Cargo.toml      crates/wagon-core/Cargo.toml
+COPY crates/wagon-counters/Cargo.toml  crates/wagon-counters/Cargo.toml
+COPY crates/wagon-docstore/Cargo.toml  crates/wagon-docstore/Cargo.toml
+COPY crates/wagon-es/Cargo.toml        crates/wagon-es/Cargo.toml
+COPY crates/wagon-expr/Cargo.toml      crates/wagon-expr/Cargo.toml
+COPY crates/wagon-index/Cargo.toml     crates/wagon-index/Cargo.toml
+COPY crates/wagon-ingest/Cargo.toml    crates/wagon-ingest/Cargo.toml
+COPY crates/wagon-painless/Cargo.toml  crates/wagon-painless/Cargo.toml
+COPY crates/wagon-parity/Cargo.toml    crates/wagon-parity/Cargo.toml
+COPY crates/wagon-query/Cargo.toml     crates/wagon-query/Cargo.toml
+COPY crates/wagon-schema/Cargo.toml    crates/wagon-schema/Cargo.toml
+COPY crates/wagon-server/Cargo.toml    crates/wagon-server/Cargo.toml
+COPY crates/wagon-snapshot/Cargo.toml  crates/wagon-snapshot/Cargo.toml
 
 # Dependency caching, step 2: stub out every crate so cargo can resolve the
 # workspace and compile the third-party dependency graph without any of our
@@ -84,7 +84,7 @@ RUN set -eux; \
 # release.
 ARG CARGO_LOCKED=--locked
 RUN cargo fetch ${CARGO_LOCKED}
-RUN cargo build --release ${CARGO_LOCKED} --bin kausd --bin kausctl
+RUN cargo build --release ${CARGO_LOCKED} --bin wagond --bin wagonctl
 
 # Now the real sources. The `rm -rf` matters: COPY merges rather than replaces,
 # so without it the stub `src/main.rs` files would linger in library-only
@@ -94,10 +94,10 @@ COPY crates crates
 
 # Touch so cargo cannot mistake a context timestamp for an unchanged file.
 RUN find crates -name '*.rs' -exec touch {} + \
- && cargo build --release ${CARGO_LOCKED} --bin kausd --bin kausctl \
- && strip target/release/kausd target/release/kausctl \
+ && cargo build --release ${CARGO_LOCKED} --bin wagond --bin wagonctl \
+ && strip target/release/wagond target/release/wagonctl \
  && mkdir -p /out \
- && cp target/release/kausd target/release/kausctl /out/
+ && cp target/release/wagond target/release/wagonctl /out/
 
 # ---------------------------------------------------------------------------
 # Runtime
@@ -105,13 +105,13 @@ RUN find crates -name '*.rs' -exec touch {} + \
 FROM debian:bookworm-slim AS runtime
 
 ARG VERSION=1.0.0
-LABEL org.opencontainers.image.title="kausd" \
-      org.opencontainers.image.description="Kaus search engine server" \
+LABEL org.opencontainers.image.title="wagond" \
+      org.opencontainers.image.description="Wagon search engine server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.licenses="Apache-2.0" \
-      org.opencontainers.image.source="https://github.com/Kaus-search/kausd"
+      org.opencontainers.image.source="https://github.com/wagondb/wagondb"
 
-# ca-certificates: kausctl talks HTTPS. curl: the HEALTHCHECK below needs
+# ca-certificates: wagonctl talks HTTPS. curl: the HEALTHCHECK below needs
 # *something* that speaks HTTP, and bookworm-slim ships neither curl nor wget.
 # This is the one reason this image is not distroless.
 RUN set -eux; \
@@ -124,39 +124,39 @@ RUN set -eux; \
 RUN set -eux; \
     groupadd --system --gid 65532 nonroot; \
     useradd --system --uid 65532 --gid 65532 --no-create-home \
-            --home-dir /var/lib/kaus --shell /usr/sbin/nologin nonroot; \
-    mkdir -p /var/lib/kaus; \
-    chown 65532:65532 /var/lib/kaus
+            --home-dir /var/lib/wagon --shell /usr/sbin/nologin nonroot; \
+    mkdir -p /var/lib/wagon; \
+    chown 65532:65532 /var/lib/wagon
 
-COPY --from=builder /out/kausd   /usr/local/bin/kausd
-COPY --from=builder /out/kausctl /usr/local/bin/kausctl
+COPY --from=builder /out/wagond   /usr/local/bin/wagond
+COPY --from=builder /out/wagonctl /usr/local/bin/wagonctl
 
 # The dashboard's assets. They are read from disk per request, so they live
-# outside the data directory: WORKDIR is /var/lib/kaus, which is a volume, and
+# outside the data directory: WORKDIR is /var/lib/wagon, which is a volume, and
 # the default --dashboard-dir of ./dashboard would resolve into it and vanish
 # the moment one is mounted.
-COPY dashboard /usr/share/kaus/dashboard
+COPY dashboard /usr/share/wagon/dashboard
 
 # Defaults. Every one of these has a matching `--flag`; the flag wins.
-ENV KAUS_DASHBOARD_DIR=/usr/share/kaus/dashboard \
-    KAUS_DATA_DIR=/var/lib/kaus \
-    KAUS_ADDR=0.0.0.0:8080 \
-    KAUS_COMMIT_INTERVAL_MS=1000 \
-    KAUS_SNAPSHOT_INTERVAL_S=900 \
-    KAUS_WAL_SYNC=interval \
-    KAUS_LOG_FORMAT=json \
-    KAUS_LOG_LEVEL=info \
+ENV WAGON_DASHBOARD_DIR=/usr/share/wagon/dashboard \
+    WAGON_DATA_DIR=/var/lib/wagon \
+    WAGON_ADDR=0.0.0.0:8080 \
+    WAGON_COMMIT_INTERVAL_MS=1000 \
+    WAGON_SNAPSHOT_INTERVAL_S=900 \
+    WAGON_WAL_SYNC=interval \
+    WAGON_LOG_FORMAT=json \
+    WAGON_LOG_LEVEL=info \
     RUST_BACKTRACE=1
 
 # The healthcheck, as a script: it has to read /proc/1/cmdline, which does not
 # fit in a Dockerfile string.
-COPY docker/healthcheck.sh /usr/local/bin/kaus-healthcheck
-RUN chmod 0755 /usr/local/bin/kaus-healthcheck
+COPY docker/healthcheck.sh /usr/local/bin/wagon-healthcheck
+RUN chmod 0755 /usr/local/bin/wagon-healthcheck
 
 # Index segments, the write-ahead log and snapshot staging all live here. A
 # replica that loses this directory is not broken — it restores a snapshot and
 # replays — but it is slow to come back, so give it a real volume.
-VOLUME ["/var/lib/kaus"]
+VOLUME ["/var/lib/wagon"]
 
 EXPOSE 8080
 
@@ -168,13 +168,13 @@ EXPOSE 8080
 # `start-period` still gives a slow start some grace before failures count.
 #
 # The port is resolved by docker/healthcheck.sh rather than inline, because
-# inline it was wrong: `--addr` wins over `KAUS_ADDR`, so expanding the env
+# inline it was wrong: `--addr` wins over `WAGON_ADDR`, so expanding the env
 # var probed 8080 on any container started with `--addr`, forever, while the
 # server answered perfectly on the port it was actually given.
 HEALTHCHECK --interval=15s --timeout=3s --start-period=60s --retries=3 \
-    CMD ["/usr/local/bin/kaus-healthcheck"]
+    CMD ["/usr/local/bin/wagon-healthcheck"]
 
 USER 65532:65532
-WORKDIR /var/lib/kaus
+WORKDIR /var/lib/wagon
 
-ENTRYPOINT ["/usr/local/bin/kausd"]
+ENTRYPOINT ["/usr/local/bin/wagond"]

@@ -8,7 +8,7 @@ command after installing the operator answered
     Error from server (NotFound): namespaces "search" not found
 
 The old check, inline in ci.yml, asserted that every document was a
-KausCluster. That is what made the bug invisible: it enforced the exact
+WagonCluster. That is what made the bug invisible: it enforced the exact
 shape that could not work, and would have rejected the fix.
 
 What matters about an example is that someone can paste it into a fresh
@@ -28,7 +28,7 @@ except ImportError:
 
 # Kinds an example may contain. Deliberately short: an example that needs a
 # Deployment or a CronJob to make sense is not an example any more.
-ALLOWED = {"Namespace", "KausCluster", "Secret", "ConfigMap"}
+ALLOWED = {"Namespace", "WagonCluster", "Secret", "ConfigMap"}
 
 
 def check(path: Path) -> list[str]:
@@ -41,8 +41,8 @@ def check(path: Path) -> list[str]:
     if not docs:
         return ["is empty"]
 
-    if not any(d.get("kind") == "KausCluster" for d in docs):
-        problems.append("contains no KausCluster, so it is not an example of one")
+    if not any(d.get("kind") == "WagonCluster" for d in docs):
+        problems.append("contains no WagonCluster, so it is not an example of one")
 
     created: set[str] = set()
     for i, doc in enumerate(docs):
@@ -54,9 +54,9 @@ def check(path: Path) -> list[str]:
         if kind not in ALLOWED:
             problems.append(f"{where}: kind {kind!r} is not one an example should carry")
 
-        if kind == "KausCluster":
+        if kind == "WagonCluster":
             api = doc.get("apiVersion", "")
-            if not api.startswith("kaus.sh/"):
+            if not api.startswith("wagon.sh/"):
                 problems.append(f"{where}: apiVersion is {api!r}")
             if "spec" not in doc:
                 problems.append(f"{where}: has no spec")
@@ -96,4 +96,4 @@ def main(paths: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:] or ["operator/examples/kauscluster-minimal.yaml"]))
+    sys.exit(main(sys.argv[1:] or ["operator/examples/wagoncluster-minimal.yaml"]))

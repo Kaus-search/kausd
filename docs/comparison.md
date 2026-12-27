@@ -1,4 +1,4 @@
-# Kaus and OpenSearch, measured the same way
+# Wagon and OpenSearch, measured the same way
 
 Both engines, the same corpus, the same queries, the same shard count, each
 measured twice: wide open, and with everything a production deployment turns
@@ -10,7 +10,7 @@ on. Run it yourself with
 At 16 shards, secured on both sides — which is the configuration anyone
 actually runs:
 
-| | Kaus | OpenSearch 2.17.1 | |
+| | Wagon | OpenSearch 2.17.1 | |
 |---|---:|---:|---|
 | Queries | **10,475/s** | 6,110/s | **1.7x** |
 | p95 latency | **7.2 ms** | 16.3 ms | **2.3x better** |
@@ -18,7 +18,7 @@ actually runs:
 | Indexing | 42,556/s | **48,114/s** | 0.88x — OpenSearch wins |
 | Cost of turning security on | −0% index, −5% query | −16% index, −11% query | |
 
-Kaus answers queries faster with a much tighter tail, in a fifth of the
+Wagon answers queries faster with a much tighter tail, in a fifth of the
 memory, and pays almost nothing for authentication. It indexes about 12%
 slower at this shard count, for a reason described below that you can
 configure away if indexing is what you care about.
@@ -35,14 +35,14 @@ it wins everything:
 
 | secured, both engines | 4 shards | 8 shards | 16 shards |
 |---|---|---|---|
-| Indexing | **Kaus +19%** | OpenSearch +16% | OpenSearch +13% |
-| Queries | OpenSearch +6% | **Kaus +48%** | **Kaus +71%** |
-| p50 | OpenSearch better | **Kaus better** | **Kaus better** |
-| p95 | **Kaus better** | **Kaus better** | **Kaus better** |
-| Memory | **Kaus 6.7x less** | **Kaus 6.6x less** | **Kaus 5.7x less** |
+| Indexing | **Wagon +19%** | OpenSearch +16% | OpenSearch +13% |
+| Queries | OpenSearch +6% | **Wagon +48%** | **Wagon +71%** |
+| p50 | OpenSearch better | **Wagon better** | **Wagon better** |
+| p95 | **Wagon better** | **Wagon better** | **Wagon better** |
+| Memory | **Wagon 6.7x less** | **Wagon 6.6x less** | **Wagon 5.7x less** |
 
-Kaus uses a fraction of the memory at every shard count and has the better
-tail at every shard count. Everything else is a trade: shard more and Kaus
+Wagon uses a fraction of the memory at every shard count and has the better
+tail at every shard count. Everything else is a trade: shard more and Wagon
 wins queries by a lot and loses indexing; shard less and it wins indexing
 and loses queries by a little. The 4-shard query figure was measured three
 times, because at 2% it looked like noise; it is not, and the later runs put
@@ -51,8 +51,8 @@ it at 4–8%.
 ## A correction to what this page used to say
 
 This page previously claimed **2.5x OpenSearch's query throughput**. That
-number came from a harness that gave Kaus 16 shards with a routing key and
-gave OpenSearch **one shard and no routing**. Each Kaus query therefore
+number came from a harness that gave Wagon 16 shards with a routing key and
+gave OpenSearch **one shard and no routing**. Each Wagon query therefore
 searched a sixteenth of the corpus and each OpenSearch query searched all of
 it with a tenant filter. The engines were not doing the same work, so the
 ratio measured the configuration as much as the engine.
@@ -63,7 +63,7 @@ is visible directly:
 | OpenSearch 2.17.1, open | queries |
 |---|---:|
 | 1 shard, unrouted — what the old harness measured | 4,725/s |
-| 16 shards, routed — the same deployment Kaus was given | 6,850/s |
+| 16 shards, routed — the same deployment Wagon was given | 6,850/s |
 
 So the honest figure against a fairly configured OpenSearch is **1.7x, not
 2.5x**. The direction of the old claim survives; its size did not. Reproduce
@@ -84,32 +84,32 @@ virtual users for 15 seconds against a warm index, a mix of term, phrase,
 range and aggregation queries with a routing key.
 
 Both engines get **the same shard count** (16 by default; set
-`KAUS_BENCH_SHARDS`) and **the same routing key**, because that is the only
+`WAGON_BENCH_SHARDS`) and **the same routing key**, because that is the only
 way the ratio means anything.
 
 Each is measured twice:
 
 - **open** — no authentication, no TLS, no request limits, on either side.
-- **secured** — Kaus with `--auth-file`, basic auth on every request, TLS,
+- **secured** — Wagon with `--auth-file`, basic auth on every request, TLS,
   cost limits and a rate limit. OpenSearch with the security plugin enabled,
   its demo certificates, basic auth on every request, HTTPS.
 
 Memory is resident set size at the end of the query phase: for OpenSearch the
-container's total, for Kaus the process's. Both include whatever the engine
+container's total, for Wagon the process's. Both include whatever the engine
 has cached, which is the number that decides what you have to pay for.
 
 ## The full table
 
 16 shards on both sides, routed:
 
-> Every number below comes from one laptop. [comparison-results.md](comparison-results.md) collects runs from other people's hardware, and a result that disagrees with this table is the most useful kind — see [#29](https://github.com/Kaus-search/kausd/issues/29).
+> Every number below comes from one laptop. [comparison-results.md](comparison-results.md) collects runs from other people's hardware, and a result that disagrees with this table is the most useful kind — see [#29](https://github.com/wagondb/wagondb/issues/29).
 
 | | index/s | query/s | p50 ms | p95 ms | memory MB |
 |---|---:|---:|---:|---:|---:|
 | OpenSearch, open | 56,944 | 6,850 | 4.6 | 12.7 | 2,575 |
 | OpenSearch, secured | 48,114 | 6,110 | 4.9 | 16.3 | 2,672 |
-| Kaus, open | 42,539 | 11,013 | 3.1 | 6.1 | 462 |
-| **Kaus, secured** | **42,556** | **10,475** | **3.2** | **7.2** | **472** |
+| Wagon, open | 42,539 | 11,013 | 3.1 | 6.1 | 462 |
+| **Wagon, secured** | **42,556** | **10,475** | **3.2** | **7.2** | **472** |
 
 4 shards on both sides, routed:
 
@@ -117,8 +117,8 @@ has cached, which is the number that decides what you have to pay for.
 |---|---:|---:|---:|---:|---:|
 | OpenSearch, open | 56,976 | 6,399 | 4.6 | 17.0 | 2,566 |
 | OpenSearch, secured | 49,219 | 5,666 | 5.5 | 16.9 | 2,678 |
-| Kaus, open | 58,979 | 5,707 | 5.7 | 14.4 | 381 |
-| **Kaus, secured** | **58,597** | **5,546** | **6.0** | **14.7** | **359** |
+| Wagon, open | 58,979 | 5,707 | 5.7 | 14.4 | 381 |
+| **Wagon, secured** | **58,597** | **5,546** | **6.0** | **14.7** | **359** |
 
 8 shards on both sides, routed:
 
@@ -126,11 +126,11 @@ has cached, which is the number that decides what you have to pay for.
 |---|---:|---:|---:|---:|---:|
 | OpenSearch, open | 57,622 | 7,965 | 3.9 | 10.7 | 2,562 |
 | OpenSearch, secured | 51,172 | 5,810 | 5.2 | 17.2 | 2,678 |
-| Kaus, open | 46,412 | 9,318 | 3.6 | 7.7 | 476 |
-| **Kaus, secured** | **43,935** | **8,596** | **3.8** | **9.3** | **405** |
+| Wagon, open | 46,412 | 9,318 | 3.6 | 7.7 | 476 |
+| **Wagon, secured** | **43,935** | **8,596** | **3.8** | **9.3** | **405** |
 
 The 4-shard configuration was run three times, because its 2% query gap was
-small enough to be noise. The two later runs give Kaus 5,728 and 5,842
+small enough to be noise. The two later runs give Wagon 5,728 and 5,842
 queries a second against OpenSearch's 6,220 and 6,088, so the gap is real
 and somewhat larger than the first run suggested. Run-to-run spread on this
 machine is a few per cent; treat any difference under about 5% as a tie.
@@ -139,7 +139,7 @@ machine is a few per cent; treat any difference under about 5% as a tie.
 
 ### Sharding is a trade, and you pick the side
 
-Going from 4 shards to 16 moves Kaus from 5,546 to 10,475 queries a second
+Going from 4 shards to 16 moves Wagon from 5,546 to 10,475 queries a second
 and from 58,597 to 42,556 documents a second. Queries get faster because a
 routed query searches one shard, so sixteen shards means a sixteenth of the
 postings to walk.
@@ -151,14 +151,14 @@ write stream, and a batch is grouped by stream, so one bulk request costs
 one fsync whatever the shard count. [docs/throughput.md](throughput.md) had
 already measured this and said "not the fsync"; this page contradicted it.
 
-The real cost is the commit. Kaus makes documents searchable by committing
+The real cost is the commit. Wagon makes documents searchable by committing
 the shard's Tantivy index, and a Tantivy commit is durable — it finalises
 segments and fsyncs them. Sixteen shards at a one-second commit interval is
 sixteen durable commits a second. OpenSearch splits the two jobs: a Lucene
 *refresh* makes documents visible without an fsync, and a *flush* makes them
 durable, rarely. Its per-second per-shard cost is therefore much smaller,
 which is why its indexing is flat across shard counts (49,219 at 4, 51,172
-at 8, 48,114 at 16) and Kaus's falls.
+at 8, 48,114 at 16) and Wagon's falls.
 
 Three things were measured to establish this, two of which were wrong:
 
@@ -179,7 +179,7 @@ Closing it means separating "visible" from "durable" in the index layer, as
 Lucene does. **That is now possible and is not switched on here.**
 `--index-sync on-demand` takes the fsync out of the commit, and measured as
 an A/B of one binary against itself it is worth +7.5% at 4 shards, +19.3% at
-8 and +25.9% at 16 — so Kaus's indexing stops moving with the shard count,
+8 and +25.9% at 16 — so Wagon's indexing stops moving with the shard count,
 which is the shape of the gap rather than only its size.
 
 Two reasons the table above was measured without it, and both are about
@@ -193,7 +193,7 @@ four, +3.9% at eight and +4.2% at sixteen -- four percent, and flat. The
 fall from 4 shards to 16 is -20.9% here and -3.6% there when committing
 durably, and -7.3% here and -4.2% there when not, so the fsync accounts for
 nearly all of the macOS penalty and none of the Linux one, and both
-platforms are left with the same unexplained few percent. On that VM Kaus's
+platforms are left with the same unexplained few percent. On that VM Wagon's
 bulk-index path uses 1.3 of 16 cores while the client uses 5%, so something
 serial binds long before the disk does. The gap this section explains is
 largely a property of the laptop it was measured on, which is exactly what
@@ -217,20 +217,20 @@ is no setting that wins both.
 
 p95 of 7.2 ms against 16.3 ms, and the gap widens with security on:
 OpenSearch's p95 went from 12.7 to 16.3 ms when its security plugin was
-enabled, while Kaus's went from 6.1 to 7.2. Garbage collection is most of
-that difference. Kaus has no collector to pause it, which shows up in the
+enabled, while Wagon's went from 6.1 to 7.2. Garbage collection is most of
+that difference. Wagon has no collector to pause it, which shows up in the
 tail long before it shows up in the mean.
 
 ### Memory is the largest difference and the least interesting
 
 472 MB against 2,672 MB is not a clever result; it is Rust against the JVM
 with a heap sized for a production default. It matters because it is what you
-pay for every month, and because it is what lets a Kaus node fit where an
+pay for every month, and because it is what lets a Wagon node fit where an
 OpenSearch node does not. It is not evidence of a better engine.
 
-### Security costs Kaus almost nothing
+### Security costs Wagon almost nothing
 
-Turning on authentication, TLS and request limits cost Kaus 0% of its
+Turning on authentication, TLS and request limits cost Wagon 0% of its
 indexing and 5% of its queries. The same change cost OpenSearch 16% and 11%.
 Argon2id is slow by design, so a verified password is cached for 60 seconds
 and the slow path is reached once per client per minute rather than once per
@@ -243,23 +243,23 @@ configuration you benchmark is not the configuration you run.
 
 ## What this does not measure
 
-- **Replication.** Kaus was measured with one copy of each shard and so was
-  OpenSearch. A second copy costs Kaus a synchronous round trip per write.
+- **Replication.** Wagon was measured with one copy of each shard and so was
+  OpenSearch. A second copy costs Wagon a synchronous round trip per write.
   Comparing them fairly needs two machines, which this harness does not have.
 - **Recovery.** Neither engine was killed mid-write and restarted here.
-  [docs/design-decisions.md](design-decisions.md) covers what Kaus promises
+  [docs/design-decisions.md](design-decisions.md) covers what Wagon promises
   and why.
 - **Scale.** 200,000 documents fit in page cache on both sides. This measures
   the engines, not what either does when the index exceeds memory — where
   OpenSearch's many years of work on exactly that problem would likely tell.
 - **Query breadth.** The mix is seven query shapes. OpenSearch answers a great
-  many more; see [docs/opensearch.md](opensearch.md) for what Kaus does not.
+  many more; see [docs/opensearch.md](opensearch.md) for what Wagon does not.
 - **Vector search.** The corpus here has no `dense_vector` field, so no row in
   the table involves one, and nothing here was run against OpenSearch's k-NN
-  plugin. Kaus's own vector numbers — recall of the approximate path against
+  plugin. Wagon's own vector numbers — recall of the approximate path against
   the exhaustive one, beside the latency, which is the comparison that
   matters for an ANN index — are in
-  [docs/vector-search.md](vector-search.md). They are measured against Kaus's
+  [docs/vector-search.md](vector-search.md). They are measured against Wagon's
   exhaustive search, not against another engine.
 - **A cluster under failure.** One node, both engines.
 

@@ -12,34 +12,34 @@ This page is about moving one index at a time. Nothing here moves a cluster.
 
 **1. There is no snapshot interchange, in either direction.** An OpenSearch
 snapshot holds Lucene codec files; Tantivy cannot read them. Reindexing from
-OpenSearch into Kaus is the only path, and it is the realistic one: the
+OpenSearch into Wagon is the only path, and it is the realistic one: the
 [script](#3-move-the-documents) below scrolls the source and bulk-loads the
 target.
 
-**2. BM25 scores will differ, and that is by design.** Kaus computes IDF over
+**2. BM25 scores will differ, and that is by design.** Wagon computes IDF over
 the whole collection — over one copy when unsharded, and over statistics summed
 from every shard when sharded. OpenSearch computes IDF per shard by default.
 Rank order is close. **Absolute scores are not.** Anything that tiers results
-by absolute score needs re-tuning against Kaus's own distribution:
+by absolute score needs re-tuning against Wagon's own distribution:
 
 - a `min_score` cutoff,
 - a relevance threshold in a client (`if (score > 4.2)`),
 - a UI that renders a score as a percentage.
 
 Logic that uses only rank order is unaffected. Two smaller sources of
-difference: `filter` clauses in Kaus score **exactly zero** (they are wrapped
+difference: `filter` clauses in Wagon score **exactly zero** (they are wrapped
 in a zero-boost constant-score query), and `script_filter` matches score `0.0`
 rather than the inner query's score.
 
-**3. No client library is tested against Kaus.** The compatibility work that
+**3. No client library is tested against Wagon.** The compatibility work that
 exists is real but indirect: `GET /` reports
-`{"distribution": "kaus", "number": "7.10.2"}` so a 7.x-era client proceeds;
+`{"distribution": "wagon", "number": "7.10.2"}` so a 7.x-era client proceeds;
 the error envelope carries an `error.type`, because the Ruby client and
 Searchkick reach into it; and `PUT /{index}` tolerates the
 `{"settings": …, "mappings": …}` body shape those clients send. None of that is
 verified against a real client in CI. The differential suite
-(`crates/kaus-parity`) compares the two *engines* on 60 query shapes, writing
-each query twice — once in Kaus's dialect, once in OpenSearch's — so it proves
+(`crates/wagon-parity`) compares the two *engines* on 60 query shapes, writing
+each query twice — once in Wagon's dialect, once in OpenSearch's — so it proves
 the engines agree, not that the translation layer does.
 
 Budget time for a client-library spike before you budget time for the data.
@@ -66,7 +66,7 @@ Query shapes that translate: `match` (with `operator`), `match_phrase`,
 `tie_breaker`, `term`, `terms`, `range`, `exists`, `prefix`, `wildcard`,
 `regexp`, `fuzzy`, `bool` with `minimum_should_match`, `constant_score`,
 `function_score` (within limits), and Painless scoring scripts, which are
-compiled into Kaus expressions.
+compiled into Wagon expressions.
 
 Aggregations that translate: `terms`, `range`, `cardinality`, `value_count`,
 `stats` (and `min`, `max`, `avg`, `sum`, which all map onto it), and `filter`.
@@ -90,12 +90,12 @@ difference:
 | Refused | Why, and what to do |
 |---|---|
 | `nested` | Nested documents match independently of their parent. Index them as their own index and join in the caller. |
-| `knn` | Supported as a query clause. A segment with an HNSW graph is searched approximately and `num_candidates` is its `ef`; a segment without one is scanned exhaustively and returns the true nearest. `query_vector_builder` is still refused: Kaus does not run models, so send the vector. See [vector-search.md](vector-search.md) for the recall this costs. |
+| `knn` | Supported as a query clause. A segment with an HNSW graph is searched approximately and `num_candidates` is its `ef`; a segment without one is scanned exhaustively and returns the true nearest. `query_vector_builder` is still refused: Wagon does not run models, so send the vector. See [vector-search.md](vector-search.md) for the recall this costs. |
 | `more_like_this` | Not implemented. |
 | `span_near`, `span_term`, `span_or`, `span_not`, `span_first` | Not implemented. |
 | `geo_distance`, `geo_bounding_box`, `geo_shape`, `geo_polygon` | No geo types. |
 | `function_score` with an unsupported `score_mode` or `boost_mode` | Rewrite as `script_score` with an expression. |
-| A script in any language but Kaus's own, or Painless using loops, `try`, `throw` or mutable state | Painless is supported for scoring scripts, not as a general language. |
+| A script in any language but Wagon's own, or Painless using loops, `try`, `throw` or mutable state | Painless is supported for scoring scripts, not as a general language. |
 | Any unrecognised query type | `unknown query type \`{other}\`` |
 
 ### Aggregations with no equivalent
@@ -122,19 +122,19 @@ not take children, and say so by name rather than dropping them.
 **Two shapes that need editing rather than replacing:**
 
 - `time_zone` takes `UTC` or a fixed offset such as `+05:30`. A named zone is
-  refused: most have two offsets a year, and Kaus carries no table of which
+  refused: most have two offsets a year, and Wagon carries no table of which
   applies when.
 - `cardinality` is exact, not a HyperLogLog sketch, so it does not take
   `precision_threshold` and never reports an approximate count. The cost is
   memory proportional to the distinct values seen.
 
-**One thing Kaus does that OpenSearch does not.** An aggregation over a
+**One thing Wagon does that OpenSearch does not.** An aggregation over a
 sharded index is **exact**. OpenSearch merges each shard's finished `terms`
 result, which has already been cut to `size`, and reports the resulting
 inaccuracy as `doc_count_error_upper_bound`; tuning `shard_size` makes it
-smaller, never zero. Kaus merges the shards' uncut fruits and cuts once, so
+smaller, never zero. Wagon merges the shards' uncut fruits and cuts once, so
 there is no error term to report and no `shard_size` to tune.
-`crates/kaus-api/tests/sharded_aggs.rs` checks a four-shard result against
+`crates/wagon-api/tests/sharded_aggs.rs` checks a four-shard result against
 the one-shard answer, which is exact by construction.
 
 ### Field types with no equivalent
@@ -147,14 +147,14 @@ them before you load a document:
 | `keyword`, `boolean` | exact |
 | `long`, `integer`, `short`, `byte` → `i64`; `unsigned_long` → `u64`; `double`, `float`, `half_float`, `scaled_float` → `f64` | exact |
 | `text`, `match_only_text`, `search_as_you_type` | translated; a language analyzer, or one defined in `settings.analysis` from the `standard` tokenizer, lowercasing, stop words, a stemmer and single-word synonyms, carries over; **any other becomes `standard` and is reported with the reason** |
-| `date`, `date_nanos` | **always an approximation**: Kaus dates are epoch milliseconds only, whatever the source `format` said. `date_nanos` loses sub-millisecond precision. |
+| `date`, `date_nanos` | **always an approximation**: Wagon dates are epoch milliseconds only, whatever the source `format` said. `date_nanos` loses sub-millisecond precision. |
 | `constant_keyword` | approximation: the value is stored per document |
 | `rank_feature` | becomes `f64`; the query must name `saturation`, `log_feature` or `sigmoid` explicitly |
 | `object`, `flattened` | become a `json` field, not indexed and not fast |
 | multi-fields (`title.raw`) | become separate `parent.sub` fields, each reported as an approximation |
 | `nested` | **dropped**, and the subtree is not walked |
 | `integer_range` and the other range types | **dropped**: range fields hold an interval per document |
-| `rank_features` (plural) | **dropped**: feature names are data, and Kaus fields are declared |
+| `rank_features` (plural) | **dropped**: feature names are data, and Wagon fields are declared |
 | `geo_point`, `geo_shape`, `ip`, `dense_vector`, `knn_vector`, `completion` | **dropped**: no such field type |
 
 Nested `properties` flatten to dotted names, so `author: {properties: {name}}`
@@ -164,7 +164,7 @@ and `doc_values: false` becomes `fast: false`. `text` fields are always
 
 `index.number_of_shards` is honoured, in the flat or nested spelling, as a
 string or a number. `number_of_replicas` is deliberately ignored — replication
-in Kaus is `shard_nodes` or a shared log, not a number.
+in Wagon is `shard_nodes` or a shared log, not a number.
 
 ### Other differences that will bite
 
@@ -196,7 +196,7 @@ in Kaus is `shard_nodes` or a shared log, not a number.
 
 ```bash
 curl -s localhost:9200/my-index/_mapping > mapping.json
-kausctl migrate schema mapping.json --name my-index --out schema.json
+wagonctl migrate schema mapping.json --name my-index --out schema.json
 ```
 
 The schema goes to the file (or to standard output); **the report goes to
@@ -213,22 +213,22 @@ once you have decided the index is clean; use it the first time to see how far
 from clean it is.
 
 The same translator runs behind `PUT /{index}`, so you can also create the
-index by posting the OpenSearch mapping straight at Kaus and reading the
-`kaus_notes` array off the response:
+index by posting the OpenSearch mapping straight at Wagon and reading the
+`wagon_notes` array off the response:
 
 ```json
 {"acknowledged": true, "shards_acknowledged": true, "index": "things",
- "kaus_notes": [{"field": "location", "type": "geo_point", "dropped": true,
-                 "reason": "Kaus has no `geo_point` field type"}]}
+ "wagon_notes": [{"field": "location", "type": "geo_point", "dropped": true,
+                 "reason": "Wagon has no `geo_point` field type"}]}
 ```
 
-`kaus_notes` is present only when something was dropped or approximated. To
+`wagon_notes` is present only when something was dropped or approximated. To
 choose the id field through that route, add a non-Elasticsearch key to the
-body: `{"kaus": {"id_field": "sku"}}`.
+body: `{"wagon": {"id_field": "sku"}}`.
 
 A search response carries the same array for the same reason. Elasticsearch
-refuses a search body with a key it does not know; Kaus answers it, because
-refusing would also refuse every body carrying a field Kaus has not
+refuses a search body with a key it does not know; Wagon answers it, because
+refusing would also refuse every body carrying a field Wagon has not
 implemented yet, and a migration should not stop on a key nothing depends on.
 But a key that is read by nobody and reported by nobody is how a typo becomes
 a wrong answer — `{"quary": {...}}` is one letter from `query` and searches
@@ -236,8 +236,8 @@ the whole index instead:
 
 ```json
 {"hits": {...},
- "kaus_notes": [{"key": "quary", "ignored": true,
-                 "reason": "Kaus does not read `quary` in a search body; it had no effect"}]}
+ "wagon_notes": [{"key": "quary", "ignored": true,
+                 "reason": "Wagon does not read `quary` in a search body; it had no effect"}]}
 ```
 
 If you are porting queries, read this array. A search that returns more than
@@ -297,8 +297,8 @@ would get wrong:
 
 - sends the source `_id` as the `"id"` field, wherever the source index keyed
   it;
-- converts every date field to epoch milliseconds, which is all Kaus takes;
-- copies each text field into its `.keyword` twin, since Kaus has no
+- converts every date field to epoch milliseconds, which is all Wagon takes;
+- copies each text field into its `.keyword` twin, since Wagon has no
   multi-fields and an unfilled twin aggregates to nothing;
 - drops the fields the translator dropped, rather than having every write
   rejected.
@@ -308,7 +308,7 @@ For a large index, run it with `--wal-sync interval` (the default) and raise
 committing every second is sixteen commits a second, and during a bulk load
 nobody is searching. Put them back afterwards.
 
-`kausctl bulk <index> <file|->` is the other way in, if you already have
+`wagonctl bulk <index> <file|->` is the other way in, if you already have
 newline-delimited JSON.
 
 **A source that wants credentials**, which is most of them. Either put them in
@@ -333,7 +333,7 @@ mismatch.
 
 ### 4. Backfill the counters
 
-Nothing in an OpenSearch document is a Kaus counter, so this is a separate
+Nothing in an OpenSearch document is a Wagon counter, so this is a separate
 pass, from wherever the numbers actually live:
 
 ```bash
@@ -353,11 +353,11 @@ offset, but re-running the backfill script is not re-applying the log, and
 The cutover that works is dual-write, single-read, then flip.
 
 **1. Dual-write from the application.** Every write goes to both engines. Write
-to Kaus *after* OpenSearch and do not fail the request if Kaus refuses — log
+to Wagon *after* OpenSearch and do not fail the request if Wagon refuses — log
 it. The refusals are your remaining schema problems, and you want a list of
 them rather than an outage.
 
-**2. Keep reading from OpenSearch.** Nothing user-facing reads Kaus yet.
+**2. Keep reading from OpenSearch.** Nothing user-facing reads Wagon yet.
 
 **3. Shadow-read.** For some fraction of queries, run both and compare. What to
 compare, in order of how much it tells you:
@@ -371,10 +371,10 @@ compare, in order of how much it tells you:
 
 **4. Flip reads behind a flag**, one query shape at a time, starting with the
 ones that use only rank order and leaving the score-thresholded ones until you
-have re-tuned their thresholds against Kaus's distribution.
+have re-tuned their thresholds against Wagon's distribution.
 
 **5. Stop dual-writing** only after the backfill count, the shadow-read set
-comparison and a full snapshot-and-restore have all passed on Kaus.
+comparison and a full snapshot-and-restore have all passed on Wagon.
 
 ### How to know it is safe
 
@@ -383,7 +383,7 @@ Concretely, before you turn OpenSearch off:
 - [ ] `GET /_cat/indices` on both shows the same document count.
 - [ ] A sample of real production queries — not synthetic ones — returns an
       identical **set** of ids from both engines.
-- [ ] Every query shape the application sends has run against Kaus at least
+- [ ] Every query shape the application sends has run against Wagon at least
       once without a 400. The refused-by-name list above is only useful if
       something has actually tried.
 - [ ] Every absolute-score threshold in the codebase has been found and
@@ -393,7 +393,7 @@ Concretely, before you turn OpenSearch off:
       taking a backup.
 - [ ] `/readyz` has been watched through a restart of the node, so you know how
       long recovery takes on your corpus.
-- [ ] Authentication is configured. An unconfigured `kausd` permits index
+- [ ] Authentication is configured. An unconfigured `wagond` permits index
       deletion to anything that can reach the port.
 - [ ] If the index is spread across nodes: a node has been stopped and the
       behaviour observed. Reads fail over; writes to that node's shards are

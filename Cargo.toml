@@ -6,24 +6,24 @@ members = ["crates/*"]
 version = "1.7.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/Kaus-search/kausd"
+repository = "https://github.com/wagondb/wagondb"
 
 [workspace.dependencies]
-kaus-core      = { path = "crates/kaus-core" }
-kaus-schema    = { path = "crates/kaus-schema" }
-kaus-analysis  = { path = "crates/kaus-analysis" }
-kaus-index     = { path = "crates/kaus-index" }
-kaus-counters  = { path = "crates/kaus-counters" }
-kaus-docstore  = { path = "crates/kaus-docstore" }
-kaus-expr      = { path = "crates/kaus-expr" }
-kaus-query     = { path = "crates/kaus-query" }
-kaus-collect   = { path = "crates/kaus-collect" }
-kaus-ingest    = { path = "crates/kaus-ingest" }
-kaus-snapshot  = { path = "crates/kaus-snapshot" }
-kaus-api       = { path = "crates/kaus-api" }
-kaus-painless  = { path = "crates/kaus-painless" }
-kaus-es        = { path = "crates/kaus-es" }
-kaus-auth      = { path = "crates/kaus-auth" }
+wagon-core      = { path = "crates/wagon-core" }
+wagon-schema    = { path = "crates/wagon-schema" }
+wagon-analysis  = { path = "crates/wagon-analysis" }
+wagon-index     = { path = "crates/wagon-index" }
+wagon-counters  = { path = "crates/wagon-counters" }
+wagon-docstore  = { path = "crates/wagon-docstore" }
+wagon-expr      = { path = "crates/wagon-expr" }
+wagon-query     = { path = "crates/wagon-query" }
+wagon-collect   = { path = "crates/wagon-collect" }
+wagon-ingest    = { path = "crates/wagon-ingest" }
+wagon-snapshot  = { path = "crates/wagon-snapshot" }
+wagon-api       = { path = "crates/wagon-api" }
+wagon-painless  = { path = "crates/wagon-painless" }
+wagon-es        = { path = "crates/wagon-es" }
+wagon-auth      = { path = "crates/wagon-auth" }
 
 tantivy    = "0.26"
 # Both are Tantivy's own. Its fuzzy query keeps the distance it measured to
@@ -67,7 +67,7 @@ sha2       = "0.10"
 subtle     = "2"
 rand       = "0.8"
 # argon2id for user passwords, which are low-entropy and need a slow hash.
-# API keys are 256-bit random and use SHA-256: see crates/kaus-auth/src/secret.rs.
+# API keys are 256-bit random and use SHA-256: see crates/wagon-auth/src/secret.rs.
 argon2     = "0.5"
 percent-encoding = "2"
 # `rustls-pemfile` is flagged unmaintained (its own README points here);
@@ -79,8 +79,8 @@ axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 proptest   = "1"
 tempfile   = "3"
 
-# Kaus is a single binary whose hot loops cross crate boundaries: the collector is
-# in `kaus-collect`, the columnar reads in `kaus-index`, the postings in `tantivy`.
+# Wagon is a single binary whose hot loops cross crate boundaries: the collector is
+# in `wagon-collect`, the columnar reads in `wagon-index`, the postings in `tantivy`.
 # Without cross-crate inlining the per-document path pays a real call at each seam,
 # so fat LTO and a single codegen unit are worth the longer link.
 #
@@ -91,7 +91,7 @@ lto = "fat"
 codegen-units = 1
 
 # Release-with-debug-info, for profiling the binary people actually run.
-#   cargo build --profile profiling --bin kausd
+#   cargo build --profile profiling --bin wagond
 [profile.profiling]
 inherits = "release"
 debug = true

@@ -130,7 +130,7 @@ async function drawIndices(node, ctx) {
     return;
   }
   if (!names.length) {
-    node.append(empty('No indices. Create one on the Indices view — Kaus has no dynamic mapping, so a schema is declared, never inferred.'));
+    node.append(empty('No indices. Create one on the Indices view — Wagon has no dynamic mapping, so a schema is declared, never inferred.'));
     return;
   }
 
@@ -187,11 +187,11 @@ async function drawMetrics(node) {
   }
 
   const now = performance.now();
-  const totalRequests = sumMetric(samples, 'kaus_http_requests_total');
-  const failed = sumMetric(samples, 'kaus_http_requests_total', (l) => Number(l.status) >= 400);
-  const searches = sumMetric(samples, 'kaus_searches_total');
-  const timeouts = sumMetric(samples, 'kaus_search_timeouts_total');
-  const writes = sumMetric(samples, 'kaus_writes_total');
+  const totalRequests = sumMetric(samples, 'wagon_http_requests_total');
+  const failed = sumMetric(samples, 'wagon_http_requests_total', (l) => Number(l.status) >= 400);
+  const searches = sumMetric(samples, 'wagon_searches_total');
+  const timeouts = sumMetric(samples, 'wagon_search_timeouts_total');
+  const writes = sumMetric(samples, 'wagon_writes_total');
 
   let rate = null;
   if (previous && now > previous.at) {
@@ -200,12 +200,12 @@ async function drawMetrics(node) {
   }
   previous = { at: now, totalRequests };
 
-  const latency = histogramQuantiles(samples, 'kaus_http_request_duration_seconds', [0.5, 0.9, 0.99]);
-  const searchQuantiles = summaryQuantiles(samples, 'kaus_search_duration_seconds');
+  const latency = histogramQuantiles(samples, 'wagon_http_request_duration_seconds', [0.5, 0.9, 0.99]);
+  const searchQuantiles = summaryQuantiles(samples, 'wagon_search_duration_seconds');
 
   node.append(el('div', { class: 'grid cols-3' }, [
     stat('Requests', fmtInt(totalRequests), {
-      sub: rate === null ? 'kaus_http_requests_total' : `${rate.toFixed(2)}/s since last poll`,
+      sub: rate === null ? 'wagon_http_requests_total' : `${rate.toFixed(2)}/s since last poll`,
     }),
     stat('4xx + 5xx', fmtInt(failed), {
       sub: totalRequests ? `${((failed / totalRequests) * 100).toFixed(1)}% of all requests` : '—',
@@ -233,7 +233,7 @@ async function drawMetrics(node) {
   );
 
   const writeOps = samples
-    .filter((s) => s.name === 'kaus_writes_total')
+    .filter((s) => s.name === 'wagon_writes_total')
     .map((s) => ({ label: `${s.labels.op} · ${s.labels.index}`, value: s.value }))
     .sort((a, b) => b.value - a.value);
 
@@ -243,7 +243,7 @@ async function drawMetrics(node) {
   );
 
   const byRoute = new Map();
-  for (const s of samples.filter((x) => x.name === 'kaus_http_requests_total')) {
+  for (const s of samples.filter((x) => x.name === 'wagon_http_requests_total')) {
     const key = s.labels.route || 'unmatched';
     byRoute.set(key, (byRoute.get(key) || 0) + s.value);
   }

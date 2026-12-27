@@ -1,6 +1,6 @@
 # What it costs to run
 
-How much machine Kaus needs, measured, and how that compares with the
+How much machine Wagon needs, measured, and how that compares with the
 OpenSearch it would replace. Every figure here was produced by a run described
 in [How these were measured](#how-these-were-measured); none is estimated
 except where it says so.
@@ -18,7 +18,7 @@ except where it says so.
 One million documents averaging about 540 bytes, both engines on the same
 laptop, same corpus, same batch size, both fsyncing per bulk request:
 
-| | Kaus | OpenSearch |
+| | Wagon | OpenSearch |
 |---|---:|---:|
 | Memory, as configured | **579 MB** | 2,687 MB at a 2 GB heap |
 | Memory, smallest heap that still loaded the corpus | **579 MB** | 1,004 MB at a 512 MB heap |
@@ -27,24 +27,24 @@ laptop, same corpus, same batch size, both fsyncing per bulk request:
 
 Two honest readings of that table, and they pull in opposite directions.
 
-**Kaus is lighter in memory, by less than it first appears.** Against the 2 GB
+**Wagon is lighter in memory, by less than it first appears.** Against the 2 GB
 heap it is 4.6x lighter, and quoting that would be cheating: OpenSearch takes
 the heap you give it whether it needs it or not. Given 512 MB it still loaded
 the same million documents, and the gap closes to **1.7x**. That is the number
 to plan with.
 
-**Kaus uses more disk, by more than twice.** The inverted index is smaller —
-378 MB against 615 — but Kaus also keeps a write-ahead log, a snapshot and the
+**Wagon uses more disk, by more than twice.** The inverted index is smaller —
+378 MB against 615 — but Wagon also keeps a write-ahead log, a snapshot and the
 document bodies, and those take it to 1,348 MB. Part of that is the durability
 design rather than waste: every document is written twice on purpose. Part of
 it is the memory figure above, bought with disk. It is still disk you buy.
 
 ## Memory
 
-Kaus has no configured heap. It takes what the corpus needs and the figure
+Wagon has no configured heap. It takes what the corpus needs and the figure
 grows with the corpus:
 
-| Documents | Kaus process footprint |
+| Documents | Wagon process footprint |
 |---:|---:|
 | 1,000,000 | 579 MB |
 | 2,000,000 | 1,094 MB (in a container, 16 write streams) |
@@ -72,7 +72,7 @@ exercise.
 
 ## Disk
 
-| | Kaus | OpenSearch |
+| | Wagon | OpenSearch |
 |---|---:|---:|
 | Inverted index | 378 MB | 615 MB |
 | Write-ahead log, eight streams | 697 MB | not counted in `_stats` |
@@ -80,8 +80,8 @@ exercise.
 | Document bodies (`bodies.dat`) | 145 MB | — |
 | **Total on disk** | **1,348 MB** | **615 MB** |
 
-The index row is the comparable pair and Kaus wins it. The total is the one you
-provision for, and Kaus loses it.
+The index row is the comparable pair and Wagon wins it. The total is the one you
+provision for, and Wagon loses it.
 
 The write-ahead log is most of the difference, at about 700 bytes a document
 for sources averaging 540. It holds every write since the last snapshot, so a
@@ -93,7 +93,7 @@ store size does not include either, so neither total is really like-for-like.
 file rather than the heap, which is why the process footprint is 579 MB and
 not appreciably more. Memory was bought with disk, deliberately.
 
-What is fair to say: **budget three to four times the index size for a Kaus
+What is fair to say: **budget three to four times the index size for a Wagon
 data directory.**
 
 ### Vectors, which do not obey that rule
@@ -101,7 +101,7 @@ data directory.**
 Every figure above is from a corpus with no `dense_vector` field, and a
 vector corpus is a different shape: the document bodies stop being the
 largest thing and the vectors become it. The numbers here are measured, from
-`cargo test -p kaus-query --release --test knn_measure -- --ignored
+`cargo test -p wagon-query --release --test knn_measure -- --ignored
 --nocapture --test-threads=1`, and they are measured on synthetic vectors --
 the bytes do not care what the numbers mean, but the build *time* does, so
 read that column as indicative.
@@ -142,7 +142,7 @@ while the fast field is mapped. At a million 768-dimension vectors that is
 3 GB of fast field and 0.9 GB of graph, of which the 0.9 GB is the resident
 part — against 3.2 GB resident before quantisation.
 
-**That is the part of [issue #43](https://github.com/Kaus-search/kausd/issues/43)
+**That is the part of [issue #43](https://github.com/wagondb/wagondb/issues/43)
 that is done and the part that is not.** The resident cost fell by 3.5x. The
 3 GB of `f32` fast field did not move, and quantising *it* is a different
 decision: that column is the brute-force oracle every recall figure in
@@ -161,12 +161,12 @@ Indexing, from [throughput.md](throughput.md), on a 64-core machine:
 | One index, sixteen write streams | 75,212 | 3.9 |
 | Sixteen separate indices | 268,380 | 18.5 |
 
-Query-side, Kaus runs one query on one core by design, so query CPU is
+Query-side, Wagon runs one query on one core by design, so query CPU is
 concurrency times the per-query cost. On the 50,000-document parity corpus the
 median shape costs well under a millisecond; the full table is in
 [queries.md](queries.md).
 
-The practical consequence: **Kaus will not use a big machine for writes to one
+The practical consequence: **Wagon will not use a big machine for writes to one
 index.** Nothing above about eight cores is doing indexing work unless you give
 it more than one index. Buy cores for query concurrency, not for ingest.
 
@@ -179,7 +179,7 @@ triples at peak has to be bought for the peak, all year.
 Reproduce it with `scripts/bench-load.py`, which is what produced this table:
 
 ```
-kausd --data-dir /tmp/bench --addr 127.0.0.1:9200 &
+wagond --data-dir /tmp/bench --addr 127.0.0.1:9200 &
 python3 scripts/bench-load.py --docs 200000 --cycles 12
 ```
 
@@ -254,7 +254,7 @@ altogether — measured flat at 8 MB across corpora of 300 thousand, 1 million
 and 2 million documents. See [memory.md](memory.md), which also explains what
 the cap costs and why it is off by default. The inverted index is
 memory-mapped in every case and was never counted here. Measure at your own scale before
-you buy anything: `cargo run --release -p kaus-docstore --example memcost --
+you buy anything: `cargo run --release -p wagon-docstore --example memcost --
 <documents>` fills the real store and reports jemalloc's own
 `stats.allocated`, which is the only instrument here that compares layouts
 honestly.
@@ -268,17 +268,17 @@ that heap.
 The table at the top is one process against one container on one laptop. It
 leaves out everything that actually makes a cluster cost what it costs:
 
-- **Replication.** OpenSearch keeps replicas and fails over by itself. Kaus is
-  a single process: an equivalent Kaus deployment is one machine, and an
-  equivalent OpenSearch deployment is three. That is a point in Kaus's favour
+- **Replication.** OpenSearch keeps replicas and fails over by itself. Wagon is
+  a single process: an equivalent Wagon deployment is one machine, and an
+  equivalent OpenSearch deployment is three. That is a point in Wagon's favour
   on cost and against it on availability, and no memory figure captures either.
 - **The JVM in a Docker VM on macOS** against a native Rust process. Different
   filesystems, different schedulers, and `docker stats` counts page cache. The
   memory comparison is generous to neither engine but it is not clean.
 - **Neither engine was tuned.** Default merge policies, default JVM flags
-  beyond the heap, default Kaus settings.
+  beyond the heap, default Wagon settings.
 - **One shard, no replicas** on the OpenSearch side, which is the cheapest it
-  can be configured and therefore the hardest for Kaus to beat.
+  can be configured and therefore the hardest for Wagon to beat.
 
 ## How these were measured
 
@@ -286,19 +286,19 @@ One million generated documents of ten fields, averaging 540 bytes, written as
 newline-delimited JSON. Both engines received the same documents through their
 bulk endpoint, 2,000 documents a request, 16 concurrent clients.
 
-Durability was matched deliberately: Kaus ran with `--wal-sync always`, which
+Durability was matched deliberately: Wagon ran with `--wal-sync always`, which
 fsyncs per bulk request, against OpenSearch's default translog durability of
-`request`, which does the same. Run Kaus at its `interval` default instead and
+`request`, which does the same. Run Wagon at its `interval` default instead and
 it does less durable work than OpenSearch, and the comparison stops meaning
 anything.
 
-Kaus figures are `phys_footprint` from `footprint(1)`, sampled after the load
+Wagon figures are `phys_footprint` from `footprint(1)`, sampled after the load
 and after the index had settled. Resident set size was rejected as the
 instrument: it under-reported a process holding 850 MB as 26 MB, because macOS
 excludes compressed idle pages. OpenSearch figures are `docker stats`
 `MemUsage`, which includes page cache.
 
-Disk is `du -sm` over the Kaus data directory, broken down by subdirectory, and
+Disk is `du -sm` over the Wagon data directory, broken down by subdirectory, and
 `_stats/store/size_in_bytes` for OpenSearch, which excludes the translog.
 
 The 2,000,000-document row and every CPU figure come from a 64-core Linux

@@ -1,6 +1,6 @@
-# kaus-operator
+# wagon-operator
 
-A Kubernetes operator for Kaus. It watches `KausCluster` resources and
+A Kubernetes operator for Wagon. It watches `WagonCluster` resources and
 reconciles each one into a ConfigMap, a ServiceAccount, two Services and a
 StatefulSet.
 
@@ -11,7 +11,7 @@ operator and the engine are built, versioned and released independently.
 
 ## What it does, and the one idea behind all of it
 
-Every Kaus replica holds a **full copy** of all the data, built by replaying an
+Every Wagon replica holds a **full copy** of all the data, built by replaying an
 ordered write log with periodic snapshots. There is no election and no
 consensus inside the engine: a node leads a shard because an index's schema
 names it first, and that is the whole of it.
@@ -49,10 +49,10 @@ They are unrelated and conflating them is the easiest mistake to make here.
 
 Be clear about this before deploying anything:
 
-- **Nothing elects a leader among the kausd replicas.** (The *operator* does
+- **Nothing elects a leader among the wagond replicas.** (The *operator* does
   elect a leader among its own replicas -- see "Leader election" below. These
   are unrelated, and conflating them is easy, so: this bullet is about which
-  kausd pod accepts writes.) Replica 0 leads because of its ordinal, and
+  wagond pod accepts writes.) Replica 0 leads because of its ordinal, and
   nothing changes that. A rolling update replaces replica 0 last, so there is
   a window -- the length of one pod restart -- in which no node accepts
   writes. Writes **fail** during it.
@@ -79,20 +79,20 @@ Be clear about this before deploying anything:
 
 ```sh
 # CRD, namespace, ServiceAccount, RBAC and the operator Deployment.
-kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/operator.yaml
+kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/operator.yaml
 ```
 
-That is one file holding the CRD, the `kaus-system` namespace, the
+That is one file holding the CRD, the `wagon-system` namespace, the
 ServiceAccount, the RBAC and the Deployment, pinned to that release's image.
 
-**It creates no KausCluster**, so on its own it leaves a healthy operator
+**It creates no WagonCluster**, so on its own it leaves a healthy operator
 with nothing to reconcile: no StatefulSet, no Service, nothing to send a
 query to. That is the install working, not failing. The second step is what
 makes a cluster:
 
 ```sh
-kubectl apply -f https://github.com/Kaus-search/kausd/releases/latest/download/kauscluster-minimal.yaml
-kubectl -n search get kauscluster,sts,svc
+kubectl apply -f https://github.com/wagondb/wagondb/releases/latest/download/wagoncluster-minimal.yaml
+kubectl -n search get wagoncluster,sts,svc
 ```
 
 That example is published with each release, pinned to the same version as
@@ -112,7 +112,7 @@ kubectl apply -k operator
 Or piecemeal:
 
 ```sh
-kubectl apply -f operator/crds/kausclusters.kaus.sh.yaml
+kubectl apply -f operator/crds/wagonclusters.wagon.sh.yaml
 kubectl apply -f operator/deploy/namespace.yaml
 kubectl apply -f operator/deploy/serviceaccount.yaml
 kubectl apply -f operator/deploy/rbac.yaml
@@ -128,26 +128,26 @@ for the cluster-scoped CRD.
 
 ```sh
 kubectl create namespace search
-kubectl apply -f operator/examples/kauscluster-minimal.yaml
+kubectl apply -f operator/examples/wagoncluster-minimal.yaml
 
-kubectl -n search get kausclusters
+kubectl -n search get wagonclusters
 # NAME   DESIRED   READY   PHASE   AGE
 # demo   1         1       Ready   2m
 
-kubectl -n search describe kauscluster demo
+kubectl -n search describe wagoncluster demo
 ```
 
 Scale:
 
 ```sh
-kubectl -n search patch kauscluster demo --type merge -p '{"spec":{"replicas":2}}'
+kubectl -n search patch wagoncluster demo --type merge -p '{"spec":{"replicas":2}}'
 ```
 
 That changes the StatefulSet's replica count. The new pod gets its own
 PersistentVolume, restores the newest snapshot and replays the log from that
 offset. Nothing is moved off the existing replica.
 
-Above one replica it also changes `KAUS_PEERS`, so the existing pods roll to
+Above one replica it also changes `WAGON_PEERS`, so the existing pods roll to
 learn the new pod's address. See "Peers".
 
 With `replication.enabled` the new pod is a follower and converges on the
@@ -185,7 +185,7 @@ does not.
 Delete:
 
 ```sh
-kubectl -n search delete kauscluster demo
+kubectl -n search delete wagoncluster demo
 ```
 
 Owner references mean the ConfigMap, Services, ServiceAccount and StatefulSet
@@ -207,18 +207,18 @@ that is serving.
 
 Three things are worth knowing about how that is done.
 
-**It goes to every replica, not just the leader.** Creating an index in kausd
+**It goes to every replica, not just the leader.** Creating an index in wagond
 is not an event on the write log: the engine writes `schemas/{name}.json` next
 to the data and reads it back at boot. So an index created on replica 0 alone
 does not reach the followers over the log, and until they next restore a
 snapshot containing it they reject the replicated writes for it. Applying the
 schema everywhere is the only thing that works.
 
-**It is safe to repeat.** kausd answers an identical schema with 200 and does
+**It is safe to repeat.** wagond answers an identical schema with 200 and does
 no work: the comparison is in memory and writes nothing. The steady state is
 one cheap `PUT` per index per replica per five minutes.
 
-**A declared index that exists with a different schema stops there.** kausd
+**A declared index that exists with a different schema stops there.** wagond
 answers 409, because the schema describes documents that are already written
 and changing it in place would be a guess about what they mean. The operator
 does not delete and recreate the index to force it through. Deleting an index
@@ -231,10 +231,10 @@ problem only a human can fix.
 What you get instead is a condition:
 
 ```sh
-kubectl -n search describe kauscluster catalogue
+kubectl -n search describe wagoncluster catalogue
 # Conditions:
 #   Type                 Status  Reason                Message
-#   IndicesReconciled    False   IndexSchemaConflict   kausd refused 1 of 2 declared
+#   IndicesReconciled    False   IndexSchemaConflict   wagond refused 1 of 2 declared
 #     index schemas: products (409): index products exists with a different schema. ...
 ```
 
@@ -248,7 +248,7 @@ those *do* retry, on a one-minute cadence, because they usually fix
 themselves.
 
 This needs network reachability from the operator's pod to port 8080 on the
-kausd pods. If you run NetworkPolicies, allow it; the symptom if you do not is
+wagond pods. If you run NetworkPolicies, allow it; the symptom if you do not is
 a permanent `ReplicasUnreachable`.
 
 ## Failover
@@ -296,12 +296,12 @@ safety argument:
    condition, phase and deletion timestamp. It is not a probe the operator
    ran and not a timeout it observed.
 3. **The engine still gets a veto.** The operator asks the chosen successor
-   to promote itself; kausd answers 409 if it can still reach the current
+   to promote itself; wagond answers 409 if it can still reach the current
    leader, and the operator never sends `force`. Promoting next to a live
    leader is the split-brain case, and the node being asked is closer to that
    question than the operator is.
 
-**Outside Kubernetes, Kaus still has no automatic promotion, and nothing here
+**Outside Kubernetes, Wagon still has no automatic promotion, and nothing here
 changes that.** This is not a consensus protocol that the engine gained; it
 is the operator borrowing one that happened to be lying around.
 
@@ -340,7 +340,7 @@ saying which:
 |---|---|
 | `FailoverBlocked` | The pods could not be listed; the declared and running placements disagree about membership; a placement names a node that is not a pod of this cluster; a declared schema does not parse; no serving replica would say where an index's shards are; a pod is un-Ready with no timestamp saying since when |
 | `ShardWithoutLiveCopy` | A shard's leader is gone and no copy of it is Ready |
-| `PromotionRefused` | kausd said 409 — it can still reach the leader we thought was gone |
+| `PromotionRefused` | wagond said 409 — it can still reach the leader we thought was gone |
 
 An empty Pod list and a Pod list we could not fetch are different inputs and
 are kept different all the way into the decision: an unanswered list looks
@@ -386,12 +386,12 @@ above your replay time.
 ### Before you turn it on
 
 - The node ids in `shard_nodes` must be **pod names** (`demo-0`, `demo-1`).
-  They already are if you do not set `--node-id`: kausd defaults it to the
+  They already are if you do not set `--node-id`: wagond defaults it to the
   hostname, which in a StatefulSet is the pod name. A placement naming
   anything else blocks failover rather than guessing.
 - Each node needs the others' addresses. The operator renders them — see
   "Peers" below — so there is nothing to do, unless you have overridden
-  `config.extraEnv.KAUS_PEERS`, in which case the list is yours to keep
+  `config.extraEnv.WAGON_PEERS`, in which case the list is yours to keep
   correct.
 - The operator needs `get/list/watch` on pods and `create/patch` on
   `events.k8s.io` events. Both are in `deploy/rbac.yaml`; an operator
@@ -412,13 +412,13 @@ So the operator renders one. For a three-replica `demo` in namespace
 `search`:
 
 ```
-KAUS_PEERS=demo-0=http://demo-0.demo-headless.search.svc:8080,
+WAGON_PEERS=demo-0=http://demo-0.demo-headless.search.svc:8080,
            demo-1=http://demo-1.demo-headless.search.svc:8080,
            demo-2=http://demo-2.demo-headless.search.svc:8080
 ```
 
 - **The ids are pod names**, which is what an index's `shard_nodes` names and
-  what kausd's `--node-id` defaults to (the hostname). One convention; there
+  what wagond's `--node-id` defaults to (the hostname). One convention; there
   is nothing to keep in step.
 - **Every pod is in its own list.** A StatefulSet has one pod template, so no
   pod can be given a list with itself left out. The engine only requires that
@@ -428,13 +428,13 @@ KAUS_PEERS=demo-0=http://demo-0.demo-headless.search.svc:8080,
 - **Not rendered at all for `replicas: 1`.** A list of one pod naming itself
   teaches the engine nothing, and leaving it out means upgrading the operator
   does not touch the pod template of an existing single-node deployment.
-- **`config.extraEnv.KAUS_PEERS` replaces it**, rather than being appended
+- **`config.extraEnv.WAGON_PEERS` replaces it**, rather than being appended
   after it. Two entries with one name in a container's `env` is something
   Kubernetes permits and nothing defines; if you wrote an override you should
   get your value and not a coin toss. Override it if your pods are reachable
   by some other address — and then the list is yours to keep correct.
 - **`https` when the pods serve TLS**, i.e. when `config.extraEnv` sets
-  `KAUS_TLS_CERT` or `KAUS_TLS_KEY`. The probes and the operator's own client
+  `WAGON_TLS_CERT` or `WAGON_TLS_KEY`. The probes and the operator's own client
   are derived from the same answer — see "TLS" below.
 
 ### This changes when your pods restart
@@ -460,14 +460,14 @@ in the usual cert-manager setup both name the same Secret:
 spec:
   tls:
     certSecret:              # the pods serve HTTPS with this
-      name: kausd-tls
+      name: wagond-tls
     caSecret:                # the operator verifies them against this
-      name: kausd-tls
+      name: wagond-tls
       key: ca.crt            # the default
 ```
 
-`certSecret` mounts the Secret read-only at `/etc/kaus-tls`, mode `0400`,
-and renders `KAUS_TLS_CERT` and `KAUS_TLS_KEY` pointing at it. It is the only
+`certSecret` mounts the Secret read-only at `/etc/wagon-tls`, mode `0400`,
+and renders `WAGON_TLS_CERT` and `WAGON_TLS_KEY` pointing at it. It is the only
 way to get a certificate *into* a pod through this CRD: there is no general
 extra-volumes field, and `config.extraEnv` can set a path but cannot put a
 file there.
@@ -476,13 +476,13 @@ Three other things follow from it, all from one function
 (`resources::serves_tls`) so they cannot drift apart: the rendered peer URLs
 become `https://`, the generated liveness and readiness probes get
 `scheme: HTTPS`, and the operator's own client switches to TLS. Setting
-`KAUS_TLS_CERT` in `config.extraEnv` has the same effect on all three, for
+`WAGON_TLS_CERT` in `config.extraEnv` has the same effect on all three, for
 pods whose certificate arrives some other way.
 
 | Field | Default | What it means |
 | --- | --- | --- |
-| `certSecret` | unset | Mount this Secret at `/etc/kaus-tls` and serve HTTPS from it. `certKey`/`keyKey` default to `tls.crt`/`tls.key`. |
-| `caSecret` | unset | Trust the PEM bundle at `key` in this Secret, in the KausCluster's namespace. Needs `get` on Secrets — see `deploy/rbac.yaml`. |
+| `certSecret` | unset | Mount this Secret at `/etc/wagon-tls` and serve HTTPS from it. `certKey`/`keyKey` default to `tls.crt`/`tls.key`. |
+| `caSecret` | unset | Trust the PEM bundle at `key` in this Secret, in the WagonCluster's namespace. Needs `get` on Secrets — see `deploy/rbac.yaml`. |
 | `caConfigMap` | unset | The same, from a ConfigMap. A CA certificate is public, so this is the lighter grant. Setting both is rejected. |
 | `serverName` | unset | Verify every pod's certificate against this name instead of the pod's own DNS name. Still full verification. |
 | `insecureSkipVerify` | `false` | Verify nothing at all. |
@@ -490,8 +490,8 @@ pods whose certificate arrives some other way.
 Turning TLS on rolls the pods: `certSecret` adds two variables to the
 rendered ConfigMap, which changes the hash stamped on the pod template. The
 operator takes its usual pre-rollout snapshot first. Rotation afterwards is
-the kubelet's — it refreshes the mounted files in place — and whether kausd
-picks up a new certificate without a restart is kausd's question, not the
+the kubelet's — it refreshes the mounted files in place — and whether wagond
+picks up a new certificate without a restart is wagond's question, not the
 operator's.
 
 ### What it verifies, and what to do when that fails
@@ -529,7 +529,7 @@ emits a `TlsClientUnavailable` Warning Event, and the reason appears in the
 `IndicesReconciled` condition. The ConfigMap, Services and StatefulSet are
 still applied — those are what gets a broken cluster fixed.
 
-Clusters without `KAUS_TLS_CERT` are untouched by all of this and take
+Clusters without `WAGON_TLS_CERT` are untouched by all of this and take
 exactly the code path they did before any of it existed.
 
 ## Snapshots
@@ -537,31 +537,31 @@ exactly the code path they did before any of it existed.
 `status.lastSnapshot` is populated, with a narrow meaning that is worth
 reading literally: **the last snapshot the operator knows about**.
 
-kausd takes its own periodic snapshots on `config.snapshotIntervalS` and tells
+wagond takes its own periodic snapshots on `config.snapshotIntervalS` and tells
 nobody — there is no endpoint that reports the newest one. The only snapshots
 the operator hears about are the ones it asks for, and it asks for exactly
 one: immediately before a change that will roll the pods.
 
-That moment is the one kausd's own timer cannot know about. A restart costs a
+That moment is the one wagond's own timer cannot know about. A restart costs a
 snapshot restore plus a replay of everything written since, so taking a
 snapshot first is the difference between a rollout measured in seconds and one
 measured in minutes. The operator detects it by comparing the live pod
-template's image and `kaus.sh/config-hash` annotation with the ones it is
+template's image and `wagon.sh/config-hash` annotation with the ones it is
 about to apply; scaling and steady-state passes are not rollouts and do not
 snapshot.
 
 A failed or slow snapshot never blocks the rollout. It is logged, counted in
-`kaus_operator_snapshot_failed_total`, and the apply goes ahead — otherwise a
+`wagon_operator_snapshot_failed_total`, and the apply goes ahead — otherwise a
 broken snapshot path could block the upgrade that fixes the snapshot path.
 
 The consequence: a cluster snapshotting perfectly well every five minutes can
 show a `lastSnapshot` from whenever it was last upgraded. **Do not alert on
-its age.** Making it mean "the last snapshot" needs kausd to expose that,
+its age.** Making it mean "the last snapshot" needs wagond to expose that,
 which is on the list at the bottom of this file.
 
 ## Leader election
 
-The operator holds a `coordination.k8s.io/v1` Lease named `kaus-operator` in
+The operator holds a `coordination.k8s.io/v1` Lease named `wagon-operator` in
 its own namespace, renewed every 5s with a 15s duration, and only the holder
 reconciles. `deploy/deployment.yaml` therefore runs two replicas with a
 rolling update strategy.
@@ -596,7 +596,7 @@ set it on more than one in-cluster replica.
 
 ## The operator's own health and metrics
 
-The operator serves on `:9090` (`--probe-addr`, `KAUS_OPERATOR_PROBE_ADDR`):
+The operator serves on `:9090` (`--probe-addr`, `WAGON_OPERATOR_PROBE_ADDR`):
 
 | Path | What it says |
 |---|---|
@@ -607,9 +607,9 @@ The operator serves on `:9090` (`--probe-addr`, `KAUS_OPERATOR_PROBE_ADDR`):
 `/readyz` is deliberately **not** gated on holding the Lease. A standby
 replica contending correctly is doing its job, and marking it NotReady for the
 life of the deployment would make a healthy pair look half-broken. Which
-replica is working is in the body and in `kaus_operator_leader`.
+replica is working is in the body and in `wagon_operator_leader`.
 
-The metrics, all `kaus_operator_`-prefixed:
+The metrics, all `wagon_operator_`-prefixed:
 
 | Metric | |
 |---|---|
@@ -618,20 +618,20 @@ The metrics, all `kaus_operator_`-prefixed:
 | `index_applied_total`, `index_created_total`, `index_refused_total` | the index pass. A rising `index_refused_total` is a schema conflict nobody has resolved |
 | `snapshot_triggered_total`, `snapshot_failed_total` | pre-rollout snapshots |
 | `failover_promoted_total` | shards whose leadership moved to a live copy |
-| `failover_refused_total` | promotions kausd refused, or that could not be attempted |
+| `failover_refused_total` | promotions wagond refused, or that could not be attempted |
 | `failover_blocked_total` | passes where failover was on and the operator deliberately did nothing. Rising means nobody is reading the `Failover` condition |
 | `leader` | 1 on the replica holding the Lease |
 | `up` | 1 once the controller has started |
 
 ## The CRD
 
-Group `kaus.sh`, version `v1alpha1`, kind `KausCluster`, namespaced,
-short name `kaus`, with a `status` subresource.
+Group `wagon.sh`, version `v1alpha1`, kind `WagonCluster`, namespaced,
+short name `wagon`, with a `status` subresource.
 
 ```yaml
 spec:
   replicas: 1                    # full copies. Not shards.
-  image: ghcr.io/kaus-search/kausd
+  image: ghcr.io/wagondb/wagond
   version: "1.7.0"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
@@ -647,14 +647,14 @@ spec:
     searchTimeoutMs: 5000        # --search-timeout-ms
     shutdownGraceMs: 5000        # --shutdown-grace-ms
     extraEnv: {}                 # raw env, applied last, wins.
-                                 # KAUS_PEERS here replaces the generated one
+                                 # WAGON_PEERS here replaces the generated one
   tls:                           # see "TLS" above
-    certSecret:                  # mounted at /etc/kaus-tls; pods serve HTTPS
-      name: kausd-tls
+    certSecret:                  # mounted at /etc/wagon-tls; pods serve HTTPS
+      name: wagond-tls
       certKey: tls.crt           # default
       keyKey: tls.key            # default
     caSecret:                    # or caConfigMap; name exactly one
-      name: kausd-tls
+      name: wagond-tls
       key: ca.crt                # default
     serverName: ""               # verify against this instead of the pod DNS
     insecureSkipVerify: false    # verify nothing. Not a default, ever.
@@ -701,17 +701,17 @@ status:
 `indices[].schema` is a JSON **string**, not an embedded object. Kubernetes
 requires structural schemas; an open-ended object would need
 `x-kubernetes-preserve-unknown-fields`, which turns validation off entirely. A
-string round-trips exactly and is validated by kausd when the schema is
+string round-trips exactly and is validated by wagond when the schema is
 actually applied.
 
 ## What the operator generates
 
-For a `KausCluster` named `demo` in namespace `search`:
+For a `WagonCluster` named `demo` in namespace `search`:
 
 | Object | Name | Notes |
 |---|---|---|
-| ConfigMap | `demo-config` | `kaus.env` (effective config, for humans), `snapshot.retain`, `index.<name>.json` per declared index |
-| ServiceAccount | `demo` | No RBAC; `automountServiceAccountToken: false`. kausd never calls the Kubernetes API |
+| ConfigMap | `demo-config` | `wagon.env` (effective config, for humans), `snapshot.retain`, `index.<name>.json` per declared index |
+| ServiceAccount | `demo` | No RBAC; `automountServiceAccountToken: false`. wagond never calls the Kubernetes API |
 | Service | `demo` | ClusterIP. Any ready replica answers any query |
 | Service | `demo-headless` | Per-pod DNS, `publishNotReadyAddresses: true` so a replaying replica is still reachable for `/metrics` |
 | StatefulSet | `demo` | `podManagementPolicy: Parallel`, one `volumeClaimTemplate` named `data` |
@@ -738,7 +738,7 @@ operator's own health and metrics" above.
 ```sh
 cd operator
 export PATH="$HOME/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR=/tmp/kaus-target-op
+export CARGO_TARGET_DIR=/tmp/wagon-target-op
 
 cargo build
 cargo test
@@ -749,7 +749,7 @@ Regenerate the CRD after any change to `src/crd.rs` — the file in `crds/` is
 generated, and CI should fail if it is stale:
 
 ```sh
-cargo run -- --emit-crd > crds/kausclusters.kaus.sh.yaml
+cargo run -- --emit-crd > crds/wagonclusters.wagon.sh.yaml
 git diff --exit-code crds/     # must be clean
 ```
 
@@ -762,7 +762,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/kaus-search/kaus-operator:1.7.0 operator/
+docker build -t ghcr.io/wagondb/wagon-operator:1.7.0 operator/
 ```
 
 ## Dependencies
@@ -793,16 +793,16 @@ one connection per request on purpose.
 - Kubernetes Events for the rest of the operator. Failover emits them;
   nothing else does, so `kubectl describe` still cannot tell you when an
   index conflict or an unreachable replica started.
-- Client certificates to kausd (mTLS). `spec.tls` says what the operator
+- Client certificates to wagond (mTLS). `spec.tls` says what the operator
   trusts about the *server*; there is no field for presenting a certificate
-  of its own, so a kausd configured to require one is not reachable.
+  of its own, so a wagond configured to require one is not reachable.
 - A validating webhook or CEL rules, so `replicas > 1` can be rejected outright
   while the shared log does not exist.
-- A way to read the newest snapshot out of kausd, so `status.lastSnapshot`
+- A way to read the newest snapshot out of wagond, so `status.lastSnapshot`
   can mean "the last snapshot" rather than "the last one the operator asked
   for". See "Snapshots" above.
 - Snapshot pruning, or an acknowledgement that `spec.snapshot.retain` is
-  kausd's job and the field belongs in `config`.
+  wagond's job and the field belongs in `config`.
 - Promotion of the *write-log* leader during a rollout, so writes do not fail
   while replica 0 restarts. `spec.failover` is not this: it moves shard
   leadership. The fencing exists in the engine; the controller that drives

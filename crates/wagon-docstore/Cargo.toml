@@ -1,0 +1,28 @@
+[package]
+name = "wagon-docstore"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned document store with compare-and-set and immediate reads."
+
+[dependencies]
+wagon-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+ahash.workspace = true
+bincode.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+# The memcost example must measure under the allocator the server runs, or it
+# reports the system allocator's retention as the store's cost.
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }

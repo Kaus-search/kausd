@@ -1,8 +1,8 @@
-//! The `KausCluster` custom resource.
+//! The `WagonCluster` custom resource.
 //!
-//! # What a KausCluster is
+//! # What a WagonCluster is
 //!
-//! A Kaus cluster is *n* full copies of the same data. There is no consensus
+//! A Wagon cluster is *n* full copies of the same data. There is no consensus
 //! protocol and no rebalancing: every replica replays the same ordered write
 //! log and holds everything, and `spec.replicas` is simply how many copies
 //! you want. The CRD has no shard count and no node list, because an index's
@@ -90,7 +90,7 @@ pub struct ReplicationSpec {
 }
 
 fn default_topic_prefix() -> String {
-    "kaus".to_string()
+    "wagon".to_string()
 }
 
 // Written out rather than derived. A derived `Default` gives `topic_prefix`
@@ -197,22 +197,22 @@ impl FailoverSpec {
     }
 }
 
-/// Desired state of a Kaus deployment.
+/// Desired state of a Wagon deployment.
 // clippy sees the repeated `type_ = ...` inside separate `printcolumn(...)`
 // groups as one attribute written twice. They are distinct columns.
 #[allow(clippy::duplicated_attributes)]
 #[derive(CustomResource, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
-    group = "kaus.sh",
+    group = "wagon.sh",
     version = "v1alpha1",
-    kind = "KausCluster",
-    plural = "kausclusters",
-    singular = "kauscluster",
-    shortname = "kaus",
+    kind = "WagonCluster",
+    plural = "wagonclusters",
+    singular = "wagoncluster",
+    shortname = "wagon",
     namespaced,
-    status = "KausClusterStatus",
+    status = "WagonClusterStatus",
     derive = "PartialEq",
-    doc = "A Kaus search deployment: N interchangeable full copies of one dataset.",
+    doc = "A Wagon search deployment: N interchangeable full copies of one dataset.",
     printcolumn(
         name = "Desired",
         type_ = "integer",
@@ -239,7 +239,7 @@ impl FailoverSpec {
     )
 )]
 #[serde(rename_all = "camelCase")]
-pub struct KausClusterSpec {
+pub struct WagonClusterSpec {
     /// Number of full copies to run. Scaling this is the *entire* scale-out
     /// story: a new replica restores the latest snapshot and replays the log.
     /// Nothing is moved off the existing replicas and nothing is rebalanced.
@@ -253,7 +253,7 @@ pub struct KausClusterSpec {
     #[serde(default = "default_image")]
     pub image: String,
 
-    /// Image tag, i.e. the kausd version to run.
+    /// Image tag, i.e. the wagond version to run.
     #[serde(default = "default_version")]
     pub version: String,
 
@@ -279,8 +279,8 @@ pub struct KausClusterSpec {
     #[serde(default)]
     pub replication: ReplicationSpec,
 
-    /// kausd runtime configuration. Rendered into a ConfigMap and consumed as
-    /// `KAUS_*` environment variables.
+    /// wagond runtime configuration. Rendered into a ConfigMap and consumed as
+    /// `WAGON_*` environment variables.
     #[serde(default)]
     pub config: ConfigSpec,
 
@@ -292,7 +292,7 @@ pub struct KausClusterSpec {
     /// created; one that already exists with the same schema is left alone.
     ///
     /// It will not change an index that exists with a *different* schema:
-    /// kausd refuses that with a 409, because the schema describes documents
+    /// wagond refuses that with a 409, because the schema describes documents
     /// that are already written, and the operator will not delete and
     /// recreate the index to force the change. The conflict appears as an
     /// `IndicesReconciled=False` condition and stays there until a human
@@ -315,8 +315,8 @@ pub struct KausClusterSpec {
 
     /// What the *operator's own client* trusts when the pods serve HTTPS.
     ///
-    /// This does not switch TLS on; `config.extraEnv` does, by giving kausd
-    /// `KAUS_TLS_CERT` and `KAUS_TLS_KEY`. It says what the operator should
+    /// This does not switch TLS on; `config.extraEnv` does, by giving wagond
+    /// `WAGON_TLS_CERT` and `WAGON_TLS_KEY`. It says what the operator should
     /// believe about the certificate it then meets.
     #[serde(default)]
     pub tls: TlsSpec,
@@ -330,7 +330,7 @@ fn default_replicas() -> i32 {
     1
 }
 fn default_image() -> String {
-    "ghcr.io/kaus-search/kausd".to_string()
+    "ghcr.io/wagondb/wagond".to_string()
 }
 fn default_version() -> String {
     "1.0.0".to_string()
@@ -365,7 +365,7 @@ impl Default for StorageSpec {
 }
 
 /// How often the writer commits, how often it snapshots, and how hard it
-/// fsyncs. These map one-for-one onto kausd's CLI flags.
+/// fsyncs. These map one-for-one onto wagond's CLI flags.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigSpec {
@@ -384,7 +384,7 @@ pub struct ConfigSpec {
     #[serde(default)]
     pub wal_sync: WalSync,
 
-    /// `--log-level`, e.g. `info` or `kaus_index=debug,info`.
+    /// `--log-level`, e.g. `info` or `wagon_index=debug,info`.
     #[serde(default = "default_log_level")]
     pub log_level: String,
 
@@ -406,20 +406,27 @@ pub struct ConfigSpec {
 
     /// Additional raw environment variables for the container. Escape hatch for
     /// flags this CRD does not model yet; they are set *after* the generated
-    /// `KAUS_*` variables, so they win.
+    /// `WAGON_*` variables, so they win.
     ///
     /// Values are literals and a StatefulSet has one pod template, so every
-    /// pod gets the same string. `KAUS_NODE_ID` is refused here above one
+    /// pod gets the same string. `WAGON_NODE_ID` is refused here above one
     /// replica for that reason: identical node ids make placement and
-    /// leadership meaningless. Leave it unset and kausd uses the pod name.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// leadership meaningless. Leave it unset and wagond uses the pod name.
+    ///
+    /// A `KAUS_*` name, from a manifest written before the rename, is read as
+    /// its `WAGON_*` one.
+    #[serde(
+        default,
+        deserialize_with = "current_env_names",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub extra_env: BTreeMap<String, String>,
 }
 
 impl ConfigSpec {
     /// Why this config cannot be deployed to `replicas` pods, if it cannot.
     ///
-    /// # Why `KAUS_NODE_ID` is the one variable that is refused
+    /// # Why `WAGON_NODE_ID` is the one variable that is refused
     ///
     /// A node id is not a label. It is what an index's `shard_nodes` names,
     /// what a replication push is addressed to, what a promotion records in
@@ -431,9 +438,9 @@ impl ConfigSpec {
     /// except wrong answers.
     ///
     /// The operator can prove this statically, which is why the check is
-    /// here and not in kausd: `extraEnv` holds literals, a StatefulSet has
+    /// here and not in wagond: `extraEnv` holds literals, a StatefulSet has
     /// one pod template, so a value set here *is* the same value on every
-    /// pod. kausd, by contrast, cannot know at startup that another process
+    /// pod. wagond, by contrast, cannot know at startup that another process
     /// somewhere shares its id without asking peers that may not be up yet —
     /// which would make booting depend on the cluster already being up.
     ///
@@ -444,14 +451,14 @@ impl ConfigSpec {
     /// never created with a borrowed id.
     pub fn problem(&self, replicas: i32) -> Option<String> {
         if replicas > 1 {
-            if let Some(id) = self.extra_env.get("KAUS_NODE_ID") {
+            if let Some(id) = self.extra_env.get("WAGON_NODE_ID") {
                 return Some(format!(
-                    "config.extraEnv sets KAUS_NODE_ID={id:?}, and a StatefulSet gives \
+                    "config.extraEnv sets WAGON_NODE_ID={id:?}, and a StatefulSet gives \
                      every pod the same template — so all {replicas} pods would call \
                      themselves {id:?}. A node id is what an index's shard_nodes names \
                      and what a promotion records, so duplicating it makes placement and \
                      leadership mean nothing, silently and with no symptom but wrong \
-                     answers. Remove it: kausd defaults its id to the hostname, which in \
+                     answers. Remove it: wagond defaults its id to the hostname, which in \
                      a StatefulSet is the pod name — unique per pod and the same after \
                      every restart, which is exactly what the id has to be"
                 ));
@@ -461,11 +468,31 @@ impl ConfigSpec {
     }
 }
 
+/// Every check on `extraEnv` looks for a `WAGON_*` name, so an override under
+/// the old one would lose to the generated variable without anybody saying so.
+fn current_env_names<'de, D>(d: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut env = BTreeMap::<String, String>::deserialize(d)?;
+    let old: Vec<String> = env
+        .keys()
+        .filter(|k| k.starts_with("KAUS_"))
+        .cloned()
+        .collect();
+    for name in old {
+        let value = env.remove(&name).expect("just listed");
+        env.entry(name.replacen("KAUS_", "WAGON_", 1))
+            .or_insert(value);
+    }
+    Ok(env)
+}
+
 fn default_commit_interval_ms() -> u64 {
     1000
 }
-/// Matches kausd's own default, so a KausCluster that says nothing about
-/// snapshots behaves exactly like `kausd` run by hand.
+/// Matches wagond's own default, so a WagonCluster that says nothing about
+/// snapshots behaves exactly like `wagond` run by hand.
 fn default_snapshot_interval_s() -> u64 {
     300
 }
@@ -557,7 +584,7 @@ pub struct IndexSpec {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotSpec {
-    /// Whether kausd writes periodic snapshots at all.
+    /// Whether wagond writes periodic snapshots at all.
     #[serde(default = "default_true")]
     pub enabled: bool,
 
@@ -568,7 +595,7 @@ pub struct SnapshotSpec {
 
     /// How many snapshots to keep.
     ///
-    /// v0.1: rendered into the config for kausd to act on. The operator does
+    /// v0.1: rendered into the config for wagond to act on. The operator does
     /// not prune snapshots itself.
     #[serde(default = "default_retain")]
     pub retain: u32,
@@ -629,7 +656,7 @@ fn default_topology_key() -> String {
 // An empty topologyKey is not a weaker rule. It is invalid: the StatefulSet
 // controller refuses to create the pod at all, with "topologyKey: Required
 // value: can not be empty". The StatefulSet appears, the PVC binds, and no
-// pod is ever created -- while the KausCluster sits in Progressing saying
+// pod is ever created -- while the WagonCluster sits in Progressing saying
 // "replicas are restoring a snapshot and replaying the write log", which is
 // a sentence about a pod that does not exist.
 //
@@ -646,13 +673,13 @@ impl Default for SchedulingSpec {
     }
 }
 
-/// What the operator's own HTTP client trusts when it dials a kausd pod over
+/// What the operator's own HTTP client trusts when it dials a wagond pod over
 /// HTTPS.
 ///
 /// # When any of this applies
 ///
 /// Only when the pods are actually serving TLS, which they do when
-/// `config.extraEnv` carries `KAUS_TLS_CERT` and `KAUS_TLS_KEY`. On a cluster
+/// `config.extraEnv` carries `WAGON_TLS_CERT` and `WAGON_TLS_KEY`. On a cluster
 /// without those, every field here is ignored and the operator speaks plain
 /// HTTP exactly as it always has. Setting these fields never turns TLS on.
 ///
@@ -667,18 +694,18 @@ impl Default for SchedulingSpec {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TlsSpec {
-    /// Mount this Secret into the kausd pods and point kausd at it, so the
+    /// Mount this Secret into the wagond pods and point wagond at it, so the
     /// pods actually serve HTTPS.
     ///
     /// This is the only way to get a certificate *into* a pod through this
     /// CRD: there is no general extra-volumes field, and `config.extraEnv`
-    /// can set `KAUS_TLS_CERT` to a path but cannot put a file there. A
+    /// can set `WAGON_TLS_CERT` to a path but cannot put a file there. A
     /// cert-manager Certificate's Secret has exactly the three keys this
     /// expects (`tls.crt`, `tls.key`, and `ca.crt` for `caSecret` above), so
     /// in the common case the same Secret is named twice and nothing else is
     /// needed.
     ///
-    /// Setting this renders `KAUS_TLS_CERT` and `KAUS_TLS_KEY` into the
+    /// Setting this renders `WAGON_TLS_CERT` and `WAGON_TLS_KEY` into the
     /// cluster's ConfigMap, which changes the hash stamped on the pod
     /// template — so turning TLS on rolls the pods, with the operator's usual
     /// snapshot first. `config.extraEnv` still wins if it sets either
@@ -686,13 +713,13 @@ pub struct TlsSpec {
     /// path is yours to get right.
     ///
     /// Rotation is the kubelet's: it refreshes the mounted files in place.
-    /// Whether kausd picks a new certificate up without a restart is kausd's
+    /// Whether wagond picks a new certificate up without a restart is wagond's
     /// question, not this field's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_secret: Option<ServingCertRef>,
 
     /// Trust the PEM CA bundle held in this Secret, in the same namespace as
-    /// the KausCluster.
+    /// the WagonCluster.
     ///
     /// This is the field `config.extraEnv` cannot replace: `extraEnv` is a
     /// `map<string,string>`, so it can hold a path but not a reference to the
@@ -736,7 +763,7 @@ pub struct TlsSpec {
 
     /// Accept **any** certificate from whatever answers on the pod's address:
     /// expired, self-signed, issued for a different name, or presented by
-    /// something that is not kausd at all.
+    /// something that is not wagond at all.
     ///
     /// This turns the connection into encryption without authentication. On a
     /// cluster network that means anything able to win a DNS race or occupy
@@ -752,12 +779,12 @@ pub struct TlsSpec {
     pub insecure_skip_verify: bool,
 }
 
-/// A Secret or ConfigMap in the KausCluster's namespace holding a PEM CA
+/// A Secret or ConfigMap in the WagonCluster's namespace holding a PEM CA
 /// bundle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CaBundleRef {
-    /// Object name. Same namespace as the KausCluster; there is deliberately
+    /// Object name. Same namespace as the WagonCluster; there is deliberately
     /// no cross-namespace form, because that is a privilege-escalation
     /// question dressed up as a convenience.
     pub name: String,
@@ -772,15 +799,15 @@ fn default_ca_key() -> String {
     "ca.crt".to_string()
 }
 
-/// A Secret holding the certificate and key the kausd pods serve HTTPS with.
+/// A Secret holding the certificate and key the wagond pods serve HTTPS with.
 ///
-/// Mounted read-only at `/etc/kaus/tls`, with the whole Secret present —
+/// Mounted read-only at `/etc/wagon/tls`, with the whole Secret present —
 /// which is deliberate, because a cert-manager Secret also carries `ca.crt`
 /// and a sidecar or an init container may want it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ServingCertRef {
-    /// Secret name, in the KausCluster's namespace.
+    /// Secret name, in the WagonCluster's namespace.
     pub name: String,
 
     /// Key holding the PEM certificate chain. Defaults to `tls.crt`, the
@@ -821,7 +848,7 @@ impl TlsSpec {
 /// Observed state. Written to the `status` subresource only.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct KausClusterStatus {
+pub struct WagonClusterStatus {
     /// Replicas the StatefulSet reports as existing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<i32>,
@@ -838,7 +865,7 @@ pub struct KausClusterStatus {
     /// Standard-shaped conditions: `Available`, `Progressing`,
     /// `ReplicationConfigured`, `IndicesReconciled`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conditions: Vec<KausCondition>,
+    pub conditions: Vec<WagonCondition>,
 
     /// `metadata.generation` of the spec this status describes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -846,7 +873,7 @@ pub struct KausClusterStatus {
 
     /// Last snapshot the operator knows about, RFC3339.
     ///
-    /// Read the name literally. kausd takes its own periodic snapshots on
+    /// Read the name literally. wagond takes its own periodic snapshots on
     /// `config.snapshotIntervalS` and tells nobody; there is no endpoint that
     /// reports the newest one. The only snapshots the operator hears about
     /// are the ones it asks for itself, which it does immediately before a
@@ -885,8 +912,8 @@ pub struct ShardLeadership {
     pub to: String,
     /// When the operator promoted it, RFC3339.
     pub at: String,
-    /// The leadership epoch kausd reported for the promotion. Absent when
-    /// kausd answered without one.
+    /// The leadership epoch wagond reported for the promotion. Absent when
+    /// wagond answered without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
 }
@@ -894,7 +921,7 @@ pub struct ShardLeadership {
 /// A status condition, shaped like `metav1.Condition`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct KausCondition {
+pub struct WagonCondition {
     /// e.g. `Available`.
     #[serde(rename = "type")]
     pub type_: String,
@@ -924,7 +951,7 @@ pub struct KausCondition {
 ///
 /// once per distinct format. The object is still created and everything
 /// works, which is exactly why this lasted: the only damage is that the
-/// first thing a stranger sees when installing Kaus is two warnings, and
+/// first thing a stranger sees when installing Wagon is two warnings, and
 /// anyone running `kubectl --warnings-as-errors`, or a GitOps controller
 /// that treats warnings as failures, is blocked outright.
 ///
@@ -965,33 +992,60 @@ fn kubernetes_integer_formats(node: &mut serde_json::Value) {
     }
 }
 
-/// The `KausCluster` CRD, as Kubernetes should receive it.
+/// The `WagonCluster` CRD, as Kubernetes should receive it.
 ///
 /// Everything that needs the CRD goes through here rather than calling
-/// `KausCluster::crd()` directly, so the format rewrite above cannot be
+/// `WagonCluster::crd()` directly, so the format rewrite above cannot be
 /// skipped by a new caller.
-pub fn kaus_cluster_crd() -> anyhow::Result<CustomResourceDefinition> {
+pub fn wagon_cluster_crd() -> anyhow::Result<CustomResourceDefinition> {
     use kube::CustomResourceExt;
-    let mut doc = serde_json::to_value(KausCluster::crd())
-        .map_err(|e| anyhow::anyhow!("converting the KausCluster CRD to JSON: {e}"))?;
+    let mut doc = serde_json::to_value(WagonCluster::crd())
+        .map_err(|e| anyhow::anyhow!("converting the WagonCluster CRD to JSON: {e}"))?;
     kubernetes_integer_formats(&mut doc);
     serde_json::from_value(doc)
-        .map_err(|e| anyhow::anyhow!("rebuilding the KausCluster CRD after the format fix: {e}"))
+        .map_err(|e| anyhow::anyhow!("rebuilding the WagonCluster CRD after the format fix: {e}"))
 }
 
 /// Render the CRD as a YAML document, for `--emit-crd`.
 pub fn crd_yaml() -> anyhow::Result<String> {
-    let crd = kaus_cluster_crd()?;
+    let crd = wagon_cluster_crd()?;
     let body = serde_saphyr::to_string(&crd)
-        .map_err(|e| anyhow::anyhow!("serialising KausCluster CRD to YAML: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("serialising WagonCluster CRD to YAML: {e}"))?;
     Ok(format!(
-        "# Generated by `kaus-operator --emit-crd`. Do not edit by hand.\n---\n{body}"
+        "# Generated by `wagon-operator --emit-crd`. Do not edit by hand.\n---\n{body}"
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_override_under_the_old_name_is_the_override() {
+        let cfg: ConfigSpec = serde_json::from_value(serde_json::json!({
+            "extraEnv": {
+                "KAUS_NODE_ID": "a",
+                "KAUS_ADDR": "old",
+                "WAGON_ADDR": "new",
+                "RUST_LOG": "info"
+            }
+        }))
+        .expect("parses");
+        let got: Vec<(&str, &str)> = cfg
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("RUST_LOG", "info"),
+                ("WAGON_ADDR", "new"),
+                ("WAGON_NODE_ID", "a")
+            ]
+        );
+        assert!(cfg.problem(2).is_some(), "a shared node id is refused");
+    }
     use kube::CustomResourceExt;
 
     /// Issue #48: the API server warns once per unrecognised format, so a
@@ -1064,7 +1118,7 @@ mod tests {
             node
         }
 
-        let raw = serde_json::to_value(KausCluster::crd()).expect("raw CRD to JSON");
+        let raw = serde_json::to_value(WagonCluster::crd()).expect("raw CRD to JSON");
         let mut unsigned = Vec::new();
         unsigned_paths(&raw, "", &mut unsigned);
         assert!(
@@ -1072,7 +1126,7 @@ mod tests {
             "no unsigned formats in the raw schema -- this test would pass vacuously"
         );
 
-        let fixed = serde_json::to_value(kaus_cluster_crd().expect("fixed CRD"))
+        let fixed = serde_json::to_value(wagon_cluster_crd().expect("fixed CRD"))
             .expect("fixed CRD to JSON");
         for path in &unsigned {
             let node = at(&fixed, path);
@@ -1122,10 +1176,10 @@ mod tests {
 
     #[test]
     fn crd_has_the_expected_identity() {
-        let crd = KausCluster::crd();
-        assert_eq!(crd.spec.group, "kaus.sh");
-        assert_eq!(crd.spec.names.kind, "KausCluster");
-        assert_eq!(crd.spec.names.plural, "kausclusters");
+        let crd = WagonCluster::crd();
+        assert_eq!(crd.spec.group, "wagon.sh");
+        assert_eq!(crd.spec.names.kind, "WagonCluster");
+        assert_eq!(crd.spec.names.plural, "wagonclusters");
         assert_eq!(crd.spec.versions.len(), 1);
         assert_eq!(crd.spec.versions[0].name, "v1alpha1");
         assert!(crd.spec.versions[0].subresources.is_some());
@@ -1133,7 +1187,7 @@ mod tests {
 
     #[test]
     fn defaults_round_trip() {
-        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        let spec: WagonClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(spec.replicas, 1);
         assert_eq!(spec.config.commit_interval_ms, 1000);
         assert_eq!(spec.config.wal_sync, WalSync::Interval);
@@ -1145,13 +1199,13 @@ mod tests {
     /// must never start happening because somebody upgraded it.
     #[test]
     fn failover_is_off_unless_asked_for() {
-        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        let spec: WagonClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!spec.failover.enabled);
         assert_eq!(spec.failover.grace_period_seconds, 120);
 
         // And a cluster that turns it on without saying more still gets the
         // full grace period rather than zero.
-        let asked: KausClusterSpec =
+        let asked: WagonClusterSpec =
             serde_json::from_value(serde_json::json!({"failover": {"enabled": true}})).unwrap();
         assert!(asked.failover.enabled);
         assert_eq!(asked.failover.grace_period_seconds, 120);
@@ -1176,14 +1230,14 @@ mod tests {
     #[test]
     fn crd_yaml_renders() {
         let yaml = crd_yaml().unwrap();
-        assert!(yaml.contains("kausclusters.kaus.sh"));
+        assert!(yaml.contains("wagonclusters.wagon.sh"));
     }
 
     /// Verification is on unless somebody writes down that it should not be.
     /// A `true` default here is the whole feature undone.
     #[test]
     fn certificate_verification_is_on_by_default() {
-        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
+        let spec: WagonClusterSpec = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!spec.tls.insecure_skip_verify);
         assert!(spec.tls.ca_secret.is_none());
         assert!(spec.tls.ca_config_map.is_none());
@@ -1209,11 +1263,11 @@ mod tests {
     /// ConfigMaps use, so naming only the object is the common case.
     #[test]
     fn a_ca_reference_defaults_to_the_conventional_key() {
-        let spec: KausClusterSpec =
-            serde_json::from_value(serde_json::json!({"tls": {"caSecret": {"name": "kausd-ca"}}}))
+        let spec: WagonClusterSpec =
+            serde_json::from_value(serde_json::json!({"tls": {"caSecret": {"name": "wagond-ca"}}}))
                 .unwrap();
         let reference = spec.tls.ca_secret.unwrap();
-        assert_eq!(reference.name, "kausd-ca");
+        assert_eq!(reference.name, "wagond-ca");
         assert_eq!(reference.key, "ca.crt");
     }
 
@@ -1222,7 +1276,7 @@ mod tests {
     /// check them.
     #[test]
     fn naming_two_places_for_the_ca_is_a_problem_not_a_preference() {
-        let spec: KausClusterSpec = serde_json::from_value(serde_json::json!({"tls": {
+        let spec: WagonClusterSpec = serde_json::from_value(serde_json::json!({"tls": {
             "caSecret": {"name": "a"},
             "caConfigMap": {"name": "b"},
         }}))
@@ -1237,16 +1291,16 @@ mod tests {
     #[test]
     /// Each example parses *and* brings the namespace it puts itself in.
     ///
-    /// This used to read the whole file as a single `KausCluster`, which is
+    /// This used to read the whole file as a single `WagonCluster`, which is
     /// why #49 survived: an example that created its own namespace could not
     /// have passed, so the only shape the test allowed was the broken one.
     /// Now it reads the documents in order and checks what actually matters,
     /// which is whether `kubectl apply -f` on an empty cluster would work.
     fn shipped_examples_parse_and_bring_their_namespace() {
         for file in [
-            "kauscluster-minimal.yaml",
-            "kauscluster-indices.yaml",
-            "kauscluster-tls.yaml",
+            "wagoncluster-minimal.yaml",
+            "wagoncluster-indices.yaml",
+            "wagoncluster-tls.yaml",
         ] {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/");
             let text = std::fs::read_to_string(format!("{path}{file}")).unwrap();
@@ -1275,7 +1329,7 @@ mod tests {
             assert_eq!(
                 docs.len(),
                 2,
-                "examples/{file}: expected a Namespace then a KausCluster, found {} documents",
+                "examples/{file}: expected a Namespace then a WagonCluster, found {} documents",
                 docs.len()
             );
             assert!(
@@ -1286,9 +1340,9 @@ mod tests {
 
             let cluster = docs
                 .iter()
-                .find(|d| d.contains("kind: KausCluster"))
-                .unwrap_or_else(|| panic!("examples/{file} has no KausCluster"));
-            let parsed: KausCluster = serde_saphyr::from_str(cluster)
+                .find(|d| d.contains("kind: WagonCluster"))
+                .unwrap_or_else(|| panic!("examples/{file} has no WagonCluster"));
+            let parsed: WagonCluster = serde_saphyr::from_str(cluster)
                 .unwrap_or_else(|e| panic!("examples/{file} does not parse: {e}"));
             assert!(parsed.spec.replicas >= 1, "examples/{file}");
         }

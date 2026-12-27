@@ -1,7 +1,7 @@
 // The example query library.
 //
 // Every entry is a `SearchRequest` built from the real query AST in
-// `kaus_core::query::Query`, and every entry is built against the *live*
+// `wagon_core::query::Query`, and every entry is built against the *live*
 // schema: the field names and the term values come from the index you are
 // looking at, so a one-click example returns hits instead of an empty table.
 //
@@ -463,6 +463,6 @@ export const ANALYZER_SAMPLES = [
   { label: 'Malayalam', text: 'തിരയൽ എഞ്ചിൻ എങ്ങനെ പ്രവർത്തിക്കുന്നു' },
   { label: 'Hindi', text: 'खोज इंजन कैसे काम करता है' },
   { label: 'English', text: 'How a search engine works' },
-  { label: 'Mixed', text: 'Kaus సెర్చ్ engine v0.1 — tokenises UAX #29' },
+  { label: 'Mixed', text: 'Wagon సెర్చ్ engine v0.1 — tokenises UAX #29' },
   { label: 'Punctuation', text: "e-mail: ops@example.com, 1,000 docs (99.9%)" },
 ];

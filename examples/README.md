@@ -29,7 +29,7 @@ Or by hand, which is better for poking at:
 
 ```
 # start a server on a scratch directory
-cargo run --release --bin kausd -- --data-dir /tmp/kaus-demo --addr 127.0.0.1:8080
+cargo run --release --bin wagond -- --data-dir /tmp/wagon-demo --addr 127.0.0.1:8080
 
 # create the index
 curl -XPUT localhost:8080/v1/indices/posts \
@@ -85,7 +85,7 @@ keeps one runaway post from owning the feed for ever; the exponential term
 halves a score roughly every four days.
 
 **10, the export**, uses scroll rather than a cursor, and the distinction
-matters. Kaus's `search_after` cursors are signed and are *refused* once the
+matters. Wagon's `search_after` cursors are signed and are *refused* once the
 index commits underneath them — deliberately, because the page boundaries they
 were issued against have stopped meaning anything. That is the right behaviour
 for a paging UI and the wrong one for a job walking a live index, which would
@@ -131,7 +131,7 @@ document, or a separate store you have to join against at query time.
 
 ## Coming from OpenSearch
 
-Every example above is in Kaus's own query language, on `/v1/indices/{index}`.
+Every example above is in Wagon's own query language, on `/v1/indices/{index}`.
 There is also an Elasticsearch-compatible endpoint — `/{index}/_search`,
 `/{index}/_bulk`, `/_search/scroll` — which takes the DSL your existing clients
 already send. Example 10 uses it, because scroll is where it matters most.

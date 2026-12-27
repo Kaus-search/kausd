@@ -1,6 +1,6 @@
 # Vector search: what is exact, what is approximate, and the numbers
 
-Kaus answers `knn` two ways and the clause does not change. A segment with an
+Wagon answers `knn` two ways and the clause does not change. A segment with an
 HNSW graph is searched approximately; a segment without one is scanned
 exhaustively and every neighbour it returns is the true nearest. Which one
 answered is in `explain`, and the recall the first costs against the second is
@@ -109,7 +109,7 @@ Both paths through the compiled clause, against the same index, on the same
 reader. k=10, 200 queries, cosine. Reproduce with:
 
 ```bash
-cargo test -p kaus-query --release --test knn_measure \
+cargo test -p wagon-query --release --test knn_measure \
     -- --ignored --nocapture --test-threads=1
 ```
 
@@ -166,7 +166,7 @@ centre: at 64 dimensions it is 0.58 of the centre, at 256 it is 1.15, and at
 768 it is 2.0. By 768 the "clustered" corpus has no clusters left in it and
 is indistinguishable from the uniform one, which is exactly what the two
 tables show. A corpus with no gradient is not a hard problem for a graph
-index, it is an impossible one, and reading those rows as "Kaus recalls 0.74
+index, it is an impossible one, and reading those rows as "Wagon recalls 0.74
 at 768 dimensions" would be reading them wrong.
 
 The fix is a corpus whose geometry does not change with the dimension —
@@ -216,14 +216,14 @@ way — see [the cost table](#what-it-cost-against-the-same-measurement-before-q
 
 ### The graph on its own
 
-`cargo test -p kaus-query --release --test hnsw_recall -- --ignored --nocapture`
+`cargo test -p wagon-query --release --test hnsw_recall -- --ignored --nocapture`
 measures the data structure without a segment, a fast field or a collector in
 the way. Those figures are close to the ones above, which is the useful thing
 to know about them: **the query path is not where the recall goes**.
 
 ## Quantisation: the graph holds `i8`
 
-[Issue #43](https://github.com/Kaus-search/kausd/issues/43) argued this from
+[Issue #43](https://github.com/wagondb/wagondb/issues/43) argued this from
 memory: a 768-dimension `f32` vector is 3 KB a document and 3 GB at a million
 documents, and the graph holds its own copy on top. The graph now stores one
 `i8` a dimension and one `f32` scale a vector instead.

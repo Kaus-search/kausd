@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kaus search engine</title>
+<title>Wagon search engine</title>
 <meta name="description" content="An Elasticsearch-compatible search engine in Rust. One binary, no JVM, a fifth of the memory, and security that costs 2% instead of a third.">
 <link rel="icon" href="img/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
-<meta property="og:title" content="Kaus search engine">
+<meta property="og:title" content="Wagon search engine">
 <meta property="og:description" content="Elasticsearch-compatible, one binary, no JVM. A fifth of the memory of OpenSearch on the same corpus.">
 <meta property="og:image" content="img/og-card.png">
 <meta property="og:type" content="website">
@@ -22,8 +22,8 @@
 <header class="nav">
   <div class="wrap nav-inner">
     <a class="brand" href="./">
-      <img src="img/kaus-mark.png" alt="" width="26" height="26">
-      <span>kausd</span>
+      <img src="img/wagon-mark.png" alt="" width="26" height="26">
+      <span>wagond</span>
     </a>
     <nav class="nav-links" aria-label="Sections">
       <a href="#why">Why</a>
@@ -33,8 +33,8 @@
       <a href="docs/">Docs</a>
     </nav>
     <div class="nav-right">
-      <a class="ver" href="https://github.com/Kaus-search/kausd/releases">v1.7.0</a>
-      <a class="btn btn-ghost" href="https://github.com/Kaus-search/kausd">GitHub</a>
+      <a class="ver" href="https://github.com/wagondb/wagondb/releases">v1.7.0</a>
+      <a class="btn btn-ghost" href="https://github.com/wagondb/wagondb">GitHub</a>
     </div>
   </div>
 </header>
@@ -47,7 +47,7 @@
       <p class="eyebrow">Search engine &middot; Rust &middot; Apache-2.0</p>
       <h1>The search engine that stops costing you <span class="grad">a JVM</span>.</h1>
       <p class="lede">
-        Kaus speaks the Elasticsearch HTTP API, so your queries and clients move
+        Wagon speaks the Elasticsearch HTTP API, so your queries and clients move
         across mostly unchanged. It runs as one binary with no heap to size and
         no collector to pause it &mdash; and on the same corpus it holds
         <strong>about a fifth of the memory</strong> OpenSearch does.
@@ -81,14 +81,14 @@ curl -XPOST localhost:8080/products/_search \
     <p class="eyebrow">Benchmarks</p>
     <h2>Measured, not claimed</h2>
     <p class="sub">
-      Same corpus, same machine (Apple M5, 10 cores, 16 shards), Kaus against a
+      Same corpus, same machine (Apple M5, 10 cores, 16 shards), Wagon against a
       real OpenSearch. The suite that produces these runs in CI and compares 60
       query shapes for agreement, not just speed.
     </p>
     <div class="tiles">
       <div class="tile">
         <div class="tile-n">0.5 <span>GB</span></div>
-        <div class="tile-l">Kaus memory</div>
+        <div class="tile-l">Wagon memory</div>
         <div class="tile-c">OpenSearch: 2.5 GB</div>
       </div>
       <div class="tile">
@@ -117,14 +117,14 @@ curl -XPOST localhost:8080/products/_search \
         <tbody>
           <tr><td>OpenSearch, open</td><td>57,736</td><td>6,441</td><td>5.0 ms</td><td>13.0 ms</td><td>2,565 MB</td></tr>
           <tr><td>OpenSearch, secured</td><td>42,441</td><td>4,581</td><td>6.8 ms</td><td>20.3 ms</td><td>2,608 MB</td></tr>
-          <tr><td>Kaus, open</td><td>42,572</td><td>9,483</td><td>3.4 ms</td><td>8.3 ms</td><td>551 MB</td></tr>
-          <tr class="hi"><td>Kaus, secured</td><td>41,627</td><td>9,027</td><td>3.7 ms</td><td>8.9 ms</td><td>509 MB</td></tr>
+          <tr><td>Wagon, open</td><td>42,572</td><td>9,483</td><td>3.4 ms</td><td>8.3 ms</td><td>551 MB</td></tr>
+          <tr class="hi"><td>Wagon, secured</td><td>41,627</td><td>9,027</td><td>3.7 ms</td><td>8.9 ms</td><td>509 MB</td></tr>
         </tbody>
       </table>
     </div>
     <p class="fine" style="margin-top:1.5rem">
-      OpenSearch indexes faster than Kaus with both left open, by a quarter.
-      That is not a rounding error and it is not in a footnote. <strong>It is a shard-count effect, and it goes the other way at one shard</strong>: Kaus indexes 59,355/s against OpenSearch's 31,183/s there, and falls to 42,556/s at sixteen while OpenSearch stays flat. Kaus commits each shard durably to make its documents visible; OpenSearch separates those two jobs, so its indexing does not care how many shards you asked for. That is <a href="https://github.com/Kaus-search/kausd/issues/33">the largest known gap</a>. Kaus can now separate them too — <code>--index-sync on-demand</code>, which makes its indexing flat across shard counts as well — but it is <strong>off by default and the table above was measured without it</strong>, because the fall is 27% on the laptop these figures come from and under 6% on a Linux server, and a default that changes how a server reaches the disk wants a number from a server.
+      OpenSearch indexes faster than Wagon with both left open, by a quarter.
+      That is not a rounding error and it is not in a footnote. <strong>It is a shard-count effect, and it goes the other way at one shard</strong>: Wagon indexes 59,355/s against OpenSearch's 31,183/s there, and falls to 42,556/s at sixteen while OpenSearch stays flat. Wagon commits each shard durably to make its documents visible; OpenSearch separates those two jobs, so its indexing does not care how many shards you asked for. That is <a href="https://github.com/wagondb/wagondb/issues/33">the largest known gap</a>. Wagon can now separate them too — <code>--index-sync on-demand</code>, which makes its indexing flat across shard counts as well — but it is <strong>off by default and the table above was measured without it</strong>, because the fall is 27% on the laptop these figures come from and under 6% on a Linux server, and a default that changes how a server reaches the disk wants a number from a server.
       <a href="docs/comparison-results.html">Full results and how to reproduce them</a>.
     </p>
   </div>
@@ -167,7 +167,7 @@ curl -XPOST localhost:8080/products/_search \
           two percent of throughput, against a quarter to a third for the
           OpenSearch security plugin.
         </p>
-        <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/SECURITY.md">What is there, and what is not</a>
+        <a class="more" href="https://github.com/wagondb/wagondb/blob/main/SECURITY.md">What is there, and what is not</a>
       </article>
       <article class="card">
         <span class="card-n"><b>04</b> / 06</span>
@@ -176,16 +176,16 @@ curl -XPOST localhost:8080/products/_search \
           Elasticsearch merges each shard's already-truncated <code>terms</code>
           result and reports the damage as
           <code>doc_count_error_upper_bound</code>; <code>shard_size</code>
-          shrinks it but never removes it. Kaus merges the shards' uncut results
+          shrinks it but never removes it. Wagon merges the shards' uncut results
           and truncates once, so there is no error term and nothing to tune.
         </p>
-        <a class="more" href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md#aggregations">How the merge works</a>
+        <a class="more" href="https://github.com/wagondb/wagondb/blob/main/FEATURES.md#aggregations">How the merge works</a>
       </article>
       <article class="card">
         <span class="card-n"><b>05</b> / 06</span>
         <h3>One binary to operate</h3>
         <p>
-          <code>kausd</code> to run it, <code>kausctl</code> to drive it. Sharding,
+          <code>wagond</code> to run it, <code>wagonctl</code> to drive it. Sharding,
           replication, snapshots to object storage, a Kubernetes operator and a
           Prometheus endpoint, without a separate coordinator, a master election
           or a JVM to keep fed.
@@ -279,7 +279,7 @@ curl -XPOST localhost:8080/products/_search \
       <a class="card" href="architecture/versus.html">
         <span class="card-n"><b>09</b> / 09</span>
         <h3>Versus OpenSearch</h3>
-        <p>What is genuinely different, and what OpenSearch still does that Kaus does not.</p>
+        <p>What is genuinely different, and what OpenSearch still does that Wagon does not.</p>
       </a>
     </div>
     <a class="more" href="architecture/">All nine pages</a>
@@ -293,27 +293,27 @@ curl -XPOST localhost:8080/products/_search \
     <div class="starts">
       <div class="start">
         <h3>Docker</h3>
-<pre><code>git clone https://github.com/Kaus-search/kausd
-cd kausd &amp;&amp; docker compose up</code></pre>
-        <p>Brings up <code>kausd</code> on :8080 with a demo corpus and a dashboard.</p>
+<pre><code>git clone https://github.com/wagondb/wagondb
+cd wagond &amp;&amp; docker compose up</code></pre>
+        <p>Brings up <code>wagond</code> on :8080 with a demo corpus and a dashboard.</p>
       </div>
       <div class="start">
         <h3>A released binary</h3>
-<pre><code>curl -L https://github.com/Kaus-search/kausd\
+<pre><code>curl -L https://github.com/wagondb/wagondb\
 /releases/latest/download/\
-kaus-1.7.0-aarch64-apple-darwin.tar.gz | tar xz
-./kausd --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
+wagon-1.7.0-aarch64-apple-darwin.tar.gz | tar xz
+./wagond --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
         <p>Checksums are published with every release.</p>
       </div>
       <div class="start">
         <h3>Kubernetes</h3>
-<pre><code>kubectl apply -f https://github.com/Kaus-search/kausd\
+<pre><code>kubectl apply -f https://github.com/wagondb/wagondb\
 /releases/latest/download/operator.yaml
-kubectl apply -f https://github.com/Kaus-search/kausd\
-/releases/latest/download/kauscluster-minimal.yaml
-kubectl -n search get kauscluster,sts,svc</code></pre>
+kubectl apply -f https://github.com/wagondb/wagondb\
+/releases/latest/download/wagoncluster-minimal.yaml
+kubectl -n search get wagoncluster,sts,svc</code></pre>
         <p>The first line installs the controller only &mdash; it creates no cluster, so on its own
-        it leaves nothing to call. The second applies a <code>KausCluster</code>, which is what
+        it leaves nothing to call. The second applies a <code>WagonCluster</code>, which is what
         produces the StatefulSet and its two Services; it brings its own <code>search</code>
         namespace. The operator promotes a copy when a leader's pod goes, using etcd to decide
         safely.</p>
@@ -321,7 +321,7 @@ kubectl -n search get kauscluster,sts,svc</code></pre>
     </div>
     <p class="fine" style="margin-top:1.6rem">
       Official clients for TypeScript, Python and Ruby live in
-      <a href="https://github.com/Kaus-search/kaus-clients">Kaus-search/kaus-clients</a>.
+      <a href="https://github.com/wagondb/wagon-clients">wagondb/wagon-clients</a>.
     </p>
   </div>
 </section>
@@ -338,7 +338,7 @@ kubectl -n search get kauscluster,sts,svc</code></pre>
           On Kubernetes the operator promotes a copy when a node goes, and the
           API server is what makes that safe: it is the majority that decides
           a pod is gone, and a <code>Lease</code> keeps one operator deciding
-          at a time. Without that consensus Kaus will not promote on its own,
+          at a time. Without that consensus Wagon will not promote on its own,
           because a replica that started taking writes it could not check
           would be a second leader. There, a dead leader's shards wait for
           you. Nothing rebalances for disk or load in either case.
@@ -381,14 +381,14 @@ kubectl -n search get kauscluster,sts,svc</code></pre>
 
 <footer class="foot">
   <div class="wrap foot-inner">
-    <img src="img/kaus-lockup.png" alt="Kaus" height="26">
+    <img src="img/wagon-lockup.png" alt="Wagon" height="26">
     <nav class="foot-links" aria-label="Project links">
       <a href="architecture/">Architecture</a>
       <a href="docs/">Docs</a>
-      <a href="https://github.com/Kaus-search/kausd">Source</a>
-      <a href="https://github.com/Kaus-search/kausd/blob/main/FEATURES.md">Features</a>
-      <a href="https://github.com/Kaus-search/kausd/blob/main/CHANGELOG.md">Changelog</a>
-      <a href="https://github.com/Kaus-search/kausd/issues">Issues</a>
+      <a href="https://github.com/wagondb/wagondb">Source</a>
+      <a href="https://github.com/wagondb/wagondb/blob/main/FEATURES.md">Features</a>
+      <a href="https://github.com/wagondb/wagondb/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/wagondb/wagondb/issues">Issues</a>
     </nav>
     <p class="foot-fine">Apache-2.0 &middot; v1.7.0 &middot; Rust and Tantivy</p>
   </div>

@@ -2,7 +2,7 @@
 //!
 //! # Why the operator may do this when the engine may not
 //!
-//! Kaus refuses to promote a copy on its own, and `docs/replication.md` says
+//! Wagon refuses to promote a copy on its own, and `docs/replication.md` says
 //! why: a replica that started accepting writes because it could not reach
 //! the leader would be a second leader, and two leaders diverge. Deciding
 //! safely which of them leads needs agreement among a majority of nodes, and
@@ -16,7 +16,7 @@
 //! The same API server is also the thing that *says* a pod is gone, so the
 //! input to the decision and the mutual exclusion on acting come from the
 //! same consensus. That is the whole of the argument, and it is why this
-//! module exists here and not in the engine. Outside Kubernetes, Kaus still
+//! module exists here and not in the engine. Outside Kubernetes, Wagon still
 //! has no automatic promotion, and nothing here changes that.
 //!
 //! # What it will not do
@@ -28,7 +28,7 @@
 //! blocks the entire pass, with a reason. A late promotion costs a writer
 //! some errors. A wrong one costs a cluster its writes.
 //!
-//! It also never sends `force`. A 409 from kausd means the engine can still
+//! It also never sends `force`. A 409 from wagond means the engine can still
 //! reach the leader the operator believed was gone, and the engine is closer
 //! to the question than the operator is.
 
@@ -39,7 +39,7 @@ use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::jiff::Timestamp;
 
 use crate::crd::{IndexSpec, ShardLeadership};
-use crate::kausd::{LivePlacement, Placement};
+use crate::wagond::{LivePlacement, Placement};
 
 /// What the operator knows about one pod, reduced to the facts a promotion
 /// turns on.
@@ -261,7 +261,7 @@ pub fn plan(
             if !by_name.contains_key(node) {
                 return Plan::blocked(format!(
                     "index {} places a shard on node {node:?}, which is not a pod of this \
-                     cluster. A kausd node's id is its pod name, so either the placement \
+                     cluster. A wagond node's id is its pod name, so either the placement \
                      names a node that no longer exists or it names something this operator \
                      does not manage. Nothing will be promoted until the two agree.",
                     index.index
@@ -373,7 +373,7 @@ fn effective_placement(index: &IndexPlacement) -> Result<Option<Placement>, Stri
         (Some(declared), Some(live)) => {
             if let Some(why) = disagreement(declared, live) {
                 return Err(format!(
-                    "the declared placement of index {} and the one kausd is running do not \
+                    "the declared placement of index {} and the one wagond is running do not \
                      agree: {why}. The operator will not move leadership on a placement it \
                      cannot verify — reconcile the two first.",
                     index.index
@@ -399,7 +399,7 @@ fn effective_placement(index: &IndexPlacement) -> Result<Option<Placement>, Stri
 fn disagreement(declared: &Placement, live: &Placement) -> Option<String> {
     if declared.shards() != live.shards() {
         return Some(format!(
-            "the schema declares {} shard(s) and kausd is running {}",
+            "the schema declares {} shard(s) and wagond is running {}",
             declared.shards(),
             live.shards()
         ));
@@ -481,7 +481,7 @@ pub fn declared_placement(index: &str, schema: &str) -> Result<Option<Placement>
         })
 }
 
-/// Something worth putting on the `KausCluster` as a Kubernetes Event.
+/// Something worth putting on the `WagonCluster` as a Kubernetes Event.
 ///
 /// The wording lives here rather than in the controller because it is part
 /// of the decision: whoever changes what the operator does to a cluster's
@@ -502,7 +502,7 @@ pub struct Report {
     pub blocked: Option<String>,
     /// Shards whose leadership moved, for `status.shardLeaders`.
     pub promoted: Vec<ShardLeadership>,
-    /// Promotions kausd refused, in its own words. A 409 is the important
+    /// Promotions wagond refused, in its own words. A 409 is the important
     /// one: the engine can still reach the leader we thought was gone.
     pub refused: Vec<String>,
     /// Promotions we could not even ask for.
@@ -531,7 +531,7 @@ impl Report {
 /// listener instead of cluster DNS.
 pub async fn execute<F>(plan: &Plan, address: F, now: &str) -> Report
 where
-    F: Fn(&str) -> crate::kausd::Node,
+    F: Fn(&str) -> crate::wagond::Node,
 {
     let mut report = Report::default();
 
@@ -563,7 +563,7 @@ where
     for promotion in &plan.promotions {
         let node = address(&promotion.to);
         match node.promote(&promotion.index, promotion.shard).await {
-            Ok(crate::kausd::Promoted::Done(response)) => {
+            Ok(crate::wagond::Promoted::Done(response)) => {
                 let promoted = response
                     .promoted
                     .iter()
@@ -597,7 +597,7 @@ where
                 }
 
                 // Both remaining answers mean the same thing afterwards:
-                // `to` leads this shard. A skip is how kausd reports a shard
+                // `to` leads this shard. A skip is how wagond reports a shard
                 // this node already led, which is what makes the call safe
                 // to repeat — and repeat it must, because the pass that
                 // promoted may have died before writing the status.
@@ -637,7 +637,7 @@ where
                     },
                 });
             }
-            Ok(crate::kausd::Promoted::Refused { status, message }) => {
+            Ok(crate::wagond::Promoted::Refused { status, message }) => {
                 let line = format!(
                     "{} shard {}: {} refused to take over from {} ({status}): {message}",
                     promotion.index, promotion.shard, promotion.to, promotion.from
@@ -652,7 +652,7 @@ where
                     action: "Promote",
                     note: if status == 409 {
                         format!(
-                            "{line}. kausd can still reach the current leader, so promoting \
+                            "{line}. wagond can still reach the current leader, so promoting \
                              here would make a second one. The operator will not override \
                              that and does not send force; if the leader really is gone, \
                              promote by hand once you are sure."
@@ -694,7 +694,7 @@ where
 /// not come back", which is a refusal to act rather than an empty cluster.
 ///
 /// The order below is the order of increasing commitment: parse what the CRD
-/// says, work out who is alive, ask kausd what it is running, and only then
+/// says, work out who is alive, ask wagond what it is running, and only then
 /// decide. A step that cannot answer stops the pass with a reason rather than
 /// letting the next one guess.
 pub async fn run<F>(
@@ -706,7 +706,7 @@ pub async fn run<F>(
     address: F,
 ) -> Report
 where
-    F: Fn(&str) -> crate::kausd::Node,
+    F: Fn(&str) -> crate::wagond::Node,
 {
     let stamp = now.to_string();
 
@@ -736,10 +736,10 @@ where
         }
     };
 
-    // What kausd is actually running, which is the thing a promotion would act
+    // What wagond is actually running, which is the thing a promotion would act
     // on. Asked of any serving replica; they all read the same schema files, so
     // a replica that answers is a replica whose view is current.
-    let serving: Vec<crate::kausd::Node> = facts
+    let serving: Vec<crate::wagond::Node> = facts
         .iter()
         .filter(|p| p.ready && !p.deleting)
         .map(|p| address(&p.name))
@@ -1234,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_kausd_does_not_have_yet_is_skipped_not_blocked() {
+    fn an_index_wagond_does_not_have_yet_is_skipped_not_blocked() {
         let index = IndexPlacement {
             index: "posts".into(),
             declared: Some(Placement::Replicated(vec![vec![
@@ -1312,13 +1312,13 @@ mod tests {
 
     // ------------------------------------------------------------ carrying out
 
-    fn address_of(stub: &crate::kausd::Node) -> impl Fn(&str) -> crate::kausd::Node + '_ {
+    fn address_of(stub: &crate::wagond::Node) -> impl Fn(&str) -> crate::wagond::Node + '_ {
         move |_node| stub.clone()
     }
 
     #[tokio::test]
     async fn carrying_out_a_promotion_records_it_and_announces_it() {
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/_cluster/promote",
             hyper::StatusCode::OK,
             r#"{"promoted":[{"index":"posts","shard":0,"epoch":4}],"skipped":[]}"#,
@@ -1359,7 +1359,7 @@ mod tests {
     /// quietly stops watching.
     #[tokio::test]
     async fn an_answer_that_does_not_mention_the_shard_is_not_a_promotion() {
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/_cluster/promote",
             hyper::StatusCode::OK,
             r#"{"promoted":[{"index":"orders","shard":0,"epoch":2}],"skipped":[]}"#,
@@ -1382,12 +1382,12 @@ mod tests {
         assert!(report.unhealthy());
     }
 
-    /// The repeat of a promotion whose status write never landed. kausd
+    /// The repeat of a promotion whose status write never landed. wagond
     /// skips it, and the operator takes the skip as "you lead it" — which
     /// is the only reading that converges.
     #[tokio::test]
     async fn a_skip_still_records_who_leads() {
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/_cluster/promote",
             hyper::StatusCode::OK,
             r#"{"promoted":[],"skipped":[{"index":"posts","shard":0,"reason":"this node already leads shard 0"}]}"#,
@@ -1413,7 +1413,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_is_announced_as_a_warning_and_never_forced() {
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/_cluster/promote",
             hyper::StatusCode::CONFLICT,
             r#"{"error":{"type":"conflict","message":"the current leader demo-0 is reachable"}}"#,
@@ -1445,7 +1445,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_blocked_plan_sends_nothing_at_all() {
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/_cluster/promote",
             hyper::StatusCode::OK,
             r#"{"promoted":[],"skipped":[]}"#,
@@ -1484,7 +1484,7 @@ mod tests {
         // Nothing listens on port 1, and a refused connection is instant.
         let report = execute(
             &plan,
-            |_| crate::kausd::Node {
+            |_| crate::wagond::Node {
                 host: "127.0.0.1".into(),
                 port: 1,
                 tls: None,
@@ -1623,7 +1623,7 @@ mod tests {
     // --------------------------------------------------------- the whole pass
 
     /// The mirrored placement above, as the CRD declares it and as a stub
-    /// kausd answers `GET /v1/indices/posts`.
+    /// wagond answers `GET /v1/indices/posts`.
     const MIRRORED_SCHEMA: &str =
         r#"{"fields":[],"shard_nodes":[["demo-0","demo-1"],["demo-1","demo-0"]]}"#;
 
@@ -1635,8 +1635,8 @@ mod tests {
     }
 
     /// A stub that answers the placement lookup and, if asked, a promotion.
-    async fn engine(promote: &'static str) -> crate::kausd::tests::Stub {
-        crate::kausd::tests::stub(vec![
+    async fn engine(promote: &'static str) -> crate::wagond::tests::Stub {
+        crate::wagond::tests::stub(vec![
             (
                 "/v1/indices/posts",
                 hyper::StatusCode::OK,
@@ -1791,7 +1791,7 @@ mod tests {
     #[tokio::test]
     async fn a_placement_nobody_will_confirm_blocks_the_pass() {
         // A stub that 500s the lookup: reachable, unhelpful.
-        let s = crate::kausd::tests::stub(vec![(
+        let s = crate::wagond::tests::stub(vec![(
             "/v1/indices/posts",
             hyper::StatusCode::INTERNAL_SERVER_ERROR,
             r#"{"error":{"type":"internal","message":"index lock poisoned"}}"#,
