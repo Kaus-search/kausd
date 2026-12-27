@@ -12,6 +12,7 @@ pub mod event;
 pub mod former_name;
 pub mod fsutil;
 pub mod limits;
+pub mod names;
 pub mod query;
 pub mod schema;
 pub mod search;

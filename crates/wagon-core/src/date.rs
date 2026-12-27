@@ -46,14 +46,15 @@ pub struct IsoInstant {
 }
 
 impl IsoInstant {
-    /// The last millisecond it covers: `2024-01-31` ends a millisecond before
-    /// February begins, and `2024` a millisecond before 2025 does.
+    /// The last millisecond of the day, hour, minute or second it names.
+    ///
+    /// A month or a year alone is its first day here and not all of it, which
+    /// is how Elasticsearch and OpenSearch fill in a date: `"lte": "2024"`
+    /// ends with 1 January.
     pub fn local_end_ms(&self) -> i64 {
         let at = self.local_ms;
         let next = match self.precision {
-            Precision::Year => add_months(at, 12),
-            Precision::Month => add_months(at, 1),
-            Precision::Day => at + MS_DAY,
+            Precision::Year | Precision::Month | Precision::Day => at + MS_DAY,
             Precision::Hour => at + 3_600_000,
             Precision::Minute => at + 60_000,
             Precision::Second => at + 1000,
@@ -231,6 +232,29 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// An instant as OpenSearch writes one, `2024-01-31T00:00:00.000Z`, on a clock
+/// `offset_ms` ahead of UTC.
+pub fn format_iso(ms: i64, offset_ms: i64) -> String {
+    let local = ms.saturating_add(offset_ms);
+    let (days, of_day) = (local.div_euclid(MS_DAY), local.rem_euclid(MS_DAY));
+    let (y, m, d) = civil_from_days(days);
+    let (minutes, seconds) = (of_day / 60_000, of_day % 60_000);
+    let zone = match offset_ms / 60_000 {
+        0 => "Z".to_string(),
+        ahead => {
+            let sign = if ahead < 0 { '-' } else { '+' };
+            format!("{sign}{:02}:{:02}", ahead.abs() / 60, ahead.abs() % 60)
+        }
+    };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}{zone}",
+        minutes / 60,
+        minutes % 60,
+        seconds / 1000,
+        seconds % 1000
+    )
 }
 
 /// A unit whose length depends on when it is.
@@ -447,6 +471,18 @@ mod tests {
             offset_ms: i64::MIN,
         };
         assert!(far.check().is_err());
+    }
+
+    #[test]
+    fn an_instant_is_written_the_way_it_is_read() {
+        for (text, offset_ms) in [
+            ("2024-02-29T23:59:58.007Z", 0),
+            ("1969-12-31T00:00:00.000Z", 0),
+            ("2024-01-01T00:00:00.000+05:30", 19_800_000),
+            ("2024-01-01T12:34:56.000-03:30", -12_600_000),
+        ] {
+            assert_eq!(format_iso(at(text), offset_ms), text);
+        }
     }
 
     #[test]

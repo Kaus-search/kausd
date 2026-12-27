@@ -7,7 +7,7 @@ use wagon_core::query::{Query, ScoreMode};
 use wagon_core::search::{Aggregation, SearchRequest, SortKey};
 use wagon_core::{Result, WagonError};
 
-use crate::query::{translate_query_at, Ctx};
+use crate::query::{boost_wrap, translate_query_at, Ctx};
 
 fn bad(msg: impl Into<String>) -> WagonError {
     WagonError::Query(msg.into())
@@ -438,6 +438,9 @@ pub fn parse_duration_ms(s: &str) -> Result<u64> {
 }
 
 /// Elasticsearch's `sort`: a string, an object, or a list of either.
+///
+/// A document without the field comes last whichever way the sort goes, which
+/// is not what `/v1` does: there it is the smallest value there is.
 fn translate_sort(v: Option<&Value>) -> Result<Vec<SortKey>> {
     let Some(v) = v else { return Ok(Vec::new()) };
     let items: Vec<&Value> = match v {
@@ -451,29 +454,20 @@ fn translate_sort(v: Option<&Value>) -> Result<Vec<SortKey>> {
                 field: f.clone(),
                 desc: false,
                 expr: None,
-                missing_last: false,
+                missing_last: true,
             }),
             Value::Object(o) => {
                 for (field, spec) in o {
                     let desc = match spec {
                         Value::String(s) => s.eq_ignore_ascii_case("desc"),
                         Value::Object(so) => {
-                            // `order` is the only key read here, so every
-                            // other one was being dropped in silence. Two of
-                            // Elasticsearch's change which documents come
-                            // back first -- `missing` decides where an absent
-                            // value sorts, `mode` which value of a multi-value
-                            // field is compared -- and accepting them while
-                            // ignoring them answers a different question from
-                            // the one asked, in the same order-sensitive shape
-                            // that makes it hard to notice.
                             for key in so.keys() {
-                                if key != "order" {
+                                if key != "order" && key != "missing" {
                                     return Err(bad(format!(
                                         "sort on `{field}` has no `{key}`. Wagon reads `order` \
-                                         and nothing else: `missing` and `mode` would change \
-                                         which documents come first, so they are refused \
-                                         rather than accepted and ignored"
+                                         and `missing`: `mode` would change which documents \
+                                         come first, so it is refused rather than accepted \
+                                         and ignored"
                                     )));
                                 }
                             }
@@ -486,11 +480,21 @@ fn translate_sort(v: Option<&Value>) -> Result<Vec<SortKey>> {
                             return Err(bad(format!("cannot read sort direction from {other}")))
                         }
                     };
+                    let missing = spec.get("missing").and_then(Value::as_str);
+                    if spec.get("missing").is_some()
+                        && missing != Some("_last")
+                        && (missing != Some("_first") || desc)
+                    {
+                        return Err(bad(format!(
+                            "sort on `{field}`: Wagon puts documents without the field last, \
+                             or first in an ascending sort with `\"missing\": \"_first\"`"
+                        )));
+                    }
                     out.push(SortKey {
                         field: field.clone(),
                         desc,
                         expr: None,
-                        missing_last: false,
+                        missing_last: missing != Some("_first"),
                     });
                 }
             }
@@ -786,6 +790,15 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                      it takes one"
                 )));
             }
+            if let Some(f) = body.get("interval").and_then(Value::as_f64) {
+                // Cut to a whole number it would answer with other buckets.
+                if f.fract() != 0.0 {
+                    return Err(bad(format!(
+                        "aggregation `{name}` has an `interval` of {f}; Wagon's buckets are \
+                         a whole number wide"
+                    )));
+                }
+            }
             let interval_ms = match body.get("fixed_interval").and_then(Value::as_str) {
                 Some(spec) => parse_fixed_interval(spec)?,
                 None if calendar.is_some() => 0,
@@ -828,14 +841,27 @@ fn translate_agg(name: &str, spec: &Value, ctx: &Ctx) -> Result<Aggregation> {
                 .get("ranges")
                 .and_then(Value::as_array)
                 .ok_or_else(|| bad(format!("range aggregation `{name}` needs `ranges`")))?;
-            let ranges = ranges
+            let mut ranges: Vec<_> = ranges
                 .iter()
-                .map(|r| wagon_core::search::RangeBucket {
-                    key: r.get("key").and_then(Value::as_str).map(str::to_string),
-                    from: r.get("from").and_then(Value::as_f64),
-                    to: r.get("to").and_then(Value::as_f64),
+                .map(|r| {
+                    let from = r.get("from").and_then(Value::as_f64);
+                    let to = r.get("to").and_then(Value::as_f64);
+                    // `5.0-20.5`: a client may look its bucket up by this.
+                    let side = |v: Option<f64>| v.map_or("*".to_string(), |v| format!("{v:?}"));
+                    let key = r.get("key").and_then(Value::as_str).map(str::to_string);
+                    wagon_core::search::RangeBucket {
+                        key: key.or_else(|| Some(format!("{}-{}", side(from), side(to)))),
+                        from,
+                        to,
+                    }
                 })
                 .collect();
+            // In order of where they start, whatever order they were asked in.
+            ranges.sort_by(|a, b| {
+                let low = |r: &wagon_core::search::RangeBucket| r.from.unwrap_or(f64::NEG_INFINITY);
+                let high = |r: &wagon_core::search::RangeBucket| r.to.unwrap_or(f64::INFINITY);
+                low(a).total_cmp(&low(b)).then(high(a).total_cmp(&high(b)))
+            });
             Ok(Aggregation::Range {
                 field: field(body)?,
                 ranges,
@@ -938,16 +964,26 @@ pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
     };
     crate::query::only_keys(kind, body, known)?;
 
-    let inner = match body.get("query") {
-        Some(q) => translate_query_at(q, ctx)?,
-        None => Query::MatchAll,
-    };
     let number = |key: &str| match body.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_f64()
             .map(Some)
             .ok_or_else(|| bad(format!("`{key}` must be a number, found {v}"))),
+    };
+
+    let boost = number("boost")?.map_or(1.0, |b| b as f32);
+    let inner_ctx = if is_function_score {
+        ctx.inside(Some(boost))
+    } else {
+        Ctx {
+            outer_boost: 1.0,
+            ..ctx.clone()
+        }
+    };
+    let inner = match body.get("query") {
+        Some(q) => translate_query_at(q, &inner_ctx)?,
+        None => Query::MatchAll,
     };
 
     let (expr, mode) = if is_function_score {
@@ -1017,19 +1053,40 @@ pub fn script_score(kind: &str, body: &Value, ctx: &Ctx) -> Result<Query> {
         )
     };
 
-    let q = Query::ScriptScore {
-        query: Box::new(inner),
-        expr,
-        mode,
-        min_score: number("min_score")?.map(|f| f as f32),
-    };
-    Ok(match number("boost")? {
-        Some(boost) if boost != 1.0 => Query::Boost {
-            query: Box::new(q),
-            boost: boost as f32,
+    let min_score = number("min_score")?.map(|f| f as f32);
+    // Where the score is only multiplied, it is all the same whether a boost
+    // comes before or after. Elsewhere a `function_score` starts from the
+    // boosted score, a boost of a clause around it included, which is then taken
+    // back off here because that clause applies it.
+    let after = !is_function_score
+        || (mode == ScoreMode::Multiply && min_score.is_none() && !expr.contains("score()"))
+        || ctx.outer_boost == 0.0;
+    if !after {
+        return Ok(boost_wrap(
+            Query::ScriptScore {
+                query: Box::new(boost_wrap(inner, Some(ctx.outer_boost * boost))),
+                expr,
+                mode,
+                min_score,
+            },
+            Some(1.0 / ctx.outer_boost),
+        ));
+    }
+    // The bar is for the boosted score, and is held up against the plain one.
+    let min_score = min_score.map(|min| match ctx.outer_boost * boost {
+        0.0 if min > 0.0 => f32::MAX,
+        0.0 => 0.0,
+        by => min / by,
+    });
+    Ok(boost_wrap(
+        Query::ScriptScore {
+            query: Box::new(inner),
+            expr,
+            mode,
+            min_score,
         },
-        _ => q,
-    })
+        Some(boost),
+    ))
 }
 
 /// A `calendar_interval`: one of a unit, by its name or as `1M`.
@@ -1693,11 +1750,11 @@ mod search_tests {
 
     #[test]
     fn a_sort_parameter_that_would_be_ignored_is_refused() {
-        // `missing` decides where an absent value sorts and `mode` which
-        // value of a multi-value field is compared. Wagon reads neither, and
-        // accepting them would answer a different question in the same
-        // order-sensitive shape -- which is hard to spot in a result list.
-        for key in ["missing", "mode", "unmapped_type", "numeric_type"] {
+        // `mode` says which value of a multi-value field is compared. Wagon
+        // does not read it, and accepting it would answer a different question
+        // in the same order-sensitive shape -- which is hard to spot in a
+        // result list.
+        for key in ["mode", "unmapped_type", "numeric_type"] {
             let body = serde_json::json!({"sort": [{"n": {"order": "desc", key: "_first"}}]});
             let err = translate_search("books", &body).unwrap_err().to_string();
             assert!(

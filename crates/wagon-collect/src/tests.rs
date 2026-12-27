@@ -783,7 +783,7 @@ fn terms_aggregation_honours_size_with_a_deterministic_cut() {
     );
     assert_eq!(
         aggs["top"],
-        json!({"buckets": [{"key": "x", "doc_count": 3}]})
+        json!({"buckets": [{"key": "x", "doc_count": 3}], "sum_other_doc_count": 4})
     );
 }
 

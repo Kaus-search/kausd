@@ -120,6 +120,22 @@ jobs:
           done
           /tmp/clients/bin/python scripts/check-clients.py http://127.0.0.1:8082
           kill %1
+      # What a search should answer is not a matter of opinion here: a real
+      # OpenSearch is asked the same. New searches every time, and the seed is
+      # printed. With several shards only Wagon has them, because it scores the
+      # same from any number.
+      - name: the same answers as OpenSearch
+        run: |
+          set -euo pipefail
+          docker run -d --name opensearch -p 127.0.0.1:9200:9200 \
+            -e discovery.type=single-node -e DISABLE_INSTALL_DEMO_CONFIG=true \
+            -e cluster.routing.allocation.disk.threshold_enabled=false \
+            -e DISABLE_SECURITY_PLUGIN=true -e OPENSEARCH_JAVA_OPTS='-Xms1g -Xmx1g' \
+            opensearchproject/opensearch:2.17.1
+          python3 scripts/compare-opensearch.py --searches 3000 --seed 1
+          python3 scripts/compare-opensearch.py --searches 3000
+          python3 scripts/compare-opensearch.py --searches 3000 --shards 3
+          docker rm -f opensearch
       # The dashboard has no build step and so nothing that would notice it
       # breaking. Ten bugs were reported against it at once, all of them pages
       # that rendered cleanly and said something untrue.

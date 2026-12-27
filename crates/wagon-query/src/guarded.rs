@@ -1,5 +1,11 @@
-//! Clauses that are never asked to go backwards.
+//! Clauses as Tantivy can be trusted with them: never asked to go backwards, and
+//! never left out of the score.
 //!
+//! **The score.** Tantivy drops a clause that every document of a segment
+//! matches from among the others, which is quicker, and drops the 1 it is worth
+//! with it. A document's score then depended on which others its segment held.
+//!
+//! **Going backwards.**
 //! A document set only moves forwards: a `seek` to a document before the one it
 //! is on is against its contract, and a debug build of Tantivy stops on it. Two
 //! places in Tantivy do it all the same. `explain` seeks a clause to the
@@ -11,7 +17,7 @@
 //! is asked about says where it is and stays there. But no debug build could
 //! answer such a request, and so none could be used to look for real faults.
 
-use tantivy::query::{EnableScoring, Explanation, Query, Scorer, TermQuery, Weight};
+use tantivy::query::{AllScorer, EnableScoring, Explanation, Query, Scorer, TermQuery, Weight};
 use tantivy::{DocAddress, DocId, DocSet, Score, Searcher, SegmentReader, TantivyError, Term};
 
 /// `query` as a clause among others, which may not match the document that is
@@ -85,7 +91,9 @@ impl Clone for Guarded {
 
 impl Query for Guarded {
     fn weight(&self, enable_scoring: EnableScoring<'_>) -> tantivy::Result<Box<dyn Weight>> {
+        let scoring = matches!(enable_scoring, EnableScoring::Enabled { .. });
         Ok(Box::new(GuardedWeight {
+            scoring,
             weight: self.query.weight(enable_scoring)?,
             excluded: self.excluded,
         }))
@@ -98,6 +106,7 @@ impl Query for Guarded {
 
 struct GuardedWeight {
     weight: Box<dyn Weight>,
+    scoring: bool,
     excluded: bool,
 }
 
@@ -106,7 +115,8 @@ impl Weight for GuardedWeight {
         let scorer = self.weight.scorer(reader, boost)?;
         // Handed on as it is where it can be: Tantivy looks at what kind of
         // scorer it was given to find the fast way through several of them.
-        Ok(if self.excluded {
+        let counts = self.scoring && scorer.is::<AllScorer>();
+        Ok(if self.excluded || counts {
             Box::new(Forwards(scorer))
         } else {
             scorer

@@ -919,7 +919,7 @@ pub fn aggregate(
                 // engine: two values that floor together are one document.
                 let starts: BTreeSet<i64> = numbers_of(d, field)
                     .into_iter()
-                    .map(|v| cut.start(v as i64))
+                    .map(|v| cut.start(v.floor() as i64))
                     .collect();
                 for at in starts {
                     grouped.entry(at).or_default().push((*d, *s));
@@ -965,13 +965,14 @@ pub fn aggregate(
             let mut buckets: Vec<_> = grouped.into_iter().collect();
             // Count descending, key ascending, matching the real engine.
             buckets.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+            let other = buckets.iter().skip(*size).map(|b| b.1.len() as u64).sum();
             buckets.truncate(*size);
             let mut out = Vec::with_capacity(buckets.len());
             for (key, members) in buckets {
                 let bucket = serde_json::json!({"key": key, "doc_count": members.len()});
                 out.push(with_sub_aggs(bucket, aggs, &members, matcher)?);
             }
-            serde_json::json!({ "buckets": out })
+            wagon_collect::aggs::terms_answer(out, other)
         }
         Aggregation::Range {
             field,

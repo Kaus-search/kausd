@@ -946,7 +946,7 @@ fn fuzziness_takes_the_tiers_it_is_given() {
         other => panic!("{other:?}"),
     };
     assert_eq!(of(json!("AUTO:3,6")), Fuzziness::Auto { low: 3, high: 6 });
-    assert_eq!(of(json!("auto")), Fuzziness::default());
+    assert_eq!(of(json!("auto")), Fuzziness::Auto { low: 3, high: 6 });
     assert_eq!(of(json!("2")), Fuzziness::Exact(2));
     assert_eq!(of(json!(1.0)), Fuzziness::Exact(1));
 }
@@ -956,6 +956,7 @@ fn date_bounds(clause: serde_json::Value) -> [Option<i64>; 4] {
     let ctx = super::query::Ctx {
         now_ms: NOW,
         dates: vec!["at".into()],
+        ..Default::default()
     };
     let ms = |v: Option<wagon_core::Value>| v.map(|v| v.as_i64().expect("milliseconds"));
     match super::query::translate_query_at(&clause, &ctx) {
@@ -969,7 +970,7 @@ fn date_bounds(clause: serde_json::Value) -> [Option<i64>; 4] {
 /// `"lte": "2024-01-31"` stopped at the first millisecond of the 31st, and so
 /// left the day out.
 #[test]
-fn a_date_that_leaves_something_out_is_all_of_what_it_names() {
+fn a_date_without_a_time_is_that_whole_day() {
     let at = |s| wagon_core::date::parse_iso_millis(s).unwrap();
     let range = |bounds: serde_json::Value| date_bounds(json!({"range": {"at": bounds}}));
     let day = [at("2024-01-31"), at("2024-02-01")];
@@ -977,9 +978,11 @@ fn a_date_that_leaves_something_out_is_all_of_what_it_names() {
         range(json!({"gte": "2024-01-31", "lte": "2024-01-31"})),
         [Some(day[0]), None, Some(day[1] - 1), None]
     );
+    // Without a day too, it is the first one.
+    let first = at("2024-01-01");
     assert_eq!(
         range(json!({"gt": "2024-01", "lt": "2024"})),
-        [None, Some(day[1] - 1), None, Some(at("2024-01-01"))]
+        [None, Some(first + 86_399_999), None, Some(first)]
     );
     // Written out in full, it is that millisecond.
     assert_eq!(

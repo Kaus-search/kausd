@@ -75,10 +75,10 @@ pub fn search(index: &str, resp: &SearchResponse) -> Value {
 
 /// Add the fields Elasticsearch puts on a bucketed result and Wagon does not.
 ///
-/// `doc_count_error_upper_bound` and `sum_other_doc_count` exist because
-/// Elasticsearch gathers terms from many shards and may miss some. Wagon is one
-/// machine and counts every document it holds, so both are genuinely zero --
-/// this is not a stub, it is the true value.
+/// `doc_count_error_upper_bound` exists because Elasticsearch takes only the top
+/// terms of each shard and may miss some. Wagon merges all of them, so it is
+/// genuinely zero. `sum_other_doc_count` is there already where `size` cut any
+/// buckets off.
 fn agg(result: &Value) -> Value {
     let Some(obj) = result.as_object() else {
         return result.clone();
@@ -96,7 +96,7 @@ fn agg(result: &Value) -> Value {
             .unwrap_or(false);
         if !keyed_by_range {
             out.insert("doc_count_error_upper_bound".into(), json!(0));
-            out.insert("sum_other_doc_count".into(), json!(0));
+            out.entry("sum_other_doc_count").or_insert(json!(0));
         }
     }
     match out.get_mut("buckets") {
@@ -119,7 +119,7 @@ fn agg(result: &Value) -> Value {
 }
 
 /// Give each `min`, `max`, `avg` and `sum` in a response the `value` that a
-/// client reads it from.
+/// client reads it from, and each date or boolean bucket its `key_as_string`.
 ///
 /// The engine answers all four with one `stats`, and only the request says
 /// which number was asked for. The rest of the `stats` stays, for callers who
@@ -145,6 +145,27 @@ fn metric_values_in(answers: &mut Value, request: &Value) {
         for metric in ["min", "max", "avg", "sum"] {
             if spec.get(metric).is_some() {
                 answer["value"] = answer[metric].clone();
+            }
+        }
+        if let Some(buckets) = answer.get_mut("buckets").and_then(Value::as_array_mut) {
+            let zone = spec
+                .get("date_histogram")
+                .map(|h| h.get("time_zone").and_then(Value::as_str));
+            for bucket in buckets {
+                let written = match (&bucket["key"], zone) {
+                    (Value::Bool(b), _) => {
+                        let written = b.to_string();
+                        bucket["key"] = json!(u8::from(*b));
+                        written
+                    }
+                    (Value::Number(ms), Some(zone)) => {
+                        // The request was answered, so its zone was read once.
+                        let offset = zone.map_or(Ok(0), crate::search::fixed_offset);
+                        wagon_core::date::format_iso(ms.as_i64().unwrap_or(0), offset.unwrap_or(0))
+                    }
+                    _ => continue,
+                };
+                bucket["key_as_string"] = json!(written);
             }
         }
         match answer.get_mut("buckets") {

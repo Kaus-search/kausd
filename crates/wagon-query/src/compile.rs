@@ -58,8 +58,16 @@ pub fn compile(query: &Query, ctx: &QueryCtx) -> Result<Box<dyn TQuery>> {
                 let term = Term::from_field_text(target.field, &s.to_lowercase());
                 return Ok(Box::new(TermQuery::new(term, record_option(def))));
             }
+            if fraction(def, value).is_some() {
+                return Ok(Box::new(EmptyQuery));
+            }
             let term = term_for(handle, def, value)?;
-            Ok(Box::new(TermQuery::new(term, record_option(def))))
+            let query = Box::new(TermQuery::new(term, record_option(def)));
+            // How rare a number is says nothing about how well it matches.
+            Ok(match def.ftype {
+                FieldType::Text { .. } | FieldType::Keyword { .. } | FieldType::Bool => query,
+                _ => Box::new(ConstScoreQuery::new(query, 1.0)),
+            })
         }
 
         Query::Terms { field, values } => compile_terms(ctx, field, values),
@@ -329,10 +337,9 @@ fn record_option(def: &FieldDef) -> IndexRecordOption {
 
 /// `terms`.
 ///
-/// An empty list matches nothing — not everything. Short lists become a
-/// disjunction of term queries, which scores. Lists longer than
-/// [`TERMS_BITMAP_THRESHOLD`] become a [`TermsBitmapQuery`], which is a constant
-/// score membership test; see that module for why.
+/// An empty list matches nothing — not everything. Every document found scores
+/// 1, as in OpenSearch: short lists are a disjunction of term queries, and
+/// those longer than [`TERMS_BITMAP_THRESHOLD`] a [`TermsBitmapQuery`].
 fn compile_terms(ctx: &QueryCtx, field: &str, values: &[Value]) -> Result<Box<dyn TQuery>> {
     if values.is_empty() {
         return Ok(Box::new(EmptyQuery));
@@ -340,7 +347,9 @@ fn compile_terms(ctx: &QueryCtx, field: &str, values: &[Value]) -> Result<Box<dy
     let (handle, def) = ctx.resolve(field)?;
     let mut terms = Vec::with_capacity(values.len());
     for value in values {
-        terms.push(term_for(handle, def, value)?);
+        if fraction(def, value).is_none() {
+            terms.push(term_for(handle, def, value)?);
+        }
     }
     if terms.len() > TERMS_BITMAP_THRESHOLD {
         return Ok(Box::new(TermsBitmapQuery::new(handle, terms)));
@@ -350,7 +359,24 @@ fn compile_terms(ctx: &QueryCtx, field: &str, values: &[Value]) -> Result<Box<dy
         .into_iter()
         .map(|term| Box::new(TermQuery::new(term, option)) as Box<dyn TQuery>)
         .collect();
-    Ok(Box::new(BooleanQuery::union(clauses)))
+    Ok(Box::new(ConstScoreQuery::new(
+        Box::new(BooleanQuery::union(clauses)),
+        1.0,
+    )))
+}
+
+/// A number with a fractional part, asked of a field of whole ones. No document
+/// holds it, and it must not be cut down to one that some do.
+fn fraction(def: &FieldDef, value: &Value) -> Option<f64> {
+    if !matches!(def.ftype, FieldType::I64 | FieldType::U64) {
+        return None;
+    }
+    let number = match value {
+        Value::F64(f) => *f,
+        Value::Str(s) => s.trim().parse().ok()?,
+        _ => return None,
+    };
+    (number.is_finite() && number.fract() != 0.0).then_some(number)
 }
 
 /// `range` on numeric, date and keyword fields.
@@ -396,12 +422,18 @@ fn compile_range(
         )),
         _ => term_for(handle, def, v),
     };
+    // Between two whole numbers: the next one up is the first that is over it,
+    // and the next one down the last that is under it.
+    let up = |v: &Value| fraction(def, v).map(|f| bound(&Value::F64(f.ceil())));
+    let down = |v: &Value| fraction(def, v).map(|f| bound(&Value::F64(f.floor())));
     let lower = match (gte, gt) {
+        (Some(v), _) | (_, Some(v)) if up(v).is_some() => Bound::Included(up(v).unwrap()?),
         (Some(v), _) => Bound::Included(bound(v)?),
         (_, Some(v)) => Bound::Excluded(bound(v)?),
         _ => Bound::Unbounded,
     };
     let upper = match (lte, lt) {
+        (Some(v), _) | (_, Some(v)) if down(v).is_some() => Bound::Included(down(v).unwrap()?),
         (Some(v), _) => Bound::Included(bound(v)?),
         (_, Some(v)) => Bound::Excluded(bound(v)?),
         _ => Bound::Unbounded,
@@ -550,15 +582,21 @@ fn compile_bool(
     }
     let mut clauses: Vec<(Occur, Box<dyn TQuery>)> =
         Vec::with_capacity(must.len() + should.len() + filter.len() + must_not.len() + 1);
+    let alone = must.len() + should.len() + filter.len() + must_not.len() == 1;
+    let scoring = |q: &Query| -> Result<Box<dyn TQuery>> {
+        let inner = compile(q, ctx)?;
+        // The quickest answer to one clause is its own.
+        Ok(if alone { inner } else { clause(inner) })
+    };
     for q in must {
-        clauses.push((Occur::Must, compile(q, ctx)?));
+        clauses.push((Occur::Must, scoring(q)?));
     }
     for q in filter {
         let inner = compile(q, ctx)?;
         clauses.push((Occur::Must, Box::new(ConstScoreQuery::new(inner, 0.0))));
     }
     for q in should {
-        clauses.push((Occur::Should, clause(compile(q, ctx)?)));
+        clauses.push((Occur::Should, scoring(q)?));
     }
     for q in must_not {
         clauses.push((Occur::MustNot, excluded(compile(q, ctx)?)));
@@ -566,7 +604,10 @@ fn compile_bool(
     // A bool made only of must_not clauses needs something positive to subtract
     // from, otherwise there is nothing to iterate.
     if must.is_empty() && should.is_empty() && filter.is_empty() {
-        clauses.push((Occur::Must, Box::new(AllQuery)));
+        clauses.push((
+            Occur::Must,
+            Box::new(ConstScoreQuery::new(Box::new(AllQuery), 0.0)),
+        ));
     }
     match minimum_should_match {
         None => Ok(Box::new(BooleanQuery::new(clauses))),

@@ -1031,6 +1031,7 @@ pub(crate) fn project(
     exclude: &[String],
     schema: &wagon_core::schema::IndexSchema,
 ) -> BTreeMap<String, Value> {
+    use wagon_core::names::covers;
     let id_field = schema.id_field.as_str();
     let id = Value::Str(doc.id.to_string());
     let mut out: BTreeMap<String, Value> = if source.is_empty() {
@@ -1038,20 +1039,15 @@ pub(crate) fn project(
         out.insert(id_field.to_string(), id);
         out
     } else {
-        source
-            .iter()
-            .filter_map(|f| {
-                if f == id_field {
-                    Some((f.clone(), id.clone()))
-                } else {
-                    doc.fields.get(f).map(|v| (f.clone(), v.clone()))
-                }
-            })
+        std::iter::once((id_field, &id))
+            .chain(doc.fields.iter().map(|(k, v)| (k.as_str(), v)))
+            .filter(|(k, _)| source.iter().any(|f| covers(f, k)))
+            .map(|(k, v)| (k.to_string(), v.clone()))
             .collect()
     };
     // `excludes` is applied after `includes`, as in Elasticsearch, so a field
     // named in both is left out.
-    out.retain(|k, _| !exclude.iter().any(|e| e == k));
+    out.retain(|k, _| !exclude.iter().any(|e| covers(e, k)));
     out.retain(|k, _| k == id_field || !schema.fields.iter().any(|f| &f.name == k && !f.stored));
     out
 }

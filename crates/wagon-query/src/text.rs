@@ -309,7 +309,7 @@ fn expand_patterns(ctx: &QueryCtx, fields: &[FieldBoost]) -> Result<Vec<FieldBoo
         }
         let before = out.len();
         for def in &ctx.schema.fields {
-            if glob_match(&fb.field, &def.name)
+            if wagon_core::names::glob(&fb.field, &def.name)
                 && matches!(def.ftype, wagon_core::FieldType::Text { .. })
                 && !out.iter().any(|existing| existing.field == def.name)
             {
@@ -329,32 +329,6 @@ fn expand_patterns(ctx: &QueryCtx, fields: &[FieldBoost]) -> Result<Vec<FieldBoo
         }
     }
     Ok(out)
-}
-
-/// `*` matches any run of characters, including none. Nothing else is special.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if !name.starts_with(first) {
-        return false;
-    }
-    let mut rest = &name[first.len()..];
-    let parts: Vec<&str> = parts.collect();
-    for (i, part) in parts.iter().enumerate() {
-        let last = i + 1 == parts.len();
-        if last {
-            // The final literal must sit at the very end, or the pattern ended
-            // in `*` and anything may follow.
-            return part.is_empty() || rest.ends_with(part);
-        }
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    true
 }
 
 /// `multi_match`: one query per field, combined across fields.

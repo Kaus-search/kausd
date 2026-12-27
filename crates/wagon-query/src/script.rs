@@ -287,12 +287,15 @@ impl Weight for ScriptWeight {
     fn scorer(&self, reader: &SegmentReader, boost: Score) -> tantivy::Result<Box<dyn Scorer>> {
         // Once per segment, not once per document.
         let segment = self.segment(reader)?;
-        let inner = self.inner.scorer(reader, boost)?;
+        // The boost is on what the expression makes of the inner score. Handed
+        // to the inner query it would be lost wherever that score is replaced.
+        let inner = self.inner.scorer(reader, 1.0)?;
         Ok(Box::new(ScriptScorer::new(
             inner,
             segment,
             self.expr.clone(),
             self.role,
+            boost,
         )))
     }
 
@@ -450,6 +453,7 @@ struct ScriptScorer {
     segment: SegmentEval,
     expr: Expr,
     role: ScriptRole,
+    boost: Score,
     current: Score,
 }
 
@@ -459,12 +463,14 @@ impl ScriptScorer {
         segment: SegmentEval,
         expr: Expr,
         role: ScriptRole,
+        boost: Score,
     ) -> ScriptScorer {
         let mut scorer = ScriptScorer {
             inner,
             segment,
             expr,
             role,
+            boost,
             current: 0.0,
         };
         scorer.settle();
@@ -542,6 +548,6 @@ impl DocSet for ScriptScorer {
 
 impl Scorer for ScriptScorer {
     fn score(&mut self) -> Score {
-        self.current
+        self.current * self.boost
     }
 }

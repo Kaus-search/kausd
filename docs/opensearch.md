@@ -423,7 +423,9 @@ mean the whole hour, which is what they mean in Elasticsearch.
 **Part of a date** — on a `date` field, `"2024-01-31"` is that whole day. As a
 `lte` or in a `gt` it stands for the day's last millisecond, as a `gte` or `lt`
 for its first, and a `term` finds everything in between. `"2024-01"` and
-`"2024"` are a month and a year in the same way.
+`"2024"` are the first day of the month and of the year, as they are in
+OpenSearch: for all of 2024 write `"gte": "2024", "lt": "2025"`, or
+`"lte": "2024||/y"`.
 
 **Wildcard field names** — `"fields": ["*.analyzed"]` is expanded against the
 schema when the query is compiled, because that is where the field list is
@@ -605,9 +607,29 @@ make the answer wrong: `adjust_pure_negative`, `rewrite`, `fuzzy_rewrite`,
 `max_expansions`, `cutoff_frequency`, `lenient` and
 `auto_generate_synonyms_phrase_query`. The rewrites and
 limits trade completeness for speed, and Wagon always finds every match. `_name` is accepted and noted:
-`matched_queries` is not returned. `sort` reads `order` and nothing else — `missing` and `mode`
-would change which documents come first, so they are refused rather than
-accepted and ignored.
+`matched_queries` is not returned. `sort` reads `order` and `missing`, where
+`_last` is the default and `_first` goes with an ascending sort. `mode` and any
+other `missing` would change which documents come first, so they are refused
+rather than accepted and ignored.
+
+## Checked against OpenSearch itself
+
+CI starts an OpenSearch and asks both the same few thousand random searches with
+[`scripts/compare-opensearch.py`](../scripts/compare-opensearch.py): queries,
+sorts, aggregations and scores. The answers have to be the same. What it knows
+to be different, and leaves out:
+
+- **Every match of a `fuzzy`, a `match` with `fuzziness` or a
+  `match_phrase_prefix` scores the same.** The same documents are found, but the
+  exact word does not come before a misspelt one. Put a plain `match` beside it
+  in a `should` to have that.
+- A phrase with `slop` finds the same documents, and scores them by a formula
+  that is close to OpenSearch's without being equal to it.
+- Highlighting marks the words that were typed. It marks those of a phrase also
+  where they stand outside it, and leaves out what a `prefix`, `wildcard` or
+  `regexp` found and the words of a `filter`.
+- Percentiles are estimates in both, and over few documents the two estimates
+  are not equal.
 
 ## Which client to use
 
