@@ -81,6 +81,7 @@ fn open(streaming: Option<&str>) -> Fixture {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         })
         .expect("create index");
     Fixture { engine, _dir: dir }
@@ -354,6 +355,7 @@ fn a_streaming_key_that_cannot_work_is_refused_at_create() {
         shards: 1,
         routing_field: None,
         shard_nodes: None,
+        placement_version: 0,
     };
 
     let err = engine

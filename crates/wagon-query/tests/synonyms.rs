@@ -50,6 +50,7 @@ fn schema(analyzers: Vec<AnalyzerDef>, analyzer: &str) -> IndexSchema {
         shards: 1,
         routing_field: None,
         shard_nodes: None,
+        placement_version: 0,
     }
 }
 

@@ -136,6 +136,7 @@ pub fn translate(name: &str, id_field: &str, body: &Value) -> Result<Translation
             // So a translated index is local, and spreading it across nodes is
             // a separate, deliberate decision.
             shard_nodes: None,
+            placement_version: 0,
         },
         unsupported,
         approximations,

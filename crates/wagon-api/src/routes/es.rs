@@ -1862,8 +1862,7 @@ async fn declare_missing_fields(
             }
         }
         if !additions.is_empty() {
-            let engine = state.engine.clone();
-            blocking(move || engine.add_fields(&index, additions)).await?;
+            crate::replicate::add_fields(state, headers, &index, additions, true).await?;
         }
     }
     Ok(())
@@ -2417,11 +2416,8 @@ async fn as_write(
     if let Some(obj) = op.doc.as_ref().and_then(|d| d.as_object()) {
         let missing = wagon_es::dynamic::missing_fields(&schema, obj)?;
         if !missing.is_empty() {
-            let engine = state.engine.clone();
-            let target = index.to_string();
-            let add = missing.clone();
-            blocking(move || engine.add_fields(&target, add)).await?;
-            schema.fields.extend(missing);
+            schema.fields =
+                crate::replicate::add_fields(state, headers, index, missing, true).await?;
         }
     }
 
@@ -3108,6 +3104,7 @@ pub async fn search_all(State(state): State<AppState>) -> ApiResult<Json<Value>>
 pub async fn put_mapping(
     State(state): State<AppState>,
     Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<Value>> {
     let raw: Value = if body.is_empty() {
@@ -3145,9 +3142,7 @@ pub async fn put_mapping(
         .collect();
 
     if !additions.is_empty() {
-        let engine = state.engine.clone();
-        let target = index.clone();
-        blocking(move || engine.add_fields(&target, additions)).await?;
+        crate::replicate::add_fields(&state, &headers, &index, additions, false).await?;
     }
 
     let notes: Vec<Value> = translated

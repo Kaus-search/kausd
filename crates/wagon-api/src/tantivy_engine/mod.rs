@@ -40,11 +40,12 @@ mod scroll;
 mod sink;
 
 use crate::engine::{
-    AnalyzeRequest, AnalyzeResponse, AnalyzeToken, Created, Engine, ExplainRequest,
-    ExplainResponse, IndexInfo, IndexStats, LocalSearch, SnapshotCoverage, StoredDoc, WriteAck,
+    AnalyzeRequest, AnalyzeResponse, AnalyzeToken, CopyAt, Created, Engine, ExplainRequest,
+    ExplainResponse, Feed, IndexInfo, IndexStats, Lineage, LocalSearch, SnapshotCoverage,
+    StagedCopy, StoredDoc, WriteAck,
 };
 use crate::object_replication::Following;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -354,6 +355,9 @@ struct SharedLog {
     /// one offset sequence meaningful across all of them.
     write_lock: Mutex<()>,
     source_name: String,
+    /// Offsets that copies being sent to other nodes still need, by the token
+    /// of the copy.
+    held: parking_lot::Mutex<HashMap<String, LogOffset>>,
 }
 
 struct Stream {
@@ -383,6 +387,8 @@ struct IndexCtx {
     /// no "please stop" flag to get out of step with the threads' actual state.
     follower: Mutex<Vec<follower::Follower>>,
     scheduler: Mutex<Option<SnapshotScheduler>>,
+    /// `None` for a shard made before this was recorded.
+    lineage: parking_lot::Mutex<Option<Lineage>>,
 }
 
 impl IndexCtx {
@@ -434,7 +440,40 @@ impl IndexCtx {
         }
         self.know_every_document()?;
         self.snapshotter.snapshot(&resume)?;
+        self.begin_lineage(false)?;
         wagon_core::fsutil::remove_file(&self.dir.join(COPY_FILE))
+    }
+
+    /// Save what a copy was sent since its last snapshot.
+    ///
+    /// Opening a shard again replays this node's log, and a copy's contents
+    /// are not in it. Its leader would send them again, but the reason for
+    /// opening it again may be that its leader is gone, and then this is the
+    /// only place that still has writes a client was told are safe.
+    fn keep_across_a_reopen(&self) -> Result<()> {
+        use wagon_core::store::Snapshotter as _;
+        if self.follows_peer() {
+            self.snapshotter.snapshot(&Checkpoint::default())?;
+        }
+        Ok(())
+    }
+
+    /// Start a new history for this shard. See [`Lineage`].
+    fn begin_lineage(&self, whole: bool) -> Result<()> {
+        self.set_lineage(Some(&Lineage {
+            id: uuid::Uuid::new_v4().to_string(),
+            whole,
+        }))
+    }
+
+    fn set_lineage(&self, lineage: Option<&Lineage>) -> Result<()> {
+        let path = self.dir.join(LINEAGE_FILE);
+        match lineage {
+            Some(l) => wagon_core::fsutil::atomic_write(&path, &serde_json::to_vec(l)?)?,
+            None => wagon_core::fsutil::remove_file(&path)?,
+        }
+        *self.lineage.lock() = lineage.cloned();
+        Ok(())
     }
 
     /// Give the document store what only the index holds.
@@ -460,6 +499,9 @@ impl IndexCtx {
         Ok(())
     }
 }
+
+/// Says which history a shard's contents belong to. See [`Lineage`].
+const LINEAGE_FILE: &str = "lineage";
 
 /// Marks a shard's directory as holding a copy of a shard another node leads,
 /// whose contents are therefore in no log of this node's.
@@ -1016,6 +1058,8 @@ impl TantivyEngine {
     /// readiness once it is willing to serve.
     pub fn open(opts: EngineOptions) -> Result<Self> {
         wagon_core::fsutil::create_dir_all(&opts.data_dir)?;
+        // Shards on their way in or out when the last run ended.
+        wagon_core::fsutil::remove_dir_all(&opts.data_dir.join(crate::relocate::WORK_DIR))?;
         let schemas = SchemaRegistry::open(opts.data_dir.join("schemas"))?;
         let cursor_key = match &opts.cursor_secret {
             Some(secret) => CursorKey::new(secret),
@@ -1880,7 +1924,9 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
         if writers.len() != here.len() {
             continue;
         }
-        let min = writers.iter().map(|w| w.durable_next()).min().unwrap_or(0);
+        let held = shared.held.lock().values().copied().min();
+        let min = writers.iter().map(|w| w.durable_next()).chain(held).min();
+        let min = min.unwrap_or(0);
         // One step of conservatism, as `Writer::release_log` takes for a log
         // of its own: the source keeps the record at the offset it is told, so
         // an off-by-one anywhere costs one extra record rather than recovery.
@@ -2336,7 +2382,7 @@ impl TantivyEngine {
                 (Some(_), true) => Following::Object,
                 (Some(primary), false) => Following::Peer(primary.to_string()),
             };
-            parts.push(Some(self.open_one(
+            let ctx = self.open_one(
                 shard_name(&name, i, n),
                 dir,
                 schema.clone(),
@@ -2344,7 +2390,16 @@ impl TantivyEngine {
                 threads_each,
                 &logs,
                 &following,
-            )?));
+            )?;
+            let copies = schema.shard_nodes.as_ref();
+            let copied = copies.is_some_and(|nodes| nodes.copies(i).len() > 1);
+            if copied && !ctx.follows_anyone() && ctx.lineage.lock().is_none() {
+                // From before copies were compared by it. They are sent again
+                // once, because until then a copy that had dropped documents
+                // looked no different from one that had not.
+                ctx.begin_lineage(false)?;
+            }
+            parts.push(Some(ctx));
         }
         let shards = Arc::new(Shards {
             owners: schema
@@ -2414,6 +2469,7 @@ impl TantivyEngine {
                 release,
                 write_lock: Mutex::new(()),
                 source_name,
+                held: parking_lot::Mutex::default(),
             }));
         }
         Ok(logs)
@@ -2426,7 +2482,7 @@ impl TantivyEngine {
     /// has them in a log that nothing will replay for it again. So every shard
     /// here whose leader changes is snapshotted before the change is written
     /// down: that is what the new role starts from, now and after a crash.
-    fn change_placement(&self, index: &str, next: IndexSchema) -> Result<()> {
+    fn change_placement(&self, index: &str, mut next: IndexSchema) -> Result<()> {
         let _fetching = self.fetching.lock().expect("fetching lock");
         let _changing = self.schema_change.lock().expect("schema change lock");
         // A generation the old leader published and this node has not fetched
@@ -2442,6 +2498,9 @@ impl TantivyEngine {
         if from_bucket {
             self.open_fetched(self.fetch_generations()?)?;
         }
+        // `next` was made from the schema as it was before the lock, and
+        // fields may have been added since.
+        next.fields = self.schemas.get(index)?.fields.clone();
         let shards = self
             .indices
             .read()
@@ -2454,15 +2513,47 @@ impl TantivyEngine {
             return self.open_again(index, next);
         };
         let mut open = shards.open.write();
-        for (i, ctx) in shards.parts.iter().enumerate() {
+        // Asked under the lock, so that of two changes arriving together the
+        // newer one stays.
+        let current = self.schemas.get(index)?;
+        if current.placement_supersedes(&next) {
+            return Err(WagonError::NotLeader(format!(
+                "the placement of index `{index}` has changed {} times and this is \
+                 change {}: it comes from a node that has missed one",
+                current.placement_version, next.placement_version
+            )));
+        }
+        let recorded = (|| {
+            for (i, ctx) in shards.parts.iter().enumerate() {
+                let Some(ctx) = ctx else { continue };
+                let leader = next.shard_nodes.as_ref().and_then(|n| n.primary(i));
+                if leader != shards.primary_of(i) {
+                    // This snapshot has to stay the newest. One taken on the
+                    // schedule after it would not say where in this node's
+                    // own logs to go on from.
+                    drop(ctx.scheduler.lock().expect("scheduler lock").take());
+                    ctx.snapshot_for_a_new_leader()?;
+                } else {
+                    ctx.keep_across_a_reopen()?;
+                }
+            }
+            self.schemas.put(next.clone())
+        })();
+        if let Err(e) = recorded {
+            // Reopened as it was, to get back what was stopped above.
+            let before = IndexSchema::clone(&current);
+            let _ = self.reopen_closing(index, before, &shards, &mut open);
+            return Err(e);
+        }
+        self.reopen_closing(index, next, &shards, &mut open)?;
+        // One that came from another node brought contents and no history.
+        for (i, ctx) in self.shards(index)?.parts.iter().enumerate() {
             let Some(ctx) = ctx else { continue };
-            let leader = next.shard_nodes.as_ref().and_then(|n| n.primary(i));
-            if leader != shards.primary_of(i) {
-                ctx.snapshot_for_a_new_leader()?;
+            if shards.parts[i].is_none() && !ctx.follows_anyone() {
+                ctx.begin_lineage(false)?;
             }
         }
-        self.schemas.put(next.clone())?;
-        self.reopen_closing(index, next, &shards, &mut open)
+        Ok(())
     }
 
     /// Put back the placement that a failed [`change_placement`] replaced. If
@@ -2471,7 +2562,11 @@ impl TantivyEngine {
     /// [`change_placement`]: Self::change_placement
     fn undo_placement(&self, index: &str, before: &IndexSchema) {
         let _changing = self.schema_change.lock().expect("schema change lock");
-        let unchanged = self.schemas.get(index).is_ok_and(|now| *now == *before);
+        let mut before = before.clone();
+        if let Ok(now) = self.schemas.get(index) {
+            before.fields = now.fields.clone();
+        }
+        let unchanged = self.schemas.get(index).is_ok_and(|now| *now == before);
         if unchanged
             && self
                 .indices
@@ -2555,6 +2650,41 @@ impl TantivyEngine {
         self.reopened.notify_all();
     }
 
+    /// Rebuild an index that is one shard under other fields, and open it so.
+    ///
+    /// The caller holds `schema_change`.
+    fn rebuild_under(&self, index: &str, shards: &Shards, next: IndexSchema) -> Result<()> {
+        let ctx = shards.sole("rebuilding an index")?;
+        let mut open = shards.open.write();
+        // Stopped here and not only when the index is closed: neither may
+        // touch the stores or publish a snapshot of the old index while the
+        // new one is being made from them.
+        drop(ctx.scheduler.lock().expect("scheduler lock").take());
+        ctx.follower.lock().expect("follower lock").clear();
+
+        let scratch = ctx.dir.with_file_name(format!("{index}{REBUILD_SUFFIX}"));
+        wagon_core::fsutil::remove_dir_all(&scratch)?;
+        let rebuilt = self.rebuild_index(ctx, &next, &scratch);
+        let removed = wagon_core::fsutil::remove_dir_all(&scratch);
+        let count = match rebuilt {
+            Ok(count) => count,
+            Err(e) => {
+                // Nothing was published, so the index is what it was. It goes
+                // through a reopen to get back what was stopped above.
+                let _ =
+                    self.reopen_closing(index, IndexSchema::clone(&ctx.schema), shards, &mut open);
+                return Err(e);
+            }
+        };
+        removed?;
+        // The snapshot is published and carries the schema, so from here the
+        // fields are added whatever happens; see `adopt_rebuilt`.
+        self.schemas.put(next.clone())?;
+        self.reopen_closing(index, next, shards, &mut open)?;
+        tracing::info!(index, documents = count, "rebuilt index with added fields");
+        Ok(())
+    }
+
     /// Write every document of `ctx` into a new index under `schema`, and
     /// publish it as the shard's newest snapshot. Returns how many there were.
     fn rebuild_index(&self, ctx: &IndexCtx, schema: &IndexSchema, scratch: &Path) -> Result<usize> {
@@ -2628,13 +2758,8 @@ impl TantivyEngine {
         let Some((_, Some(rebuilt))) = self.snapshotter(&dir)?.newest()? else {
             return Ok(schema);
         };
-        let had = schema.fields.len();
-        for field in rebuilt.fields {
-            if !schema.fields.iter().any(|f| f.name == field.name) {
-                schema.fields.push(field);
-            }
-        }
-        if schema.fields.len() > had {
+        if schema.fields != rebuilt.fields {
+            schema.fields = rebuilt.fields;
             tracing::warn!(index = %schema.name, "finishing the addition of fields");
             self.schemas.put(schema.clone())?;
         }
@@ -2795,7 +2920,10 @@ impl TantivyEngine {
             let Ok(schema) = self.schemas.get(&index) else {
                 continue;
             };
-            let opened = self.reopen_under(&index, IndexSchema::clone(&schema));
+            // The leader may have added fields since the last one.
+            let opened = self
+                .adopt_rebuilt(&schema)
+                .and_then(|schema| self.reopen_under(&index, schema));
             match &opened {
                 Ok(()) => tracing::info!(%index, "opened a newer generation"),
                 Err(e) => tracing::error!(%index, error = %e, "could not open a newer generation"),
@@ -3197,6 +3325,11 @@ impl TantivyEngine {
             Vec::new()
         };
 
+        let lineage = wagon_core::fsutil::read_json(&dir.join(LINEAGE_FILE)).unwrap_or_else(|e| {
+            // Copies of it are made again, which is what not knowing costs.
+            tracing::warn!(shard = %name, error = %e, "this shard's history has no name");
+            None
+        });
         let ctx = Arc::new(IndexCtx {
             name,
             dir,
@@ -3208,6 +3341,7 @@ impl TantivyEngine {
             snapshotter,
             follower: Mutex::new(follower),
             scheduler: Mutex::new(scheduler),
+            lineage: parking_lot::Mutex::new(lineage),
         });
         if becomes_leader {
             ctx.snapshot_for_a_new_leader()?;
@@ -4013,9 +4147,10 @@ impl Engine for TantivyEngine {
             .collect())
     }
 
-    fn create_index(&self, schema: IndexSchema) -> Result<Created> {
+    fn create_index(&self, mut schema: IndexSchema) -> Result<Created> {
         let _changing = self.schema_change.lock().expect("schema change lock");
         if let Some(existing) = self.schemas.try_get(&schema.name) {
+            schema.placement_version = existing.placement_version;
             return if *existing == schema {
                 Ok(Created::AlreadyIdentical)
             } else {
@@ -4041,6 +4176,11 @@ impl Engine for TantivyEngine {
                 return Err(e);
             }
         };
+        for led in ctx.led().iter().filter(|_| stored.shard_nodes.is_some()) {
+            use wagon_core::store::Snapshotter as _;
+            // A backup or a moved shard was put here to be opened.
+            led.begin_lineage(led.snapshotter.list()?.is_empty())?;
+        }
         self.indices
             .write()
             .expect("indices lock")
@@ -4066,6 +4206,13 @@ impl Engine for TantivyEngine {
         // of them published together or not at all.
         let shards = self.shards(index)?;
         let ctx = shards.sole("adding fields to an index")?;
+        if ctx.follows_anyone() {
+            // Its leader would never hear of them, and would go on sending
+            // documents written under other fields.
+            return Err(WagonError::NotLeader(format!(
+                "this node keeps a copy of index `{index}`, and fields are added where it is led"
+            )));
+        }
         let current = IndexSchema::clone(&ctx.schema);
 
         // Work out what is genuinely new. Re-declaring a field exactly as it
@@ -4096,34 +4243,38 @@ impl Engine for TantivyEngine {
         let mut next = current;
         next.fields.extend(additions);
         wagon_schema::validate(&next)?;
+        self.rebuild_under(index, &shards, next)
+    }
 
-        let mut open = shards.open.write();
-        // Stopped here and not only when the index is closed: neither may
-        // touch the stores or publish a snapshot of the old index while the
-        // new one is being made from them.
-        drop(ctx.scheduler.lock().expect("scheduler lock").take());
-        ctx.follower.lock().expect("follower lock").clear();
-
-        let scratch = ctx.dir.with_file_name(format!("{index}{REBUILD_SUFFIX}"));
-        wagon_core::fsutil::remove_dir_all(&scratch)?;
-        let rebuilt = self.rebuild_index(ctx, &next, &scratch);
-        let removed = wagon_core::fsutil::remove_dir_all(&scratch);
-        let count = match rebuilt {
-            Ok(count) => count,
-            Err(e) => {
-                // Nothing was published, so the index is what it was. It goes
-                // through a reopen to get back what was stopped above.
-                let _ =
-                    self.reopen_closing(index, IndexSchema::clone(&ctx.schema), &shards, &mut open);
-                return Err(e);
-            }
+    fn follow_fields(
+        &self,
+        index: &str,
+        from_node: &str,
+        fields: Vec<wagon_core::schema::FieldDef>,
+    ) -> Result<()> {
+        let _changing = self.schema_change.lock().expect("schema change lock");
+        let shards = self.shards(index)?;
+        let ctx = shards.sole("following the fields of an index")?;
+        if !ctx.follows_peer() || shards.primary_of(0) != Some(from_node) {
+            return Err(WagonError::NotLeader(format!(
+                "node `{from_node}` does not lead index `{index}`"
+            )));
+        }
+        if ctx.schema.fields == fields {
+            return Ok(());
+        }
+        let next = IndexSchema {
+            fields,
+            ..IndexSchema::clone(&ctx.schema)
         };
-        removed?;
-        // The snapshot is published and carries the schema, so from here the
-        // fields are added whatever happens; see `adopt_rebuilt`.
-        self.schemas.put(next.clone())?;
-        self.reopen_closing(index, next, &shards, &mut open)?;
-        tracing::info!(index, documents = count, "rebuilt index with added fields");
+        wagon_schema::validate(&next)?;
+        if let Err(e) = self.rebuild_under(index, &shards, next) {
+            tracing::warn!(index, error = %e,
+                "this copy cannot be kept under its leader's fields, and will be sent again");
+            let now = self.shards(index)?;
+            now.sole("following the fields of an index")?
+                .set_lineage(None)?;
+        }
         Ok(())
     }
 
@@ -4543,7 +4694,201 @@ impl Engine for TantivyEngine {
         Ok(out)
     }
 
+    fn placement_peers(&self, index: &str) -> Result<Vec<String>> {
+        let schema = self.schemas.get(index)?;
+        let named = schema.nodes().into_iter();
+        Ok(named
+            .filter(|node| *node != self.opts.node_id)
+            .filter_map(|node| self.opts.peers.get(node).cloned())
+            .collect())
+    }
+
+    fn copies_at(
+        &self,
+        index: &str,
+        from_node: &str,
+        stream: &str,
+    ) -> Result<BTreeMap<usize, CopyAt>> {
+        let shards = self.shards(index)?;
+        let want = format!("{PEER_SOURCE_PREFIX}{from_node}:{stream}");
+        let mut out = BTreeMap::new();
+        for (i, ctx) in shards.parts.iter().enumerate() {
+            let Some(ctx) = ctx else { continue };
+            let Some(s) = ctx.streams.iter().find(|s| s.writer.source_name() == want) else {
+                continue;
+            };
+            let applied = ctx.streams.iter().any(|s| s.writer.next_offset() > 0);
+            out.insert(
+                i,
+                CopyAt {
+                    next: s.writer.next_offset(),
+                    lineage: ctx.lineage.lock().clone(),
+                    empty: !applied && ctx.docs.is_empty() && ctx.index.num_docs() == 0,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    fn feeds(&self, index: &str, node_url: &str, stream: &str) -> Result<Feed> {
+        let shards = self.shards(index)?;
+        let mut feed = Feed {
+            shards: BTreeMap::new(),
+            start: 0,
+            end: 0,
+        };
+        for (i, ctx) in shards.parts.iter().enumerate() {
+            let Some(ctx) = ctx.as_ref().filter(|c| !c.follows_anyone()) else {
+                continue;
+            };
+            let copied_there = shards
+                .copies(i)
+                .iter()
+                .skip(1)
+                .any(|node| self.opts.peers.get(node).is_some_and(|url| url == node_url));
+            if !copied_there {
+                continue;
+            }
+            feed.shards.insert(i, ctx.lineage.lock().clone());
+            let mut logs = ctx.streams.iter().map(|s| &s.shared);
+            if let Some(WriteLog::Local(wal)) =
+                logs.find(|s| s.source_name == stream).map(|s| &s.log)
+            {
+                feed.start = wal.segments().first().copied().unwrap_or(0);
+                feed.end = wal.next_offset();
+            }
+        }
+        Ok(feed)
+    }
+
+    fn start_copy(&self, index: &str, shard: usize, lineage: &Lineage) -> Result<()> {
+        self.while_open(index, |shards| {
+            let ctx = shards.at(shard)?;
+            if ctx.lineage.lock().is_none() {
+                ctx.set_lineage(Some(lineage))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn stage_copy(&self, index: &str, shard: usize, token: &str) -> Result<StagedCopy> {
+        use wagon_core::store::Snapshotter as _;
+        let dir = self.opts.data_dir.join(crate::relocate::WORK_DIR);
+        let dir = dir.join("out").join(token);
+        self.while_open(index, |shards| {
+            let ctx = shards.at(shard)?;
+            if ctx.follows_anyone() {
+                return Err(WagonError::NotLeader(format!(
+                    "this node no longer leads shard `{}`",
+                    ctx.name
+                )));
+            }
+            // Before the snapshot, so that nothing after it can go.
+            for s in &ctx.streams {
+                let from = s.writer.next_offset();
+                s.shared.held.lock().insert(token.into(), from);
+            }
+            let lineage = ctx.lineage.lock().clone();
+            let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
+            let from = ctx.snapshotter.snapshot_path(&id).ok_or_else(|| {
+                WagonError::Storage(format!("snapshot {id} of `{}` has no path", ctx.name))
+            })?;
+            wagon_core::fsutil::remove_dir_all(&dir)?;
+            wagon_core::fsutil::create_dir_all(dir.parent().unwrap_or(&dir))?;
+            // Linked, because the snapshotter may prune it while it is sent.
+            wagon_ingest::fsutil::link_or_copy_dir_all(&from, &dir)?;
+            // The copy may have missed fields that were added since.
+            let schema = serde_json::to_vec_pretty(ctx.schema.as_ref())?;
+            wagon_core::fsutil::atomic_write(&dir.join(SCHEMA_FILE), &schema)?;
+            Ok((ctx.name.clone(), lineage, id))
+        })
+        .and_then(|(physical, lineage, id)| {
+            let manifest = crate::relocate::manifest_of(&dir, index, shard, &physical, &id)?;
+            Ok(StagedCopy {
+                dir: dir.clone(),
+                manifest,
+                lineage,
+            })
+        })
+    }
+
+    fn end_copy(&self, index: &str, token: &str) {
+        let dir = self.opts.data_dir.join(crate::relocate::WORK_DIR);
+        let _ = std::fs::remove_dir_all(dir.join("out").join(token));
+        if let Ok(shards) = self.shards(index) {
+            for ctx in shards.led() {
+                for s in &ctx.streams {
+                    s.shared.held.lock().remove(token);
+                }
+            }
+        }
+    }
+
+    fn install_copy(
+        &self,
+        index: &str,
+        shard: usize,
+        from_node: &str,
+        lineage: Option<&Lineage>,
+        staged: &std::path::Path,
+    ) -> Result<()> {
+        let _changing = self.schema_change.lock().expect("schema change lock");
+        // The leader's offsets are under the leader's own names for its logs.
+        // Here they are the offsets of a log that belongs to that node.
+        let path = staged.join(wagon_snapshot::CHECKPOINT_FILE);
+        let mut checkpoint: Checkpoint = serde_json::from_slice(&std::fs::read(&path)?)?;
+        checkpoint.offsets = std::mem::take(&mut checkpoint.offsets)
+            .into_iter()
+            .filter(|(name, _)| !crate::relocate::is_foreign_source(name))
+            .map(|(name, at)| (format!("{PEER_SOURCE_PREFIX}{from_node}:{name}"), at))
+            .collect();
+        wagon_core::fsutil::atomic_write(&path, &serde_json::to_vec_pretty(&checkpoint)?)?;
+
+        let shards = self.shards(index)?;
+        let mut schema = IndexSchema::clone(&shards.schema);
+        let sent = staged.join(SCHEMA_FILE);
+        if let Some(theirs) = wagon_core::fsutil::read_json::<IndexSchema>(&sent)? {
+            if shards.parts.len() == 1 {
+                schema.fields = theirs.fields;
+            } else if schema.fields != theirs.fields {
+                return Err(WagonError::BadRequest(format!(
+                    "node `{from_node}` has other fields for index `{index}` than this node"
+                )));
+            }
+        }
+        let mut open = shards.open.write();
+        if !*open || shards.primary_of(shard) != Some(from_node) {
+            return Err(WagonError::NotLeader(format!(
+                "node `{from_node}` no longer leads shard {shard} of index `{index}`"
+            )));
+        }
+        let ctx = shards.at(shard)?;
+        for other in shards.all() {
+            if !Arc::ptr_eq(&other, ctx) {
+                other.keep_across_a_reopen()?;
+            }
+        }
+        // Or its next snapshot, of what is being replaced, would be newer.
+        drop(ctx.scheduler.lock().expect("scheduler lock").take());
+        // The name after the contents. The other way round, a crash between
+        // the two would leave the old contents under the new name, and
+        // nothing would replace them.
+        let adopted = ctx.snapshotter.adopt(staged);
+        let adopted = adopted.and_then(|_| {
+            // Where a crash comes before this, `adopt_rebuilt` does it.
+            self.schemas.put(schema.clone())?;
+            ctx.set_lineage(lineage)
+        });
+        let now = IndexSchema::clone(&*self.schemas.get(index)?);
+        let reopened = self.reopen_closing(index, now, &shards, &mut open);
+        adopted.and(reopened)
+    }
+
     fn replication_peers(&self, index: &str) -> Result<Vec<String>> {
+        // Its copies read the bucket. There is nothing to send them.
+        if self.opts.object_replication.is_some() {
+            return Ok(Vec::new());
+        }
         let shards = self.shards(index)?;
         let mut urls = Vec::new();
         for shard in 0..shards.parts.len() {
@@ -4601,6 +4946,7 @@ impl Engine for TantivyEngine {
         from_node: &str,
         stream: &str,
         events: &[wagon_core::WriteEvent],
+        only: Option<&[usize]>,
         refresh: bool,
     ) -> Result<wagon_core::LogOffset> {
         self.while_open(index, |shards| {
@@ -4613,7 +4959,9 @@ impl Engine for TantivyEngine {
             let mut next: Option<wagon_core::LogOffset> = None;
             let mut found = false;
             for shard in 0..shards.parts.len() {
-                if shards.primary_of(shard) != Some(from_node) {
+                if shards.primary_of(shard) != Some(from_node)
+                    || only.is_some_and(|only| !only.contains(&shard))
+                {
                     continue;
                 }
                 let Ok(ctx) = shards.at(shard) else { continue };
@@ -4667,6 +5015,7 @@ impl Engine for TantivyEngine {
         // thing nobody remembers.
         let mut as_if = IndexSchema::clone(&current);
         as_if.shard_nodes = incoming.shard_nodes.clone();
+        as_if.placement_version = incoming.placement_version;
         if as_if != incoming {
             return Err(WagonError::BadRequest(format!(
                 "this is a placement change for index `{index}`, and the schema \
@@ -4676,6 +5025,14 @@ impl Engine for TantivyEngine {
             )));
         }
         if current.shard_nodes == incoming.shard_nodes {
+            let _changing = self.schema_change.lock().expect("schema change lock");
+            let mut now = IndexSchema::clone(&*self.schemas.get(index)?);
+            if now.shard_nodes == incoming.shard_nodes
+                && incoming.placement_version > now.placement_version
+            {
+                now.placement_version = incoming.placement_version;
+                self.schemas.put(now)?;
+            }
             return Ok(());
         }
 
@@ -4683,6 +5040,9 @@ impl Engine for TantivyEngine {
             // Opened again as it was, so the index is served rather than
             // left closed by a placement change that did not take.
             self.undo_placement(index, &current);
+            if matches!(e, WagonError::NotLeader(_)) {
+                return Err(e);
+            }
             return Err(WagonError::Internal(format!(
                 "the placement for index `{index}` was accepted and then the \
                  shards it asks for could not be opened ({e}). The placement \
@@ -4777,6 +5137,7 @@ impl Engine for TantivyEngine {
         // the worst of both.
         let mut next = IndexSchema::clone(&schema);
         next.shard_nodes = Some(wagon_core::schema::ShardNodes::Replicated(placement));
+        next.placement_version += 1;
         if let Err(e) = self.change_placement(index, next) {
             // Put the placement back, and open the index again under it.
             // The shards on disk are untouched, so the node can be exactly
@@ -5722,6 +6083,7 @@ mod fencing_tests {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         }
     }
 

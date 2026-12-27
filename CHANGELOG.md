@@ -62,6 +62,38 @@ Deleting an index is now all or nothing across a crash, and no longer races with
 the merges it interrupts. A damaged alias or template file is reported and set
 aside, where it used to be read as empty in silence and then overwritten.
 
+### Copies that were not copies
+
+Found by killing the nodes of a three-node cluster one after another while
+clients write, which `scripts/failover.py` does and CI now runs.
+
+- **A document that added a field was dropped by every other copy**, in silence.
+  The field was added on the node that was asked and nowhere else, so the
+  document was gone if the leader was. Fields are now added where the index is
+  led, and the copies have them before the document.
+- **Taking over one shard lost recent writes to the others.** The node opened
+  the whole index again, and what its other copies had been sent since their
+  last snapshot was in no log of its own.
+- **A node that was replaced while it was down came back leading.** It took
+  writes and acknowledged them, and no other node saw them. It now asks before
+  its first write, and steps down.
+- **A copy that missed more than the leader's log goes back never caught up.**
+  The same was true of a node that had led the shard before, and of a copy of an
+  index that was deleted and made again. The leader now sends the whole shard,
+  in the background and without waiting for a write.
+- A promotion could fail, or go back to an old log, when a scheduled snapshot
+  came at the wrong moment.
+- A reader of a replication bucket closed the index, and left it closed, when
+  the leader added a field.
+- `POST /v1/_cluster/promote` did not pass the caller's credentials on, so with
+  credentials on the other nodes were never told.
+
+The first start of this version sends every copy again, once. An older leader
+gave no sign of having a copy that had dropped documents.
+
+**A request body over 2 MB was refused** with a 413 on every route, `_bulk`
+included. The limit is now 100 MB, which is what OpenSearch has.
+
 ### OpenSearch settings that were accepted and ignored
 
 Many settings of an OpenSearch query were read past in silence, and the request

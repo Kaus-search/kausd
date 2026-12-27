@@ -45,6 +45,7 @@ pub struct PromoteResponse {
 /// `POST /v1/_cluster/promote`.
 pub async fn promote(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<PromoteRequest>,
 ) -> ApiResult<(StatusCode, Json<PromoteResponse>)> {
     let census = state
@@ -112,7 +113,9 @@ pub async fn promote(
         )));
     }
 
-    let outcome = state.engine.take_over_shards(&req.index, req.shard)?;
+    let (engine, index, shard) = (state.engine.clone(), req.index.clone(), req.shard);
+    let outcome = super::blocking(move || engine.take_over_shards(&index, shard)).await?;
+    let auth = crate::forward::Peers::authorization(&headers);
 
     // The placement changed, so every other node's copy of the schema is now
     // wrong -- including, when it comes back, the node that was demoted.
@@ -127,7 +130,13 @@ pub async fn promote(
             for (node, url) in peers.iter() {
                 match state
                     .peers
-                    .put(url, &path, body.clone().into(), "application/json", None)
+                    .put(
+                        url,
+                        &path,
+                        body.clone().into(),
+                        "application/json",
+                        auth.as_deref(),
+                    )
                     .await
                 {
                     Ok((status, _)) if status.is_success() => {}
@@ -144,8 +153,8 @@ pub async fn promote(
             shard: usize::MAX,
             reason: format!(
                 "node `{node}` could not be told about the new placement and will \
-                 still believe the old leader leads. It reads the schema again when \
-                 it restarts; until then, writes it forwards may be refused."
+                 still believe the old leader leads. It is told when it can be reached \
+                 again; until then, writes it forwards may be refused."
             ),
         });
     }
@@ -185,6 +194,7 @@ pub async fn put_schema(
             incoming.name
         )));
     }
-    state.engine.adopt_placement(&index, incoming)?;
+    let engine = state.engine.clone();
+    super::blocking(move || engine.adopt_placement(&index, incoming)).await?;
     Ok(Json(serde_json::json!({"acknowledged": true})))
 }

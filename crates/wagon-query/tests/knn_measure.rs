@@ -134,6 +134,7 @@ fn schema(dims: usize) -> IndexSchema {
         shards: 1,
         routing_field: None,
         shard_nodes: None,
+        placement_version: 0,
     }
 }
 

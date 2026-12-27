@@ -79,6 +79,7 @@ fn open_capped(cap: Option<usize>) -> Fixture {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         })
         .expect("create index");
     Fixture { engine, _dir: dir }
@@ -288,6 +289,7 @@ fn the_id_field_is_never_hidden() {
             shards: 1,
             routing_field: None,
             shard_nodes: None,
+            placement_version: 0,
         })
         .expect("create index");
     let mut fields = BTreeMap::new();

@@ -674,6 +674,10 @@ pub fn clear_shard_payload(dir: &Path) -> Result<()> {
             std::fs::remove_dir_all(&path)?;
         }
     }
+    // Says whose the contents were. What arrives is somebody else's.
+    for name in ["lineage", "copy"] {
+        wagon_core::fsutil::remove_file(&dir.join(name))?;
+    }
     let bodies = dir.join("bodies.dat");
     if bodies.exists() {
         std::fs::remove_file(&bodies)?;
@@ -810,6 +814,7 @@ mod tests {
             counters: Vec::new(),
             commit_interval_ms: 10,
             shards: nodes.len(),
+            placement_version: 0,
             routing_field: None,
             shard_nodes: Some(wagon_core::schema::ShardNodes::Replicated(
                 nodes

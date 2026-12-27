@@ -135,6 +135,70 @@ pub struct StoredDoc {
     pub source: serde_json::Value,
 }
 
+/// Which history the contents of a shard belong to.
+///
+/// A copy is kept up to date by offset, and an offset means something only
+/// within one history. A shard whose leadership moved, whose index was deleted
+/// and made again, or that was restored from a backup has a new one, and a copy
+/// of the old one is not some way behind it: it is a copy of something else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Lineage {
+    pub id: String,
+    /// Whether the leader's log began with this history. If not, the shard had
+    /// contents before the first record of it, and a copy cannot be made from
+    /// the log alone.
+    pub whole: bool,
+}
+
+/// How far a copy of a shard has got.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CopyAt {
+    /// The offset it wants next.
+    pub next: wagon_core::LogOffset,
+    /// `None` for a shard from before this was recorded.
+    pub lineage: Option<Lineage>,
+    /// Whether it holds nothing and never has.
+    pub empty: bool,
+}
+
+/// What a leader has to bring copies up to date with.
+#[derive(Debug, Clone)]
+pub struct Feed {
+    pub shards: BTreeMap<usize, Option<Lineage>>,
+    /// The first offset the log still has.
+    pub start: wagon_core::LogOffset,
+    /// One past the last.
+    pub end: wagon_core::LogOffset,
+}
+
+impl Feed {
+    /// Whether the log from `at.next` turns that copy into this shard.
+    pub fn reaches(&self, shard: usize, at: &CopyAt) -> bool {
+        let Some(lineage) = self.shards.get(&shard) else {
+            return false;
+        };
+        let same = *lineage == at.lineage;
+        // Past the end: this node's log lost its last records in a power cut
+        // after sending them. The next ones will have the same offsets, and
+        // the copy would take them for ones it has.
+        (same || self.starts(shard, at)) && (self.start..=self.end).contains(&at.next)
+    }
+
+    /// Whether that copy is a new one, and the log goes back to the beginning.
+    pub fn starts(&self, shard: usize, at: &CopyAt) -> bool {
+        let whole = matches!(self.shards.get(&shard), Some(Some(l)) if l.whole);
+        whole && at.empty && at.next == 0 && self.start == 0
+    }
+}
+
+/// A shard's contents, ready to be sent.
+#[derive(Debug)]
+pub struct StagedCopy {
+    pub dir: std::path::PathBuf,
+    pub manifest: crate::relocate::Manifest,
+    pub lineage: Option<Lineage>,
+}
+
 /// One index's shards and where their copies are meant to be.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct IndexCensus {
@@ -358,17 +422,84 @@ pub trait Engine: Send + Sync + 'static {
     /// already applied is dropped by the writer's own fence; a gap is
     /// refused rather than skipped, and the offset returned is what closes
     /// it.
+    ///
+    /// `only` names the shards the events are for. The others wait for a copy
+    /// of the whole shard, and the log has nothing for them.
     fn apply_replicated(
         &self,
         index: &str,
         _from_node: &str,
         _stream: &str,
         _events: &[wagon_core::WriteEvent],
+        _only: Option<&[usize]>,
         _refresh: bool,
     ) -> Result<wagon_core::LogOffset> {
         Err(wagon_core::WagonError::BadRequest(format!(
             "index `{index}` is not replicated on this node"
         )))
+    }
+
+    /// The base URLs of every other node the placement of this index names.
+    fn placement_peers(&self, _index: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// Where the copies this node keeps of `from_node`'s shards have got to on
+    /// one of its write streams, by shard.
+    fn copies_at(
+        &self,
+        _index: &str,
+        _from_node: &str,
+        _stream: &str,
+    ) -> Result<BTreeMap<usize, CopyAt>> {
+        Ok(BTreeMap::new())
+    }
+
+    /// What this node can feed a copy from: each shard it leads that `node`
+    /// keeps a copy of, and what its log for the stream still holds.
+    fn feeds(&self, index: &str, _node_url: &str, _stream: &str) -> Result<Feed> {
+        Err(wagon_core::WagonError::BadRequest(format!(
+            "index `{index}` is not replicated from this node"
+        )))
+    }
+
+    /// Say that a copy which holds nothing is a copy of `lineage`.
+    fn start_copy(&self, index: &str, _shard: usize, _lineage: &Lineage) -> Result<()> {
+        Err(wagon_core::WagonError::IndexNotFound(index.into()))
+    }
+
+    /// Give this node's copy of an index the fields its leader has, exactly.
+    ///
+    /// If its documents cannot be read under them, the copy is marked as one
+    /// of nothing, and the leader sends all of it.
+    fn follow_fields(
+        &self,
+        index: &str,
+        _from_node: &str,
+        _fields: Vec<wagon_core::schema::FieldDef>,
+    ) -> Result<()> {
+        Err(wagon_core::WagonError::IndexNotFound(index.into()))
+    }
+
+    /// Stage everything one led shard holds, to be sent to a node whose copy
+    /// the log cannot bring up to date. The log keeps what comes after it
+    /// until [`end_copy`](Self::end_copy).
+    fn stage_copy(&self, index: &str, _shard: usize, _token: &str) -> Result<StagedCopy> {
+        Err(wagon_core::WagonError::IndexNotFound(index.into()))
+    }
+
+    fn end_copy(&self, _index: &str, _token: &str) {}
+
+    /// Replace this node's copy of a shard with what its leader sent.
+    fn install_copy(
+        &self,
+        index: &str,
+        _shard: usize,
+        _from_node: &str,
+        _lineage: Option<&Lineage>,
+        _staged: &std::path::Path,
+    ) -> Result<()> {
+        Err(wagon_core::WagonError::IndexNotFound(index.into()))
     }
 
     /// Where every shard of every index on this node is meant to live.
@@ -786,4 +917,46 @@ pub(crate) fn refuse_unresolved_post_filter(req: &wagon_core::SearchRequest) -> 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_is_fed_only_from_a_log_that_continues_it() {
+        let named = |id: &str, whole| {
+            Some(Lineage {
+                id: id.into(),
+                whole,
+            })
+        };
+        let feed = |lineage, start, end| Feed {
+            shards: [(0, lineage)].into(),
+            start,
+            end,
+        };
+        let at = |next, lineage, empty| CopyAt {
+            next,
+            lineage,
+            empty,
+        };
+        let same = feed(named("x", false), 10, 20);
+        for (next, reaches) in [(9, false), (10, true), (20, true), (21, false)] {
+            assert_eq!(
+                same.reaches(0, &at(next, named("x", false), false)),
+                reaches
+            );
+        }
+        assert!(!same.reaches(0, &at(15, named("y", false), false)));
+        assert!(!same.reaches(0, &at(15, None, false)));
+        assert!(!same.reaches(1, &at(15, named("x", false), false)));
+
+        // A new copy starts from the beginning, where the log is all there is.
+        assert!(feed(named("x", true), 0, 20).reaches(0, &at(0, None, true)));
+        for (whole, start, empty) in [(false, 0, true), (true, 5, true), (true, 0, false)] {
+            let feed = feed(named("x", whole), start, 20);
+            assert!(!feed.reaches(0, &at(0, None, empty)));
+        }
+    }
 }

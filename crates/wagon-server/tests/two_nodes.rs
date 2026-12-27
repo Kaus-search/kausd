@@ -66,6 +66,8 @@ fn node(dir: &std::path::Path, id: &str, addr: &str, peers: Vec<String>) -> Conf
     cfg.node_id = Some(id.to_string());
     cfg.addr = addr.to_string();
     cfg.peers = peers;
+    // Small enough that a snapshot has whole segments of log to let go of.
+    cfg.wal_segment_bytes = 500;
     cfg
 }
 
@@ -1294,6 +1296,344 @@ async fn a_node_can_take_over_the_shards_of_one_that_is_gone() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["total"], 9, "8 written before, 1 after: {body}");
 
+    let _ = b.shutdown().await;
+}
+
+/// The node that was replaced comes back with the placement it went down with,
+/// in which it leads.
+#[tokio::test]
+async fn a_node_that_comes_back_does_not_lead_what_was_taken_over() {
+    let (a_url, b_url, a, b, dir_a, _db) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "before").await;
+    let stranded: Vec<String> = all_tenants()
+        .into_iter()
+        .filter(|t| primary_of_tenant(t) == "a")
+        .collect();
+    let _ = a.shutdown().await;
+    let (status, body) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, body) = write_one(&b_url, &stranded[0], "while a was away").await;
+    assert_eq!(body["errors"], false, "{body}");
+
+    let addr_a = a_url.trim_start_matches("http://");
+    let a = wagon_server::start(node(dir_a.path(), "a", addr_a, vec![format!("b={b_url}")]))
+        .await
+        .expect("node a starts again");
+    let (_, body) = write_one(&a_url, &stranded[0], "after a came back").await;
+    assert_eq!(body["errors"], false, "{body}");
+
+    for url in [&a_url, &b_url] {
+        let (status, body) = post(
+            url,
+            "/v1/indices/posts/_search",
+            json!({"query": {"type": "match_all"}, "size": 50}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["total"], 10, "asked at {url}: {body}");
+    }
+    let _ = a.shutdown().await;
+    let _ = b.shutdown().await;
+}
+
+async fn total(url: &str) -> u64 {
+    let all = json!({"query": {"type": "match_all"}, "size": 0});
+    let (status, body) = post(url, "/v1/indices/posts/_search", all).await;
+    assert_eq!(status, 200, "{body}");
+    body["total"].as_u64().unwrap()
+}
+
+/// Wait for something that happens in the background.
+async fn soon(what: &str, mut is_so: impl AsyncFnMut() -> bool) {
+    for _ in 0..200 {
+        if is_so().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+/// Every document `node` holds of each shard, whoever leads it.
+fn held(node: &wagon_server::Running) -> Vec<u64> {
+    let engine = node.engine();
+    engine.refresh("posts").unwrap();
+    let mut out = Vec::new();
+    for from in ["a", "b"] {
+        let stream = &engine.log_streams("posts").unwrap()[0];
+        let copies = engine.copies_at("posts", from, stream).unwrap();
+        out.extend(copies.values().map(|at| at.next));
+    }
+    out
+}
+
+/// A copy whose place in the log is gone from the log.
+///
+/// It was away for longer than the leader keeps log, so there is a gap that
+/// nothing can be sent for. It used to stay behind for good, and to be found
+/// out only when the leader was lost.
+#[tokio::test]
+async fn a_copy_that_missed_too_much_is_sent_the_whole_shard() {
+    let (a_url, b_url, a, b, dir_a, dir_b) = start_pair(mirrored()).await;
+    write_tenants(&a_url, &all_tenants(), "before").await;
+    let (addr_a, addr_b) = (a_url.replace("http://", ""), b_url.replace("http://", ""));
+    let _ = b.shutdown().await;
+
+    // Enough to leave several segments of log behind, then a snapshot, which
+    // is what lets the log go.
+    let mine: Vec<String> = all_tenants()
+        .into_iter()
+        .filter(|t| primary_of_tenant(t) == "a")
+        .collect();
+    let mut wrote = 8;
+    for i in 0..60 {
+        let (_, body) = write_one(&a_url, &mine[i % mine.len()], &format!("{i}")).await;
+        assert_eq!(body["errors"], false, "{body}");
+        wrote += 1;
+    }
+    a.engine().snapshot().unwrap();
+    let stream = a.engine().log_streams("posts").unwrap().remove(0);
+    let first = a.engine().log_batch("posts", &stream, 0, 1).unwrap();
+    assert!(
+        first.first().is_none_or(|e| e.offset > 8),
+        "the log still goes back to where b is, so this proves nothing"
+    );
+
+    let b = wagon_server::start(node(dir_b.path(), "b", &addr_b, vec![format!("a={a_url}")]))
+        .await
+        .expect("b starts again");
+    let a_end = a.engine().feeds("posts", &b_url, &stream).unwrap().end;
+    // Nothing more is written. It is brought back all the same.
+    soon("b caught up", async || {
+        held(&b).iter().all(|next| *next == a_end)
+    })
+    .await;
+
+    let _ = a.shutdown().await;
+    let (status, body) = post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(total(&b_url).await, wrote);
+
+    // And the other way: a comes back, follows, and is what b is.
+    let (_, body) = write_one(&b_url, &mine[0], "led by b").await;
+    assert_eq!(body["errors"], false, "{body}");
+    let a = wagon_server::start(node(dir_a.path(), "a", &addr_a, vec![format!("b={b_url}")]))
+        .await
+        .expect("a starts again");
+    soon("a follows b", async || {
+        let at = held(&a);
+        let end = b.engine().feeds("posts", &a_url, &stream).unwrap().end;
+        at.len() == 4 && at.iter().all(|next| *next == end)
+    })
+    .await;
+    let _ = b.shutdown().await;
+    let (status, body) = post(&a_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(total(&a_url).await, wrote + 1);
+    let _ = a.shutdown().await;
+}
+
+/// An index deleted and made again while a node was away has the same name and
+/// nothing else in common with the one that node has.
+#[tokio::test]
+async fn a_copy_of_an_index_that_was_made_again_starts_again() {
+    let (a_url, b_url, a, b, _dir_a, dir_b) =
+        start_pair(json!([["a", "b"], ["a", "b"], ["a", "b"], ["a", "b"]])).await;
+    write_tenants(&a_url, &all_tenants(), "the first one").await;
+    let addr_b = b_url.replace("http://", "");
+    let (_, schema) = get_json(&a_url, "/v1/indices/posts").await;
+    let _ = b.shutdown().await;
+    a.engine().delete_index("posts").unwrap();
+    let schema = serde_json::from_value(schema["schema"].clone()).unwrap();
+    a.engine().create_index(schema).unwrap();
+    for i in 0..12 {
+        write_one(&a_url, "t0", &format!("second {i}")).await;
+    }
+
+    let b = wagon_server::start(node(dir_b.path(), "b", &addr_b, vec![format!("a={a_url}")]))
+        .await
+        .expect("b starts again");
+    soon("b has the second index", async || {
+        held(&b).iter().all(|next| *next == 12)
+    })
+    .await;
+    let _ = a.shutdown().await;
+    post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(total(&b_url).await, 12);
+    let _ = b.shutdown().await;
+}
+
+/// A field is added on every node that keeps the index, whichever one is told
+/// of it, and before the first document that has it.
+///
+/// It used to be added on the node that was asked. The others took the
+/// documents, dropped the ones with a field they did not know, and said
+/// nothing.
+#[tokio::test]
+async fn a_new_field_reaches_every_copy() {
+    let (a_url, b_url, a, b, dir_a, _db) = start_pair(mirrored()).await;
+    let one_shard = json!({
+        "fields": [{"name": "id", "type": "keyword", "fast": true}],
+        "shard_nodes": [["a", "b"]],
+    });
+    let (status, body) = put(&a_url, "/v1/indices/notes", one_shard).await;
+    assert_eq!(status, 201, "{body}");
+    let fields = async |base: &str| {
+        let (_, body) = get_json(base, "/notes/_mapping").await;
+        let fields = body["notes"]["mappings"]["properties"].as_object();
+        fields.unwrap().keys().cloned().collect::<Vec<_>>()
+    };
+
+    let mapping = |name: &str| json!({"properties": {name: {"type": "keyword"}}});
+    for (base, name) in [(&a_url, "mapped_at_a"), (&b_url, "mapped_at_b")] {
+        let (status, body) = put(base, "/notes/_mapping", mapping(name)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(fields(&a_url).await, fields(&b_url).await);
+    }
+    for (base, id) in [(&a_url, "at_a"), (&b_url, "at_b")] {
+        let doc = json!({format!("written_{id}"): "x"});
+        let (status, body) = put(base, &format!("/notes/_doc/{id}"), doc).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(fields(&a_url).await.len(), 5);
+    assert_eq!(fields(&a_url).await, fields(&b_url).await);
+
+    // With `a` gone, `b` has both documents, and takes another field.
+    let _ = a.shutdown().await;
+    let (status, body) = post(&b_url, "/v1/_cluster/promote", json!({"index": "notes"})).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = put(&b_url, "/notes/_mapping", mapping("while_a_was_away")).await;
+    assert_eq!(status, 200, "{body}");
+    for id in ["at_a", "at_b"] {
+        let (status, body) = get_json(&b_url, &format!("/notes/_doc/{id}")).await;
+        assert_eq!(status, 200, "{id}: {body}");
+    }
+
+    // Which `a` does not have when it comes back, and is no reason for it to
+    // go on leading.
+    let addr_a = a_url.trim_start_matches("http://");
+    let a = wagon_server::start(node(dir_a.path(), "a", addr_a, vec![format!("b={b_url}")]))
+        .await
+        .expect("node a starts again");
+    let doc = json!({"while_a_was_away": "x"});
+    let (status, body) = put(&a_url, "/notes/_doc/after", doc).await;
+    assert_eq!(status, 200, "{body}");
+    soon("a has the field and the document", async || {
+        let (stream, engine) = (a.engine().log_streams("notes").unwrap(), a.engine());
+        let at = engine.copies_at("notes", "b", &stream[0]).unwrap();
+        let end = b.engine().feeds("notes", &a_url, &stream[0]).unwrap().end;
+        fields(&a_url).await == fields(&b_url).await && at.get(&0).is_some_and(|c| c.next == end)
+    })
+    .await;
+    let _ = b.shutdown().await;
+    let (status, body) = post(&a_url, "/v1/_cluster/promote", json!({"index": "notes"})).await;
+    assert_eq!(status, 200, "{body}");
+    for id in ["at_a", "at_b", "after"] {
+        let (status, body) = get_json(&a_url, &format!("/notes/_doc/{id}")).await;
+        assert_eq!(status, 200, "{id}: {body}");
+    }
+    let _ = a.shutdown().await;
+}
+
+/// With credentials on, a node has none of its own: copies are kept up to
+/// date, brought back and handed over with those of whoever is writing.
+#[tokio::test]
+async fn copies_are_kept_with_the_callers_credentials() {
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (port_a, port_b) = free_ports();
+    let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
+    let (a_url, b_url) = (format!("http://{addr_a}"), format!("http://{addr_b}"));
+    let start = async |dir: &std::path::Path, id: &str, addr: &str, peer: String| {
+        let mut cfg = node(dir, id, addr, vec![peer]);
+        cfg.auth_file = Some(auth_file(dir));
+        wagon_server::start(cfg).await.expect("the node starts")
+    };
+    let a = start(dir_a.path(), "a", &addr_a, format!("b={b_url}")).await;
+    let b = start(dir_b.path(), "b", &addr_b, format!("a={a_url}")).await;
+    let ask = async |method: reqwest::Method, url: String, body: Value| {
+        let sent = reqwest::Client::new()
+            .request(method, url)
+            .basic_auth("reader", Some("reader-pw"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (
+            sent.status().as_u16(),
+            sent.json().await.unwrap_or(Value::Null),
+        )
+    };
+    let write = async |base: &str, id: &str| {
+        let url = format!("{base}/posts/_doc/{id}");
+        let doc = json!({format!("field_{}", &id[..1]): "x"});
+        let (status, body) = ask(reqwest::Method::PUT, url, doc).await;
+        assert_eq!(status, 200, "{id}: {body}");
+    };
+    let schema = json!({
+        "fields": [{"name": "id", "type": "keyword", "fast": true}],
+        "shard_nodes": [["a", "b"]],
+    });
+    let url = format!("{a_url}/v1/indices/posts");
+    let (status, body) = ask(reqwest::Method::PUT, url, schema).await;
+    assert_eq!(status, 201, "{body}");
+    // A field through the copy, and one while the copy is away for longer
+    // than there is log.
+    write(&b_url, "first").await;
+    let _ = b.shutdown().await;
+    for i in 0..30 {
+        write(&a_url, &format!("many-{i}")).await;
+    }
+    a.engine().snapshot().unwrap();
+    let b = start(dir_b.path(), "b", &addr_b, format!("a={a_url}")).await;
+    write(&a_url, "last").await;
+    soon("b caught up", async || {
+        let stream = a.engine().log_streams("posts").unwrap().remove(0);
+        let end = a.engine().feeds("posts", &b_url, &stream).unwrap().end;
+        let at = b.engine().copies_at("posts", "a", &stream).unwrap();
+        at.get(&0).is_some_and(|copy| copy.next == end)
+    })
+    .await;
+
+    // Nobody without a grant can feed a copy.
+    for path in ["_replicate", "_fields", "_copy/0/x", "_copy/0/x/_install"] {
+        let path = format!("/_internal/posts/{path}");
+        let (status, _) = post_as(&b_url, &path, json!({}), "nobody", "nobody-pw").await;
+        assert_eq!(status, 403, "{path}");
+    }
+
+    let _ = a.shutdown().await;
+    b.engine().take_over_shards("posts", None).unwrap();
+    for id in ["first", "many-0", "many-29", "last"] {
+        let url = format!("{b_url}/posts/_doc/{id}");
+        let (status, body) = ask(reqwest::Method::GET, url, Value::Null).await;
+        assert_eq!(status, 200, "{id}: {body}");
+    }
+    let _ = b.shutdown().await;
+}
+
+/// What one push carries is bounded in events, and an event can be large.
+#[tokio::test]
+async fn large_documents_reach_the_copy() {
+    let (a_url, b_url, a, b, _da, _db) =
+        start_pair(json!([["a", "b"], ["a", "b"], ["a", "b"], ["a", "b"]])).await;
+    let title = "word ".repeat(200_000);
+    let lines: Vec<Value> = (0..12)
+        .map(|i| {
+            let doc = json!({"id": format!("{i}"), "tenant": "t0", "title": title});
+            json!({"op": "index", "doc": doc})
+        })
+        .collect();
+    let (status, body) = bulk(&a_url, "posts", &lines).await;
+    assert_eq!(
+        status,
+        200,
+        "{}",
+        body.to_string().chars().take(300).collect::<String>()
+    );
+    assert_eq!(body["errors"], false);
+    let _ = a.shutdown().await;
+    post(&b_url, "/v1/_cluster/promote", json!({"index": "posts"})).await;
+    assert_eq!(total(&b_url).await, 12);
     let _ = b.shutdown().await;
 }
 

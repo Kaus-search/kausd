@@ -305,6 +305,46 @@ pub struct IndexSchema {
     /// preferred primary first. See [`ShardNodes`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard_nodes: Option<ShardNodes>,
+    /// How many times the placement has changed since the index was made.
+    ///
+    /// Two nodes that disagree about who leads a shard have to agree on which
+    /// of them is out of date. One that was down while another took over comes
+    /// back with the placement it went down with, and nothing in the placement
+    /// itself says that it is the older one.
+    #[serde(default, skip_serializing_if = "is_unchanged")]
+    pub placement_version: u64,
+}
+
+fn is_unchanged(version: &u64) -> bool {
+    *version == 0
+}
+
+/// FNV-1a, 64-bit. Small, stable, and specified by something other than the
+/// standard library's discretion.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x1000_0000_01b3)
+    })
+}
+
+impl IndexSchema {
+    /// Whether this placement replaces `other`, which some other node has.
+    ///
+    /// Two nodes that changed the same placement without hearing from each
+    /// other arrive at one version. Either will do, as long as every node
+    /// picks the same one.
+    pub fn placement_supersedes(&self, other: &IndexSchema) -> bool {
+        if self.placement_version == 0 {
+            return false;
+        }
+        let rank = |s: &IndexSchema| {
+            (
+                s.placement_version,
+                serde_json::to_string(&s.shard_nodes).unwrap_or_default(),
+            )
+        };
+        rank(self) > rank(other)
+    }
 }
 
 /// Where each shard lives.
@@ -435,14 +475,15 @@ impl IndexSchema {
         if self.shards <= 1 {
             return 0;
         }
-        // FNV-1a, 64-bit. Small, stable, and specified by something other than
-        // the standard library's discretion.
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in routing_key.as_bytes() {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x1000_0000_01b3);
-        }
-        (hash % self.shards as u64) as usize
+        (fnv1a(routing_key.as_bytes()) % self.shards as u64) as usize
+    }
+
+    /// The fields, in a few characters. Two nodes with the same schema, order
+    /// included, have the same.
+    #[must_use]
+    pub fn fields_digest(&self) -> String {
+        let text = serde_json::to_vec(&self.fields).unwrap_or_default();
+        format!("{:016x}", fnv1a(&text))
     }
 
     /// Whether this index is spread across machines at all.
@@ -516,6 +557,7 @@ mod routing_tests {
             shards,
             routing_field: routing_field.map(ToString::to_string),
             shard_nodes: None,
+            placement_version: 0,
         }
     }
 

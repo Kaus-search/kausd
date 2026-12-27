@@ -163,7 +163,11 @@ pub fn required(method: &str, path: &str) -> Option<Required> {
         // Taking a primary's events is writing to the index, and is checked
         // as writing to it. A caller who may not write cannot make a node
         // accept documents by addressing the replication endpoint instead.
-        ["_internal", name, "_replicate"] => act(Action::Write((*name).to_string())),
+        ["_internal", name, "_replicate" | "_fields"]
+        | ["_internal", name, "_copy", _, _]
+        | ["_internal", name, "_copy", _, _, "_install"] => {
+            act(Action::Write((*name).to_string()))
+        }
 
         // ------------------------------------- the `/{index}/...` ES routes
         // A first segment starting with `_` is a reserved path, and every one

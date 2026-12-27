@@ -788,6 +788,7 @@ fn from_schema_takes_the_counters_section() {
         shards: 1,
         routing_field: None,
         shard_nodes: None,
+        placement_version: 0,
     };
     let s = MemCounterStore::from_schema(&schema).unwrap();
     assert_eq!(s.defs().len(), 1);
