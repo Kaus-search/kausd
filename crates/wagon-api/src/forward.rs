@@ -42,6 +42,8 @@ pub struct Peers {
     http: reqwest::Client,
     /// This node's name, for the loop-guard header and its error.
     node_id: String,
+    /// In place of the client's, for a request that takes as long as it takes.
+    timeout: Option<Duration>,
 }
 
 impl Peers {
@@ -73,7 +75,20 @@ impl Peers {
             .tcp_nodelay(true)
             .build()
             .expect("an HTTP client with no TLS roots to load cannot fail to build");
-        Peers { http, node_id }
+        Peers {
+            http,
+            node_id,
+            timeout: None,
+        }
+    }
+
+    /// The same peers, given this long to answer.
+    #[must_use]
+    pub fn within(&self, timeout: Duration) -> Self {
+        Peers {
+            timeout: Some(timeout),
+            ..self.clone()
+        }
     }
 
     #[must_use]
@@ -190,6 +205,9 @@ impl Peers {
             .body(body);
         if let Some(auth) = authorization {
             sending = sending.header(axum::http::header::AUTHORIZATION, auth);
+        }
+        if let Some(timeout) = self.timeout {
+            sending = sending.timeout(timeout);
         }
         let sent = sending
             .send()

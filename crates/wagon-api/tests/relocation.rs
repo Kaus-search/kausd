@@ -789,3 +789,196 @@ async fn a_move_that_cannot_work_is_refused_before_anything_is_copied() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(total(&a.url, &index).await, 6);
 }
+
+/// Two moves asked for at once each start from the placement as it is. If both
+/// ran, each would write one without the other's change in it, and the shard
+/// whose move was forgotten would be led again by the node that gave it up.
+#[tokio::test]
+async fn two_moves_at_once_do_not_undo_each_other() {
+    let nodes = cluster(&["a", "b", "c"]).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    for round in 0..10 {
+        let index = index_name("both");
+        let (status, body) = put(
+            &a.url,
+            &format!("/v1/indices/{index}"),
+            schema(4, json!([a.id, b.id, a.id, b.id])),
+        )
+        .await;
+        assert_eq!(status, 201, "creating the index: {body}");
+        fill(&a.url, &index, 200).await;
+        // Which one gets to its last step first is what differs.
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(round * 5)).await;
+            relocate(&a.url, &index, 0, &a.id, &c.id).await
+        };
+        let (one, two) = tokio::join!(later, relocate(&b.url, &index, 1, &b.id, &c.id));
+        let seen = placement_seen_by(&a.url, &index).await;
+        for (shard, from, (status, body)) in [(0, a, one), (1, b, two)] {
+            let wanted = if status == 200 { c } else { from };
+            assert_eq!(
+                seen[&shard],
+                vec![wanted.id.clone()],
+                "round {round}: moving shard {shard} answered {status} {body}"
+            );
+        }
+        for node in [b, c] {
+            let theirs = placement_seen_by(&node.url, &index).await;
+            assert!(
+                theirs.is_empty() || theirs == seen,
+                "{}: {theirs:?}",
+                node.id
+            );
+        }
+    }
+}
+
+/// The node driving a move can stop halfway. The source finds out by asking,
+/// and takes writes again; and the target, which has the files, has no index
+/// that says it leads the shard.
+#[tokio::test]
+async fn a_move_nobody_is_driving_lets_writes_through_again() {
+    let nodes = cluster(&["a", "b"]).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let index = index_name("abandoned");
+    let (status, body) = put(
+        &a.url,
+        &format!("/v1/indices/{index}"),
+        schema(2, json!([a.id, a.id])),
+    )
+    .await;
+    assert_eq!(status, 201, "creating the index: {body}");
+    fill(&a.url, &index, 10).await;
+
+    let route = format!("/v1/indices/{index}/_schema");
+    let token = "test-abandoned";
+    // What `b` would send if it drove the move. It does not know this token,
+    // as it would not after a restart.
+    for op in [
+        json!({"op": "hold", "token": token, "by": b.id, "version": 0}),
+        json!({"op": "prepare", "shard": 1, "token": token}),
+    ] {
+        let (status, body) = post(&a.url, &route, op).await;
+        assert_eq!(status, 200, "{body}");
+        if body["files"].is_null() {
+            continue;
+        }
+        let mut next = schema(2, json!([[a.id], [b.id]]));
+        next["name"] = json!(index);
+        next["placement_version"] = json!(1);
+        let install = json!({
+            "op": "install", "shard": 1, "token": token, "from": a.id,
+            "manifest": body, "schema": next,
+        });
+        let (status, body) = post(&b.url, &route, install).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(count_at(&b.url, &index).await.0, 404, "b leads nothing yet");
+
+    let path = format!("/v1/indices/{index}/_doc?refresh=true");
+    let write = || async {
+        let late = json!({"id": "late", "body": "alpha"});
+        post(&a.url, &path, late).await
+    };
+    assert_eq!(write().await.0, 409, "writes are held off during the copy");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while write().await.0 != 201 {
+        assert!(Instant::now() < deadline, "writes are refused for good");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(total(&a.url, &index).await, 11);
+
+    let (status, body) = relocate(&a.url, &index, 1, &a.id, &b.id).await;
+    assert_eq!(status, 200, "and it can be moved: {body}");
+    assert_eq!(total(&b.url, &index).await, 11);
+}
+
+/// A node that led a shard, gave it away and gets it back still has its own
+/// old writes to it in its log. The copy that arrives has them already.
+#[tokio::test]
+async fn a_shard_that_comes_back_is_not_given_its_old_writes_again() {
+    let nodes = cluster(&["a", "b", "c"]).await;
+    let (a, b, c) = (&nodes[0], &nodes[1], &nodes[2]);
+    let index = index_name("back");
+    // `b` follows `a` on shard 0, which keeps the index and its log there while
+    // the shards it leads are away, and says nothing of where that log ends.
+    let mut wanted = schema(3, json!([[a.id, b.id], [b.id, c.id], [b.id, c.id]]));
+    wanted["counters"] = json!([{"name": "likes", "type": "i64", "default": 0}]);
+    let (status, body) = put(&a.url, &format!("/v1/indices/{index}"), wanted).await;
+    assert_eq!(status, 201, "creating the index: {body}");
+
+    let count = |id: usize, by: i64| {
+        let (index, url) = (index.clone(), a.url.clone());
+        async move {
+            let ops = json!([{"kind": "incr", "name": "likes", "by": by}]);
+            let (status, body) = post(
+                &url,
+                &format!("/v1/indices/{index}/_counters"),
+                json!({"id": format!("d{id}"), "ops": ops}),
+            )
+            .await;
+            assert!(status == 200 || status == 201, "counting: {body}");
+        }
+    };
+    for id in 0..20 {
+        for _ in 0..10 {
+            count(id, 1).await;
+        }
+    }
+    for (shard, from, to) in [(1, b, a), (2, b, a), (1, a, b)] {
+        let (status, body) = relocate(&a.url, &index, shard, &from.id, &to.id).await;
+        assert_eq!(status, 200, "moving to {}: {body}", to.id);
+    }
+    for id in 0..20 {
+        count(id, 1).await;
+    }
+    for id in 0..20 {
+        let path = format!("/v1/indices/{index}/_counters/d{id}");
+        let (_, body) = get(&a.url, &path).await;
+        assert_eq!(body["counters"]["likes"], json!(11), "d{id}: {body}");
+    }
+}
+
+/// The source is told last, and may be down by then. Coming back, it must not
+/// go on leading a shard that another node has.
+#[tokio::test]
+async fn a_node_that_missed_the_end_of_a_move_finds_out() {
+    let nodes = cluster(&["a", "b"]).await;
+    let (a, b) = (&nodes[0], &nodes[1]);
+    let index = index_name("missed");
+    let one = schema(1, json!([a.id]));
+    let (status, body) = put(&a.url, &format!("/v1/indices/{index}"), one).await;
+    assert_eq!(status, 201, "creating the index: {body}");
+    fill(&a.url, &index, 10).await;
+
+    let route = format!("/v1/indices/{index}/_schema");
+    let token = "test-missed";
+    let prepare = json!({"op": "prepare", "shard": 0, "token": token});
+    let (status, manifest) = post(&a.url, &route, prepare).await;
+    assert_eq!(status, 200, "{manifest}");
+    let mut next = schema(1, json!([[b.id]]));
+    next["name"] = json!(index);
+    next["placement_version"] = json!(1);
+    for op in [
+        json!({
+            "op": "install", "shard": 0, "token": token, "from": a.id,
+            "manifest": manifest, "schema": next,
+        }),
+        json!({"op": "adopt", "version": 1, "nodes": [[b.id]], "create": next}),
+    ] {
+        let (status, body) = post(&b.url, &route, op).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // A restart forgets that writes were refused, and here that is this.
+    let (status, body) = post(&a.url, &route, json!({"op": "release", "token": token})).await;
+    assert_eq!(status, 200, "{body}");
+
+    let path = format!("/v1/indices/{index}/_doc?refresh=true");
+    let late = json!({"id": "late", "body": "alpha"});
+    let (status, body) = post(&a.url, &path, late.clone()).await;
+    assert_ne!(status, 201, "written where nobody will find it: {body}");
+    assert_eq!(count_at(&a.url, &index).await.0, 404);
+    let (status, body) = post(&b.url, &path, late).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(total(&b.url, &index).await, 11);
+}

@@ -55,6 +55,10 @@ fn open() -> Fixture {
 
 /// The same, with the document store bounded so records are evicted.
 fn open_capped(cap: Option<usize>) -> Fixture {
+    open_with(cap, 10)
+}
+
+fn open_with(cap: Option<usize>, commit_interval_ms: u64) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let engine = TantivyEngine::open(EngineOptions {
         data_dir: dir.path().to_path_buf(),
@@ -75,7 +79,7 @@ fn open_capped(cap: Option<usize>) -> Fixture {
             counters: Vec::new(),
             analyzers: Vec::new(),
             streaming: None,
-            commit_interval_ms: 10,
+            commit_interval_ms,
             shards: 1,
             routing_field: None,
             shard_nodes: None,
@@ -449,4 +453,31 @@ fn an_unstored_field_survives_an_update_after_eviction() {
         "the rebuilt body leaked the unstored field into a response: {}",
         got.source
     );
+}
+
+/// A search answers from the last commit, and a document deleted since is
+/// still found. It comes back whole, because clients read `_source` of every
+/// hit without asking whether it is there.
+#[test]
+fn a_document_deleted_since_the_last_refresh_is_found_with_its_source() {
+    let f = open_with(None, 60_000);
+    f.write("a");
+    f.engine
+        .apply(
+            "t",
+            WriteOp::Delete {
+                id: DocId::from("a".to_string()),
+                if_version: None,
+            },
+        )
+        .expect("delete");
+    let search: SearchRequest = serde_json::from_value(serde_json::json!({
+        "index": "t", "query": {"type": "match_all"}
+    }))
+    .expect("request");
+    let hits = f.engine.search(&search, None).expect("search").hits;
+    assert_eq!(hits.len(), 1, "the delete is not committed yet");
+    let source = hits[0].source.as_ref().expect("a hit without a _source");
+    assert_eq!(source["shown"], Value::Str("public words".into()));
+    assert!(!source.contains_key("hidden"), "{source:?}");
 }

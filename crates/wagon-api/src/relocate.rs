@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wagon_core::event::Checkpoint;
-use wagon_core::schema::IndexSchema;
+use wagon_core::schema::{FieldDef, IndexSchema, ShardNodes};
 use wagon_core::{Result, WagonError};
 
 /// Where a move's working directories go, under the data directory.
@@ -113,7 +113,7 @@ pub struct FileEntry {
 }
 
 /// Everything the target needs to know it has the whole shard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Manifest {
     pub index: String,
     pub shard: usize,
@@ -126,6 +126,10 @@ pub struct Manifest {
     pub snapshot: String,
     pub files: Vec<FileEntry>,
     pub total_bytes: u64,
+    /// The index's fields when the shard was staged, for a target that has to
+    /// create the index. Empty from a node that does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FieldDef>,
 }
 
 impl Manifest {
@@ -134,9 +138,9 @@ impl Manifest {
     }
 }
 
-/// What a move asks a node to do. All five arrive on the same route, so
+/// What a move asks a node to do. All of them arrive on the same route, so
 /// that the whole of shard relocation is one path with one privilege --
-/// `Administer` -- rather than five paths each needing their own.
+/// `Administer` -- rather than several paths each needing their own.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum PlacementOp {
@@ -146,6 +150,31 @@ pub enum PlacementOp {
         shard: usize,
         from: String,
         to: String,
+    },
+    /// Every node with a part in the index: let nothing but the move `token`,
+    /// driven by node `by`, change who holds its shards. Asked again, it is
+    /// held for longer.
+    ///
+    /// Two moves at once would each write a placement without the other's
+    /// change in it. One of the two then wins on every node, and what was
+    /// written to the shard the other moved is gone.
+    Hold {
+        token: String,
+        by: String,
+        /// The placement the move starts from.
+        version: u64,
+    },
+    /// The same nodes: the move is over.
+    LetGo { token: String },
+    /// The node driving a move: whether it still is.
+    Moving { token: String },
+    /// Go by this placement.
+    Adopt {
+        version: u64,
+        nodes: ShardNodes,
+        /// For the target, which may not have the index yet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create: Option<IndexSchema>,
     },
     /// Source: freeze, snapshot, stage, and describe what is there.
     Prepare { shard: usize, token: String },
@@ -165,8 +194,7 @@ pub enum PlacementOp {
         token: String,
         from: String,
         manifest: Manifest,
-        /// The placement as it will be. Used only when this node does not
-        /// have the index at all and has to create it.
+        /// The placement as it will be, to check this node is in it.
         schema: IndexSchema,
     },
     /// Source: let writes through again and delete the staged copy. With
@@ -199,6 +227,8 @@ pub struct Relocations {
 struct Inner {
     /// Index -> the move holding it, and when that hold expires.
     frozen: BTreeMap<String, Freeze>,
+    /// Index -> the move that may change its placement.
+    holds: BTreeMap<String, Hold>,
     /// Index -> writes currently inside a handler.
     inflight: BTreeMap<String, usize>,
     /// Token -> what this node staged for a move it is the source of.
@@ -212,6 +242,15 @@ struct Inner {
 struct Freeze {
     token: String,
     shard: usize,
+    until: Instant,
+}
+
+/// The one move that may change an index's placement.
+#[derive(Debug, Clone)]
+pub struct Hold {
+    pub token: String,
+    /// The node driving it.
+    pub by: String,
     until: Instant,
 }
 
@@ -258,11 +297,16 @@ impl Relocations {
     /// Start refusing writes to `index`, for the move named by `token`.
     ///
     /// Refuses if another move already holds it: two moves of one index at
-    /// once would each snapshot a shard the other was about to change.
-    pub fn freeze(&self, index: &str, shard: usize, token: &str) -> Result<()> {
+    /// once would each snapshot a shard the other was about to change. One that
+    /// has lost its [`hold`] on the placement is not running any more, and its
+    /// token is returned so that what it staged can go.
+    ///
+    /// [`hold`]: Self::hold
+    pub fn freeze(&self, index: &str, shard: usize, token: &str) -> Result<Option<String>> {
         let mut inner = self.inner.lock().expect("relocation lock");
+        let holds = inner.holds.get(index).is_some_and(|h| h.token == token);
         if let Some(held) = inner.frozen.get(index) {
-            if held.token != token && held.until > Instant::now() {
+            if held.token != token && held.until > Instant::now() && !holds {
                 return Err(WagonError::AlreadyExists(format!(
                     "index `{index}` is already being relocated (shard {}, move \
                      `{}`). One move at a time: two at once would each snapshot a \
@@ -271,7 +315,7 @@ impl Relocations {
                 )));
             }
         }
-        inner.frozen.insert(
+        let before = inner.frozen.insert(
             index.to_string(),
             Freeze {
                 token: token.to_string(),
@@ -279,7 +323,72 @@ impl Relocations {
                 until: Instant::now() + FREEZE_MAX,
             },
         );
+        Ok(before.map(|f| f.token).filter(|before| before != token))
+    }
+
+    /// Keep the placement of `index` for one move, or say which has it.
+    pub fn hold(&self, index: &str, token: &str, by: &str) -> std::result::Result<(), Hold> {
+        let mut inner = self.inner.lock().expect("relocation lock");
+        if let Some(held) = inner.holds.get(index) {
+            if held.token != token && held.until > Instant::now() {
+                return Err(held.clone());
+            }
+        }
+        inner.holds.insert(
+            index.to_string(),
+            Hold {
+                token: token.to_string(),
+                by: by.to_string(),
+                until: Instant::now() + FREEZE_MAX,
+            },
+        );
         Ok(())
+    }
+
+    pub fn let_go(&self, token: &str) {
+        let mut inner = self.inner.lock().expect("relocation lock");
+        inner.holds.retain(|_, h| h.token != token);
+    }
+
+    /// The move that has the placement of `index`.
+    #[must_use]
+    pub fn held(&self, index: &str) -> Option<Hold> {
+        let inner = self.inner.lock().expect("relocation lock");
+        let held = inner.holds.get(index)?;
+        (held.until > Instant::now()).then(|| held.clone())
+    }
+
+    /// Whether this node is still driving the move `token`.
+    #[must_use]
+    pub fn moving(&self, token: &str) -> bool {
+        let inner = self.inner.lock().expect("relocation lock");
+        inner.holds.values().any(|h| h.token == token)
+    }
+
+    #[must_use]
+    pub fn is_frozen_by(&self, token: &str) -> bool {
+        let inner = self.inner.lock().expect("relocation lock");
+        let now = Instant::now();
+        let mut frozen = inner.frozen.values();
+        frozen.any(|f| f.token == token && f.until > now)
+    }
+
+    /// Refuse writes for longer, for a move that is still running. False if
+    /// they were let through already.
+    pub fn keep_frozen(&self, token: &str) -> bool {
+        let mut inner = self.inner.lock().expect("relocation lock");
+        let now = Instant::now();
+        let frozen = inner.frozen.values_mut();
+        match frozen
+            .into_iter()
+            .find(|f| f.token == token && f.until > now)
+        {
+            Some(f) => {
+                f.until = now + FREEZE_MAX;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Why writes to this index are being refused, if they are.
@@ -515,6 +624,7 @@ pub fn manifest_of(
         snapshot: snapshot.to_string(),
         files,
         total_bytes,
+        fields: Vec::new(),
     })
 }
 
@@ -610,25 +720,19 @@ pub fn read_range(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
 /// then takes for this shard is below the fence and is skipped as already
 /// applied. Acknowledged, and nowhere.
 ///
-/// Drop the offsets instead and the fence starts at zero, which replays the
-/// target's whole log -- including, if this shard ever lived here before,
-/// old events for it, which would resurrect deleted documents and
+/// Drop the offsets and nothing else, and the fence starts at zero, which
+/// replays the target's whole log -- including, if this shard ever lived here
+/// before, old events for it, which would resurrect deleted documents and
 /// double-count counters on top of the data just imported.
 ///
-/// So the right value is neither: it is where the target's own log is *now*.
-/// Everything in it predates the import and is already accounted for;
-/// everything after it is a write the target takes as the shard's new
-/// leader. `local_end` is that offset, and `local_streams` are the names
-/// the target's own logs go by.
+/// So the right value is where the target's own log ends when the shard is
+/// opened. Not when it is copied: the log goes on for the other shards here
+/// until the move is done, and drops what all of them are past. Marked as a
+/// copy, the shard is given that place in the log by being opened to lead.
 ///
-/// Offsets under another node's numbering -- `peer:` and `object:` sources,
-/// which a replica resumes against the node it follows -- are kept exactly
-/// as they are, because for those the source's number is the target's too.
-pub fn rewrite_checkpoint(
-    staging: &Path,
-    local_streams: &[String],
-    local_end: u64,
-) -> Result<Checkpoint> {
+/// Offsets in a log that is not one node's own mean the same everywhere and
+/// are kept: a broker's, and those a copy resumes at against its leader.
+pub fn hand_over(staging: &Path, dir: &Path) -> Result<()> {
     let path = staging.join(wagon_snapshot::CHECKPOINT_FILE);
     let raw = std::fs::read(&path)?;
     let mut cp: Checkpoint = serde_json::from_slice(&raw).map_err(|e| {
@@ -636,26 +740,26 @@ pub fn rewrite_checkpoint(
             "the snapshot that arrived has an unreadable checkpoint: {e}"
         ))
     })?;
-    cp.offsets.retain(|name, _| is_foreign_source(name));
-    for name in local_streams {
-        cp.offsets.insert(name.clone(), local_end);
-    }
+    cp.offsets.retain(|name, _| !is_a_nodes_own(name));
     wagon_ingest::fsutil::atomic_write(
         &path,
         &serde_json::to_vec_pretty(&cp).map_err(|e| WagonError::Storage(e.to_string()))?,
     )?;
-    Ok(cp)
+    wagon_core::fsutil::atomic_write(&dir.join(crate::tantivy_engine::COPY_FILE), b"")
 }
 
-/// Whether a source name's offsets belong to some other node's log.
-///
-/// `peer:{node}:{log}` and `object:{log}` are read against the node that
-/// leads the shard, so they mean the same thing wherever the shard is.
-/// Everything else -- `wal`, `kafka`, `wal-1-of-4` -- is the holding node's
-/// own log, and means nothing once the shard has moved.
+/// Whether offsets under this name were given by the node the contents came
+/// from: `peer:{node}:{log}` is read against the node that leads the shard,
+/// and `object:{log}` against a bucket.
 #[must_use]
 pub fn is_foreign_source(name: &str) -> bool {
     name.starts_with("peer:") || name.starts_with("object:")
+}
+
+/// Whether a source is the log of the node that holds the shard, whose
+/// offsets mean nothing once the shard has moved.
+fn is_a_nodes_own(source: &str) -> bool {
+    source == "wal" || source.starts_with("wal#")
 }
 
 /// Everything in a shard directory that a restore replaces, so that an
@@ -860,15 +964,12 @@ mod tests {
     }
 
     #[test]
-    fn only_another_nodes_offsets_survive_a_move() {
-        // A shard that follows node `a` resumes against `a`'s log wherever
-        // the shard is, so that offset travels. The holder's own `wal`
-        // offset means nothing on the new machine.
-        assert!(is_foreign_source("peer:a:wal"));
-        assert!(is_foreign_source("object:wal"));
-        assert!(!is_foreign_source("wal"));
-        assert!(!is_foreign_source("kafka"));
-        assert!(!is_foreign_source("wal-1-of-4"));
+    fn only_the_holders_own_offsets_stay_behind() {
+        assert!(is_a_nodes_own("wal"));
+        assert!(is_a_nodes_own("wal#3"));
+        assert!(!is_a_nodes_own("peer:a:wal"));
+        assert!(!is_a_nodes_own("object:wal"));
+        assert!(!is_a_nodes_own("kafka"));
     }
 
     #[test]

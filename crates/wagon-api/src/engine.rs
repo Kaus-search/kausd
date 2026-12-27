@@ -439,8 +439,10 @@ pub trait Engine: Send + Sync + 'static {
         )))
     }
 
-    /// The base URLs of every other node the placement of this index names.
-    fn placement_peers(&self, _index: &str) -> Result<Vec<String>> {
+    /// The base URLs of the nodes that may know a newer placement of this index,
+    /// and whether the one here names them. A shard may have moved to a node it
+    /// does not name.
+    fn placement_peers(&self, _index: &str) -> Result<Vec<(String, bool)>> {
         Ok(Vec::new())
     }
 

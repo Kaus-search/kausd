@@ -509,7 +509,7 @@ const LINEAGE_FILE: &str = "lineage";
 /// Placement is a file someone may edit while the node is down. Opened as the
 /// leader's, a directory with this in it is not to be rebuilt from this node's
 /// log: the log does not have it.
-const COPY_FILE: &str = "copy";
+pub(crate) const COPY_FILE: &str = "copy";
 
 /// The WAL directory for one stream.
 ///
@@ -3483,7 +3483,7 @@ impl TantivyEngine {
             hits.extend(got.response.hits);
             if let Some((p, f)) = got.agg_parts {
                 let mut shard = p.combine(f);
-                self.fill_fruit_sources(ctx, &mut shard, req)?;
+                self.fill_fruit_sources(ctx, reader, &mut shard, req)?;
                 fruits.push(shard);
                 plan.get_or_insert(p);
             }
@@ -3522,6 +3522,7 @@ impl TantivyEngine {
     fn fill_fruit_sources(
         &self,
         ctx: &IndexCtx,
+        reader: &wagon_index::IndexReader,
         fruits: &mut wagon_collect::AggFruits,
         req: &SearchRequest,
     ) -> Result<()> {
@@ -3530,7 +3531,7 @@ impl TantivyEngine {
             return Ok(());
         }
         let ids: Vec<DocId> = hits.iter().map(|h| DocId::from(h.id.clone())).collect();
-        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
+        for (hit, record) in hits.iter_mut().zip(bodies_found_by(ctx, reader, &ids)?) {
             hit.source = record.and_then(|(_, json)| {
                 serde_json::to_value(project(json, &req.source, &req.source_exclude)).ok()
             });
@@ -3704,17 +3705,18 @@ impl TantivyEngine {
         // immediately consistent and the index is not, so it is filled here.
         self.fill_source(
             ctx,
+            reader,
             &mut outcome.response.hits,
             &req.source,
             &req.source_exclude,
         )?;
         // The same for documents a `top_hits` aggregation returned. It goes
-        // through `mget_with_fallback` rather than the plain store read, so a
+        // through `bodies_found_by` rather than the plain store read, so a
         // capped store rebuilds the body from the index exactly as the hit
         // path does -- the bug this codebase keeps repeating is a second read
         // path that forgot the fallback.
         crate::agg_source::fill_top_hits_source(&mut outcome.response.aggs, &|ids| {
-            Ok(mget_with_fallback(ctx, ids)?
+            Ok(bodies_found_by(ctx, reader, ids)?
                 .into_iter()
                 .map(|r| {
                     r.and_then(|(_, json)| {
@@ -3724,7 +3726,14 @@ impl TantivyEngine {
                 .collect())
         })?;
         if let Some(h) = &req.highlight {
-            self.fill_highlight(ctx, &qctx, &req.query, h, &mut outcome.response.hits)?;
+            self.fill_highlight(
+                ctx,
+                reader,
+                &qctx,
+                &req.query,
+                h,
+                &mut outcome.response.hits,
+            )?;
         }
         Ok(outcome)
     }
@@ -3893,6 +3902,7 @@ impl TantivyEngine {
     fn fill_highlight(
         &self,
         ctx: &IndexCtx,
+        reader: &wagon_index::IndexReader,
         qctx: &wagon_query::QueryCtx,
         query: &wagon_core::Query,
         spec: &wagon_core::search::Highlight,
@@ -3917,7 +3927,7 @@ impl TantivyEngine {
         }
 
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
-        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
+        for (hit, record) in hits.iter_mut().zip(bodies_found_by(ctx, reader, &ids)?) {
             let Some((_, json)) = record else { continue };
             for (name, terms, size) in &per_field {
                 let Some(text) = json.get(name).and_then(|v| v.as_str()) else {
@@ -3943,6 +3953,7 @@ impl TantivyEngine {
     fn fill_source(
         &self,
         ctx: &IndexCtx,
+        reader: &wagon_index::IndexReader,
         hits: &mut [Hit],
         fields: &[String],
         exclude: &[String],
@@ -3951,10 +3962,10 @@ impl TantivyEngine {
             return Ok(());
         }
         let ids: Vec<DocId> = hits.iter().map(|h| h.id.clone()).collect();
-        for (hit, record) in hits.iter_mut().zip(mget_with_fallback(ctx, &ids)?) {
+        for (hit, record) in hits.iter_mut().zip(bodies_found_by(ctx, reader, &ids)?) {
             hit.source = record.map(|(_, json)| project(json, fields, exclude));
             if !hit.inner_hits.is_empty() {
-                self.fill_source(ctx, &mut hit.inner_hits, fields, exclude)?;
+                self.fill_source(ctx, reader, &mut hit.inner_hits, fields, exclude)?;
             }
         }
         Ok(())
@@ -4694,12 +4705,15 @@ impl Engine for TantivyEngine {
         Ok(out)
     }
 
-    fn placement_peers(&self, index: &str) -> Result<Vec<String>> {
+    fn placement_peers(&self, index: &str) -> Result<Vec<(String, bool)>> {
         let schema = self.schemas.get(index)?;
-        let named = schema.nodes().into_iter();
-        Ok(named
-            .filter(|node| *node != self.opts.node_id)
-            .filter_map(|node| self.opts.peers.get(node).cloned())
+        if schema.shard_nodes.is_none() {
+            return Ok(Vec::new());
+        }
+        let named = schema.nodes();
+        let peers = self.opts.peers.iter();
+        Ok(peers
+            .map(|(node, url)| (url.clone(), named.contains(&node.as_str())))
             .collect())
     }
 
@@ -5971,6 +5985,41 @@ fn hide_unstored(ctx: &IndexCtx, json: &mut serde_json::Value) {
             map.remove(&f.name);
         }
     }
+}
+
+/// The bodies of documents a search found.
+///
+/// The store is ahead of the index, so one deleted since the last commit is
+/// found and has no body there. A hit without a `_source` breaks the client
+/// that reads it, so it is given what the index stores, as the search saw it.
+/// Nothing in that says whether one value was written alone or as a list; it
+/// is given back alone, which is what it nearly always was.
+fn bodies_found_by(
+    ctx: &IndexCtx,
+    reader: &wagon_index::IndexReader,
+    ids: &[DocId],
+) -> Result<Vec<Option<(wagon_core::Version, serde_json::Value)>>> {
+    let mut found = mget_with_fallback(ctx, ids)?;
+    for (record, id) in found.iter_mut().zip(ids) {
+        if record.is_some() {
+            continue;
+        }
+        let Some((doc, version, text)) = reader.get_document_rebuildable(id.as_str())? else {
+            continue;
+        };
+        let whole = text.is_some();
+        let mut body = sink::body_of(&doc, text)?;
+        if let (false, Some(fields)) = (whole, body.as_object_mut()) {
+            for value in fields.values_mut() {
+                if let Some([_]) = value.as_array().map(Vec::as_slice) {
+                    *value = value[0].take();
+                }
+            }
+        }
+        hide_unstored(ctx, &mut body);
+        *record = Some((version.unwrap_or(1), body));
+    }
+    Ok(found)
 }
 
 fn mget_with_fallback(

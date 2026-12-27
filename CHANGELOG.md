@@ -91,6 +91,42 @@ clients write, which `scripts/failover.py` does and CI now runs.
 The first start of this version sends every copy again, once. An older leader
 gave no sign of having a copy that had dropped documents.
 
+### Moving a shard
+
+Found by moving shards between three nodes while clients write and nodes are
+killed, which `scripts/move_shards.py` does and CI now runs.
+
+- **Two moves of one index at once could undo each other.** Both answered 200,
+  and the shard whose move was forgotten went back to the node that had given it
+  up, without what was written meanwhile. The second is now refused with a 409,
+  and so is a promotion while a move runs.
+- **A shard that returned to a node was given its old writes again**, if the
+  node had only copies of other shards in between. Counters counted twice.
+- **No shard that took more than 30 seconds to copy could be moved.** The node
+  driving the move stopped waiting. It now waits for as long as the other one is
+  up.
+- A move could not finish if the node it was to went on taking many writes to
+  its other shards during the copy.
+- A move given up after the copy left an index on the target that said it led
+  the shard, and other nodes could come to believe it.
+- A copy that ran for over ten minutes outlasted the refusal of writes on the
+  source, and what was written after that was not in it. The refusal now lasts
+  as long as the move, and is checked before the shard changes hands.
+- If the node driving a move was stopped, or its client hung up, writes were
+  refused for ten minutes. The source now asks, and takes them again in seconds.
+- A node that was down while its last shard was moved away came back leading it,
+  and took writes that no other node saw.
+
+Every node has to run this version before a shard can be moved.
+
+### Search hits without a document
+
+**A document deleted since the last refresh was found and came back without its
+`_source`**, which breaks a client that reads it. It now comes with the fields
+the index stores.
+
+### Large requests
+
 **A request body over 2 MB was refused** with a 413 on every route, `_bulk`
 included. The limit is now 100 MB, which is what OpenSearch has.
 

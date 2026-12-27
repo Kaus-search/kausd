@@ -213,7 +213,12 @@ impl Replicas {
         self.agreed.lock().expect("agreed lock").get(index) == Some(&version)
     }
 
-    fn track(&self, task: tokio::task::AbortHandle) {
+    /// Ask the other nodes again before the next write to this index.
+    pub(crate) fn ask_again(&self, index: &str) {
+        self.agreed.lock().expect("agreed lock").remove(index);
+    }
+
+    pub(crate) fn track(&self, task: tokio::task::AbortHandle) {
         let mut tasks = self.tasks.lock().expect("tasks lock");
         tasks.retain(|t| !t.is_finished());
         tasks.push(task);
@@ -478,18 +483,21 @@ async fn send(
 }
 
 /// Go by the placement another node has, which is newer than this one's.
-async fn adopt(state: &AppState, index: &str, mut newer: IndexSchema) -> Result<(), WagonError> {
+async fn adopt(state: &AppState, index: &str, newer: IndexSchema) -> Result<(), WagonError> {
+    if let Some(why) = state.relocations.frozen_for(index) {
+        // This node is the source of a move that has told the target and not
+        // yet the others, who still send their searches here. It is told last.
+        return Err(WagonError::NotLeader(why));
+    }
     tracing::warn!(
         index,
         version = newer.placement_version,
         "who leads the shards of this index changed while this node was away"
     );
-    // Fields added meanwhile come from the new leader, with the documents that
-    // use them. They are no reason to go on leading.
-    newer.fields = state.engine.schema_of(index)?.fields;
-    let (engine, name) = (state.engine.clone(), index.to_string());
-    blocking(move || engine.adopt_placement(&name, newer))
+    let nodes = newer.shard_nodes.unwrap_or(ShardNodes::Single(Vec::new()));
+    crate::routes::go_by(state, index, newer.placement_version, nodes)
         .await
+        .map(|_| ())
         .map_err(|e| {
             tracing::error!(index, error = %e.0, "could not go by the new placement");
             e.0
@@ -499,6 +507,8 @@ async fn adopt(state: &AppState, index: &str, mut newer: IndexSchema) -> Result<
 /// Before a write, make sure that no other node has a newer placement.
 ///
 /// Asked until every node the placement names has answered, once per placement.
+/// The others are asked with them, because a shard may have moved to one, but
+/// not waited for: most of them have never heard of the index.
 /// Until then a node that was replaced while it was down cannot tell, and would
 /// take writes the rest of the cluster never sees. A node that does not answer
 /// does not stop the write: with one of two nodes down there would be none.
@@ -523,7 +533,7 @@ async fn agree(state: &AppState, index: &str, authorization: Option<&str>) {
             Ok(streams) => streams.into_iter().next().unwrap_or_default(),
             Err(_) => return,
         };
-        let asked = peers.iter().map(|url| {
+        let asked = peers.iter().map(|(url, _)| {
             let stream = &stream;
             async move {
                 if state.replicas.rests(url) {
@@ -543,15 +553,16 @@ async fn agree(state: &AppState, index: &str, authorization: Option<&str>) {
             }
         });
         let answers = futures::future::join_all(asked).await;
-        if answers.iter().all(Result::is_ok) {
+        let superseded = answers
+            .iter()
+            .any(|a| matches!(a, Err(Trouble::Superseded)));
+        let named = peers.iter().zip(&answers).filter(|((_, named), _)| *named);
+        if !superseded && named.into_iter().all(|(_, answer)| answer.is_ok()) {
             let mut known = state.replicas.agreed.lock().expect("agreed lock");
             known.insert(index.to_string(), version);
             return;
         }
-        if !answers
-            .iter()
-            .any(|a| matches!(a, Err(Trouble::Superseded)))
-        {
+        if !superseded {
             return;
         }
     }
@@ -573,11 +584,7 @@ pub fn start(state: &AppState) {
         loop {
             let indices = of.engine.list_indices().unwrap_or_default();
             for index in indices {
-                of.replicas
-                    .agreed
-                    .lock()
-                    .expect("agreed lock")
-                    .remove(&index);
+                of.replicas.ask_again(&index);
                 agree(&of, &index, None).await;
                 for url in of.engine.replication_peers(&index).unwrap_or_default() {
                     if !of.replicas.rests(&url) {
@@ -936,6 +943,13 @@ pub(crate) async fn add_fields(
 ) -> ApiResult<Vec<FieldDef>> {
     let authorization = crate::forward::Peers::authorization(headers);
     let authorization = authorization.as_deref();
+    // This may have come from another node, which the routes do not hold off
+    // while a shard moves. One added after the shard was copied would stay
+    // behind.
+    let _ticket = state
+        .relocations
+        .admit(index)
+        .map_err(|why| ApiError(WagonError::NotLeader(why)))?;
     agree(state, index, authorization).await;
     let schema = state.engine.schema_of(index)?;
     let leader = schema.node_of(0).unwrap_or(state.peers.node_id());

@@ -1531,7 +1531,7 @@ operator changes the placement.
 This section used to say that nothing moves a shard at all, that nothing
 drains a departing node, and that growing a cluster is a reindex. That was
 true once and has not been for some time: a shard moves, with its data, and
-`crates/wagon-api/tests/relocation.rs` holds seven tests over real nodes that
+`crates/wagon-api/tests/relocation.rs` holds eleven tests over real nodes that
 say so.
 
 ```

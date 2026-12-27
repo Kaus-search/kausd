@@ -420,7 +420,14 @@ What is checked, over real nodes, in
 | `writes_are_refused_clearly_while_a_shard_is_being_copied` | A write during a move fails loudly, never silently |
 | `a_move_interrupted_partway_leaves_no_half_shard` | A crash mid-copy is recoverable |
 | `every_node_learns_where_the_shard_went` | No node keeps routing to the old placement |
+| `two_moves_at_once_do_not_undo_each_other` | Moves of one index run one at a time; the second is refused with a 409 |
+| `a_move_nobody_is_driving_lets_writes_through_again` | Restarting the node that drives a move costs seconds of refused writes |
+| `a_shard_that_comes_back_is_not_given_its_old_writes_again` | A shard can return to a node it was on before |
 | `a_move_that_cannot_work_is_refused_before_anything_is_copied` | A bad move costs nothing |
+
+`scripts/move_shards.py` does the same under load: it moves shards between three
+nodes while clients write and count, kills nodes in the middle of moves, and
+then reads every document and counter back. CI runs it.
 
 **Nothing triggers a move on its own.** There is no watcher, no disk
 watermark, no automatic drain when a node stops answering. For a planned

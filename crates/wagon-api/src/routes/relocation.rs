@@ -6,12 +6,12 @@
 //! placement true*, including moving a shard's files to a node that does
 //! not have them. It is the call that lets a cluster be grown or drained.
 //!
-//! One path, five operations, because the privilege table in `wagon-auth`
+//! One path, several operations, because the privilege table in `wagon-auth`
 //! already grants `Administer` on `{index}/_schema` and a move needs
-//! exactly that. Splitting it into five paths would mean five new
-//! privilege entries for one feature, and a route whose privilege anybody
+//! exactly that. Splitting it up would mean a new privilege entry each,
+//! for one feature, and a route whose privilege anybody
 //! forgot is a route that is refused for everybody. The operator ever
-//! sends only `relocate`; the other four are this node asking another, and
+//! sends only `relocate`; the others are this node asking another, and
 //! arrive with the caller's own credentials so that going through a
 //! coordinator grants nothing extra.
 //!
@@ -20,6 +20,7 @@
 //!
 //!   coordinator            a (source)                b (target)
 //!   ───────────            ──────────                ──────────
+//!   hold ──▶ every node of the index: no other move, no promotion
 //!   prepare  ──────────▶   freeze writes
 //!                          snapshot shard 2
 //!                          stage + manifest
@@ -27,11 +28,19 @@
 //!   install  ──────────────────────────────────────▶ fetch every file from a,
 //!                                                    check length + digest,
 //!                                                    publish into shard-2
-//!   PUT _schema ───────────────────────────────────▶ opens shard 2, serves it
-//!   PUT _schema ──▶ every other node
+//!   hold ──▶ again: is the source still refusing writes?
+//!   adopt    ──────────────────────────────────────▶ opens shard 2, serves it
+//!   adopt ──▶ every other node
 //!   drop     ──────────▶   stops serving shard 2,
 //!                          unfreezes writes
+//!   let go ──▶ every node
 //! ```
+//!
+//! Any of the three can stop halfway. The source asks the coordinator whether
+//! it is still moving the shard, and takes writes again when it is not. The
+//! target has files and no placement that says so until the coordinator has
+//! made sure that the source kept refusing writes, so a move given up before
+//! then leaves nothing for another node to go by.
 //!
 //! Reads never see zero copies: `a` serves shard 2 unchanged until the very
 //! last step, and `b` is already serving it by then. Writes to the index
@@ -46,12 +55,13 @@ use axum::Json;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use super::{blocking, AppState};
 use crate::error::{ApiError, ApiResult};
 use crate::forward::Peers;
 use crate::relocate::{self, Manifest, Outgoing, PlacementOp, CHUNK_BYTES, QUIESCE_MAX, WORK_DIR};
-use wagon_core::schema::IndexSchema;
+use wagon_core::schema::{IndexSchema, ShardNodes};
 use wagon_core::WagonError;
 
 /// `POST /v1/indices/{index}/_schema`.
@@ -78,7 +88,16 @@ pub async fn change_placement(
                      second orchestrator would freeze the same index twice."
                 )));
             }
-            let out = orchestrate(&state, &headers, &index, shard, &from, &to).await?;
+            // On its own, because a request whose client goes away is dropped
+            // wherever it is, and this must not stop halfway.
+            let moving = tokio::spawn(async move {
+                orchestrate(&state, &headers, &index, shard, &from, &to).await
+            });
+            let out = moving.await.map_err(|e| {
+                ApiError(WagonError::Internal(format!(
+                    "the move did not finish: {e}"
+                )))
+            })??;
             Ok(Json(out).into_response())
         }
         PlacementOp::File {
@@ -107,7 +126,34 @@ async fn run(
     op: PlacementOp,
 ) -> ApiResult<Value> {
     match op {
-        PlacementOp::Prepare { shard, token } => prepare(state, index, shard, &token).await,
+        PlacementOp::Hold { token, by, version } => {
+            hold(state, headers, index, &token, &by, version).await
+        }
+        PlacementOp::LetGo { token } => {
+            state.relocations.let_go(&token);
+            Ok(json!({"acknowledged": true}))
+        }
+        PlacementOp::Moving { token } => Ok(json!({"moving": state.relocations.moving(&token)})),
+        PlacementOp::Adopt {
+            version,
+            nodes,
+            create,
+        } => {
+            if let Some(schema) = create.filter(|_| state.engine.schema_of(index).is_err()) {
+                // It is opened from what the install put here. Not before now:
+                // an index with the next placement is that placement, and if
+                // the move were given up the other nodes would go by it.
+                let engine = state.engine.clone();
+                blocking(move || engine.create_index(schema).map(|_| ())).await?;
+            }
+            let now = go_by(state, index, version, nodes).await?;
+            Ok(json!({"acknowledged": true, "now": now}))
+        }
+        PlacementOp::Prepare { shard, token } => {
+            let prepared = prepare(state, index, shard, &token).await?;
+            watch(state, Peers::authorization(headers), index, &token);
+            Ok(prepared)
+        }
         PlacementOp::Install {
             shard,
             token,
@@ -135,13 +181,196 @@ async fn run(
 
 static MOVES: AtomicU64 = AtomicU64::new(0);
 
+/// How often a node taking part in a move asks whether another still is.
+const ASK_EVERY: Duration = Duration::from_secs(5);
+/// How many times in a row it may not answer.
+const MAX_SILENT: u32 = 3;
+/// How many times, a second apart, a node is asked what became of a placement.
+const ASK_AGAIN: usize = 20;
+/// Longer than any shard takes to copy. What ends a copy that will not finish
+/// is the other node no longer answering.
+const LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+
 fn mint(node: &str) -> String {
     let n = MOVES.fetch_add(1, Ordering::Relaxed);
     let ms = wagon_ingest::now_ms();
     format!("mv-{node}-{ms}-{n}")
 }
 
-#[allow(clippy::too_many_lines)]
+/// The nodes of a move, and how to ask them.
+struct Move<'a> {
+    state: &'a AppState,
+    peers: &'a BTreeMap<String, String>,
+    index: &'a str,
+    token: &'a str,
+    auth: &'a Option<String>,
+}
+
+impl Move<'_> {
+    async fn ask(&self, node: &str, op: &PlacementOp) -> ApiResult<Value> {
+        let me = self.state.peers.node_id();
+        ask(self.state, self.peers, me, node, self.index, op, self.auth).await
+    }
+
+    /// Let nothing else change the placement on any of `nodes` that is up, and
+    /// say whether `source` is refusing writes for this move.
+    ///
+    /// This node comes first. It is the one the others ask whether the move is
+    /// still running.
+    async fn hold(&self, nodes: &[String], source: &str, version: u64) -> ApiResult<bool> {
+        let me = self.state.peers.node_id();
+        let op = PlacementOp::Hold {
+            token: self.token.to_string(),
+            by: me.to_string(),
+            version,
+        };
+        let mut frozen = false;
+        let others = nodes.iter().map(String::as_str).filter(|n| *n != me);
+        for node in std::iter::once(me).chain(others) {
+            match self.ask(node, &op).await {
+                Ok(held) => {
+                    if node == source {
+                        frozen = held["frozen"].as_bool().unwrap_or_default();
+                    }
+                }
+                Err(e) => {
+                    // One that is down cannot be moving anything either, and
+                    // is told when it is back.
+                    let url = self.peers.get(node);
+                    let up = match url {
+                        Some(url) => self.state.peers.reachable(url).await,
+                        None => node == me,
+                    };
+                    if up {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(frozen)
+    }
+
+    /// Whether a node that did not answer for a placement went by it anyway.
+    /// `None` if it goes on not answering.
+    async fn went_by(&self, node: &str, version: u64) -> Option<bool> {
+        let op = PlacementOp::Hold {
+            token: self.token.to_string(),
+            by: self.state.peers.node_id().to_string(),
+            version,
+        };
+        for _ in 0..ASK_AGAIN {
+            match self.ask(node, &op).await {
+                Ok(held) => return Some(held["version"].as_u64() == Some(version)),
+                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            }
+        }
+        None
+    }
+
+    async fn let_go(&self, nodes: &[String]) {
+        let op = PlacementOp::LetGo {
+            token: self.token.to_string(),
+        };
+        let me = self.state.peers.node_id().to_string();
+        futures::future::join_all(nodes.iter().map(|node| self.ask(node, &op))).await;
+        let _ = self.ask(&me, &op).await;
+    }
+}
+
+/// Keep the placement of an index here for one move.
+async fn hold(
+    state: &AppState,
+    headers: &HeaderMap,
+    index: &str,
+    token: &str,
+    by: &str,
+    version: u64,
+) -> ApiResult<Value> {
+    if let Err(held) = state.relocations.hold(index, token, by) {
+        let auth = Peers::authorization(headers);
+        let over = still_moving(state, index, &held, &auth).await == Some(false);
+        if over {
+            state.relocations.let_go(&held.token);
+        }
+        if !over || state.relocations.hold(index, token, by).is_err() {
+            return Err(ApiError(WagonError::AlreadyExists(format!(
+                "a shard of index `{index}` is being moved already (move `{}`, driven by \
+                 node `{}`), and only one can be at a time. Nothing has changed; ask \
+                 again when that one is done",
+                held.token, held.by
+            ))));
+        }
+    }
+    if let Ok(mine) = state.engine.schema_of(index) {
+        if mine.placement_version > version {
+            state.relocations.let_go(token);
+            return Err(ApiError(WagonError::AlreadyExists(format!(
+                "node `{}` knows of a newer placement of index `{index}` than node `{by}`, \
+                 which hears of it within seconds. Nothing has changed; ask again then",
+                state.peers.node_id()
+            ))));
+        }
+    }
+    let version = state.engine.schema_of(index).map(|s| s.placement_version);
+    Ok(json!({
+        "frozen": state.relocations.keep_frozen(token),
+        "version": version.ok(),
+    }))
+}
+
+/// Whether the node that drives a move still does. `None` if it does not say.
+pub(super) async fn still_moving(
+    state: &AppState,
+    index: &str,
+    held: &relocate::Hold,
+    auth: &Option<String>,
+) -> Option<bool> {
+    let peers: BTreeMap<String, String> = state.engine.peer_nodes().into_iter().collect();
+    let op = PlacementOp::Moving {
+        token: held.token.clone(),
+    };
+    let me = state.peers.node_id();
+    let answer = ask(state, &peers, me, &held.by, index, &op, auth).await;
+    answer.ok()?["moving"].as_bool()
+}
+
+/// Let writes through again if the node driving the move no longer is.
+///
+/// It says so itself unless it was stopped halfway, and then this index would
+/// refuse writes for minutes for a move nobody is making.
+fn watch(state: &AppState, auth: Option<String>, index: &str, token: &str) {
+    // What the other nodes go by is about to change without this one being
+    // told until the end.
+    state.replicas.ask_again(index);
+    let Some(held) = state.relocations.held(index).filter(|h| h.token == token) else {
+        return;
+    };
+    let (of, index) = (state.clone(), index.to_string());
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(ASK_EVERY).await;
+            match still_moving(&of, &index, &held, &auth).await {
+                _ if !of.relocations.is_frozen_by(&held.token) => return,
+                Some(true) => {
+                    of.relocations.keep_frozen(&held.token);
+                }
+                Some(false) => {
+                    tracing::warn!(%index, token = %held.token, by = %held.by,
+                        "the node moving a shard of this index away no longer is; taking \
+                         writes again");
+                    // It may have got as far as telling the others.
+                    of.replicas.ask_again(&index);
+                    cleanup(&of, &held.token);
+                    of.relocations.let_go(&held.token);
+                    return;
+                }
+                None => {}
+            }
+        }
+    });
+    state.replicas.track(task.abort_handle());
+}
+
 async fn orchestrate(
     state: &AppState,
     headers: &HeaderMap,
@@ -201,23 +430,84 @@ async fn orchestrate(
         }
     }
 
+    let before = schema
+        .shard_nodes
+        .clone()
+        .unwrap_or(ShardNodes::Single(Vec::new()));
     let mut next = IndexSchema::clone(&schema);
-    next.shard_nodes = Some(placement.clone());
+    next.shard_nodes = Some(placement);
     next.placement_version += 1;
 
+    let mut nodes: Vec<String> = schema
+        .nodes()
+        .into_iter()
+        .chain(next.nodes())
+        .map(str::to_string)
+        .collect();
+    nodes.sort();
+    nodes.dedup();
+
     let token = mint(&me);
+    let this = Move {
+        state,
+        peers: &peers,
+        index,
+        token: &token,
+        auth: &auth,
+    };
+    let version = schema.placement_version;
+    let outcome = match this.hold(&nodes, from, version).await {
+        Ok(_)
+            if state
+                .engine
+                .schema_of(index)
+                .map(|s| s.placement_version)
+                .ok()
+                != Some(version) =>
+        {
+            Err(ApiError(WagonError::AlreadyExists(format!(
+                "the placement of index `{index}` changed just now. Nothing has moved; ask \
+                 again"
+            ))))
+        }
+        Ok(_) => carry_out(&this, shard, from, to, &nodes, before, next).await,
+        Err(e) => Err(e),
+    };
+    this.let_go(&nodes).await;
+    outcome
+}
+
+/// The move itself, with the placement held on every one of `nodes`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn carry_out(
+    this: &Move<'_>,
+    shard: usize,
+    from: &str,
+    to: &str,
+    nodes: &[String],
+    before: ShardNodes,
+    mut next: IndexSchema,
+) -> ApiResult<Value> {
+    let Move {
+        state,
+        peers,
+        index,
+        token,
+        auth,
+    } = *this;
+    let me = state.peers.node_id();
 
     // (1) Freeze, snapshot, stage. From here until the release, writes to
     //     this index are refused on the source and the shard's files do not
     //     change.
     let prepared = ask(
         state,
-        &peers,
-        &me,
+        peers,
+        me,
         from,
         index,
-        &manifest_request(shard, &token),
-        &auth,
+        &manifest_request(shard, token),
+        auth,
     )
     .await;
     // A prepare that the source completed and the coordinator never saw --
@@ -230,12 +520,12 @@ async fn orchestrate(
         Err(e) => {
             let _ = ask(
                 state,
-                &peers,
-                &me,
+                peers,
+                me,
                 from,
                 index,
-                &release_request(&token, None),
-                &auth,
+                &release_request(token, None),
+                auth,
             )
             .await;
             return Err(ApiError(WagonError::Internal(format!(
@@ -251,26 +541,30 @@ async fn orchestrate(
         )))
     })?;
 
+    if !manifest.fields.is_empty() {
+        next.fields = manifest.fields.clone();
+    }
+
     // (2) The copy itself, pulled by the target straight from the source.
     //     The coordinator never touches the bytes.
     let install = PlacementOp::Install {
         shard,
-        token: token.clone(),
+        token: token.to_string(),
         from: from.to_string(),
         manifest: manifest.clone(),
         schema: next.clone(),
     };
-    if let Err(e) = ask(state, &peers, &me, to, index, &install, &auth).await {
+    if let Err(e) = ask(state, peers, me, to, index, &install, auth).await {
         // Nothing has been told about a new placement, so putting the
         // source back is the whole of the undo.
         let _ = ask(
             state,
-            &peers,
-            &me,
+            peers,
+            me,
             from,
             index,
-            &release_request(&token, None),
-            &auth,
+            &release_request(token, None),
+            auth,
         )
         .await;
         return Err(ApiError(WagonError::Internal(format!(
@@ -280,32 +574,54 @@ async fn orchestrate(
         ))));
     }
 
+    // The copy may have taken long, or this node may have been out of touch. A
+    // source that has let writes through again has some that are not in it.
+    let held = this.hold(nodes, from, next.placement_version - 1).await;
+    if !matches!(held, Ok(true)) {
+        let _ = this.ask(from, &release_request(token, None)).await;
+        let why = held.map_or_else(
+            |e| plain(&e),
+            |_| format!("node `{from}` did not go on refusing writes while it ran"),
+        );
+        return Err(ApiError(WagonError::Internal(format!(
+            "shard {shard} of `{index}` was copied to node `{to}` and the copy cannot be \
+             used: {why}. The placement is unchanged and `{from}` is serving the shard"
+        ))));
+    }
+
     // (3) The target learns the new placement first, so that it is already
     //     serving the shard before anybody stops asking the source for it.
     let mut told = Vec::new();
     let mut not_told = Vec::new();
-    match tell_placement(state, &peers, &me, to, index, &next, &auth).await {
-        Ok(()) => told.push(to.to_string()),
-        Err(e) => {
-            let _ = ask(
-                state,
-                &peers,
-                &me,
-                from,
-                index,
-                &release_request(&token, None),
-                &auth,
-            )
-            .await;
-            return Err(ApiError(WagonError::Internal(format!(
-                "node `{to}` has the files for shard {shard} of `{index}` and would \
-                 not take the placement that puts it there ({}). The placement is \
-                 unchanged and `{from}` is serving the shard again; the copy on \
-                 `{to}` is unused and will be overwritten by the next attempt.",
-                plain(&e)
-            ))));
+    if let Err(e) = tell_placement(state, peers, me, to, index, &next, true, auth).await {
+        // No answer is not a no. It may lead the shard by now, and have told
+        // others so.
+        match this.went_by(to, next.placement_version).await {
+            Some(true) => {}
+            went => {
+                if went.is_none() {
+                    // The placement as it was is made the newer one, so that
+                    // `to` gives the shard up again when it is back.
+                    let mut back = IndexSchema::clone(&next);
+                    back.shard_nodes = Some(before);
+                    back.placement_version += 1;
+                    for node in nodes.iter().filter(|n| *n != to) {
+                        let _ =
+                            tell_placement(state, peers, me, node, index, &back, false, auth).await;
+                    }
+                }
+                let _ = this.ask(from, &release_request(token, None)).await;
+                return Err(ApiError(WagonError::Internal(format!(
+                    "node `{to}` has the files for shard {shard} of `{index}` and would \
+                     not take the placement that puts it there ({}). `{from}` is serving \
+                     the shard again; the copy on `{to}` is unused and will be \
+                     overwritten by the next attempt.",
+                    plain(&e)
+                ))));
+            }
         }
     }
+    told.push(to.to_string());
 
     // (4) Everyone else, so that no node is still routing to the source
     //     when the source gives the shard up. An unreachable node is
@@ -317,20 +633,12 @@ async fn orchestrate(
     //     not every peer: a node a placement does not name has no copy of
     //     this index's schema to correct, and telling it would answer `no
     //     such index` and report a problem that is not one.
-    let mut others: Vec<String> = schema
-        .nodes()
-        .iter()
-        .map(|s| (*s).to_string())
-        .chain(next.nodes().iter().map(|s| (*s).to_string()))
-        .collect();
-    others.sort();
-    others.dedup();
-    for node in others {
-        if node == *to || node == *from {
+    for node in nodes {
+        if node == to || node == from {
             continue;
         }
-        match tell_placement(state, &peers, &me, &node, index, &next, &auth).await {
-            Ok(()) => told.push(node),
+        match tell_placement(state, peers, me, node, index, &next, false, auth).await {
+            Ok(()) => told.push(node.clone()),
             Err(e) => not_told.push(json!({"node": node, "reason": plain(&e)})),
         }
     }
@@ -342,12 +650,12 @@ async fn orchestrate(
     //     unless giving the shard up leaves it holding none of the index.
     let drop_outcome = ask(
         state,
-        &peers,
-        &me,
+        peers,
+        me,
         from,
         index,
-        &release_request(&token, Some(&next)),
-        &auth,
+        &release_request(token, Some(&next)),
+        auth,
     )
     .await;
     let source_state = match drop_outcome {
@@ -377,7 +685,7 @@ async fn orchestrate(
         "snapshot": manifest.snapshot,
         "files": manifest.files.len(),
         "bytes": manifest.total_bytes,
-        "placement": placement,
+        "placement": next.shard_nodes,
         "told": told,
         "not_told": not_told,
         "source": source_state,
@@ -420,25 +728,38 @@ async fn ask(
 ) -> ApiResult<Value> {
     if node == me {
         let headers = HeaderMap::new();
-        return run(state, &headers, index, op.clone()).await;
+        // Boxed, because one of the operations asks a node something itself.
+        return Box::pin(run(state, &headers, index, op.clone())).await;
     }
     let url = peers.get(node).ok_or_else(|| {
         ApiError::bad_request(format!("node `{node}` is not one of this node's peers"))
     })?;
     let body = serde_json::to_vec(op).map_err(wagon_core::WagonError::from)?;
     let path = format!("/v1/indices/{index}/_schema");
-    let (status, bytes) = state
-        .peers
-        .forward(
-            url,
-            &path,
-            None,
-            body.into(),
-            "application/json",
-            auth.as_deref(),
-        )
-        .await
-        .map_err(|e| ApiError(WagonError::Internal(e)))?;
+    // These two take as long as the shard is big.
+    let slow = matches!(
+        op,
+        PlacementOp::Prepare { .. } | PlacementOp::Install { .. }
+    );
+    let sender = if slow {
+        state.peers.within(LONGEST)
+    } else {
+        Peers::clone(&state.peers)
+    };
+    let sending = sender.forward(
+        url,
+        &path,
+        None,
+        body.into(),
+        "application/json",
+        auth.as_deref(),
+    );
+    let answer = if slow {
+        while_up(state, node, url, sending).await
+    } else {
+        sending.await
+    };
+    let (status, bytes) = answer.map_err(|e| ApiError(WagonError::Internal(e)))?;
     if !status.is_success() {
         return Err(ApiError::from_peer(status, &bytes));
     }
@@ -449,13 +770,34 @@ async fn ask(
     })
 }
 
-/// Hand one node the new placement, through the route that already exists
-/// for it.
-///
-/// Deliberately `PUT /v1/indices/{index}/_schema` and not a mechanism of
-/// this module's own: that route is how a promotion propagates and how a
-/// node adopts a placement today, and a second way of saying the same
-/// thing is a second way for two nodes to disagree.
+/// Wait for an answer for as long as the node that owes it is up.
+async fn while_up<T>(
+    state: &AppState,
+    node: &str,
+    url: &str,
+    sending: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let mut sending = std::pin::pin!(sending);
+    let mut silent = 0;
+    loop {
+        tokio::select! {
+            answer = &mut sending => return answer,
+            () = tokio::time::sleep(ASK_EVERY) => {}
+        }
+        // A machine that loses power does not close its connections.
+        silent = if state.peers.reachable(url).await {
+            0
+        } else {
+            silent + 1
+        };
+        if silent == MAX_SILENT {
+            return Err(format!("node `{node}` stopped answering"));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Hand one node the new placement, and the index too if it may be `new` there.
 async fn tell_placement(
     state: &AppState,
     peers: &BTreeMap<String, String>,
@@ -463,28 +805,20 @@ async fn tell_placement(
     node: &str,
     index: &str,
     schema: &IndexSchema,
+    new: bool,
     auth: &Option<String>,
 ) -> ApiResult<()> {
-    if node == me {
-        let engine = state.engine.clone();
-        let (index, schema) = (index.to_string(), schema.clone());
-        return blocking(move || engine.adopt_placement(&index, schema)).await;
-    }
-    let url = peers.get(node).ok_or_else(|| {
-        ApiError::bad_request(format!("node `{node}` is not one of this node's peers"))
-    })?;
-    let body = serde_json::to_vec(schema).map_err(wagon_core::WagonError::from)?;
-    let path = format!("/v1/indices/{index}/_schema");
-    let (status, bytes) = state
-        .peers
-        .put(url, &path, body.into(), "application/json", auth.as_deref())
+    let op = PlacementOp::Adopt {
+        version: schema.placement_version,
+        nodes: schema
+            .shard_nodes
+            .clone()
+            .unwrap_or(ShardNodes::Single(Vec::new())),
+        create: new.then(|| schema.clone()),
+    };
+    ask(state, peers, me, node, index, &op, auth)
         .await
-        .map_err(|e| ApiError(WagonError::Internal(e)))?;
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(ApiError::from_peer(status, &bytes))
-    }
+        .map(|_| ())
 }
 
 // ------------------------------------------------------------ the source --
@@ -512,10 +846,13 @@ async fn prepare(state: &AppState, index: &str, shard: usize, token: &str) -> Ap
     }
     one_write_stream(state, index)?;
 
-    state
+    let over = state
         .relocations
         .freeze(index, shard, token)
         .map_err(ApiError::from)?;
+    if let Some(over) = over {
+        cleanup(state, &over);
+    }
 
     let relocations = state.relocations.clone();
     let engine = state.engine.clone();
@@ -551,7 +888,8 @@ async fn prepare(state: &AppState, index: &str, shard: usize, token: &str) -> Ap
         }
         wagon_ingest::fsutil::link_or_copy_dir_all(&live, &staged_root)?;
 
-        let manifest = relocate::manifest_of(&staged_root, &index_s, shard, &physical, &id)?;
+        let mut manifest = relocate::manifest_of(&staged_root, &index_s, shard, &physical, &id)?;
+        manifest.fields = engine.schema_of(&index_s)?.fields;
         relocations.put_outgoing(
             &token_s,
             Outgoing {
@@ -635,7 +973,16 @@ async fn release(
                     .to_string(),
             )
         })?;
-        source = drop_shard(state, index, next).await?;
+        let nodes = next.shard_nodes.unwrap_or(ShardNodes::Single(Vec::new()));
+        // Once, or the caller finds this index refusing writes until the hold
+        // on them runs out.
+        source = match go_by(state, index, next.placement_version, nodes).await {
+            Ok(now) => now,
+            Err(e) => {
+                cleanup(state, token);
+                return Err(e);
+            }
+        };
     }
     // Last, and unconditionally: a release that failed to drop the shard
     // must still let writes through, or a failed move leaves an index
@@ -644,25 +991,33 @@ async fn release(
     Ok(json!({"acknowledged": true, "source": source}))
 }
 
-/// Stop holding whatever the new placement no longer names this node for.
+/// Go by a newer placement of an index, and say what that came to here.
 ///
-/// Mostly this is an ordinary [`Engine::adopt_placement`], the same call
-/// every other node makes. The case it exists for is the one that call
-/// cannot express: a node whose last shard of an index has moved away
-/// cannot *open* the index under the new placement -- a node named for
-/// none of an index's shards has no index to open, so `adopt_placement`
-/// would fail and roll the placement back, leaving this node convinced it
-/// still leads a shard that is now somewhere else. There, deleting the
-/// index here is what draining a node means, and the copy that was just
-/// handed over is the reason it is safe.
+/// Mostly this is [`Engine::adopt_placement`]. What that cannot express is a
+/// node whose last shard of an index has moved away: named for none of them,
+/// it has no index to open. Going on under the old placement it would still
+/// lead a shard that is somewhere else, and take writes to it that no other
+/// node ever sees. So the index is deleted here, which is what draining a node
+/// means, and the copy that was handed over is the reason it is safe.
+///
+/// Fields added meanwhile are no part of a placement and no reason to refuse
+/// one. They come from the leader.
 ///
 /// [`Engine::adopt_placement`]: crate::engine::Engine::adopt_placement
-async fn drop_shard(state: &AppState, index: &str, next: IndexSchema) -> ApiResult<String> {
+pub(crate) async fn go_by(
+    state: &AppState,
+    index: &str,
+    version: u64,
+    nodes: ShardNodes,
+) -> ApiResult<String> {
     let me = state.peers.node_id().to_string();
-    if state.engine.schema_of(index).is_err() {
+    let Ok(mine) = state.engine.schema_of(index) else {
         // Already gone. Asking twice must be safe.
         return Ok("holds nothing of this index".into());
-    }
+    };
+    let mut next = mine.clone();
+    next.placement_version = version;
+    next.shard_nodes = Some(nodes);
     let count = next.shards.max(1);
     let still_mine = (0..count).any(|i| {
         next.shard_nodes
@@ -678,6 +1033,12 @@ async fn drop_shard(state: &AppState, index: &str, next: IndexSchema) -> ApiResu
              are removed by hand"
                 .into(),
         );
+    }
+    if !next.placement_supersedes(&mine) {
+        return Err(ApiError(WagonError::NotLeader(format!(
+            "node `{me}` was told that it holds none of index `{index}` any more, by a \
+             placement older than its own"
+        ))));
     }
     blocking(move || engine.delete_index(&name)).await?;
     Ok("held no other shard of this index, so the index was deleted here".into())
@@ -746,7 +1107,7 @@ async fn install(
 
     state.relocations.start_import(token)?;
     let outcome = install_inner(
-        state, &data_dir, index, shard, count, token, &url, &manifest, &schema, &auth,
+        state, &data_dir, index, shard, count, token, &url, &manifest, &auth,
     )
     .await;
     state.relocations.finish_import(token);
@@ -763,21 +1124,12 @@ async fn install_inner(
     token: &str,
     url: &str,
     manifest: &Manifest,
-    schema: &IndexSchema,
     auth: &Option<String>,
 ) -> ApiResult<Value> {
     use wagon_snapshot::{LocalDirStore, SnapshotStore};
 
     let dir = relocate::shard_dir(data_dir, index, count, shard);
 
-    // Where this node's own log for the index has got to. Everything in it
-    // predates the shard arriving, so the imported checkpoint is rewritten
-    // to say exactly that -- see `relocate::rewrite_checkpoint`, which is
-    // the one piece of a move that is not a file copy.
-    let local_streams = state.engine.log_streams(index).unwrap_or_default();
-    let local_end = local_log_end(state, index, count);
-
-    let engine = state.engine.clone();
     let (dir_c, snapshot) = (dir.clone(), manifest.snapshot.clone());
     let staging = blocking(move || {
         // Anything an earlier life left in this shard's directory is not
@@ -798,16 +1150,12 @@ async fn install_inner(
     let finished = match pulled {
         Ok(()) => {
             let (staging_c, manifest_c) = (staging.clone(), manifest.clone());
-            let (dir_c, streams, snapshot) = (
-                dir.clone(),
-                local_streams.clone(),
-                manifest.snapshot.clone(),
-            );
+            let (dir_c, snapshot) = (dir.clone(), manifest.snapshot.clone());
             blocking(move || {
                 // Checked before the checkpoint is rewritten, because the
                 // rewrite changes a file the manifest describes.
                 relocate::verify(&staging_c, &manifest_c)?;
-                relocate::rewrite_checkpoint(&staging_c, &streams, local_end)?;
+                relocate::hand_over(&staging_c, &dir_c)?;
                 let store = LocalDirStore::new(dir_c.join("snapshots"))?;
                 // One rename after one fsync of the tree. Before it there
                 // is a `.staging-` directory nothing lists and every boot
@@ -837,18 +1185,6 @@ async fn install_inner(
         ))));
     }
 
-    // A node that did not have this index at all has to be given it, or
-    // there is nothing for the placement change to be adopted into. It is
-    // created with the placement as it will be, so the `PUT _schema` that
-    // follows is a no-op here rather than a second change.
-    let created = if state.engine.schema_of(index).is_err() {
-        let schema = schema.clone();
-        blocking(move || engine.create_index(schema).map(|_| ())).await?;
-        true
-    } else {
-        false
-    };
-
     tracing::info!(
         %index, shard, snapshot = %manifest.snapshot, files = manifest.files.len(),
         bytes = manifest.total_bytes, %token,
@@ -861,8 +1197,6 @@ async fn install_inner(
         "snapshot": manifest.snapshot,
         "files": manifest.files.len(),
         "bytes": manifest.total_bytes,
-        "created_index": created,
-        "resume_at": local_end,
     }))
 }
 
@@ -927,25 +1261,6 @@ async fn pull_all(
 
 fn io(e: std::io::Error) -> ApiError {
     ApiError(WagonError::Storage(e.to_string()))
-}
-
-/// Where this node's own log for `index` has reached, in its own numbering.
-///
-/// Every shard of an index on one node shares that node's log, and each
-/// shard's writer has advanced its fence over every record in it -- so any
-/// shard already here answers the question. No shard here means no log
-/// here, which is offset zero.
-fn local_log_end(state: &AppState, index: &str, count: usize) -> u64 {
-    let checkpoint = state.engine.checkpoint();
-    (0..count)
-        .filter_map(|i| {
-            checkpoint
-                .offsets
-                .get(&relocate::physical_name(index, count, i))
-                .copied()
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 // ----------------------------------------------------------------- bits ---
