@@ -18,7 +18,7 @@
 
 services:
   wagond:
-    image: ghcr.io/wagonse/wagond:1.7.0
+    image: ghcr.io/wagonse/wagond:2.0.0
     container_name: wagond
     restart: unless-stopped
 

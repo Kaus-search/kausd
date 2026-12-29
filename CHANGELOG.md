@@ -5,7 +5,18 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
-## Unreleased
+## 2.0.0 — 2026-12-29
+
+The first release under the name Wagon, and nearly all of the rest is repair:
+writes that could be lost, copies that were not copies, requests that stopped
+the server, and searches that OpenSearch answers differently. Major rather than
+minor because names you depend on changed, some correct requests get another
+answer, and settings that used to be ignored are refused.
+
+Before upgrading, take a backup and read
+[Kaus is Wagon now](#kaus-is-wagon-now) and
+[Upgrading with Helm](#upgrading-with-helm). An index does not have to be built
+again, except where it holds dates before 1677 or after 2262.
 
 ### Writes that were acknowledged and then lost
 
@@ -277,6 +288,9 @@ them would have orphaned every existing index. These are still accepted too:
 
 **What needs a change on your side:**
 
+- Images up to 1.7.0 are at `ghcr.io/wagonse/kausd` and
+  `ghcr.io/wagonse/kaus-operator`. The `ghcr.io/kaus-search/` address is refused,
+  so change it even if you are not upgrading yet.
 - Container volumes mount at `/var/lib/wagon`. If the only data is at
   `/var/lib/kaus`, `wagond` refuses to start and says so, instead of coming up
   empty.

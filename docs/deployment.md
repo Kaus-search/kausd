@@ -568,10 +568,15 @@ are still read, with a warning that lists them.
 new path:
 
 ```bash
-docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagonse/wagond:1.7.0
+docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagonse/wagond:2.0.0
 ```
 
 A server that finds data only at `/var/lib/kaus` exits and says so.
+
+The images up to 1.7.0 moved with the organization. They are pulled from
+`ghcr.io/wagonse/kausd` and `ghcr.io/wagonse/kaus-operator` now, and the old
+`ghcr.io/kaus-search/` address is refused, so a deployment that still names it
+fails the next time a node has to pull.
 
 **Helm.** Labels in a StatefulSet's selector cannot be edited, and the chart's
 name is one of them, so `helm upgrade` from the `kaus` chart fails. Register a
@@ -588,6 +593,10 @@ changed with the name. Set `--kafka-topic-prefix kaus` (`topicPrefix: kaus` in
 a `WagonCluster`) to keep the topics you have.
 
 **Dashboards and alerts.** Every metric is `wagon_*` where it was `kaus_*`.
+
+**Going back.** 1.7.0 opens a directory that 2.0.0 has written to, and finds the
+same documents, but reports version numbers in the billions for those written or
+replayed since. Restoring the backup avoids that.
 
 ### A config value changes
 

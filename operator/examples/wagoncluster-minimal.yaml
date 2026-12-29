@@ -20,7 +20,7 @@ metadata:
 spec:
   replicas: 1
   image: ghcr.io/wagonse/wagond
-  version: "1.7.0"
+  version: "2.0.0"
   storage:
     size: 20Gi
   resources:

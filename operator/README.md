@@ -632,7 +632,7 @@ short name `wagon`, with a `status` subresource.
 spec:
   replicas: 1                    # full copies. Not shards.
   image: ghcr.io/wagonse/wagond
-  version: "1.7.0"               # image tag
+  version: "2.0.0"               # image tag
   imagePullPolicy: IfNotPresent
   storage:
     size: 20Gi
@@ -762,7 +762,7 @@ cargo run -- --namespace search --log-format text --log-level debug
 Build the image (its own context, not the repo root):
 
 ```sh
-docker build -t ghcr.io/wagonse/wagon-operator:1.7.0 operator/
+docker build -t ghcr.io/wagonse/wagon-operator:2.0.0 operator/
 ```
 
 ## Dependencies
