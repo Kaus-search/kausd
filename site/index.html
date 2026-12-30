@@ -294,7 +294,7 @@ curl -XPOST localhost:8080/products/_search \
       <div class="start">
         <h3>Docker</h3>
 <pre><code>git clone https://github.com/wagonse/wagon
-cd wagond &amp;&amp; docker compose up</code></pre>
+cd wagon &amp;&amp; docker compose up</code></pre>
         <p>Brings up <code>wagond</code> on :8080 with a demo corpus and a dashboard.</p>
       </div>
       <div class="start">
@@ -302,7 +302,7 @@ cd wagond &amp;&amp; docker compose up</code></pre>
 <pre><code>curl -L https://github.com/wagonse/wagon\
 /releases/latest/download/\
 wagon-2.0.0-aarch64-apple-darwin.tar.gz | tar xz
-./wagond --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
+./wagon-*/wagond --addr 127.0.0.1:9200 --data-dir ./data</code></pre>
         <p>Checksums are published with every release.</p>
       </div>
       <div class="start">
