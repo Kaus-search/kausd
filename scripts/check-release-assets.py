@@ -16,6 +16,7 @@ anything, so it works offline and on a fork, and it fails the build rather
 than warning, because a quickstart is the first thing a stranger runs.
 """
 
+import html
 import re
 import sys
 from pathlib import Path
@@ -68,6 +69,24 @@ def built_assets(v: str) -> set[str]:
     return built
 
 
+def broken_steps() -> list[str]:
+    """Lines of the quick start that fail right after a download that worked.
+
+    The rename turned `cd kausd` into `cd wagond`, but the clone makes a
+    directory named after the repository. And the binaries are packed inside
+    `wagon-<version>-<target>/`, so `./wagond` finds nothing.
+    """
+    page = html.unescape(SITE.read_text())
+    wrong = []
+    for repo, into in re.findall(
+            r"git clone https://github\.com/[\w-]+/([\w-]+)\s+cd ([\w-]+)", page):
+        if repo != into:
+            wrong.append(f"cd {into}: the clone makes {repo}/")
+    if re.search(r"tar xz\s+\./wagond\b", page):
+        wrong.append("./wagond: the archive unpacks into wagon-<version>-<target>/")
+    return wrong
+
+
 def main() -> int:
     v = version()
     linked = linked_assets()
@@ -114,6 +133,13 @@ def main() -> int:
         print()
         print("Either build the asset in .github/workflows/release.yml, or "
               "stop linking it from site/index.html.")
+        return 1
+
+    wrong = broken_steps()
+    if wrong:
+        print("\nThe quick start fails after its download:")
+        for line in wrong:
+            print(f"  {line}")
         return 1
 
     print(f"\nevery asset the site links is built by the release ({v})")
