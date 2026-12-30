@@ -26,7 +26,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "docs"
 OUT = ROOT / "site" / "docs"
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 REPO = "https://github.com/wagonse/wagon"
 
 # The sidebar. Order is editorial, so it lives here rather than being

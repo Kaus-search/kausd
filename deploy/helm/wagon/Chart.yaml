@@ -12,7 +12,7 @@ type: application
 # Chart version. Bump on every change to the chart itself.
 # Kept equal to appVersion, and checked against the workspace version by
 # scripts/check-operator-image-tag.sh.
-version: 2.0.0
+version: 2.0.1
 
 # The wagond version this chart ships by default. Also the default image tag:
 # `image.tag` is empty in values.yaml and the template reads
@@ -21,7 +21,7 @@ version: 2.0.0
 # went to 1.6.7, so the documented install quietly ran a seven-releases-old
 # wagond. CI could not catch it: the chart job installs with
 # `--set image.tag=ci`, so the default this line feeds is never exercised.
-appVersion: "2.0.0"
+appVersion: "2.0.1"
 
 
 keywords:

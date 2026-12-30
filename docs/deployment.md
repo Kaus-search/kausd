@@ -568,7 +568,7 @@ are still read, with a warning that lists them.
 new path:
 
 ```bash
-docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagonse/wagond:2.0.0
+docker run -v my-data:/var/lib/wagon -p 8080:8080 ghcr.io/wagonse/wagond:2.0.1
 ```
 
 A server that finds data only at `/var/lib/kaus` exits and says so.
