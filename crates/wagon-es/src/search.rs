@@ -65,6 +65,53 @@ pub fn unknown_search_keys(body: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Keys OpenSearch and Elasticsearch read that decide which documents come back
+/// or in what order, with what to do instead. Wagon reads none of them here.
+///
+/// These are refused where any other unread key is only noted. A caller who
+/// leaves `fields` unread misses something it can see is missing; one who
+/// leaves `collapse` unread gets ordinary-looking hits that answer a different
+/// question.
+const REFUSED_BODY_KEYS: &[(&str, &str)] = &[
+    (
+        "collapse",
+        "`POST /v1/indices/{index}/_search` has a `collapse` of its own",
+    ),
+    ("rescore", "put the second score in a `script_score` query"),
+    ("knn", "send `knn` as a clause inside `query`"),
+    ("retriever", "send the search it describes as `query`"),
+    ("rank", "send one query and score it with `script_score`"),
+    ("search_pipeline", "Wagon has no search pipelines"),
+    ("indices_boost", "Wagon searches one index at a time"),
+    (
+        "slice",
+        "every slice would return every document; walk the whole result with one scroll",
+    ),
+    (
+        "pit",
+        "Wagon holds no point in time; use a scroll for a view that does not move",
+    ),
+];
+
+/// Refuse what [`REFUSED_BODY_KEYS`] names. An empty one asks for nothing.
+fn refuse_unhonoured(body: &Value) -> Result<()> {
+    for (key, instead) in REFUSED_BODY_KEYS {
+        let asks = match body.get(*key) {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::Object(o)) => !o.is_empty(),
+            Some(_) => true,
+        };
+        if asks {
+            return Err(bad(format!(
+                "`{key}` in a search body is not supported, and leaving it out would \
+                 change the answer: {instead}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Where a query gives one of its clauses a `_name`.
 ///
 /// Elasticsearch answers which of the named clauses each hit matched, under
@@ -110,6 +157,8 @@ pub fn translate_search_at(index: &str, body: &Value, ctx: &Ctx) -> Result<Searc
             "a search body must be an object, found {kind}. A body wrapped in `[` and `]` is the usual cause; send the object itself"
         )));
     }
+
+    refuse_unhonoured(body)?;
 
     let query = match body.get("query") {
         Some(q) => translate_query_at(q, ctx)?,

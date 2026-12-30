@@ -413,3 +413,113 @@ async fn the_parameters_the_server_does_read_are_not_reported() {
         "ordinary parameters should not be reported as ignored: {body}"
     );
 }
+
+/// `max_docs` was read past, so "delete at most one" deleted every match.
+#[tokio::test]
+async fn a_delete_by_query_told_to_stop_early_deletes_nothing() {
+    let app = seeded().await;
+    let all = json!({"match_all": {}});
+    for (uri, body) in [
+        ("", json!({"query": all, "max_docs": 1})),
+        ("", json!({"query": all, "size": 1})),
+        ("", json!({"query": all, "slice": {"id": 0, "max": 2}})),
+        ("?max_docs=1", json!({"query": all})),
+        ("?routing=a", json!({"query": all})),
+        ("?terminate_after=1", json!({"query": all})),
+        ("?wait_for_completion=false", json!({"query": all})),
+    ] {
+        let uri = format!("/t/_delete_by_query{uri}");
+        let (st, out) = json_call(&app, "POST", &uri, body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+        let (_, count) = json_call(&app, "POST", "/t/_count", json!({})).await;
+        assert_eq!(count["count"], json!(12), "{uri} {body}");
+    }
+    // What only says how to go about it is still taken.
+    let (st, out) = json_call(
+        &app,
+        "POST",
+        "/t/_delete_by_query?refresh=true&conflicts=proceed&slices=auto&scroll_size=5",
+        json!({"query": {"range": {"n": {"gte": 0}}}}),
+    )
+    .await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(12)), "{out}");
+    let (_, count) = json_call(&app, "POST", "/t/_count", json!({})).await;
+    assert_eq!(count["count"], json!(0));
+}
+
+/// A misspelt `query` counted the whole index.
+#[tokio::test]
+async fn a_count_body_holds_a_query_and_nothing_else() {
+    let app = seeded().await;
+    for body in [
+        json!({"quary": {"term": {"n": 1}}}),
+        json!({"min_score": 2}),
+    ] {
+        let (st, out) = json_call(&app, "POST", "/t/_count", body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}: {out}");
+    }
+}
+
+/// Options that choose what is copied, ignored, copied everything.
+#[tokio::test]
+async fn a_reindex_that_would_copy_something_else_is_refused() {
+    let app = seeded().await;
+    let (st, _) = json_call(
+        &app,
+        "PUT",
+        "/u",
+        json!({"mappings": {"properties": {"n": {"type": "long"}}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    for (uri, body) in [
+        (
+            "",
+            json!({"source": {"index": "t", "_source": ["n"]}, "dest": {"index": "u"}}),
+        ),
+        (
+            "",
+            json!({"source": {"index": "t", "slice": {"id": 0, "max": 2}}, "dest": {"index": "u"}}),
+        ),
+        (
+            "",
+            json!({"size": 1, "source": {"index": "t"}, "dest": {"index": "u"}}),
+        ),
+        (
+            "?max_docs=1",
+            json!({"source": {"index": "t"}, "dest": {"index": "u"}}),
+        ),
+    ] {
+        let (st, out) = json_call(&app, "POST", &format!("/_reindex{uri}"), body.clone()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{uri} {body}: {out}");
+    }
+    let (_, count) = json_call(&app, "POST", "/u/_count", json!({})).await;
+    assert_eq!(count["count"], json!(0));
+}
+
+/// A note is enough for a key that leaves something out. It is not for one that
+/// changes which documents come back.
+#[tokio::test]
+async fn a_search_option_that_would_change_the_hits_is_refused() {
+    let app = seeded().await;
+    for (key, value) in [
+        ("collapse", json!({"field": "n"})),
+        ("rescore", json!({"window_size": 5, "query": {}})),
+        ("rescore", json!([{"window_size": 5, "query": {}}])),
+        ("knn", json!({"field": "v", "query_vector": [1.0], "k": 1})),
+        ("slice", json!({"id": 0, "max": 2})),
+        ("indices_boost", json!([{"t": 2.0}])),
+        ("pit", json!({"id": "x"})),
+        ("search_pipeline", json!("p")),
+    ] {
+        for uri in ["/t/_search", "/t/_search?scroll=1m"] {
+            let (st, out) = json_call(&app, "POST", uri, json!({ key: value })).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{uri} {key}: {out}");
+            let reason = out["error"]["reason"].as_str().unwrap_or_default();
+            assert!(reason.contains(&format!("`{key}`")), "{out}");
+        }
+    }
+    let (st, out) = json_call(&app, "POST", "/t/_search", json!({"fields": ["n"]})).await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["wagon_notes"][0]["key"], "fields", "{out}");
+}

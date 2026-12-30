@@ -5,6 +5,27 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
+## Unreleased
+
+### A delete that was told to stop early, and did not
+
+**`_delete_by_query` ignored `max_docs`** and `routing`, in the body and on the
+URL, and deleted every document the query matched. It now refuses whatever it
+does not read, before it deletes anything, and honours `refresh`. Options that
+only say how fast to go, such as `slices` and `scroll_size`, are still taken.
+
+The same for two more routes. `_reindex` copied whole documents when asked for
+part of them with `source._source`, and all of them for one `slice`. `_count`
+counted the whole index where `query` was misspelt.
+
+### Search options that change which documents come back
+
+**`collapse`, `rescore`, `knn` beside `query`, `slice`, `pit`, `retriever`,
+`rank`, `indices_boost` and `search_pipeline` in an OpenSearch search body** were
+skipped with a note in `wagon_notes`, and the hits looked ordinary. They are
+refused by name, with what to send instead. Other keys Wagon does not read are
+still answered with the note.
+
 ## 2.0.0 — 2026-12-29
 
 The first release under the name Wagon, and nearly all of the rest is repair:
