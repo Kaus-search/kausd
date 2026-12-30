@@ -1498,6 +1498,12 @@ pub async fn reindex(
         }
     }
 
+    // `source._source` and `source.slice` choose what is copied, and `size` is
+    // the old name of `max_docs`.
+    refuse_unread_keys("_reindex", obj, &["source", "dest"])?;
+    refuse_unread_keys("_reindex.source", source, &["index", "query", "size"])?;
+    refuse_unread_keys("_reindex.dest", dest, &["index"])?;
+
     let one_index = |o: &serde_json::Map<String, Value>, which: &str| -> ApiResult<String> {
         match o.get("index") {
             Some(Value::String(s)) => Ok(s.clone()),
@@ -1530,13 +1536,7 @@ pub async fn reindex(
         wagon_auth::Action::Write(into.clone()),
     )?;
 
-    if params.get("wait_for_completion").map(String::as_str) == Some("false") {
-        return Err(bad(
-            "`wait_for_completion=false` needs a task to report progress \
-             against, and Wagon has no task API. The reindex runs to completion \
-             on this request.",
-        ));
-    }
+    check_by_query_params("_reindex", &params)?;
 
     // Built through the ordinary search translation rather than by hand, so
     // a query here means exactly what the same query means in a search.
@@ -1609,7 +1609,7 @@ pub async fn reindex(
     let id = scroll.clone();
     let _ = blocking(move || e.scroll_clear(&id)).await;
 
-    if params.get("refresh").map(String::as_str) == Some("true") {
+    if wants_refresh(&params) {
         let e = engine.clone();
         let target = into.clone();
         blocking(move || e.refresh(&target)).await?;
@@ -1742,6 +1742,91 @@ pub async fn clear_scroll(
     Ok(Json(json!({ "succeeded": true, "num_freed": freed })))
 }
 
+/// Refuse a key of `body` that `route` does not read.
+///
+/// `_search` answers and adds a note, because its answer can be looked at. A
+/// number, a deletion and a copy cannot: by the time anybody reads a note the
+/// documents are gone.
+fn refuse_unread_keys(
+    route: &str,
+    body: &serde_json::Map<String, Value>,
+    known: &[&str],
+) -> ApiResult<()> {
+    for (key, value) in body {
+        if !known.contains(&key.as_str()) && !value.is_null() {
+            return Err(bad(format!(
+                "`{route}` does not read `{key}`; it reads {}",
+                known
+                    .iter()
+                    .map(|k| format!("`{k}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Parameters of `_delete_by_query` and `_reindex` that can be left unread:
+/// how fast to go, how to wait and how to print. None of them decides which
+/// documents are touched.
+const BY_QUERY_URL_PARAMS: &[&str] = &[
+    "refresh",
+    "wait_for_completion",
+    "conflicts",
+    "slices",
+    "scroll",
+    "scroll_size",
+    "search_timeout",
+    "search_type",
+    "timeout",
+    "requests_per_second",
+    "wait_for_active_shards",
+    "request_cache",
+    "require_alias",
+    "stats",
+    "preference",
+    "ignore_unavailable",
+    "allow_no_indices",
+    "expand_wildcards",
+    "pretty",
+    "human",
+    "error_trace",
+    "filter_path",
+];
+
+/// Refuse a query-string parameter that would have limited what is touched, or
+/// that asks for a task to follow.
+fn check_by_query_params(
+    route: &str,
+    params: &std::collections::HashMap<String, String>,
+) -> ApiResult<()> {
+    if params.get("wait_for_completion").map(String::as_str) == Some("false") {
+        return Err(bad(format!(
+            "`wait_for_completion=false` needs a task to report progress \
+             against, and Wagon has no task API. `{route}` runs to completion \
+             on this request.",
+        )));
+    }
+    let mut unread: Vec<&String> = params
+        .keys()
+        .filter(|k| !BY_QUERY_URL_PARAMS.contains(&k.as_str()))
+        .collect();
+    unread.sort();
+    match unread.first() {
+        Some(key) => Err(bad(format!(
+            "`{route}` does not read `?{key}=`, and going ahead without it could \
+             touch more documents than you asked for. Narrow the query instead"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// `?refresh` and `?refresh=true`.
+fn wants_refresh(params: &std::collections::HashMap<String, String>) -> bool {
+    matches!(params.get("refresh").map(String::as_str), Some("" | "true"))
+}
+
 /// `POST /{index}/_count`
 pub async fn count(
     State(state): State<AppState>,
@@ -1770,6 +1855,9 @@ pub async fn count(
     // so a filter that was dropped does not look like a dropped filter, it
     // looks like a number.
     reject_uri_query(&params)?;
+    if let Some(body) = raw.as_object() {
+        refuse_unread_keys("_count", body, &["query"])?;
+    }
     let index = state.aliases.resolve_one(&name)?;
     let query = match raw.get("query") {
         Some(q) => wagon_es::query::translate_query_at(q, &request_ctx(&state, &index))?,
@@ -3112,6 +3200,7 @@ pub async fn delete_by_query(
     // value", which says nothing about the query the caller thought they
     // had sent, on the one endpoint where guessing again is expensive.
     reject_uri_query(&params)?;
+    check_by_query_params("_delete_by_query", &params)?;
     if body.is_empty() {
         return Err(bad("`_delete_by_query` needs a query in the body, as \
              `{\"query\": {...}}`"));
@@ -3127,6 +3216,11 @@ pub async fn delete_by_query(
             ))
         }
     };
+    // `max_docs` above all: ignored, it turned "delete at most one" into
+    // deleting everything the query matched.
+    if let Some(body) = raw.as_object() {
+        refuse_unread_keys("_delete_by_query", body, &["query"])?;
+    }
     let engine = state.engine.clone();
     let before = {
         let e = state.engine.clone();
@@ -3134,7 +3228,15 @@ pub async fn delete_by_query(
         let q = query.clone();
         blocking(move || e.count(&i, &q)).await?
     };
-    blocking(move || engine.apply(&index, WriteOp::DeleteByQuery { query })).await?;
+    let refresh = wants_refresh(&params);
+    blocking(move || {
+        engine.apply(&index, WriteOp::DeleteByQuery { query })?;
+        if refresh {
+            engine.refresh(&index)?;
+        }
+        Ok(())
+    })
+    .await?;
     // The same field set `_reindex` already answers with. A typed client
     // deserialises this into a struct with all of them, and the ones left
     // out here are not optional in every client library.

@@ -559,8 +559,8 @@ answers it instead, and says what it skipped:
 
 ```json
 {"hits": {...},
- "wagon_notes": [{"key": "collapse", "ignored": true,
-                 "reason": "Wagon does not read `collapse` in a search body; it had no effect"}]}
+ "wagon_notes": [{"key": "explain", "ignored": true,
+                 "reason": "Wagon does not read `explain` in a search body; it had no effect"}]}
 ```
 
 Refusing would mean refusing every body that carries a field Wagon has not
@@ -573,7 +573,16 @@ like a search that worked.
 The keys Wagon reads are `query`, `from`, `size`, `_source`, `sort`, `aggs`
 (or `aggregations`), `timeout`, `highlight`, `track_total_hits`,
 `search_after`, `min_score`, `post_filter` and `suggest`. Anything else is listed in the
-note.
+note, with one exception.
+
+**Options that change which documents come back are refused.** `collapse`,
+`rescore`, `knn` beside `query`, `retriever`, `rank`, `slice`, `pit`,
+`indices_boost` and `search_pipeline` are a 400 that says what to send instead.
+Without them the hits look ordinary and answer another question.
+
+**`_count`, `_delete_by_query` and `_reindex` refuse every key they do not
+read**, `max_docs` among them. A number, a deletion and a copy leave nothing to
+compare a note with.
 
 `post_filter` with aggregations is two searches, one narrowed and one not, run
 at the same time. A commit that lands between them can show in one and not the
