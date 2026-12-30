@@ -486,6 +486,13 @@ impl IndexSchema {
         format!("{:016x}", fnv1a(&text))
     }
 
+    /// Whether every one of these fields is here as it is there. A document
+    /// that fits an index with those fields fits this one.
+    #[must_use]
+    pub fn has_fields(&self, theirs: &[FieldDef]) -> bool {
+        theirs.iter().all(|f| self.fields.contains(f))
+    }
+
     /// Whether this index is spread across machines at all.
     #[must_use]
     pub fn is_distributed(&self) -> bool {

@@ -87,10 +87,13 @@ class Node:
             time.sleep(0.05)
         raise Failure(f"{self.name} was not ready after 30 seconds")
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, itself=False):
+        """`itself`: answered from what this node holds, and not by a leader."""
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(self.base + path, data=data, method=method,
-                                     headers={"content-type": "application/json"})
+        headers = {"content-type": "application/json"}
+        if itself:
+            headers["x-wagon-forwarded-by"] = "failover.py"
+        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=40) as r:
                 return r.status, json.loads(r.read() or b"{}")
@@ -140,7 +143,7 @@ class Writer(threading.Thread):
                     else:
                         pad = "x" * self.rng.choice([1, 500, 9000])
                         source = {"title": value, "pad": pad}
-                        if self.new_fields and self.rng.random() < 0.03:
+                        if self.rng.random() < self.new_fields:
                             # One the index has never seen, which rebuilds it.
                             source[f"new_{self.me}_{n}"] = "x"
                         status, body = node.call("PUT", f"/{INDEX}/_doc/{doc}", source)
@@ -169,10 +172,11 @@ def placement(node):
 
 
 def settled(nodes, streams):
-    """Whether every copy is where its leader's other copy is.
+    """Whether every copy is where its leader is.
 
     With nothing being written, two copies of one history at one offset are the
-    same, and the leader sent both of them what they have.
+    same. That is not yet enough. Right after a shard changes leader both of its
+    copies are at the start of a history that neither has been sent, and agree.
     """
     placements = {json.dumps(placement(n)) for n in nodes}
     if len(placements) != 1:
@@ -198,34 +202,51 @@ def settled(nodes, streams):
                 return f"the copies of shard {shard} differ on {stream}: {copies}"
         if len(at) != len(shards):
             return f"only shards {sorted(at)} have copies on {stream}"
+    # Over every shard, led here or copied, so it is the same on all of them
+    # once each copy has all that its leader wrote.
+    ends = [n.call("GET", f"/v1/indices/{INDEX}")[1]["stats"]["last_offset"] for n in nodes]
+    if len(set(ends)) != 1:
+        return f"the copies are behind their leaders: {dict(zip(NAMES, ends))}"
     return None
 
 
 def check(node, writers):
+    """What a client is told at this node, and what the node's own copy holds."""
     problems = []
-    for w in writers:
-        for doc, allowed in w.docs.items():
-            status, body = node.call("GET", f"/{INDEX}/_doc/{doc}")
-            have = body["_source"]["title"] if status == 200 else None
-            if status not in (200, 404) or have not in allowed:
-                problems.append(f"{doc} is {have!r} ({status}), expected {allowed[0]!r}"
-                                f" or one of {len(allowed) - 1} unacknowledged writes")
-            w.docs[doc] = [have]
-        for doc, (least, most) in w.likes.items():
-            _, body = node.call("GET", f"/v1/indices/{INDEX}/_counters/{doc}")
-            have = (body.get("counters") or {}).get("likes", 0)
-            if not least <= have <= most:
-                problems.append(f"counter {doc} is {have}, expected {least} to {most}")
-            w.likes[doc] = [have, have]
+    for itself in (False, True):
+        where = f"{node.name}'s own copy" if itself else node.name
+        for w in writers:
+            for doc, allowed in w.docs.items():
+                status, body = node.call("GET", f"/{INDEX}/_doc/{doc}", itself=itself)
+                have = body["_source"]["title"] if status == 200 else None
+                if status not in (200, 404) or have not in allowed:
+                    problems.append(f"{doc} is {have!r} ({status}) at {where}, expected {allowed[0]!r}"
+                                    f" or one of {len(allowed) - 1} unacknowledged writes")
+                w.docs[doc] = [have]
+            for doc, (least, most) in w.likes.items():
+                _, body = node.call("GET", f"/v1/indices/{INDEX}/_counters/{doc}", itself=itself)
+                have = (body.get("counters") or {}).get("likes", 0)
+                if not least <= have <= most:
+                    problems.append(f"counter {doc} is {have} at {where}, expected {least} to {most}")
+                w.likes[doc] = [have, have]
+    want = sorted((d, v[0]) for w in writers for d, v in w.docs.items() if v[0] is not None)
     node.call("POST", f"/{INDEX}/_refresh")
-    _, body = node.call("POST", f"/{INDEX}/_search", {"size": 1000, "query": {"match_all": {}}})
+    everything = {"size": 1000, "query": {"match_all": {}}}
+    _, body = node.call("POST", f"/{INDEX}/_search", everything)
     if "hits" not in body:
         return problems + [f"search failed: {body}"]
     found = sorted((h["_id"], h["_source"]["title"]) for h in body["hits"]["hits"])
-    want = sorted((d, v[0]) for w in writers for d, v in w.docs.items() if v[0] is not None)
     if found != want:
         problems.append(f"a search at {node.name} finds {len(found)} documents and there are {len(want)}: "
                         f"{sorted(set(found) ^ set(want))[:4]}")
+    # The index of a copy is not the store its documents are read from by id.
+    # One shard at a time, because a node asks the others for the rest.
+    for doc in {d for w in writers for d in w.docs}:
+        _, body = node.call("POST", f"/{INDEX}/_search?routing={doc}", everything, itself=True)
+        found = [(h["_id"], h["_source"]["title"]) for h in body["hits"]["hits"]]
+        if len(set(found)) != len(found) or not set(found) <= set(want) or doc in dict(want) and doc not in dict(found):
+            problems.append(f"a search of {node.name}'s own copy, in the shard of {doc}, finds "
+                            f"{sorted(set(found) - set(want))[:4]} and {len(found)} documents")
     return problems
 
 
@@ -236,6 +257,8 @@ def main():
     p.add_argument("--streams", type=int, default=1, help="write streams per index")
     p.add_argument("--shards", type=int, default=3,
                    help="with one, documents also add fields to the index as they go")
+    p.add_argument("--new-fields", type=float, default=0.03,
+                   help="how many of those documents have one, from 0 to 1")
     p.add_argument("--seed", type=int, default=random.randrange(1 << 30))
     args = p.parse_args()
     rng = random.Random(args.seed)
@@ -255,7 +278,7 @@ def main():
             "counters": [{"name": "likes", "type": "i64", "default": 0}]})
         if status != 201:
             raise Failure(f"could not create the index: {status} {body}")
-        writers = [Writer(i, nodes, random.Random(rng.random()), args.shards == 1) for i in range(WRITERS)]
+        writers = [Writer(i, nodes, random.Random(rng.random()), args.new_fields if args.shards == 1 else 0) for i in range(WRITERS)]
         for w in writers:
             w.start()
         for round_ in range(1, args.rounds + 1):

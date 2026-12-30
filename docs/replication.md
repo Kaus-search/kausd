@@ -31,7 +31,13 @@ The node leading a shard ships the write to the others *before* answering the
 client, so losing it immediately afterwards does not lose the write. This is
 what Elasticsearch promises too, and it costs the same round trip.
 
-**A read is answered by the leader while it is up.** Wagon does not spread
+The exception is a copy that is being replaced whole, which is described under
+"Where the log is not enough" below. Until that copy has arrived, new writes
+are on the leader and on the other copies. It happens to a node that was away
+for long, and to all the copies of a shard just after its leader changed.
+
+**A read is answered by the leader while it is up**, a document fetched by its
+id included, whichever node was asked and whatever it holds. Wagon does not spread
 reads over copies: a replica is a moment behind, and reading from one would
 let a search miss a write that had already been acknowledged. A copy is used
 when the leader does not answer, and then the search says so if anything was
@@ -124,7 +130,8 @@ write -- that would make an unrelated client wait for the backlog. The rest is
 sent in the background.
 
 **Where the log is not enough, the copy is replaced.** The leader does not keep
-its log for ever: a snapshot lets the older part go. A copy that was away for
+its log for ever: a snapshot lets the older part go, except for what a copy that
+is answering has yet to be sent. A copy that was away for
 longer than that, a node that used to lead the shard, and a copy of an index
 that was deleted and made again have nothing in the log to continue from. Each
 history of a shard has a name, which changes with its leader, and the copy says
@@ -139,7 +146,8 @@ date by the next write to the index, with that caller's credentials.
 
 **New fields go first.** A document can add a field to an index. It is added on
 the node that leads the index, whichever node was asked, and the copies add it
-before they take a document that has it.
+before they take a document that has it. A copy never goes back to fewer
+fields than it has, unless it is replaced whole.
 
 A copy that cannot be reached is logged and skipped. The write is already
 durable on the leader, and failing it would throw away work the client has

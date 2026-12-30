@@ -9,7 +9,7 @@ mod common;
 use common::crash;
 use serde_json::json;
 use std::path::Path;
-use wagon_api::engine::Engine;
+use wagon_api::engine::{Engine, Lineage, SenderFields};
 use wagon_api::tantivy_engine::ObjectReplication;
 use wagon_api::{EngineOptions, TantivyEngine};
 use wagon_core::schema::{IndexSchema, ShardNodes};
@@ -80,7 +80,8 @@ fn like(engine: &TantivyEngine, shard: usize, name: &str) {
 /// it the log from there.
 fn ship(from: &TantivyEngine, name: &str, to: &TantivyEngine) {
     let mut next = to
-        .apply_replicated("t", name, STREAM, &[], None, false)
+        .apply_replicated("t", name, STREAM, &[], None, &Default::default(), false)
+        .unwrap()
         .unwrap();
     loop {
         let events = from.log_batch("t", STREAM, next, 100).unwrap();
@@ -88,7 +89,8 @@ fn ship(from: &TantivyEngine, name: &str, to: &TantivyEngine) {
             return;
         }
         next = to
-            .apply_replicated("t", name, STREAM, &events, None, true)
+            .apply_replicated("t", name, STREAM, &events, None, &Default::default(), true)
+            .unwrap()
             .unwrap();
     }
 }
@@ -360,4 +362,126 @@ fn fields_added_by_the_leader_come_with_the_generation() {
     );
     let doc = b.doc_get("t", &"x".to_string()).unwrap().unwrap();
     assert_eq!(doc.source["colour"], "red");
+}
+
+/// Pushes overtake each other, so one that was sent before a field was added
+/// can arrive after one sent since. The copy went back to the older fields, and
+/// then dropped the documents that had the new one, saying nothing.
+#[test]
+fn fields_that_arrive_late_do_not_replace_newer_ones() {
+    let one_shard = || {
+        let mut schema = schema();
+        schema.shards = 1;
+        schema.shard_nodes = Some(serde_json::from_value(json!([["a", "b"]])).unwrap());
+        schema
+    };
+    let node = |me: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = open(dir.path(), me);
+        engine.create_index(one_shard()).unwrap();
+        (engine, dir)
+    };
+    let ((a, _da), (b, _db)) = (node("a"), node("b"));
+    let older = one_shard().fields;
+    let mut added = older[1].clone();
+    added.name = "added".into();
+    a.add_fields("t", vec![added]).unwrap();
+    let leader = a.schema_of("t").unwrap();
+    write(
+        &a,
+        json!({"op": "index", "doc": {"id": "x", "n": 1, "added": 2}}),
+    );
+    let events = a.log_batch("t", STREAM, 0, 100).unwrap();
+
+    // Before it has the field, it says so and takes nothing.
+    let digest = leader.fields_digest();
+    let under = SenderFields {
+        digest: Some(&digest),
+        fields: None,
+    };
+    let took = b
+        .apply_replicated("t", "a", STREAM, &events, None, &under, true)
+        .unwrap();
+    assert_eq!(took, None);
+    assert!(b.doc_get("t", &"x".into()).unwrap().is_none());
+
+    b.follow_fields("t", "a", leader.fields.clone()).unwrap();
+    b.follow_fields("t", "a", older).unwrap();
+    assert_eq!(b.schema_of("t").unwrap().fields, leader.fields);
+    let took = b
+        .apply_replicated("t", "a", STREAM, &events, None, &under, true)
+        .unwrap();
+    assert_eq!(took, Some(1));
+    let doc = b.doc_get("t", &"x".into()).unwrap().expect("the document");
+    assert_eq!(doc.source["added"], 2);
+}
+
+/// The first writes to a new index are pushed side by side, and each of them
+/// tells the copy what it is a copy of. One of two failed, and its write was
+/// acknowledged without being on the copy.
+#[test]
+fn a_new_copy_can_be_told_what_it_is_by_several_writes_at_once() {
+    for _ in 0..20 {
+        let (_a, (b, _db)) = pair();
+        let lineage = Lineage {
+            id: "one".into(),
+            whole: true,
+        };
+        let together = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    together.wait();
+                    b.start_copy("t", 0, &lineage).unwrap();
+                });
+            }
+        });
+        let at = b.copies_at("t", "a", STREAM).unwrap();
+        assert_eq!(at[&0].lineage.as_ref(), Some(&lineage));
+    }
+}
+
+/// Adding a field opens the index again on a snapshot that covers its whole
+/// log. The log went with it while the copies had yet to be sent some, and
+/// until they were sent the whole shard instead, every write that was
+/// acknowledged was on the leader alone.
+#[test]
+fn the_log_is_kept_until_the_copies_have_it() {
+    let mut one_shard = schema();
+    one_shard.shards = 1;
+    one_shard.shard_nodes = Some(serde_json::from_value(json!([["a", "b"]])).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let a = open(dir.path(), "a");
+    a.create_index(one_shard).unwrap();
+    let mut n = 0;
+    let mut write_some = || {
+        for _ in 0..30 {
+            n += 1;
+            let doc = json!({"id": format!("d{n}"), "n": n});
+            write(&a, json!({"op": "index", "doc": doc}));
+        }
+    };
+    let start = || a.feeds("t", "http://unused", STREAM).unwrap().start;
+    let add = |name: &str| {
+        let mut field = schema().fields[1].clone();
+        field.name = name.into();
+        a.add_fields("t", vec![field]).unwrap();
+    };
+
+    // Not a word from the copy so far, which may be there all the same.
+    write_some();
+    add("one");
+    assert_eq!(start(), 0);
+
+    a.copy_wants("t", "http://unused", STREAM, Some(10));
+    write_some();
+    add("two");
+    a.snapshot().unwrap();
+    let kept = start();
+    assert!((1..=10).contains(&kept), "kept from {kept}");
+
+    // A node that is gone does not fill this one's disk.
+    a.copy_wants("t", "http://unused", STREAM, None);
+    a.snapshot().unwrap();
+    assert!(start() > 30, "kept from {}", start());
 }

@@ -357,9 +357,37 @@ struct SharedLog {
     /// one offset sequence meaningful across all of them.
     write_lock: Mutex<()>,
     source_name: String,
-    /// Offsets that copies being sent to other nodes still need, by the token
-    /// of the copy.
-    held: parking_lot::Mutex<HashMap<String, LogOffset>>,
+    held: SharedHeld,
+}
+
+/// What other nodes still need of a log, which is kept for them.
+///
+/// It belongs to the engine and not to the open log. Adding a field closes the
+/// index and opens it again, on a new snapshot that covers all of the log, and
+/// without this everything the copies were still to be sent would go.
+#[derive(Default)]
+struct Held {
+    /// Whole copies being sent, by token, and where the log goes on from each.
+    staged: HashMap<String, LogOffset>,
+    /// The offset each node with a copy wants next, by its address. `None` for
+    /// one that does not answer: the log is not kept for it, or a node that is
+    /// gone would fill this one's disk.
+    copies: HashMap<String, Option<LogOffset>>,
+}
+
+type SharedHeld = Arc<parking_lot::Mutex<Held>>;
+
+impl Held {
+    /// The first offset any of `copies` or a copy being sent still needs.
+    ///
+    /// The beginning, while one of them has not been heard from. It may be up
+    /// and a little behind, and it is asked within seconds.
+    fn first_needed(&self, copies: &[String]) -> Option<LogOffset> {
+        let copies = copies
+            .iter()
+            .filter_map(|url| self.copies.get(url).copied().unwrap_or(Some(0)));
+        copies.chain(self.staged.values().copied()).min()
+    }
 }
 
 struct Stream {
@@ -469,13 +497,20 @@ impl IndexCtx {
     }
 
     fn set_lineage(&self, lineage: Option<&Lineage>) -> Result<()> {
+        let mut named = self.lineage.lock();
+        self.write_lineage(lineage)?;
+        *named = lineage.cloned();
+        Ok(())
+    }
+
+    /// Only while holding `lineage`: two at once would write the same
+    /// temporary file, and one would find it gone.
+    fn write_lineage(&self, lineage: Option<&Lineage>) -> Result<()> {
         let path = self.dir.join(LINEAGE_FILE);
         match lineage {
-            Some(l) => wagon_core::fsutil::atomic_write(&path, &serde_json::to_vec(l)?)?,
-            None => wagon_core::fsutil::remove_file(&path)?,
+            Some(l) => wagon_core::fsutil::atomic_write(&path, &serde_json::to_vec(l)?),
+            None => wagon_core::fsutil::remove_file(&path),
         }
-        *self.lineage.lock() = lineage.cloned();
-        Ok(())
     }
 
     /// Give the document store what only the index holds.
@@ -1028,6 +1063,8 @@ pub struct TantivyEngine {
     /// they are being closed and opened again, or because that failed and why.
     reopening: parking_lot::Mutex<BTreeMap<String, Option<String>>>,
     reopened: parking_lot::Condvar,
+    /// What is kept of each log for other nodes, by index and stream.
+    held: parking_lot::Mutex<HashMap<(String, String), SharedHeld>>,
 }
 
 /// The part of `query` that names the streaming slice, as a query of its own.
@@ -1092,6 +1129,7 @@ impl TantivyEngine {
             fetching: Mutex::new(()),
             reopening: Default::default(),
             reopened: Default::default(),
+            held: Default::default(),
         };
         let indices = engine.opts.data_dir.join("indices");
         settle_directories(&indices, &engine.schemas)?;
@@ -1213,7 +1251,7 @@ impl TantivyEngine {
             return Ok(());
         };
         let logs: Vec<_> = led.streams.iter().map(|s| s.shared.clone()).collect();
-        release_shared_logs(&logs, shards)
+        release_shared_logs(&logs, shards, &self.fed(shards))
     }
 
     /// Flush every WAL to the OS and, under `SyncPolicy::Interval`, to the disk.
@@ -1890,7 +1928,11 @@ impl TantivyEngine {
 /// has snapshotted past offset 900 says nothing about a sibling still at 400.
 /// So the release point is the minimum across shards: the one offset past
 /// which no shard needs anything.
-fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
+///
+/// Nor past what a copy on another node has yet to be sent. A copy the log no
+/// longer reaches has to be sent the whole shard, and until it is there the
+/// writes acknowledged meanwhile are on this node alone.
+fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards, copies: &[String]) -> Result<()> {
     for (i, shared) in logs.iter().enumerate() {
         let Some(release) = &shared.release else {
             continue;
@@ -1909,7 +1951,7 @@ fn release_shared_logs(logs: &[Arc<SharedLog>], shards: &Shards) -> Result<()> {
         if writers.len() != here.len() {
             continue;
         }
-        let held = shared.held.lock().values().copied().min();
+        let held = shared.held.lock().first_needed(copies);
         let min = writers.iter().map(|w| w.durable_next()).chain(held).min();
         let min = min.unwrap_or(0);
         // One step of conservatism, as `Writer::release_log` takes for a log
@@ -2409,8 +2451,32 @@ impl TantivyEngine {
         // Now that every shard has replayed, the shared logs can drop what all
         // of them are past. Doing this per shard, as an unshared log allowed,
         // would drop records a slower shard still needs.
-        release_shared_logs(&logs, &shards)?;
+        release_shared_logs(&logs, &shards, &self.fed(&shards))?;
         Ok(shards)
+    }
+
+    /// The addresses of the nodes with copies of the shards led here.
+    fn fed(&self, shards: &Shards) -> Vec<String> {
+        // Its copies read the bucket. There is nothing to send them.
+        if self.opts.object_replication.is_some() {
+            return Vec::new();
+        }
+        let mut urls = Vec::new();
+        for shard in 0..shards.parts.len() {
+            // Only the primary ships a shard's writes; a replica has none of
+            // its own to ship.
+            if shards.primary_of(shard) != Some(self.opts.node_id.as_str()) {
+                continue;
+            }
+            for node in shards.copies(shard).iter().skip(1) {
+                if let Some(url) = self.opts.peers.get(node) {
+                    if !urls.contains(url) {
+                        urls.push(url.clone());
+                    }
+                }
+            }
+        }
+        urls
     }
 
     /// The logs an index's shards share: one per write stream.
@@ -2459,12 +2525,14 @@ impl TantivyEngine {
                     (WriteLog::Remote(Arc::new(Mutex::new(kafka))), None)
                 }
             };
+            let key = (name.to_string(), source_name.clone());
+            let held = self.held.lock().entry(key).or_default().clone();
             logs.push(Arc::new(SharedLog {
                 log,
                 release,
                 write_lock: Mutex::new(()),
                 source_name,
-                held: parking_lot::Mutex::default(),
+                held,
             }));
         }
         Ok(logs)
@@ -4121,7 +4189,19 @@ impl Engine for TantivyEngine {
     }
 
     fn list_indices(&self) -> Result<Vec<String>> {
-        Ok(self.indices.read().keys().cloned().collect())
+        // An index that is being opened again is there, and whoever asks for it
+        // waits. Left out, it was left out of what a promotion takes over, and
+        // of what a `_bulk` over several indices sends to the copies.
+        //
+        // In this order: a reopen says so before it takes the index out, and
+        // puts it back before it says it has finished.
+        let reopening = self.reopening.lock();
+        let mut names: Vec<String> = self.indices.read().keys().cloned().collect();
+        let away = reopening.iter().filter(|(_, failed)| failed.is_none());
+        names.extend(away.map(|(name, _)| name.clone()));
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     fn create_index(&self, mut schema: IndexSchema) -> Result<Created> {
@@ -4234,7 +4314,7 @@ impl Engine for TantivyEngine {
                 "node `{from_node}` does not lead index `{index}`"
             )));
         }
-        if ctx.schema.fields == fields {
+        if ctx.schema.has_fields(&fields) {
             return Ok(());
         }
         let next = IndexSchema {
@@ -4290,6 +4370,7 @@ impl Engine for TantivyEngine {
         let shards = self.indices.write().remove(index);
         self.reopening.lock().remove(index);
         self.reopened.notify_all();
+        self.held.lock().retain(|(of, _), _| of != index);
         if let Some(shards) = &shards {
             // Waits for the writes under way, and for merges, which would
             // otherwise go on creating files in a directory being removed.
@@ -4741,8 +4822,12 @@ impl Engine for TantivyEngine {
     fn start_copy(&self, index: &str, shard: usize, lineage: &Lineage) -> Result<()> {
         self.while_open(index, |shards| {
             let ctx = shards.at(shard)?;
-            if ctx.lineage.lock().is_none() {
-                ctx.set_lineage(Some(lineage))?;
+            // Held until it is written. The first writes to a new index are
+            // pushed side by side, and each finds a copy that has no name yet.
+            let mut named = ctx.lineage.lock();
+            if named.is_none() {
+                ctx.write_lineage(Some(lineage))?;
+                *named = Some(lineage.clone());
             }
             Ok(())
         })
@@ -4763,7 +4848,7 @@ impl Engine for TantivyEngine {
             // Before the snapshot, so that nothing after it can go.
             for s in &ctx.streams {
                 let from = s.writer.next_offset();
-                s.shared.held.lock().insert(token.into(), from);
+                s.shared.held.lock().staged.insert(token.into(), from);
             }
             let lineage = ctx.lineage.lock().clone();
             let id = ctx.snapshotter.snapshot(&Checkpoint::default())?;
@@ -4795,7 +4880,7 @@ impl Engine for TantivyEngine {
         if let Ok(shards) = self.shards(index) {
             for ctx in shards.led() {
                 for s in &ctx.streams {
-                    s.shared.held.lock().remove(token);
+                    s.shared.held.lock().staged.remove(token);
                 }
             }
         }
@@ -4862,27 +4947,18 @@ impl Engine for TantivyEngine {
     }
 
     fn replication_peers(&self, index: &str) -> Result<Vec<String>> {
-        // Its copies read the bucket. There is nothing to send them.
         if self.opts.object_replication.is_some() {
             return Ok(Vec::new());
         }
-        let shards = self.shards(index)?;
-        let mut urls = Vec::new();
-        for shard in 0..shards.parts.len() {
-            // Only the primary ships a shard's writes; a replica has none of
-            // its own to ship.
-            if shards.primary_of(shard) != Some(self.opts.node_id.as_str()) {
-                continue;
-            }
-            for node in shards.copies(shard).iter().skip(1) {
-                if let Some(url) = self.opts.peers.get(node) {
-                    if !urls.contains(url) {
-                        urls.push(url.clone());
-                    }
-                }
-            }
+        Ok(self.fed(self.shards(index)?.as_ref()))
+    }
+
+    fn copy_wants(&self, index: &str, node_url: &str, stream: &str, next: Option<LogOffset>) {
+        let key = (index.to_string(), stream.to_string());
+        // Only of a log that is open, or was a moment ago.
+        if let Some(held) = self.held.lock().get(&key) {
+            held.lock().copies.insert(node_url.to_string(), next);
         }
-        Ok(urls)
     }
 
     fn log_streams(&self, index: &str) -> Result<Vec<String>> {
@@ -4924,9 +5000,15 @@ impl Engine for TantivyEngine {
         stream: &str,
         events: &[wagon_core::WriteEvent],
         only: Option<&[usize]>,
+        under: &crate::engine::SenderFields<'_>,
         refresh: bool,
-    ) -> Result<wagon_core::LogOffset> {
+    ) -> Result<Option<wagon_core::LogOffset>> {
         self.while_open(index, |shards| {
+            // Asked here, where the fields cannot change until the events are
+            // in. Asked any earlier, they could be gone again by now.
+            if !under.fit(&shards.schema) {
+                return Ok(None);
+            }
             let want = format!("{PEER_SOURCE_PREFIX}{from_node}:{stream}");
 
             // Every shard here that follows that node, and only those. A shard
@@ -4973,7 +5055,7 @@ impl Engine for TantivyEngine {
                  node's disagree; one of them has a stale schema."
                 )));
             }
-            Ok(next.unwrap_or(0))
+            Ok(Some(next.unwrap_or(0)))
         })
     }
 
@@ -5413,6 +5495,21 @@ impl Engine for TantivyEngine {
                  address. This should have been caught when the index opened."
                 ))
             })
+    }
+
+    fn readers_of(&self, index: &str, routing: &str) -> Result<Vec<Option<String>>> {
+        let shards = self.shards(index)?;
+        if shards.primary_for_whole_index(&self.opts.node_id) {
+            return Ok(vec![None]);
+        }
+        let shard = shards.schema.shard_of(routing);
+        let readers = self.shard_readers(index)?.into_iter().nth(shard);
+        let readers = readers.unwrap_or_default();
+        if readers.is_empty() {
+            // Nobody to ask, and the engine says why better than this could.
+            return Ok(vec![None]);
+        }
+        Ok(readers)
     }
 
     fn count(&self, index: &str, query: &Query) -> Result<usize> {

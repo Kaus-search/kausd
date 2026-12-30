@@ -78,7 +78,7 @@ jobs:
       - name: losing nodes one after another loses nothing either
         run: |
           python3 scripts/failover.py --rounds 5 --seed 2 --streams 4
-          python3 scripts/failover.py --rounds 5 --seed 11 --shards 1
+          python3 scripts/failover.py --rounds 5 --seed 11 --shards 1 --new-fields 0.25
       - name: nor does moving shards, with nodes lost on the way
         run: |
           python3 scripts/move_shards.py --rounds 5 --seed 4
