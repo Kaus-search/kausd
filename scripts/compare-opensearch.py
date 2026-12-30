@@ -257,11 +257,15 @@ def comparable(answer, search):
         return out
     if "sort" not in search:
         # Equal scores come in any order, and the last page may cut through
-        # some of them.
-        listed.sort(key=lambda h: (-round(h["score"], 2), int(h["id"])))
+        # some of them. So the order is looked at by itself, and then each
+        # document beside itself. Putting them in order of a rounded score set
+        # 2.17500 beside 2.17499 a whole step apart.
+        scores = [h["score"] for h in listed]
+        out["best_first"] = scores == sorted(scores, reverse=True)
         if hits["total"]["value"] > len(listed):
-            out["scores"] = sorted(h["score"] for h in listed)
+            out["scores"] = sorted(scores)
             return out
+        listed.sort(key=lambda h: int(h["id"]))
     out["hits"] = listed
     return out
 
