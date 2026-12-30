@@ -210,10 +210,13 @@ def settled(nodes, streams):
     return None
 
 
-def check(node, writers):
-    """What a client is told at this node, and what the node's own copy holds."""
+def check(node, writers, holds_all=True):
+    """What a client is told at this node, and what the node's own copies hold.
+
+    The second only of a node that has a copy of every shard.
+    """
     problems = []
-    for itself in (False, True):
+    for itself in (False, True) if holds_all else (False,):
         where = f"{node.name}'s own copy" if itself else node.name
         for w in writers:
             for doc, allowed in w.docs.items():
@@ -239,6 +242,8 @@ def check(node, writers):
     if found != want:
         problems.append(f"a search at {node.name} finds {len(found)} documents and there are {len(want)}: "
                         f"{sorted(set(found) ^ set(want))[:4]}")
+    if not holds_all:
+        return problems
     # The index of a copy is not the store its documents are read from by id.
     # One shard at a time, because a node asks the others for the rest.
     for doc in {d for w in writers for d in w.docs}:
