@@ -107,11 +107,11 @@ async fn search_once(
     opts: Scatter,
 ) -> ApiResult<Json<SearchResponse>> {
     let started = Instant::now();
-    if let Some(url) = state
-        .engine
-        .route_to_peer(&req.index, req.routing.as_deref())?
-    {
-        if let Some(sender) = &forwarded_by {
+    if let Some(sender) = &forwarded_by {
+        let elsewhere = state
+            .engine
+            .route_to_peer(&req.index, req.routing.as_deref())?;
+        if elsewhere.is_some() {
             return Err(crate::error::ApiError::from(WagonError::Internal(format!(
                 "node `{sender}` forwarded a search for index `{}` here, and this node \
                  would forward it on again. The two are reading different placements \
@@ -119,35 +119,43 @@ async fn search_once(
                 req.index
             ))));
         }
+    }
+    let readers = match req.routing.as_deref() {
+        Some(key) if forwarded_by.is_none() => state.engine.readers_of(&req.index, key)?,
+        _ => vec![None],
+    };
+    if readers.first().is_some_and(Option::is_some) {
         let body = serde_json::to_vec(&req).map_err(|e| {
             crate::error::ApiError::from(WagonError::Internal(format!(
                 "a search request that was parsed could not be re-encoded to forward: {e}"
             )))
         })?;
         let path = format!("/v1/indices/{}/_search", req.index);
-        let (status, bytes) = state
-            .peers
-            .forward(
-                &url,
+        let body = Bytes::from(body);
+        let answer = relay::first_answer(&readers, |url| {
+            state.peers.forward(
+                url,
                 &path,
                 None,
-                body.into(),
+                body.clone(),
                 "application/json",
                 authorization.as_deref(),
             )
-            .await
-            .map_err(|e| crate::error::ApiError::from(WagonError::Internal(e)))?;
-        if !status.is_success() {
-            return Err(crate::error::ApiError::from_peer(status, &bytes));
+        });
+        // Otherwise it is a copy here that is to answer, below.
+        if let Some((status, bytes)) = answer.await? {
+            if !status.is_success() {
+                return Err(crate::error::ApiError::from_peer(status, &bytes));
+            }
+            let response: SearchResponse = serde_json::from_slice(&bytes).map_err(|e| {
+                crate::error::ApiError::from(WagonError::Internal(format!(
+                    "another node answered this search with something that is not a \
+                     search response: {e}"
+                )))
+            })?;
+            obs::record_search(&req.index, started.elapsed(), response.timed_out);
+            return Ok(Json(response));
         }
-        let response: SearchResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            crate::error::ApiError::from(WagonError::Internal(format!(
-                "the node at {url} answered this search with something that is not a \
-                 search response: {e}"
-            )))
-        })?;
-        obs::record_search(&req.index, started.elapsed(), response.timed_out);
-        return Ok(Json(response));
     }
 
     // Checked before anything is allocated on its behalf. A deadline ends a
@@ -598,77 +606,107 @@ pub async fn mget(
 /// The documents with these ids, in the order asked for, from whichever nodes
 /// hold them.
 ///
-/// One request per node and all of them at once. A node that does not answer
-/// fails the whole read: an id reported as missing because its node was down
-/// is an answer the caller would act on.
+/// One request per node and all of them at once. What a node that does not
+/// answer was asked for is asked of the next copy, and when there is none the
+/// whole read fails: an id reported as missing because its node was down is an
+/// answer the caller would act on.
 pub(crate) async fn docs_by_id(
     state: &AppState,
     headers: &HeaderMap,
     index: &str,
     ids: Vec<DocId>,
 ) -> ApiResult<Vec<MgetItem>> {
-    let mut here: Vec<usize> = Vec::new();
-    let mut away: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (slot, id) in ids.iter().enumerate() {
-        match relay::holder(state, headers, index, id)? {
-            Some(url) => away.entry(url).or_default().push(slot),
-            None => here.push(slot),
-        }
-    }
-
-    let mut found: Vec<Option<MgetItem>> = ids.iter().map(|_| None).collect();
-    if !here.is_empty() {
-        let engine = state.engine.clone();
-        let wanted: Vec<DocId> = here.iter().map(|&slot| ids[slot].clone()).collect();
-        let idx = index.to_string();
-        let records = blocking(move || engine.doc_mget(&idx, &wanted)).await?;
-        for (slot, record) in here.into_iter().zip(records) {
-            found[slot] = Some(MgetItem {
-                id: ids[slot].clone(),
-                found: record.is_some(),
-                version: record.as_ref().map(|d| d.version),
-                seq_no: record.as_ref().map(|d| d.seq),
-                source: record.map(|d| d.source),
-            });
-        }
-    }
-
+    let readers = ids
+        .iter()
+        .map(|id| relay::readers(state, headers, index, id))
+        .collect::<ApiResult<Vec<_>>>()?;
     let path = relay::path(&["v1", "indices", index, "_mget"]);
     let authorization = crate::forward::Peers::authorization(headers);
-    let sends = away.iter().map(|(url, slots)| {
-        let wanted: Vec<&DocId> = slots.iter().map(|&slot| &ids[slot]).collect();
-        let body = serde_json::json!({ "ids": wanted }).to_string();
-        state.peers.forward(
-            url,
-            &path,
-            None,
-            body.into(),
-            "application/json",
-            authorization.as_deref(),
-        )
-    });
-    let answers = futures::future::join_all(sends).await;
-    for ((url, slots), answer) in away.iter().zip(answers) {
-        let (status, bytes) = answer.map_err(WagonError::Internal)?;
-        if !status.is_success() {
-            return Err(ApiError::from_peer(status, &bytes));
+    let mut found: Vec<Option<MgetItem>> = ids.iter().map(|_| None).collect();
+    // What the last node to fail a document said, for when no other is left.
+    let mut why: Option<ApiError> = None;
+
+    for turn in 0.. {
+        let mut here: Vec<usize> = Vec::new();
+        let mut away: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (slot, readers) in readers.iter().enumerate() {
+            if found[slot].is_some() {
+                continue;
+            }
+            match readers.get(turn) {
+                Some(Some(url)) => away.entry(url).or_default().push(slot),
+                Some(None) => here.push(slot),
+                None => {
+                    return Err(why.unwrap_or_else(|| {
+                        ApiError(WagonError::Internal("no node holds this shard".into()))
+                    }))
+                }
+            }
         }
-        let theirs: MgetResponse = serde_json::from_slice(&bytes).map_err(|e| {
-            WagonError::Internal(format!("the node at {url} did not answer a multi-get: {e}"))
-        })?;
-        for (&slot, item) in slots.iter().zip(theirs.docs) {
-            found[slot] = Some(item);
+        if here.is_empty() && away.is_empty() {
+            break;
+        }
+
+        if !here.is_empty() {
+            let engine = state.engine.clone();
+            let wanted: Vec<DocId> = here.iter().map(|&slot| ids[slot].clone()).collect();
+            let idx = index.to_string();
+            let records = blocking(move || engine.doc_mget(&idx, &wanted)).await?;
+            for (slot, record) in here.into_iter().zip(records) {
+                found[slot] = Some(MgetItem {
+                    id: ids[slot].clone(),
+                    found: record.is_some(),
+                    version: record.as_ref().map(|d| d.version),
+                    seq_no: record.as_ref().map(|d| d.seq),
+                    source: record.map(|d| d.source),
+                });
+            }
+        }
+
+        let sends = away.iter().map(|(url, slots)| {
+            let wanted: Vec<&DocId> = slots.iter().map(|&slot| &ids[slot]).collect();
+            let body = serde_json::json!({ "ids": wanted }).to_string();
+            state.peers.forward(
+                url,
+                &path,
+                None,
+                body.into(),
+                "application/json",
+                authorization.as_deref(),
+            )
+        });
+        let answers = futures::future::join_all(sends).await;
+        for ((url, slots), answer) in away.iter().zip(answers) {
+            let (status, bytes) = match answer {
+                Ok((status, bytes)) if relay::answered(status) => (status, bytes),
+                failed => {
+                    let failed = match failed {
+                        Ok((status, bytes)) => ApiError::from_peer(status, &bytes),
+                        Err(e) => ApiError(WagonError::Internal(e)),
+                    };
+                    tracing::warn!(peer = %url, error = %failed.0,
+                        "a node did not answer; trying the next copy");
+                    why = Some(failed);
+                    continue;
+                }
+            };
+            if !status.is_success() {
+                return Err(ApiError::from_peer(status, &bytes));
+            }
+            let theirs: MgetResponse = serde_json::from_slice(&bytes).map_err(|e| {
+                WagonError::Internal(format!("the node at {url} did not answer a multi-get: {e}"))
+            })?;
+            if theirs.docs.len() != slots.len() {
+                return Err(ApiError(WagonError::Internal(
+                    "a node answered for fewer ids than it was asked".into(),
+                )));
+            }
+            for (&slot, item) in slots.iter().zip(theirs.docs) {
+                found[slot] = Some(item);
+            }
         }
     }
-    found
-        .into_iter()
-        .map(|item| {
-            item.ok_or_else(|| {
-                WagonError::Internal("a node answered for fewer ids than it was asked".into())
-                    .into()
-            })
-        })
-        .collect()
+    Ok(found.into_iter().flatten().collect())
 }
 
 // ----------------------------------------------------------- scatter ---

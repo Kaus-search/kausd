@@ -167,6 +167,25 @@ pub struct Lineage {
     pub whole: bool,
 }
 
+/// What the sender of a push says about the fields of its index.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SenderFields<'a> {
+    /// [`fields_digest`](wagon_core::IndexSchema::fields_digest). Absent from
+    /// a node older than this, which is taken at its word.
+    pub digest: Option<&'a str>,
+    /// The fields themselves, where they were sent.
+    pub fields: Option<&'a [wagon_core::schema::FieldDef]>,
+}
+
+impl SenderFields<'_> {
+    /// Whether a document that fits the sender's index is known to fit `here`.
+    pub fn fit(&self, here: &wagon_core::IndexSchema) -> bool {
+        self.digest
+            .is_none_or(|theirs| here.fields_digest() == theirs)
+            || self.fields.is_some_and(|theirs| here.has_fields(theirs))
+    }
+}
+
 /// How far a copy of a shard has got.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CopyAt {
@@ -401,6 +420,15 @@ pub trait Engine: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// The nodes to ask for what one shard holds, in the order to ask them:
+    /// the one leading it, and then the others in case it does not answer.
+    /// `None` is this node.
+    ///
+    /// `routing` names the shard, as in [`route_to_peer`](Self::route_to_peer).
+    fn readers_of(&self, _index: &str, _routing: &str) -> Result<Vec<Option<String>>> {
+        Ok(vec![None])
+    }
+
     /// The base URLs of nodes holding replicas of shards this node is
     /// primary for.
     ///
@@ -442,6 +470,11 @@ pub trait Engine: Send + Sync + 'static {
     ///
     /// `only` names the shards the events are for. The others wait for a copy
     /// of the whole shard, and the log has nothing for them.
+    ///
+    /// `None` when this node's copy lacks a field the sender's index has, or
+    /// may lack one. Nothing was applied: a document with a field the copy
+    /// does not know is one it would drop, and count as applied.
+    #[allow(clippy::too_many_arguments)]
     fn apply_replicated(
         &self,
         index: &str,
@@ -449,8 +482,9 @@ pub trait Engine: Send + Sync + 'static {
         _stream: &str,
         _events: &[wagon_core::WriteEvent],
         _only: Option<&[usize]>,
+        _under: &SenderFields<'_>,
         _refresh: bool,
-    ) -> Result<wagon_core::LogOffset> {
+    ) -> Result<Option<wagon_core::LogOffset>> {
         Err(wagon_core::WagonError::BadRequest(format!(
             "index `{index}` is not replicated on this node"
         )))
@@ -482,12 +516,29 @@ pub trait Engine: Send + Sync + 'static {
         )))
     }
 
+    /// Which record of a write stream the copies at `node_url` want next, so
+    /// that the log is kept from there. `None` when that node does not answer,
+    /// or wants nothing the log has: nothing is kept for it.
+    fn copy_wants(
+        &self,
+        _index: &str,
+        _node_url: &str,
+        _stream: &str,
+        _next: Option<wagon_core::LogOffset>,
+    ) {
+    }
+
     /// Say that a copy which holds nothing is a copy of `lineage`.
     fn start_copy(&self, index: &str, _shard: usize, _lineage: &Lineage) -> Result<()> {
         Err(wagon_core::WagonError::IndexNotFound(index.into()))
     }
 
-    /// Give this node's copy of an index the fields its leader has, exactly.
+    /// Give this node's copy of an index the fields its leader has.
+    ///
+    /// Nothing happens if it has them all, and others too. Fields are only
+    /// ever added, so what was sent is then older than what is here: pushes
+    /// overtake each other. A copy with fields its leader never had is one of
+    /// another history, which the leader replaces whole.
     ///
     /// If its documents cannot be read under them, the copy is marked as one
     /// of nothing, and the leader sends all of it.

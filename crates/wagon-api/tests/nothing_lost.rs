@@ -443,3 +443,27 @@ fn a_batch_applies_in_the_order_it_was_sent() {
     }
     assert_eq!(found(&engine, everything()), ["a"]);
 }
+
+/// An index that is being opened again under new fields was missing from the
+/// list of indices for as long as that took. A node asked to take over for
+/// another just then answered that there was no such index.
+#[test]
+fn an_index_is_listed_while_fields_are_added_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    engine.create_index(schema(1)).unwrap();
+    let name = schema(1).name;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for n in 0..10 {
+                let added = vec![field(&format!("new{n}"), "keyword")];
+                engine.add_fields(&name, added).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            assert_eq!(engine.list_indices().unwrap(), [name.as_str()]);
+        }
+    });
+}

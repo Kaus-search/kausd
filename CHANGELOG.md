@@ -7,6 +7,36 @@ you.
 
 ## Unreleased
 
+### Writes that a copy missed, or that were lost with their leader
+
+Found by killing nodes while documents were adding fields to an index of one
+shard. All of these need an index with copies, so a single node is not affected.
+Each has a test that fails without its fix.
+
+- **Adding a field threw away log that the copies had yet to be sent.** They
+  were then sent the whole shard, and until it arrived, acknowledged writes were
+  on the leader alone. Killed in that moment, it took them with it. The leader
+  now keeps its log until every copy that answers has it.
+- **A copy could go back to older fields**, when two pushes from its leader
+  overtook each other. It then dropped documents with the newer field and
+  counted them as applied, so nothing noticed. A copy no longer goes back, and
+  checks the fields at the moment it applies a write.
+- **A document fetched by id came from the copy on the node that was asked**,
+  even with the leader up, and so did `_mget`, counters and a search with a
+  routing key. A copy that was behind answered with an older version. They go
+  to the leader now, and to a copy when it does not answer.
+- The first writes to a new index, sent side by side, could fail on a copy with
+  "No such file or directory" while the client was told they were done.
+- While an index was being opened again for a new field, it was missing from the
+  list of indices. A node told to take over for another at that moment answered
+  404.
+
+**If you added fields to a replicated index under 2.0.0 or earlier**, a copy may
+have dropped documents, and upgrading does not find out. Restore certainty by
+replacing the copies: stop a node that only holds copies of the index, move
+`indices/{index}` in its data directory out of the way, and start it again. It is
+sent everything from the leader.
+
 ### A delete that was told to stop early, and did not
 
 **`_delete_by_query` ignored `max_docs`** and `routing`, in the body and on the

@@ -46,7 +46,7 @@
 //! automatically, which is safe because it is leader-elected through a
 //! Lease and so is borrowing etcd's agreement rather than inventing one.
 
-use crate::engine::{CopyAt, Lineage};
+use crate::engine::{CopyAt, Lineage, SenderFields};
 use crate::error::{ApiError, ApiResult};
 use crate::relocate::{self, Manifest};
 use crate::routes::{blocking, AppState};
@@ -250,7 +250,7 @@ pub async fn after_write(
     };
     let sends = peers
         .iter()
-        .filter(|url| !state.replicas.rests(url))
+        .filter(|url| !resting(state, index, url))
         .map(|url| async move {
             let sent = catch_up_all(state, index, url, authorization, refresh, MAX_CHUNKS).await;
             match sent {
@@ -263,6 +263,7 @@ pub async fn after_write(
                 Err(Trouble::Peer(e)) => {
                     tracing::warn!(index, peer = %url, error = %e,
                         "a replica did not take this write; it stays behind until it can");
+                    keep_nothing_for(state, index, url);
                     Ok(())
                 }
             }
@@ -276,6 +277,23 @@ pub async fn after_write(
         )));
     }
     Ok(())
+}
+
+/// Whether a peer is left out for now, and then nothing is kept for it either.
+fn resting(state: &AppState, index: &str, url: &str) -> bool {
+    let rests = state.replicas.rests(url);
+    if rests {
+        keep_nothing_for(state, index, url);
+    }
+    rests
+}
+
+/// Let go of the log that was kept for a peer. A node that is gone would
+/// otherwise fill this one's disk.
+fn keep_nothing_for(state: &AppState, index: &str, url: &str) {
+    for stream in state.engine.log_streams(index).unwrap_or_default() {
+        state.engine.copy_wants(index, url, &stream, None);
+    }
 }
 
 /// Send one peer everything it is missing on every stream.
@@ -325,7 +343,10 @@ async fn catch_up(
     let mut rest = Rest::default();
     let mut next = asked.next;
     let mut shards = None;
+    let wants = |next| state.engine.copy_wants(index, url, stream, next);
     if let Some(at) = asked.shards {
+        // Before the log is looked at, so that what is found there stays.
+        wants(at.values().map(|at| at.next).min());
         // Read after the answer. What the peer has came out of this log, so
         // it can only be past the end if the log has lost something since.
         let feed = state
@@ -350,10 +371,12 @@ async fn catch_up(
             next = next.min(at.next);
         }
         if fed.is_empty() {
+            wants(None);
             return Ok(rest);
         }
         shards = Some(fed);
     }
+    wants(Some(next));
 
     for _ in 0..chunks {
         let (engine, name, of) = (state.engine.clone(), index.to_string(), stream.to_string());
@@ -386,6 +409,7 @@ async fn catch_up(
             )));
         }
         next = answered.next;
+        wants(Some(next));
     }
     rest.behind = true;
     Ok(rest)
@@ -588,7 +612,7 @@ pub fn start(state: &AppState) {
                 of.replicas.ask_again(&index);
                 agree(&of, &index, None).await;
                 for url in of.engine.replication_peers(&index).unwrap_or_default() {
-                    if !of.replicas.rests(&url) {
+                    if !resting(&of, &index, &url) {
                         bring_back(&of, &index, &url, None).await;
                     }
                 }
@@ -637,6 +661,7 @@ async fn bring_back(state: &AppState, index: &str, url: &str, authorization: Opt
     let _busy = Busy(&state.replicas, key);
     let mut staged = Staged(state, index, Vec::new());
     let failed = |e: String| {
+        keep_nothing_for(state, index, url);
         tracing::warn!(index, peer = %url, error = %e, "a replica is behind and stays behind");
     };
     for round in 0.. {
@@ -873,20 +898,22 @@ pub async fn receive(
         let follows = |engine: &Arc<dyn crate::engine::Engine>| {
             engine.copies_at(&index, &push.from_node, &push.stream)
         };
-        let differs = match &push.fields_digest {
-            Some(theirs) => engine.schema_of(&index)?.fields_digest() != *theirs,
-            None => false,
+        let under = SenderFields {
+            digest: push.fields_digest.as_deref(),
+            fields: push.fields.as_deref(),
+        };
+        let differs = !under.fit(&engine.schema_of(&index)?);
+        let wants_fields = || Pushed {
+            wants_fields: true,
+            ..Pushed::default()
         };
         // Only of a node this one follows. Any other may be the one that is
         // out of date.
         if differs && !follows(&engine)?.is_empty() {
-            let Some(fields) = push.fields else {
-                return Ok(Pushed {
-                    wants_fields: true,
-                    ..Pushed::default()
-                });
+            let Some(fields) = &push.fields else {
+                return Ok(wants_fields());
             };
-            engine.follow_fields(&index, &push.from_node, fields)?;
+            engine.follow_fields(&index, &push.from_node, fields.clone())?;
         }
         let mut next = 0;
         // Asking only, and there may be nothing here that follows that node.
@@ -898,14 +925,19 @@ pub async fn receive(
             }
             let only: Option<Vec<usize>> =
                 push.shards.as_ref().map(|s| s.keys().copied().collect());
-            next = engine.apply_replicated(
+            let applied = engine.apply_replicated(
                 &index,
                 &push.from_node,
                 &push.stream,
                 &push.events,
                 only.as_deref(),
+                &under,
                 push.refresh,
             )?;
+            match applied {
+                Some(at) => next = at,
+                None => return Ok(wants_fields()),
+            }
         }
         Ok(Pushed {
             next,

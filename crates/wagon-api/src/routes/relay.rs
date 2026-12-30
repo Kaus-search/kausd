@@ -13,7 +13,7 @@ use super::AppState;
 use crate::error::ApiResult;
 use crate::forward::Peers;
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, Method};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use wagon_core::{WagonError, WriteOp};
 
@@ -58,11 +58,17 @@ pub(crate) async fn write(
     }
 }
 
-/// Send a read of one document to a node holding a copy of it.
+/// Send a read of one document to the node that leads its shard, and to the
+/// next copy when that one does not answer.
 ///
-/// `None` when this node has one, and also when the index routes on a field:
-/// the id then says nothing about where the document is, and the engine's own
-/// refusal explains that better than a guess at a node would.
+/// `None` when this node is the one to look: it leads the shard, or it holds a
+/// copy and nobody before it answered. A copy is never read just because it is
+/// here. It may be behind the leader, and then this would miss a write that a
+/// search at the same node finds.
+///
+/// `None` also when the index routes on a field: the id then says nothing
+/// about where the document is, and the engine's own refusal explains that
+/// better than a guess at a node would.
 pub(crate) async fn read(
     state: &AppState,
     headers: &HeaderMap,
@@ -70,26 +76,72 @@ pub(crate) async fn read(
     id: &str,
     request: Request<'_>,
 ) -> ApiResult<Option<Response>> {
-    match holder(state, headers, index, id)? {
-        Some(url) => send(state, headers, &url, request).await.map(Some),
-        None => Ok(None),
-    }
+    let readers = readers(state, headers, index, id)?;
+    let authorization = Peers::authorization(headers);
+    let answer = first_answer(&readers, |url| {
+        state.peers.send(
+            request.method.clone(),
+            url,
+            &request.path,
+            request.query,
+            request.body.clone(),
+            "application/json",
+            authorization.as_deref(),
+        )
+    });
+    Ok(answer.await?.map(|(status, bytes)| {
+        (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    }))
 }
 
-/// The node to ask for one document, or `None` to look here.
-pub(crate) fn holder(
+/// The nodes to ask for one document, in order. `None` is this node.
+pub(crate) fn readers(
     state: &AppState,
     headers: &HeaderMap,
     index: &str,
     id: &str,
-) -> ApiResult<Option<String>> {
+) -> ApiResult<Vec<Option<String>>> {
     if !state.engine.is_distributed(index)
         || Peers::already_forwarded(headers).is_some()
         || state.engine.schema_of(index)?.routing_field.is_some()
     {
-        return Ok(None);
+        return Ok(vec![None]);
     }
-    Ok(state.engine.route_to_peer(index, Some(id))?)
+    Ok(state.engine.readers_of(index, id)?)
+}
+
+/// Whether a node's answer is one, and not a sign that it cannot give any just
+/// now, which another copy may.
+pub(crate) fn answered(status: StatusCode) -> bool {
+    !status.is_server_error()
+}
+
+/// Ask one node after another until one answers. `None` when it is this node's
+/// turn.
+pub(crate) async fn first_answer<'a, F>(
+    readers: &'a [Option<String>],
+    ask: impl Fn(&'a str) -> F,
+) -> ApiResult<Option<(StatusCode, Bytes)>>
+where
+    F: std::future::Future<Output = Result<(StatusCode, Bytes), String>>,
+{
+    let mut last = Err("no node holds this shard".to_string());
+    for reader in readers {
+        let Some(url) = reader else {
+            return Ok(None);
+        };
+        last = ask(url).await;
+        match &last {
+            Ok((status, _)) if answered(*status) => break,
+            Ok((status, _)) => {
+                tracing::warn!(peer = %url, %status, "a node could not answer; trying the next copy");
+            }
+            Err(e) => {
+                tracing::warn!(peer = %url, error = %e, "a node did not answer; trying the next copy");
+            }
+        }
+    }
+    Ok(Some(last.map_err(WagonError::Internal)?))
 }
 
 async fn send(

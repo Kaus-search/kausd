@@ -24,7 +24,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tower::ServiceExt;
-use wagon_api::{router, AppState, MemEngine};
+use wagon_api::{router, AppState, EngineOptions, MemEngine, TantivyEngine};
 
 fn app() -> Router {
     router(AppState::new(Arc::new(MemEngine::new())))
@@ -55,7 +55,10 @@ async fn json_call(app: &Router, method: &str, uri: &str, body: Value) -> (Statu
 /// default ten rather than as "everything", which is the same number when
 /// the corpus is small enough.
 async fn seeded() -> Router {
-    let app = app();
+    seed(app()).await
+}
+
+async fn seed(app: Router) -> Router {
     let (st, _) = json_call(
         &app,
         "PUT",
@@ -463,12 +466,20 @@ async fn a_count_body_holds_a_query_and_nothing_else() {
 /// Options that choose what is copied, ignored, copied everything.
 #[tokio::test]
 async fn a_reindex_that_would_copy_something_else_is_refused() {
-    let app = seeded().await;
+    // The engine in memory cannot scroll, so it refuses every reindex.
+    let dir = tempfile::tempdir().unwrap();
+    let engine = TantivyEngine::open(EngineOptions {
+        data_dir: dir.path().to_path_buf(),
+        snapshot_interval: None,
+        ..Default::default()
+    })
+    .expect("open");
+    let app = seed(router(AppState::new(Arc::new(engine)))).await;
     let (st, _) = json_call(
         &app,
         "PUT",
         "/u",
-        json!({"mappings": {"properties": {"n": {"type": "long"}}}}),
+        json!({"mappings": {"properties": {"n": {"type": "long"}, "title": {"type": "text"}}}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -495,6 +506,10 @@ async fn a_reindex_that_would_copy_something_else_is_refused() {
     }
     let (_, count) = json_call(&app, "POST", "/u/_count", json!({})).await;
     assert_eq!(count["count"], json!(0));
+
+    let all = json!({"source": {"index": "t"}, "dest": {"index": "u"}});
+    let (st, out) = json_call(&app, "POST", "/_reindex?refresh=true", all).await;
+    assert_eq!((st, &out["created"]), (StatusCode::OK, &json!(12)), "{out}");
 }
 
 /// A note is enough for a key that leaves something out. It is not for one that

@@ -2218,3 +2218,71 @@ async fn suggestions_are_chosen_over_every_node() {
         assert_eq!(body["s"][1]["options"], json!([]), "{body}");
     }
 }
+
+/// A copy may be behind its leader. Asked for a document, the node holding it
+/// used to answer from it, and missed a write that a search at the same node
+/// found.
+#[tokio::test]
+async fn a_document_is_read_from_the_leader_and_from_a_copy_without_it() {
+    let (a_url, b_url, a, b, _da, _db) = start_pair(mirrored()).await;
+    let schema = json!({
+        "fields": [
+            {"name": "id", "type": "keyword", "fast": true},
+            {"name": "title", "type": "keyword", "fast": true}
+        ],
+        "counters": [{"name": "likes", "type": "i64", "default": 0}],
+        "shard_nodes": [["a", "b"]],
+    });
+    let (status, body) = put(&a_url, "/v1/indices/things", schema).await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = put(
+        &a_url,
+        "/things/_doc/x?refresh=true",
+        json!({"title": "old"}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    // Past the part of the server that sends a write on, so that only the
+    // leader has it.
+    for op in [
+        json!({"op": "index", "doc": {"id": "x", "title": "new"}}),
+        json!({"op": "counters", "id": "x", "ops": [{"kind": "incr", "name": "likes", "by": 1}]}),
+    ] {
+        let op = serde_json::from_value(op).unwrap();
+        a.engine().apply("things", op).unwrap();
+    }
+    a.engine().refresh("things").unwrap();
+
+    // Everything that names one document or one shard, asked of `b`.
+    let read = async || {
+        let (_, native) = get_json(&b_url, "/v1/indices/things/_doc/x").await;
+        let (_, es) = get_json(&b_url, "/things/_doc/x").await;
+        let (_, many) = post(&b_url, "/v1/indices/things/_mget", json!({"ids": ["x"]})).await;
+        let (_, es_many) = post(&b_url, "/things/_mget", json!({"ids": ["x"]})).await;
+        let all = json!({"query": {"type": "match_all"}});
+        let path = "/v1/indices/things/_search?routing=x";
+        let (_, routed) = post(&b_url, path, all).await;
+        let (_, counters) = get_json(&b_url, "/v1/indices/things/_counters/x").await;
+        [
+            native["source"]["title"].clone(),
+            es["_source"]["title"].clone(),
+            many["docs"][0]["source"]["title"].clone(),
+            es_many["docs"][0]["_source"]["title"].clone(),
+            routed["hits"][0]["source"]["title"].clone(),
+            counters["counters"]["likes"].clone(),
+        ]
+    };
+    let new = json!("new");
+    assert_eq!(
+        json!(read().await),
+        json!([new, new, new, new, new, 1]),
+        "with the leader up"
+    );
+
+    // Whatever the copy has by now is better than nothing.
+    let _ = a.shutdown().await;
+    for title in &read().await[..5] {
+        assert!(title.is_string(), "without the leader: {title}");
+    }
+    let _ = b.shutdown().await;
+}
