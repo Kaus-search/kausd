@@ -175,7 +175,7 @@ def main():
             agreed(nodes)
             settle(nodes, writers)
             for node in nodes:
-                problems += check(node, writers)
+                problems += check(node, writers, holds_all=False)
             if problems:
                 break
     except Failure as e:
