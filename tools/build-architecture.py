@@ -10,7 +10,7 @@ Run: python3 tools/build-architecture.py
 """
 import os, pathlib, html
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 REPO = "https://github.com/wagonse/wagon"
 OUT = pathlib.Path("site/architecture")
 

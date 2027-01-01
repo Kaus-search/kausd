@@ -50,7 +50,7 @@ docker compose up          # wagond on :8080, demo corpus, dashboard
 Or straight from the published image, no clone:
 
 ```bash
-docker run -p 8080:8080 ghcr.io/wagonse/wagond:2.0.0
+docker run -p 8080:8080 ghcr.io/wagonse/wagond:2.0.1
 ```
 
 It is public and needs no login. Open <http://localhost:8080> in a browser

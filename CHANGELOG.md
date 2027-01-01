@@ -5,7 +5,14 @@ written. Each entry says what changed, what it costs, and what is still not
 there — the last of those being the part a version number alone never tells
 you.
 
-## Unreleased
+## 2.0.1 — 2026-12-30
+
+Repairs only. **Upgrade if you keep copies of an index on other nodes**: 2.0.0
+could lose acknowledged writes there while fields were being added. Nothing on
+disk changes, and nodes can be upgraded one at a time.
+
+Requests with options that were ignored may now be answered 400. Each of them
+was getting something other than what it asked for.
 
 ### Writes that a copy missed, or that were lost with their leader
 
