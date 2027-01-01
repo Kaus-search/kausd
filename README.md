@@ -139,7 +139,7 @@ write throughput.
 code cited for each, and a [Not implemented](FEATURES.md#not-implemented)
 section that is specific rather than apologetic.
 
-The short version of what 1.0 is: text and structured search, expression
+The short version of what is there: text and structured search, expression
 ranking over live counters, aggregations, collapse, a durable write-ahead log
 with crash recovery, sharding with routing, replicas over a shared log, shard
 relocation between machines, snapshots, authentication and authorization, TLS
@@ -155,7 +155,8 @@ Three separate Linux machines, not one laptop with three processes:
   (`az vm stop --skip-shutdown`: no ACPI, no flush). The node recovered
   unattended.
 - A clean clone builds on x86-64 Linux from nothing.
-- 1319 tests, and a differential suite against a real OpenSearch.
+- 1,885 tests in the engine workspace, and a differential suite against a real
+  OpenSearch.
 
 What that still leaves untested is scale and time: nobody has run this for a
 month, and the performance numbers are one machine's.
@@ -236,6 +237,28 @@ safe: [docs/migration.md](docs/migration.md).
 | [CHANGELOG.md](CHANGELOG.md) | What each version added, cost, and still does not do |
 | [SPEC.md](SPEC.md) | The behavioural contract |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Build, test, verify, benchmark |
+
+---
+
+## How this was built with AI
+
+Most of this code was written with Claude. Of the 252 commits up to 2.0.0, 206
+credit it as a co-author, and the first commit is from 11 December 2026. Code
+written that fast should be judged by how it is checked, not by how much of it
+there is, so the checks are the part to read:
+
+- **Decisions are written down.** [docs/adr/](docs/adr/) and
+  [docs/design-decisions.md](docs/design-decisions.md) record what was chosen,
+  what was rejected and what later turned out to be wrong.
+- **Durability is tested by breaking it.** CI drops every write that was not
+  synced ([scripts/power-cut/](scripts/power-cut/)), kills nodes one after
+  another, and moves shards while nodes are lost.
+- **Compatibility is compared, not assumed.** The same queries run against
+  Wagon and a real OpenSearch.
+- **Mistakes stay visible.** A benchmark claim of 2.5x was withdrawn, and
+  [docs/comparison.md](docs/comparison.md) says why.
+
+None of that replaces production use, which Wagon does not have yet.
 
 ---
 
